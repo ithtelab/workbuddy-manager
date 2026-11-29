@@ -911,12 +911,12 @@ export default function DashboardPage() {
                         interval={flowXAxis.interval}
                         tickFormatter={(v) => flowXAxis.format(v)}
                       />
-                      {/* 双 Y 轴：收入常是几千、支出常是几十。同一根轴会把支出压成
-                          贴着 0 的直线，等于没画。左轴收入、右轴支出，颜色与曲线对应。 */}
-                      <YAxis yAxisId="inc" tickLine={false} axisLine={false} fontSize={11}
-                             stroke="var(--chart-2)" width={52} />
-                      <YAxis yAxisId="exp" orientation="right" tickLine={false} axisLine={false}
-                             fontSize={11} stroke="var(--destructive)" width={48} />
+                      {/* 单 Y 轴（issue #500）：收入与支出同单位（积分），必须共用一根
+                          刻度。以前的双轴各自缩放，33 倍的量级差在图上只剩「差不多高」，
+                          读者会得出相反的结论；支出小时贴着 0 是真实比例，比较量级本来
+                          就该看这一点（要同时看清两条趋势可用柱状/缩短时段）。 */}
+                      <YAxis tickLine={false} axisLine={false} fontSize={11}
+                             stroke="var(--muted-foreground)" width={52} />
                       <Tooltip
                         contentStyle={{
                           background: 'var(--popover)',
@@ -932,10 +932,10 @@ export default function DashboardPage() {
                         }}
                       />
                       <Legend wrapperStyle={{fontSize: 11}} />
-                      <Line yAxisId="inc" type="monotone" dataKey="income"
+                      <Line type="monotone" dataKey="income"
                             name={t('dashboard.income')} stroke="var(--chart-2)"
                             strokeWidth={2} dot={false} />
-                      <Line yAxisId="exp" type="monotone" dataKey="expense"
+                      <Line type="monotone" dataKey="expense"
                             name={t('dashboard.expense')} stroke="var(--destructive)"
                             strokeWidth={2} dot={false} />
                     </LineChart>
