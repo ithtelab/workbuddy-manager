@@ -40,6 +40,17 @@ async def login(request: Request) -> JSONResponse:
     if security.login_blocked(ip, username):
         raise HTTPException(status_code=429, detail='失败次数过多，请 10 分钟后再试')
 
+    # 全局失败限速：按 IP / 按用户名的锁定之外，再挡一层「大量 IP 各试一次」
+    # 的分布式爆破。到这里已经排除了被单 IP 锁定的请求，因此正常用户很少
+    # 撞到；一旦撞到，窗口结束后自动恢复。
+    limited, retry_after = security.login_rate_limited()
+    if limited:
+        raise HTTPException(
+            status_code=429,
+            detail='登录尝试过于频繁，请稍后再试',
+            headers={'Retry-After': str(retry_after)},
+        )
+
     cfg = security.load_users()
     user = next((u for u in cfg.get('users', []) if u.get('username') == username), None)
     # 用户不存在时也跑一遍 PBKDF2（对哑哈希）：短路跳过会让响应快慢暴露
@@ -50,8 +61,10 @@ async def login(request: Request) -> JSONResponse:
         security.dummy_verify(password)
         creds_ok = False
     if not creds_ok:
-        # 同时记 IP 与用户名：前者防单机爆破，后者防换 IP 打同一账号
+        # 同时记 IP 与用户名：前者防单机爆破，后者防换 IP 打同一账号；
+        # 再记一次全局失败，用于在密码校验前挡住分布式爆破。
         security.record_fail(ip, username)
+        security.record_login_failure()
         # 登录失败也要留痕：本次事故中攻击者拿到了会话，但服务端没有任何记录
         security.audit({'username': username or '(空)'}, 'login_failed', username,
                        f'来源 {ip}', ip=ip)

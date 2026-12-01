@@ -63,6 +63,10 @@ services:
       WB2API_CONTAINER: workbuddy2api
       # 首启管理员密码；不设则随机生成并打印到日志（推荐首启后立即改）
       # WB_ADMIN_PASSWORD: "改成你的强密码"
+      # 登录全局限速（跨 IP 的失败窗口）：留空 = 默认 60 次 / 60 秒。
+      # 达到上限后登录接口在密码校验前直接 429，窗口结束自动恢复。
+      WB_LOGIN_RATE_MAX: ${WB_LOGIN_RATE_MAX:-}
+      WB_LOGIN_RATE_WINDOW: ${WB_LOGIN_RATE_WINDOW:-}
       # 一键更新的下载代理 / GitHub 镜像加速（国内机器建议填后者）
       WB_UPDATE_PROXY: ${WB_UPDATE_PROXY:-}
       WB_GITHUB_MIRROR: ${WB_GITHUB_MIRROR:-}

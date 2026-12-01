@@ -187,6 +187,7 @@
 - 被入侵后的凭据清理：`python3 deploy/purge_credentials.py`（轮换会话密钥 +
   清空遗留 api_keys + 吊销全部会话，写盘前自动备份）
 - 角色分级：`admin` 可读写，`viewer` 只读（适合给同事看状态）
-- HttpOnly 签名 Cookie 会话，同 IP 连续失败 5 次锁定 10 分钟
+- HttpOnly 签名 Cookie 会话，同 IP 连续失败 5 次锁定 10 分钟；另有跨 IP 的
+  全局失败限速（默认 60 次 / 分钟），防分布式爆破消耗密码校验资源
 
 ---

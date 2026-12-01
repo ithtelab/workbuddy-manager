@@ -442,6 +442,75 @@ LOCK_SECONDS = 600
 MAX_TRACKED = 5000
 
 
+def _rate_env_int(name: str, default: int, *, minimum: int) -> int:
+    """读正整数环境变量；留空/非法/过小都回落到默认值。"""
+    raw = str(os.environ.get(name, '')).strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+# 全局登录失败限速（issue #508）。
+#
+# 按 IP / 按用户名的锁定挡不住「每个 IP 只试一次」的分布式爆破：每个新 IP
+# 都能进到 PBKDF2 校验（260000 轮），大量并发会把面板 CPU 打满，即使密码
+# 没被猜中，管理面也已经不可用。
+#
+# 这里统计**所有来源的失败次数**（不是成功次数，也不是普通请求）：
+#   · 达到上限后，后续登录请求在密码校验之前直接 429，CPU 不再被继续消耗；
+#   · 窗口结束后自动恢复，不写库、不依赖重启；
+#   · 成功登录不占用预算，也不会重置攻击者的预算（否则攻击者猜中一次
+#     就能把计数清零，虽然那时已经晚了）。
+#
+# 默认 60 次/分钟：正常管理端远达不到；分布式爆破即使持续打，每分钟最多
+# 只买得到 60 次猜测（12 位以上随机密码在可行时间内猜不中），而面板的
+# 其它接口与已登录会话不受影响。
+LOGIN_RATE_MAX = _rate_env_int('WB_LOGIN_RATE_MAX', 60, minimum=5)
+LOGIN_RATE_WINDOW = _rate_env_int('WB_LOGIN_RATE_WINDOW', 60, minimum=10)
+
+_login_rate_count = 0
+_login_rate_start = 0.0
+
+
+def reset_login_rate() -> None:
+    """清空全局失败窗口（测试用；进程重启也会自然清空）。"""
+    global _login_rate_count, _login_rate_start
+    _login_rate_count = 0
+    _login_rate_start = 0.0
+
+
+def login_rate_limited() -> tuple[bool, int]:
+    """当前是否应拒绝登录尝试；第二个返回值是建议的 Retry-After 秒数。
+
+    只读判断，不增加计数——计数发生在密码校验失败之后（record_login_failure）。
+    这样正确密码不会被「别人的失败」提前消耗预算，攻击者也无法靠成功登录清零。
+    """
+    now = time.time()
+    if not _login_rate_start:
+        return False, 0
+    elapsed = now - _login_rate_start
+    if elapsed >= LOGIN_RATE_WINDOW:
+        return False, 0
+    if _login_rate_count < LOGIN_RATE_MAX:
+        return False, 0
+    return True, max(1, int(LOGIN_RATE_WINDOW - elapsed))
+
+
+def record_login_failure() -> None:
+    """记一次全局登录失败；窗口过期后从当前失败重新开始计数。"""
+    global _login_rate_count, _login_rate_start
+    now = time.time()
+    if not _login_rate_start or now - _login_rate_start >= LOGIN_RATE_WINDOW:
+        _login_rate_start = now
+        _login_rate_count = 1
+        return
+    _login_rate_count += 1
+
+
 def _prune(store: dict[str, list]) -> None:
     """超限时淘汰**已经过了锁定窗口**的条目，绝不整体清空。
 

@@ -68,6 +68,10 @@ services:
       TZ: Asia/Shanghai
       # 首启管理员密码；不设（或留空）则随机生成并打印到日志（推荐首启后立即改）
       WB_ADMIN_PASSWORD: ${WB_ADMIN_PASSWORD:-}
+      # 登录全局限速（跨 IP 的失败窗口）：留空 = 默认 60 次 / 60 秒。
+      # 达到上限后登录接口在密码校验前直接 429，窗口结束自动恢复。
+      WB_LOGIN_RATE_MAX: ${WB_LOGIN_RATE_MAX:-}
+      WB_LOGIN_RATE_WINDOW: ${WB_LOGIN_RATE_WINDOW:-}
       # 上游地址：若上游与本品在同一 compose 网络，用服务名；否则填宿主机地址
       #   - 同网络（推荐）：http://workbuddy2api:7863
       #   - 用宿主机 Docker 网关：http://host.docker.internal:7863
