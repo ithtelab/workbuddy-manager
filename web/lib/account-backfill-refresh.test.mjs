@@ -19,7 +19,9 @@ const compiled = ts.transpileModule(hookSource, {
 const {useHeartbeat} = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`);
 const callback = page.match(/useHeartbeat\((\(\) => \{[\s\S]*?\}), 60000\);/);
 assert.ok(callback, 'LogsPage must wire the shared heartbeat');
-const makeCallback = new Function('reloadLogs', 'reloadBackfill', 'isAdmin', `return ${callback[1]};`);
+const makeCallback = new Function(
+  'reloadLogs', 'reloadAccounts', 'reloadBackfill', 'isAdmin', `return ${callback[1]};`,
+);
 
 test('diagnosis heartbeat updates the rendered hint, visibility and administrator guard', async () => {
   const dom = new JSDOM('<div id="root"></div>', {url: 'http://example.test'});
@@ -41,15 +43,17 @@ test('diagnosis heartbeat updates the rendered hint, visibility and administrato
   dom.window.clearInterval = () => {cleared = true;};
   let checks = 0;
   let logs = 0;
+  let accounts = 0;
   let nextHint = 'waiting for account';
   function View({isAdmin}) {
     const [hint, setHint] = useState('waiting for account');
     const reloadLogs = () => {logs += 1;};
+    const reloadAccounts = () => {accounts += 1;};
     const reloadBackfill = async () => {
       checks += 1;
       setHint(nextHint);
     };
-    useHeartbeat(makeCallback(reloadLogs, reloadBackfill, isAdmin), 60000);
+    useHeartbeat(makeCallback(reloadLogs, reloadAccounts, reloadBackfill, isAdmin), 60000);
     return hint ? React.createElement('div', {role: 'alert'}, hint) : null;
   }
   const root = createRoot(dom.window.document.getElementById('root'));
@@ -59,6 +63,7 @@ test('diagnosis heartbeat updates the rendered hint, visibility and administrato
     nextHint = '';
     await act(async () => {tick();});
     assert.equal(checks, 1);
+    assert.equal(accounts, 1, 'visible heartbeat refreshes account filter options');
     assert.equal(dom.window.document.querySelector('[role="alert"]'), null, 'recovery removes the rendered banner');
 
     hidden = true;
@@ -68,18 +73,21 @@ test('diagnosis heartbeat updates the rendered hint, visibility and administrato
     });
     assert.equal(checks, 1, 'hidden page does not fetch diagnosis');
     assert.equal(logs, 1);
+    assert.equal(accounts, 1, 'hidden page does not refresh account filter options');
     hidden = false;
     nextHint = 'new account warning';
     await act(async () => {
       dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'));
     });
     assert.equal(checks, 2, 'returning to the tab refreshes immediately');
+    assert.equal(accounts, 2, 'returning to the tab refreshes account filter options');
     assert.equal(dom.window.document.querySelector('[role="alert"]').textContent, nextHint);
 
     await act(async () => {root.render(React.createElement(View, {isAdmin: false}));});
     await act(async () => {tick();});
     assert.equal(checks, 2, 'non-administrator must not request diagnosis');
     assert.equal(logs, 3, 'list refresh remains available');
+    assert.equal(accounts, 3, 'account filter refresh remains available');
     await act(async () => {root.unmount();});
     assert.equal(cleared, true);
     dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'));
