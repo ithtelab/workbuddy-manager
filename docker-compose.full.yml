@@ -46,6 +46,10 @@ services:
       # 十几分钟；这里按「距上一个数据帧」计时（工具调用增量也算活跃，纯保活不算），
       # 超时主动断开（issue #485）。
       WB_STREAM_IDLE_TIMEOUT: ${WB_STREAM_IDLE_TIMEOUT:-}
+      # 等待上游首帧的兜底上限（秒，留空 = 默认 120）。日常请用面板
+      # 「设置 → 上游配置 → 首帧等待上限」调整：网关会按该值加 30 秒等待，
+      # 这里只在该配置项不存在/不可读时兜底，同时作为下限。
+      WB_UPSTREAM_TIMEOUT: ${WB_UPSTREAM_TIMEOUT:-}
       # 数据库维护与保留期（issue #492，可选；留空 = 默认 90 天 / 6 小时 / 256 MiB，
       # 0 = 永久保留）。只列这几项：不写进 environment 的变量在 .env 里设了也不会生效。
       WB_RETENTION_DAYS: ${WB_RETENTION_DAYS:-}

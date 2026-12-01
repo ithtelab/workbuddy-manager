@@ -13,9 +13,8 @@ from starlette.middleware.gzip import GZipMiddleware
 
 import json
 import logging
-import mimetypes
 
-from . import config, db, inflight, logsetup, redpacket, security
+from . import config, db, inflight, logsetup, redpacket, security, staticmime
 from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
@@ -36,12 +35,9 @@ from .services import (
 # 那次崩溃同源（issue #147），只是触发条件更少。
 force_utf8_stdio()
 
-# Windows 上 Python 的 mimetypes 会从注册表读取扩展名映射，某些环境把 .js/.mjs
-# 映射成 text/plain；FastAPI 的 StaticFiles/FileResponse 据此生成 Content-Type，
-# 浏览器在严格 MIME 检查下会拒绝执行这些脚本（打包版前端白屏）。显式注册为
-# JavaScript 类型，覆盖注册表里的错误映射。
-mimetypes.add_type('text/javascript', '.js')
-mimetypes.add_type('text/javascript', '.mjs')
+# 静态产物必须按标准 MIME 下发：Windows 注册表可能把 .js/.mjs 映射成
+# text/plain，浏览器会拒绝执行并白屏（PR #506）。放在任何静态响应之前。
+staticmime.install()
 
 logger = logging.getLogger(__name__)
 

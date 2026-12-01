@@ -37,7 +37,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
-from ..services import tap as tap_svc
+from ..services import tap as tap_svc, upstreamtimeout
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
 # Anthropic 的 `signature` 与 Responses 的 `encrypted_content` 语义完全相同——
 # 都是「客户端原样搬来搬去的不透明串」，两边编解码必须一致，否则同一轮对话在
@@ -1044,7 +1044,7 @@ async def messages(request: Request):
 
     if not stream:
         try:
-            async with config.http_client(config.UPSTREAM_TIMEOUT, connect=5) as client:
+            async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
                 resp = await client.post(url, json=payload,
                                          headers=up_headers)
             latency = int((time.time() - started) * 1000)
@@ -1111,7 +1111,7 @@ async def messages(request: Request):
             return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
-    client = config.http_client(config.UPSTREAM_TIMEOUT, connect=5)
+    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
         req = client.build_request('POST', url, json=payload,
                                    headers=up_headers)

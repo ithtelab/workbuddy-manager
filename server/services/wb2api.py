@@ -1892,6 +1892,10 @@ _INT_RANGES: dict[str, tuple[int, int, str]] = {
     'degrade_threshold': (1, 100, '次'),
     'idle_weight_max': (0, 1000, ''),
     'max_body_mb': (1, 256, 'MB'),
+    # 上游首帧等待上限（issue #505）：聊天 SSE 从发出到拿到腾讯响应头的最长时间。
+    # 上游默认 120 秒；长上下文首帧常在 110–130 秒，卡在 120 会随机 502。
+    # 区间与前端输入框保持一致（30–600）。
+    'header_timeout_seconds': (30, 600, '秒'),
 }
 
 _FLOAT_RANGES: dict[str, tuple[float, float, str]] = {

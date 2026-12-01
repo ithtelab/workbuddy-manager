@@ -17,6 +17,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import config, security, upstreamsvc
+from ..services import upstreamtimeout
 from ..iputil import client_ip
 from . import gateway
 
@@ -84,7 +85,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
     headers = gateway._upstream_headers(upstream)
     url = f'{upstream["base_url"]}/v1/chat/completions'
 
-    client = config.http_client(config.UPSTREAM_TIMEOUT, connect=5)
+    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
         req = client.build_request('POST', url, json=payload, headers=headers)
         resp = await client.send(req, stream=True)
