@@ -13,6 +13,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 import json
 import logging
+import mimetypes
 
 from . import config, db, inflight, logsetup, redpacket, security
 from .iputil import client_ip
@@ -34,6 +35,13 @@ from .services import (
 # 一旦出现 emoji（账号昵称就可能带）就会抛 UnicodeEncodeError —— 与「成长任务」
 # 那次崩溃同源（issue #147），只是触发条件更少。
 force_utf8_stdio()
+
+# Windows 上 Python 的 mimetypes 会从注册表读取扩展名映射，某些环境把 .js/.mjs
+# 映射成 text/plain；FastAPI 的 StaticFiles/FileResponse 据此生成 Content-Type，
+# 浏览器在严格 MIME 检查下会拒绝执行这些脚本（打包版前端白屏）。显式注册为
+# JavaScript 类型，覆盖注册表里的错误映射。
+mimetypes.add_type('text/javascript', '.js')
+mimetypes.add_type('text/javascript', '.mjs')
 
 logger = logging.getLogger(__name__)
 
