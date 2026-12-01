@@ -357,10 +357,15 @@ class ProxyErrorHintTest(unittest.TestCase):
     def test_protocol_mismatch(self) -> None:
         hint = pr._proxy_error_hint(ConnectionError('Malformed reply from SOCKS server'))
         self.assertIn('协议不匹配', hint)
+        # 协议已用 curl 验证过时，别把人继续往「填错协议」上带：测试目标本身
+        # 也可能被代理规则拦（面板默认探 ipinfo.io）。
+        self.assertIn('ipinfo.io', hint)
 
     def test_wrong_version_number(self) -> None:
         hint = pr._proxy_error_hint(ssl_error('SSL: WRONG_VERSION_NUMBER'))
         self.assertIn('TLS 握手失败', hint)
+        # socks5h 的远端 DNS 异常也会表现成 TLS wrong version；给出可换的写法。
+        self.assertIn('socks5h', hint)
 
     def test_socks_ruleset(self) -> None:
         hint = pr._proxy_error_hint(ConnectionError(

@@ -580,9 +580,13 @@ def _proxy_error_hint(exc: Exception) -> str:
     text = f'{type(exc).__name__}: {exc}'
     low = text.lower()
     if 'malformed reply' in low:
-        return '代理协议不匹配：地址可能不是 SOCKS5，或端口不是代理端口。确认服务商给的是 http:// 还是 socks5://'
+        return ('代理协议不匹配：地址可能不是 SOCKS5，或端口不是代理端口。确认服务商给的是 '
+                'http:// 还是 socks5://；若已用 curl 确认协议正确，可能是测试目标被代理规则'
+                '拦截——面板测试访问 ipinfo.io，可把 WB_PROXY_PROBE_URL 改成服务商允许的地址再测')
     if 'wrong_version_number' in low or ('ssl' in low and 'wrong version' in low):
-        return 'TLS 握手失败：多半是协议/端口填错（HTTP 代理却填了 https://，或把网页端口当代理端口）'
+        return ('TLS 握手失败：多半是协议/端口填错（HTTP 代理却填了 https://，或把网页端口'
+                '当代理端口）。若只有 socks5h:// 报这个、socks5:// 正常，说明代理的远端 DNS '
+                '有问题，改用 socks5://')
     if 'connection not allowed by ruleset' in low:
         return '代理服务器拒绝了这个目标：检查代理的白名单/规则、账号密码，或该代理是否允许访问外网'
     if '407' in low or 'proxy authentication' in low or 'authentication required' in low:
