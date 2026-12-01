@@ -1,6 +1,7 @@
 """请求日志查询。"""
 from __future__ import annotations
 
+import re
 import time
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -9,6 +10,74 @@ from .. import db, keysvc, security
 from ..services import accountlog
 
 router = APIRouter(prefix='/api/logs', tags=['logs'])
+
+# 「未采集」筛选项的值。不能是空串：前端下拉控件（Radix Select）把空串当作「未选中」。
+ACCOUNT_NONE = 'none'
+
+# uid8 的白名单：与 stats.by_account 拆 `昵称(uid8)` 时认的字符集**与长度范围**一致。
+# 注意长度是 4–16 而不是恰好 8——这是沿用解析侧的范围，所以 4–7 位或 9–16 位的值
+# 也能通过校验，只是对不上任何真实标签（真实标签括号里固定是 8 位），查出来是空列表。
+# 主要作用是把字符集之外的输入拦成 400，而不是当作「没有这个账号」静默返回空列表。
+# 保留值 `none` 在上面单独分支处理，走不到这里。
+#
+# 结尾用 `\Z` 而不是 `$`：Python 的 `$` 匹配「末尾**或末尾换行符之前**」，所以
+# `3a3a19b1\n` 能过 `$` 的校验、带着换行进 SQL 参数——本该 400 的输入变成静默空列表。
+# 前端那份用的是 JS 正则，JS 的 `$` 没有这个行为，两端在这一点上不必对齐。
+_UID8_RE = re.compile(r'^[A-Za-z0-9_-]{4,16}\Z')
+
+
+def account_filter_clause(account: str | None) -> tuple[str, list[object]]:
+    """把 `account` 筛选参数翻成一段 WHERE 条件；不筛时返回 `('', [])`。
+
+    account 列通常存的是 `昵称(uid8)`，例如 `6509授(3a3a19b1)`；兼容旧格式时也可能
+    是裸的 `uid8`。这里**只认括号里的 uid8 或完整的裸 uid8，不看昵称**：昵称可以
+    随时改、本身也可能带括号，拿它匹配迟早对不上；uid8 是账号完整 uid 的前 8 位，
+    稳定且与账号页对得上。两种形态都按大小写不敏感比较，兼容上游日志格式的大小写
+    变体。
+
+    为什么不用 `LIKE '%(' || ? || ')'`：白名单允许 `_`，而 `_` 在 LIKE 里是**单字符
+    通配符**——筛 `3a3a19b_` 会把 `3a3a19b1`、`3a3a19bX` 一起捞出来，正好破坏
+    「精确匹配」。加 ESCAPE 又要连带转义参数值、还得用括号把模式括住（否则 ESCAPE
+    会绑定到整个 `||` 表达式上而报错）。直接取行尾等长子串做相等比较，没有通配符
+    也没有转义，最省心也最不容易被后人改坏。
+
+    做成不碰数据库的纯函数，是为了能脱离 HTTP 单独测这段 SQL——接口层只做薄包装。
+    （接口层的接线另有走 HTTP 的用例，见 test_logs_account_filter 的 EndpointOverHttpTest。）
+
+    已知限制：写入侧 `attach_request_accounts` 用 `_clean(acct, 64)` 把过长的标签从**尾部**
+    截断，昵称 ≥ 55 字符时闭合括号连同 uid8 会被切掉。这类括号形态的行筛不到对应账号，
+    也不算「未采集」——不是这里引入的，但这个筛选是又一个依赖行尾 `(uid8)` 完整的地方。
+
+    `none` = 「未采集」：只含**本该有账号却没有**的行，即 COALESCE(account_expected, 1) = 1。
+    被 IP 拦截、鉴权失败这类 account_expected = 0 的行本来就没有账号，不算「未采集」；
+    把它们混进来会让用户以为采集坏了一大片。
+
+    与顶部「账号回填」提示的口径关系：**只在 account_expected 这一个维度上一致**
+    （提示的判据见 accountlog._has_pending_accounts，同样带 COALESCE(account_expected, 1) = 1）。
+    但提示还额外要求模型名非空、且只看最近 300 秒（留 60 秒宽限）；这里不限时间窗。
+    另外这里把 `account = ''` 也算作空（提示只认 `IS NULL`）——空串行同样「本该有
+    账号却没有」，且回填只会写 `IS NULL` 的行，它们永远填不上，理应让用户看到。
+    正常写入路径不会产生空串（写入侧空值一律落 NULL），所以这一条目前只是防御。
+    综上这里是提示的**超集**：一条十分钟前仍未回填的记录这里筛得出来，提示却不会亮
+    ——这是刻意的（筛选用来看全量积压，提示只管「现在是否异常」），别把两者当成等价。
+
+    非法 uid8 抛 400（参照同函数里 key_id 的做法），而不是让它落进 SQL。
+    """
+    if not account or account == 'all':
+        return '', []
+    if account == ACCOUNT_NONE:
+        return ("(l.account IS NULL OR l.account = '') "
+                'AND COALESCE(l.account_expected, 1) = 1'), []
+    if not _UID8_RE.match(account):
+        raise HTTPException(
+            status_code=400,
+            detail='account 必须是账号 uid 的前 8 位（字母、数字、- _，4~16 个字符）或 none')
+    # 兼容两种落库形态：完整裸 uid8，或行尾的 `(uid8)` 标签。两边都用等号而不是
+    # LIKE，避免白名单允许的 `_` 被当成单字符通配符；COLLATE NOCASE 只影响 ASCII
+    # uid 字符，不会把昵称里的相似子串误当成账号。
+    tail = f'({account})'
+    return ('(l.account = ? COLLATE NOCASE OR '
+            'substr(l.account, -length(?)) = ? COLLATE NOCASE)'), [account, tail, tail]
 
 
 @router.get('/account-backfill')
@@ -32,6 +101,7 @@ def list_logs(
     ip: str | None = None,
     days: int | None = None,
     realm: str | None = None,
+    account: str | None = None,
     user: dict = Depends(security.current_user),
 ) -> dict:
     # 分页参数钳制（审计 2026-10-18）：`page` 无上限时，超大整数会在 SQLite
@@ -74,6 +144,12 @@ def list_logs(
         where.append('l.status >= 200 AND l.status < 300')
     elif status == 'error':
         where.append('(l.status < 200 OR l.status >= 300)')
+    # 按账号筛选（uid8 或 none）。校验与 SQL 都在 account_filter_clause 里，
+    # 这里只负责把条件接进查询——那是个纯函数，测试不经过 HTTP 就能覆盖到。
+    account_sql, account_args = account_filter_clause(account)
+    if account_sql:
+        where.append(account_sql)
+        args.extend(account_args)
 
     clause = ('WHERE ' + ' AND '.join(where)) if where else ''
     total = db.query_one(f'SELECT COUNT(*) AS c FROM request_logs l {clause}', args)['c']

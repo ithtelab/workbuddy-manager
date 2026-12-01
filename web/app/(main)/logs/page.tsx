@@ -4,10 +4,10 @@ import {useCallback, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {notify} from '@/lib/toast';
-import {keyApi, logApi} from '@/lib/api';
+import {keyApi, logApi, accountApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useDebounced} from '@/lib/use-debounce';
-import type {ApiKey, RequestLog} from '@/lib/types';
+import type {Account, ApiKey, RequestLog} from '@/lib/types';
 import {fmtCredit, fmtDateTime, fmtDateTimeMarked, fmtLatency, fmtMoney, fmtNumber} from '@/lib/format';
 import {PageHeader} from '@/components/common/layout/PageHeader';
 import {EmptyState} from '@/components/common/layout/EmptyState';
@@ -56,6 +56,32 @@ const PAGE_SIZE = 20;
 const DEFAULT_DAYS = '7';
 
 /**
+ * 「账号」筛选里「未采集」那一项的值；「全部账号」沿用 `all`。
+ *
+ * 不能用空串：下拉控件（Radix Select）把空串当作「没有选中任何项」——选了它触发器
+ * 会回到占位态、看不出选过东西，而后端收到空串又等于不过滤。后端认的也是这两个
+ * 字面量，改这里要同步改后端。
+ */
+const ACCOUNT_NONE = 'none';
+
+/**
+ * uid8 的形状：字符集与长度范围必须与后端 `account_filter_clause` 的白名单**一致**
+ * （两端各写一份，由 test_logs_account_filter 的常量守卫钉住同步）。
+ *
+ * 结尾的 `$` 与后端的 `\Z` 写法不同是有意的：JS 的 `$` 不带 m 标志时只匹配字符串
+ * 末尾，没有 Python `$`「末尾换行符之前也算」的那个行为，所以这里不需要等价写法。
+ *
+ * 不满足的账号不进下拉：缺 uid 的账号文件 uid 是空串，`''.slice(0, 8)` 还是空串，
+ * 那会造出一个 value 为空串的选项（见上）；不足 4 位的 uid 点了会被后端拦成 400。
+ * 与其让用户点进去才发现，不如一开始就不列。
+ *
+ * 注意 4–7 位的 uid **能**过这个白名单（范围沿用解析侧的 4–16，不是恰好 8 位），
+ * 所以这类账号会进下拉；选它不会 400，而是得到一张空列表——因为真实标签括号里
+ * 固定是 8 位，短值对不上。这是已知且无害的：正常登录的 uid 是 uuid，前 8 位恒为 8 位。
+ */
+const UID8_RE = /^[A-Za-z0-9_-]{4,16}$/;
+
+/**
  * 空数组的稳定引用。
  *
  * 必须是模块级常量，不能每次渲染现写一个 `[]`：它们是「还没取到」时的兜底值，
@@ -63,6 +89,72 @@ const DEFAULT_DAYS = '7';
  */
 const EMPTY_LOGS: RequestLog[] = [];
 const EMPTY_KEYS: ApiKey[] = [];
+const EMPTY_ACCOUNTS: Account[] = [];
+
+/**
+ * 账号筛选下拉的选项：取账号列表的 uid 前 8 位作为值，与日志「账号」列里括号内的
+ * 那一段对得上（日志存的是 `昵称(uid8)`，见后端 account_filter_clause）。
+ *
+ * 值用 uid8 而不是昵称：昵称会改、也可能重复，uid8 才是稳定且能精确筛选的那个。
+ * 昵称相同的账号追加显示 uid8 加以区分，否则下拉里出现两个一模一样的「闲鱼7021」，
+ * 用户没法判断选的是哪个号；不重名时只显示昵称，不多占地方。
+ *
+ * **uid8 碰撞**（两个账号 uid 的前 8 位相同）：日志里只存前 8 位，后端也只按它筛，
+ * 所以这两个号的日志本来就没法分开。这里把它们合成**一个**选项、把几个昵称都列出来
+ * ——而不是各出一项。各出一项的后果是两个选项 value/key 相同：React 报重复 key，
+ * 两项同时显示为选中，而用户看不出「选中的其实是两个号」。speedhealth 遇到同样的
+ * 碰撞是把两个都踢出索引，这里选择保留，因为筛出「这两个号」仍有用。
+ *
+ * 碰撞项的标签只能说清「这一项对应几个号」，说不清「哪个昵称是哪个号」——两个号
+ * 的 uid8 是同一个值，模板里 `{uid8}` 只填一次，无论怎么排版都区分不开（日志行本身
+ * 带完整昵称，筛出来之后仍能按昵称分辨）。所以碰撞时一律带上「共 N 个账号」，
+ * 昵称相同的两个号也看得出这是一项合并项，而不是一个普通账号。
+ *
+ * 只取默认分组里**当前版本**的账号，且**不带 upstream_id**——与同页「密钥」下拉取
+ * 密钥列表的做法一致：筛选器的选项应当来自它所筛选的那个字段的权威来源。日志的
+ * 账号列本来就只有默认分组的账号（回填只读默认分组的容器日志），两边正好自洽；
+ * 所以多分组部署下，绑定到其它分组的账号不会出现在这里。按版本过滤是因为日志本身
+ * 按版本筛（见下方 realm）：切到国际版还列着国内版的账号，选哪个都是一张空表。
+ *
+ * `format` 是「昵称 · uid8」的文案模板（带占位符，走多语言）。
+ * `formatCollision` 是碰撞项的模板，参数 `names` 已用「 / 」拼好、`count` 是合并的账号数。
+ */
+function accountFilterOptions(
+  accounts: Account[],
+  realm: 'cn' | 'global',
+  format: (name: string, uid8: string) => string,
+  formatCollision: (names: string, count: number, uid8: string) => string,
+): {value: string; label: string}[] {
+  // 按 uid8 归组，保留账号列表里的先后顺序
+  const byUid8 = new Map<string, string[]>();
+  for (const a of accounts) {
+    // 存量账号可能没有 realm 字段，按 cn 归类——与 accounts / dashboard 页同一写法
+    if ((a.realm ?? 'cn') !== realm) continue;
+    const uid8 = a.uid.slice(0, 8).toLowerCase();
+    if (!UID8_RE.test(uid8) || uid8 === ACCOUNT_NONE) continue;
+    const bucket = byUid8.get(uid8);
+    if (bucket) bucket.push(a.nickname || a.uid);
+    else byUid8.set(uid8, [a.nickname || a.uid]);
+  }
+  // 昵称重名计数：决定不碰撞的账号要不要带 uid8 后缀
+  const nameCount = new Map<string, number>();
+  for (const names of byUid8.values()) {
+    for (const name of names) nameCount.set(name, (nameCount.get(name) ?? 0) + 1);
+  }
+  const out: {value: string; label: string}[] = [];
+  for (const [uid8, names] of byUid8) {
+    const distinct = Array.from(new Set(names));
+    let label: string;
+    if (names.length > 1) {
+      // 碰撞：几个号共用这一个值，标签必须让人看出这是合并项
+      label = formatCollision(distinct.join(' / '), names.length, uid8);
+    } else {
+      label = (nameCount.get(names[0]) ?? 0) > 1 ? format(names[0], uid8) : names[0];
+    }
+    out.push({value: uid8, label});
+  }
+  return out;
+}
 
 /**
  * 本次请求的缓存命中率（issue #69）。
@@ -113,6 +205,8 @@ export default function LogsPage() {
   const [keyId, setKeyId] = useState('all');
   const [status, setStatus] = useState('all');
   const [days, setDays] = useState(DEFAULT_DAYS);
+  /** 账号筛选：`all` / `none`（未采集）/ 某个账号的 uid8 */
+  const [account, setAccount] = useState('all');
   /** 文本筛选的**输入值**：绑在输入框上，逐字符更新（打字本身不能卡） */
   const [model, setModel] = useState('');
   const [ip, setIp] = useState('');
@@ -132,11 +226,15 @@ export default function LogsPage() {
   const [ipQ, applyIp] = useDebounced(ip, 400, backToFirstPage);
 
   /**
-   * 切版本时回到第 1 页。
+   * 切版本时回到第 1 页，并把账号筛选复位成「全部账号」。
    *
    * 为什么必须重置：两个版本的日志条数不同，停在「第 5 页」再切版本会去查另一个
    * 版本的第 5 页——那边可能只有 1 页，于是看到空白表格和「第 5 页 / 共 1 页」
    * 这种自相矛盾的页码。其余筛选项（天数 / 密钥 / 状态）都是这么做的，版本不该例外。
+   *
+   * 账号筛选同理：下拉只列**当前版本**的账号，两个版本走不同账号池。在国内版选了
+   * 某个账号再切到国际版，那个账号的日志在国际版里一条都没有——带着它查只会得到
+   * 一张空表，而下拉里根本找不到这个值。
    *
    * 写法说明：用「渲染期纠正 state」而不是 `useEffect` + `setPage`。
    * 后者会先用旧页码发一次请求、再重置页码发第二次（白白多查一次，且第一份
@@ -147,6 +245,7 @@ export default function LogsPage() {
   if (lastRealm.current !== realm) {
     lastRealm.current = realm;
     if (page !== 1) setPage(1);
+    setAccount('all');
   }
 
   /**
@@ -160,7 +259,7 @@ export default function LogsPage() {
    *    内容静默重取**。翻页是高频操作，若也清空，每翻一页都会闪一次骨架，
    *    看起来像页面在抽搐。
    *
-   * **六个筛选项全部进 `refreshDeps`**（这是本次修掉的自相矛盾）：原先只有
+   * **七个筛选项全部进 `refreshDeps`**（这是本次修掉的自相矛盾）：原先只有
    * `page` / `days` 在依赖里，另外四个只在点「查询」时生效，于是同一排控件有两种
    * 脾气——天数改完立刻变，密钥改完要再点一下。而「在第 1 页点筛选没反应」那个
    * 更早的坑（`setPage(1)` 在页码本来就是 1 时是空操作）当时是靠显式补一次
@@ -188,10 +287,12 @@ export default function LogsPage() {
           ip: ipQ || undefined,
           days: Number(days) || undefined,
           realm,
+          // `all` 不传 = 不过滤；`none` 是后端认的「未采集」字面量
+          account: account === 'all' ? undefined : account,
         }),
     },
     [realm],
-    [page, days, keyId, status, modelQ, ipQ],
+    [page, days, keyId, status, modelQ, ipQ, account],
   );
 
   /**
@@ -205,6 +306,16 @@ export default function LogsPage() {
     errors: keyErrors,
     reload: reloadKeys,
   } = useAsyncAll({keys: () => keyApi.list()}, []);
+
+  /**
+   * 账号筛选下拉用的账号列表，理由同上面的密钥列表：只喂下拉、不随翻页变化、
+   * 失败按「部分失败」处理。取默认分组（不带 upstream_id），见 accountFilterOptions。
+   */
+  const {
+    values: accountValues,
+    errors: accountErrors,
+    reload: reloadAccounts,
+  } = useAsyncAll({accounts: () => accountApi.list()}, []);
 
   /**
    * 账号回填自诊断（issue #232）。
@@ -228,21 +339,60 @@ export default function LogsPage() {
   const logs: RequestLog[] = values.logs?.items ?? EMPTY_LOGS;
   const total = values.logs?.total ?? 0;
   const keys: ApiKey[] = keyValues.keys ?? EMPTY_KEYS;
+  const accounts: Account[] = accountValues.accounts?.accounts ?? EMPTY_ACCOUNTS;
+
+  /** 下拉选项：只列当前版本的账号；昵称重名 / uid8 碰撞时追加 uid8（见 accountFilterOptions） */
+  const accountOptions = accountFilterOptions(
+    accounts,
+    realm,
+    (name, uid8) => t('logs.accountNameWithUid', {name, uid8}),
+    (names, count, uid8) => t('logs.accountCollisionLabel', {names, count, uid8}),
+  );
+
+  /**
+   * 选中的账号不在下拉里了 → 复位成「全部账号」。
+   *
+   * 什么时候会发生：账号列表重取成功、但选中的那个号已被删除 / 移出默认分组
+   * （例如点了「重试」之后）。此时 Radix Select 的触发器**既不显示文字也不显示
+   * 占位符**——它的文字来自「被选中那一项」，那一项不存在就没有内容可注入——
+   * 于是用户看到一块空白的下拉和一张**仍被这个账号筛过**的表，完全无从判断当前
+   * 按什么在筛。复位比留着一个看不见的筛选更诚实。
+   *
+   * 同样用渲染期纠正 state（理由见上）：不加这层的话，得先用旧值查一次、再复位
+   * 重查一次。
+   *
+   * 加「账号列表已取到」这个前提，是为了只在**真的丢了选项**时复位：
+   *   · 账号列表还没取到时（首屏、或整页失败重试中）选项必然为空，这时复位会把
+   *     一个用户刚选的值悄悄抹掉——那不该发生，也不需要发生；
+   *   · 切版本的情况已由上面 `lastRealm` 那段先复位成 `'all'`，不会走到这里。
+   * 实际上「能选中某个账号」本身就意味着列表已经取到过（选项来自列表），且刷新
+   * 是**合并**旧值而不是清空（见 useAsyncAll），所以这个前提几乎总是成立；加上它
+   * 是为了不依赖那条推理。
+   */
+  const hasAccounts = accountValues.accounts !== undefined;
+  if (
+    hasAccounts && account !== 'all' && account !== ACCOUNT_NONE
+    && !accountOptions.some((o) => o.value === account)
+  ) {
+    setAccount('all');
+  }
 
   const failedCount = Object.keys(logErrors).length + Object.keys(keyErrors).length
-    + Object.keys(backfillErrors).length;
+    + Object.keys(accountErrors).length + Object.keys(backfillErrors).length;
 
   /** 重试时也更新账号诊断，不能让过期告警一直留在页面上。 */
   const retry = useCallback(() => {
     void reloadLogs();
     void reloadKeys();
+    void reloadAccounts();
     if (isAdmin) void reloadBackfill();
-  }, [reloadLogs, reloadKeys, reloadBackfill, isAdmin]);
+  }, [reloadLogs, reloadKeys, reloadAccounts, reloadBackfill, isAdmin]);
 
   // 列表和账号诊断一起更新；后台回填恢复后横幅会自动消失。
   // useHeartbeat 在标签页隐藏时暂停，重新可见时立即刷新，不重置筛选条件。
   useHeartbeat(() => {
     void reloadLogs();
+    void reloadAccounts();
     if (isAdmin) void reloadBackfill();
   }, 60000);
 
@@ -262,7 +412,8 @@ export default function LogsPage() {
 
   /** 有没有筛选项不是默认值（决定「重置」按钮能不能点） */
   const isFiltered =
-    keyId !== 'all' || status !== 'all' || days !== DEFAULT_DAYS || model !== '' || ip !== '';
+    keyId !== 'all' || status !== 'all' || days !== DEFAULT_DAYS || model !== '' || ip !== ''
+    || account !== 'all';
 
   /**
    * 一键重置全部筛选。
@@ -277,6 +428,7 @@ export default function LogsPage() {
     setDays(DEFAULT_DAYS);
     setModel('');
     setIp('');
+    setAccount('all');
     applyModel('');
     applyIp('');
     setPage(1);
@@ -359,7 +511,7 @@ export default function LogsPage() {
       )}
 
       <section className="rounded-[20px] bg-muted p-4">
-        <div className="grid grid-cols-2 items-end gap-3 md:grid-cols-6">
+        <div className="grid grid-cols-2 items-end gap-3 md:grid-cols-7">
           <div className="space-y-1.5">
             <Label className="text-[11px] text-muted-foreground">{t('logs.filterRange')}</Label>
             <Select value={days} onValueChange={(v) => { setDays(v); setPage(1); }}>
@@ -384,6 +536,26 @@ export default function LogsPage() {
               </SelectContent>
             </Select>
           </div>
+          {/* 按账号筛选（绑了多个号时排查限流用）。选项来自账号列表而不是从日志去重：
+              日志里只有近期出现过的号，且改名后会对不上。只列**当前版本**的账号——
+              日志按版本筛，列另一个版本的账号选哪个都是空表。「未采集」只含本该有
+              账号却没有的行（与顶部「账号回填」提示在 account_expected 上一致，但
+              **不限时间窗**——提示只看最近几分钟，这里能翻出更早的积压），被 IP 拦截
+              这类本来就没账号的不在其中。 */}
+          <div className="space-y-1.5">
+            <Label className="text-[11px] text-muted-foreground">{t('logs.filterAccount')}</Label>
+            <Select value={account} onValueChange={(v) => { setAccount(v); setPage(1); }}>
+              <SelectTrigger className="bg-background" aria-label={t('logs.filterAccount')}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t('logs.allAccounts')}</SelectItem>
+                <SelectItem value={ACCOUNT_NONE}>{t('logs.accountNone')}</SelectItem>
+                {/* value 就是 uid8，accountFilterOptions 已保证它逐项唯一（碰撞的账号合成了一项） */}
+                {accountOptions.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
           <div className="space-y-1.5">
             <Label className="text-[11px] text-muted-foreground">{t('accounts.colStatus')}</Label>
             <Select value={status} onValueChange={(v) => { setStatus(v); setPage(1); }}>
@@ -404,7 +576,7 @@ export default function LogsPage() {
             <Label className="text-[11px] text-muted-foreground">{t('logs.filterIp')}</Label>
             <Input value={ip} onChange={(e) => setIp(e.target.value)} placeholder={t('common.all')} className="bg-background" />
           </div>
-          {/* 原来这里是「查询」按钮。六个筛选项现在都是改完即生效，那个按钮点了
+          {/* 原来这里是「查询」按钮。七个筛选项现在都是改完即生效，那个按钮点了
               只会把同一份查询再打一次，所以换成「重置」——它才是有用的那个动作。
               没有筛选时置灰而不是隐藏：隐藏会让这一格塌掉、整排控件左右跳。 */}
           <Button
@@ -713,7 +885,7 @@ export default function LogsPage() {
 /**
  * 首屏骨架。
  *
- * 分两块对着真实版面：筛选区（一行六个控件）与表格区（表头 + 8 行 + 页码条）。
+ * 分两块对着真实版面：筛选区（一行七个控件）与表格区（表头 + 8 行 + 页码条）。
  * 尺寸都照着真实控件给（输入框 36px、行高约 37px），数据到位时版面不跳——
  * 骨架比真实内容矮一截的话，加载完会整页往下窜一下，比没有骨架更难受。
  */
@@ -726,12 +898,12 @@ function LogsSkeleton() {
   );
 }
 
-/** 筛选区骨架：五个「标签 + 控件」加一个「重置」按钮，正好填满六列网格 */
+/** 筛选区骨架：六个「标签 + 控件」加一个「重置」按钮，正好填满七列网格 */
 function FilterSkeleton() {
   return (
     <section className="rounded-[20px] bg-muted p-4">
-      <div className="grid grid-cols-2 items-end gap-3 md:grid-cols-6">
-        {Array.from({length: 5}, (_, i) => (
+      <div className="grid grid-cols-2 items-end gap-3 md:grid-cols-7">
+        {Array.from({length: 6}, (_, i) => (
           <div key={i} className="space-y-1.5">
             <SkeletonBar className="h-2.5 w-12" />
             <SkeletonBar className="h-9 w-full rounded-md" />
