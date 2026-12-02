@@ -287,6 +287,43 @@ def _same_base(a: object, b: object) -> bool:
     return str(a or '').strip().rstrip('/') == str(b or '').strip().rstrip('/')
 
 
+def _same_dir(a: object, b: object) -> bool:
+    """两个本地账号目录是否指向同一路径。"""
+    sa = str(a or '').strip()
+    sb = str(b or '').strip()
+    if not sa or not sb:
+        return sa == sb
+    try:
+        return Path(sa).resolve() == Path(sb).resolve()
+    except OSError:
+        return sa.rstrip('/\\') == sb.rstrip('/\\')
+
+
+def uses_local_group_pool(upstream: dict | None) -> bool:
+    """该分组是否应由面板本端按其独立 `auth_dir` 执行组内选号路由（issue #510）。
+
+    触发条件（三条同时成立）：
+      1. 非默认分组（默认分组走默认上游实例，其加载的就是 `config.AUTH_DIR`）；
+      2. 配置了非空且独立于默认分组的本地账号目录 `auth_dir`；
+      3. `base_url` 仍与默认分组相同（共用同一套上游实例）。
+
+    为什么必须走本端分组账号池：默认上游实例只读取默认分组的 `config.AUTH_DIR`，
+    并不会加载本分组独立目录下的账号文件。若把请求直接转发给默认上游，请求会
+    100% 落到默认分组（分组外）的账号上，造成分组隔离静默失效（issue #510）。
+    未配置 `auth_dir` 的同址接入点、或已指向独立异址实例的分组不受影响，仍走远端转发。
+    """
+    if not upstream or upstream.get('is_default'):
+        return False
+    auth_dir = str(upstream.get('auth_dir') or '').strip()
+    if not auth_dir:
+        return False
+    default = default_upstream()
+    if not _same_base(upstream.get('base_url'), default.get('base_url')):
+        return False
+    return not _same_dir(auth_dir, default.get('auth_dir'))
+
+
+
 def forward_api_key(upstream: dict | None) -> str:
     """跟这套上游说话时该用的 api_key：自己填了用自己那把；留空且与默认分组
     同址的，沿用默认上游那把。

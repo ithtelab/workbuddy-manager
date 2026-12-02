@@ -13,7 +13,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from .. import db, keysvc, upstreamsvc
-from ..services import balance_realm, credits, wb2api
+from ..services import balance_realm, credits, grouppool, wb2api
 
 router = APIRouter(tags=['balance'])
 
@@ -118,8 +118,11 @@ async def _pool_credits(key: dict) -> float:
     if hit and now - hit[0] <= POOL_TTL_SECONDS:
         return hit[1]
 
-    status = await wb2api.get_status(base_url=upstream.get('base_url'),
-                                     api_key=upstreamsvc.forward_api_key(upstream))
+    if upstreamsvc.uses_local_group_pool(upstream):
+        status = grouppool.group_pool_status(upstream)
+    else:
+        status = await wb2api.get_status(base_url=upstream.get('base_url'),
+                                         api_key=upstreamsvc.forward_api_key(upstream))
     total = _pool_total(status)
     if total is None:
         total = _snapshot_total()
@@ -138,8 +141,11 @@ async def _realm_credits(key: dict, realm: str) -> float | None:
     hit = _pool_cache.get(marker)
     if hit and now - hit[0] <= POOL_TTL_SECONDS:
         return hit[1]
-    status = await wb2api.get_status(base_url=upstream.get('base_url'),
-                                     api_key=upstreamsvc.forward_api_key(upstream))
+    if upstreamsvc.uses_local_group_pool(upstream):
+        status = grouppool.group_pool_status(upstream)
+    else:
+        status = await wb2api.get_status(base_url=upstream.get('base_url'),
+                                         api_key=upstreamsvc.forward_api_key(upstream))
     value = balance_realm.realm_credits(status, realm)
     if value is None:
         return None

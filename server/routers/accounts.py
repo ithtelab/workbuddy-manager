@@ -17,8 +17,8 @@ from fastapi.responses import StreamingResponse
 from .. import config, db, security, upstreamsvc
 from ..iputil import client_ip
 from ..services import (
-    accountcache, accountorder, credits as creditsvc, dailyplan, modelcatalog,
-    reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
+    accountcache, accountorder, credits as creditsvc, dailyplan, grouppool,
+    modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.realm import realm_of, supports_checkin
 from ..services import taskpacing
@@ -752,8 +752,11 @@ async def list_accounts(upstream_id: int | None = Query(None),
     # 分组的账号——与「移动时落错目录」是同一类串组错误。列表给空，由
     # manageable 标记让界面说明「该分组未配置本地账号目录」。
     accounts = wb2api.list_auth_accounts(base_dir) if base_dir else []
-    status = await wb2api.get_status(base_url=group['base_url'],
-                                     api_key=upstreamsvc.forward_api_key(group))
+    if upstreamsvc.uses_local_group_pool(group):
+        status = grouppool.group_pool_status(group)
+    else:
+        status = await wb2api.get_status(base_url=group['base_url'],
+                                         api_key=upstreamsvc.forward_api_key(group))
     wb2api.merge_pool_status(accounts, status)
     # 备注随列表一次带回（issue #67）：按 uid 取，没有备注的账号给空串而不是缺字段
     # —— 前端两处视图（手机卡片 / 桌面表格）都直接读它，缺字段会多一处判空。
@@ -830,6 +833,8 @@ async def upstream_status(upstream_id: int | None = Query(None),
     `/upstream/logs` 同族的命名。
     """
     group = _group(upstream_id)
+    if upstreamsvc.uses_local_group_pool(group):
+        return grouppool.group_pool_status(group)
     return await wb2api.get_status(base_url=group['base_url'],
                                    api_key=upstreamsvc.forward_api_key(group))
 
