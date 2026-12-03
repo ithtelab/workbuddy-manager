@@ -97,6 +97,17 @@ class ToolCallAggregationTest(unittest.TestCase):
         calls = completion['choices'][0]['message']['tool_calls']
         self.assertEqual([c['function']['name'] for c in calls], ['alpha', 'beta'])
 
+    def test_partial_stream_error_is_marked_for_no_retry(self) -> None:
+        content = ('data: ' + json.dumps({
+            'id': 'r', 'choices': [{'delta': {'content': 'hello'}}],
+        }) + '\n\n').encode()
+        error = ('data: ' + json.dumps({
+            'code': 6004, 'msg': 'quota reached',
+        }) + '\n\n').encode()
+        completion, err = tencent.aggregate_chat_sse(content + error, 'm')
+        self.assertIsNone(completion)
+        self.assertTrue(err['partial'])
+
 
 if __name__ == '__main__':
     unittest.main()

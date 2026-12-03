@@ -1930,14 +1930,20 @@ def aggregate_chat_sse(
                         msg = str(nested.get('msg') or nested.get('message') or msg)
                 except ValueError:
                     pass
-                return None, {'code': code, 'message': msg, 'raw': payload}
-            return None, {'code': None, 'message': str(err), 'raw': payload}
+                partial = bool(content_parts or reasoning_parts or tool_by_idx)
+                return None, {'code': code, 'message': msg, 'raw': payload,
+                              'partial': partial}
+            return None, {'code': None, 'message': str(err), 'raw': payload,
+                          'partial': bool(content_parts or reasoning_parts or tool_by_idx)}
 
         if event.get('code') not in (None, 0, 200) and not event.get('choices'):
             return None, {
                 'code': event.get('code'),
                 'message': str(event.get('msg') or event.get('message') or payload),
                 'raw': payload,
+                # 已经产出过内容/工具调用的流再报错：不能换号重试，否则同一请求
+                # 会在两个账号上各生成一次，客户端只收到后者（双计费）。
+                'partial': bool(content_parts or reasoning_parts or tool_by_idx),
             }
 
         valid_frames += 1

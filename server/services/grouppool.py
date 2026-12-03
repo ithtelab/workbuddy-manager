@@ -831,7 +831,7 @@ class GroupPoolClient:
             kind = outcome['kind']
             if kind == 'ok':
                 return outcome['response']
-            if kind == 'client_error':
+            if kind in ('client_error', 'no_retry'):
                 return outcome['response']
             if kind == 'model_missing':
                 last_error_msg = outcome['message']
@@ -951,6 +951,17 @@ class GroupPoolClient:
                     if tencent._is_channel_check(s_code, s_raw) and idx < len(paths) - 1:
                         idx += 1
                         continue
+                    if stream_err.get('partial'):
+                        # 已经产生内容后再换号会重复生成、重复计费；把这次失败
+                        # 如实返回，不再重试。
+                        return {
+                            'kind': 'no_retry',
+                            'response': _oai_err_response(
+                                str(stream_err.get('message') or s_raw)[:500],
+                                502, err_type='upstream_error',
+                                code='upstream_stream_error', account_label=label,
+                            ),
+                        }
                     verdict = _classify_failure(gkey, uid, bare_model, 502, s_code, s_raw, path=path)
                     return {
                         'kind': 'rotate' if verdict == 'client_error' else verdict,
