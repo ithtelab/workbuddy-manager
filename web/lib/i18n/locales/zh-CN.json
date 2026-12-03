@@ -1168,7 +1168,7 @@
     "filterEmptyTitle": "{label}：当前范围内没有记录",
     "filterNoRecords": "「{label}」在当前时间范围内没有记录。",
     "filterHint": "点上方的「全部」可看其它类型，也可以放宽时间范围再试。",
-    "globalNoTasks": "国际版（workbuddy.ai）**没有签到 / 猫猫旅行 / 开学季 / 夜猫任务**——上游对这类账号直接跳过、不发起请求（避免风控）；积分只来自一次性 trial。",
+    "globalNoTasks": "国际版（workbuddy.ai）**没有签到 / 猫猫旅行 / 开学季 / 夜猫任务**——上游对这类账号直接跳过、不发起请求（避免风控）。每日积分主要来自**活跃上报**（每天约 30 分），不要关闭它。",
     "globalKeepalive": "**保活与活跃上报照常执行**，有记录时会显示在这里。要看签到与旅行请切回「国内版」。",
     "noTaskRecords": "暂无自动任务记录。上游的签到 / 猫猫旅行 / 活跃上报 / 保活结果会打在容器日志里，后台每 45 秒采集一次并长期保留（容器重建也不会丢）。",
     "noTaskRecordsHint": "想立刻看到结果，点右上角「立即采集」。",
@@ -1226,7 +1226,7 @@
     "schedulerKeepUpstream": "只保留上游",
     "schedulerKeepPanel": "只保留面板",
     "schedulerKeptUpstream": "已改为上游调度（面板的签到/领取补偿已关闭）",
-    "schedulerKeptPanel": "已改为面板计划（上游的签到/活跃上报已关闭）",
+    "schedulerKeptPanel": "已改为面板签到（上游签到已关闭；活跃上报保持不变）",
     "schedulerReloadPending": "上游重载未完成",
     "dailyRan": "今日已跑",
     "dailyRunDone": "已执行",
@@ -1288,7 +1288,9 @@
     "addHour": "添加时刻",
     "removeHour": "移除时刻",
     "reportCountOutOfRange": "后端允许 {min}-{max} 条，当前值超出范围，请重新选择",
-    "schedulerKeepNote": "「只保留上游」会重新开启上游的签到与活跃上报；「只保留面板」会关闭它们。"
+    "schedulerKeepNote": "「只保留上游」会重新开启上游签到；「只保留面板」只关闭上游签到。活跃上报面板没有等价任务，不会被关闭。",
+    "activityOffTitle": "上游「活跃上报」已关闭",
+    "activityOffDesc": "面板没有等价的活跃上报任务。国际版每天约 30 积分、国内版连登兑换/抽奖/礼包都依赖它，建议在下方重新开启。"
   },
   "addAccount": {
     "title": "添加腾讯账号 · {realm}",

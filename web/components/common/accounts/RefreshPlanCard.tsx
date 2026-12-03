@@ -25,6 +25,8 @@ import {scheduleDelayError} from '@/lib/schedule-validation';
 import {fmtDateTime} from '@/lib/format';
 import {notify} from '@/lib/toast';
 import {useI18n, useT} from '@/lib/i18n/provider';
+import {RichText} from '@/lib/i18n/rich-text';
+import {useRealm} from '@/lib/realm-context';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
@@ -435,6 +437,7 @@ function draftOf(p: DailyPlan): DailyPlan {
  */
 function DailyTasksSection({onRan}: {onRan?: () => void}) {
   const {t, tp} = useI18n();
+  const {realm} = useRealm();
   const [plan, setPlan] = useState<DailyPlan | null>(null);
   const [draft, setDraft] = useState<DailyPlan | null>(null);
   const [upCfg, setUpCfg] = useState<UpstreamConfig | null>(null);
@@ -677,7 +680,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           <div className="text-[11px] text-muted-foreground">{t('tasks.dailyHint')}</div>
         </div>
 
-        {sched && sched.conflicts.length > 0 && (
+        {realm === 'cn' && sched && sched.conflicts.length > 0 && (
           <div className="mt-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] leading-5 text-amber-700 dark:text-amber-300">
             <div className="flex items-center gap-1.5 font-medium">
               <TriangleAlert className="h-3.5 w-3.5" />
@@ -708,36 +711,55 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           </div>
         )}
 
-        <div className="mt-2.5 space-y-2.5">
-          {/* 1. 统一每日签到（不重复渲染第二个签到项） */}
-          <UnifiedTaskRow
-            checked={checkinEnabled}
-            onCheckedChange={toggleCheckin}
-            label={t('accounts.dailyCheckin')}
-            description={t('accounts.dailyCheckinNote')}
-            ranToday={(plan?.checkin.last_run || '').startsWith(today)}
-            controls={
-              checkinSide === 'upstream' && upReady ? (
-                <HoursMultiSelect
-                  hours={upDraft.checkin_hours}
-                  onChange={(next) => patchUp('checkin_hours', next)}
-                  ariaLabel={t('accounts.dailyCheckin')}
-                />
-              ) : (
-                <HourSelect
-                  value={draft.checkin.hour}
-                  onChange={(h) => patchPanel('checkin', {hour: h})}
-                  ariaLabel={t('accounts.dailyCheckin')}
-                />
-              )
-            }
-            runBusy={running === 'checkin'}
-            runDisabled={running !== null}
-            onRunNow={() => void runNow('checkin')}
-          />
+        {sched?.upstream.available && sched.upstream.activity === false && (
+          <div className="mt-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] leading-5 text-amber-700 dark:text-amber-300">
+            <div className="flex items-center gap-1.5 font-medium">
+              <TriangleAlert className="h-3.5 w-3.5" />
+              {t('tasks.activityOffTitle')}
+            </div>
+            <div className="mt-1">{t('tasks.activityOffDesc')}</div>
+          </div>
+        )}
 
-          {/* 2-4. 面板原生每日任务：领补偿 / 领奖 / 做任务 */}
-          {DAILY_TASKS.filter((item) => item.key !== 'checkin').map(({key, labelKey, noteKey, warn}) => {
+        {realm === 'global' && (
+          <div className="mt-2 rounded-xl border border-sky-500/30 bg-sky-500/[0.07] p-3 text-[11px] leading-5">
+            <div><RichText text={t('tasks.globalNoTasks')} /></div>
+            <div className="mt-1"><RichText text={t('tasks.globalKeepalive')} /></div>
+          </div>
+        )}
+
+        <div className="mt-2.5 space-y-2.5">
+          {/* 1. 统一每日签到（不重复渲染第二个签到项；国际版无签到体系，只在 CN 视图显示） */}
+          {realm === 'cn' && (
+            <UnifiedTaskRow
+              checked={checkinEnabled}
+              onCheckedChange={toggleCheckin}
+              label={t('accounts.dailyCheckin')}
+              description={t('accounts.dailyCheckinNote')}
+              ranToday={(plan?.checkin.last_run || '').startsWith(today)}
+              controls={
+                checkinSide === 'upstream' && upReady ? (
+                  <HoursMultiSelect
+                    hours={upDraft.checkin_hours}
+                    onChange={(next) => patchUp('checkin_hours', next)}
+                    ariaLabel={t('accounts.dailyCheckin')}
+                  />
+                ) : (
+                  <HourSelect
+                    value={draft.checkin.hour}
+                    onChange={(h) => patchPanel('checkin', {hour: h})}
+                    ariaLabel={t('accounts.dailyCheckin')}
+                  />
+                )
+              }
+              runBusy={running === 'checkin'}
+              runDisabled={running !== null}
+              onRunNow={() => void runNow('checkin')}
+            />
+          )}
+
+          {/* 2-4. 面板原生每日任务：领补偿 / 领奖 / 做任务（均只适用于国内版） */}
+          {realm === 'cn' && DAILY_TASKS.filter((item) => item.key !== 'checkin').map(({key, labelKey, noteKey, warn}) => {
             const cfg = draft[key];
             const ranToday = (plan?.[key].last_run || '').startsWith(today);
             return (
@@ -766,21 +788,23 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           {/* 5-9. 上游内置任务：完全复用同一 UnifiedTaskRow 组件与下拉控件 */}
           {upReady ? (
             <>
-              <UnifiedTaskRow
-                checked={upDraft.travel_enabled}
-                onCheckedChange={(v) => patchUp('travel_enabled', v)}
-                label={tp('猫猫旅行')}
-                description={tp('自动推进「猫猫旅行」：领养 / 派出 / 领取到站奖励，可获得积分')}
-                controls={
-                  <HoursMultiSelect
-                    hours={upDraft.travel_hours}
-                    onChange={(next) => patchUp('travel_hours', next)}
-                    ariaLabel={tp('旅行时刻')}
-                  />
-                }
-                runDisabled
-                runTitle={t('tasks.scheduledOnlyTip')}
-              />
+              {realm === 'cn' && (
+                <UnifiedTaskRow
+                  checked={upDraft.travel_enabled}
+                  onCheckedChange={(v) => patchUp('travel_enabled', v)}
+                  label={tp('猫猫旅行')}
+                  description={tp('自动推进「猫猫旅行」：领养 / 派出 / 领取到站奖励，可获得积分')}
+                  controls={
+                    <HoursMultiSelect
+                      hours={upDraft.travel_hours}
+                      onChange={(next) => patchUp('travel_hours', next)}
+                      ariaLabel={tp('旅行时刻')}
+                    />
+                  }
+                  runDisabled
+                  runTitle={t('tasks.scheduledOnlyTip')}
+                />
+              )}
 
               <UnifiedTaskRow
                 checked={upDraft.activity_enabled}
@@ -833,37 +857,41 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
                 onRunNow={() => void runKeepaliveNow()}
               />
 
-              <UnifiedTaskRow
-                checked={upDraft.school_enabled}
-                onCheckedChange={(v) => patchUp('school_enabled', v)}
-                label={tp('开学季任务')}
-                description={tp('自动完成开学季任务中心的活动并抽空抽奖余额（仅国内版；国际版由脚本内部跳过）')}
-                controls={
-                  <HoursMultiSelect
-                    hours={upDraft.school_hours}
-                    onChange={(next) => patchUp('school_hours', next)}
-                    ariaLabel={tp('开学季时刻')}
+              {realm === 'cn' && (
+                <>
+                  <UnifiedTaskRow
+                    checked={upDraft.school_enabled}
+                    onCheckedChange={(v) => patchUp('school_enabled', v)}
+                    label={tp('开学季任务')}
+                    description={tp('自动完成开学季任务中心的活动并抽空抽奖余额（仅国内版；国际版由脚本内部跳过）')}
+                    controls={
+                      <HoursMultiSelect
+                        hours={upDraft.school_hours}
+                        onChange={(next) => patchUp('school_hours', next)}
+                        ariaLabel={tp('开学季时刻')}
+                      />
+                    }
+                    runDisabled
+                    runTitle={t('tasks.scheduledOnlyTip')}
                   />
-                }
-                runDisabled
-                runTitle={t('tasks.scheduledOnlyTip')}
-              />
 
-              <UnifiedTaskRow
-                checked={upDraft.cat_enabled}
-                onCheckedChange={(v) => patchUp('cat_enabled', v)}
-                label={tp('夜猫任务')}
-                description={tp('在夜猫窗口（23:00–08:00）补做一次夜猫任务；窗口外会自动跳过')}
-                controls={
-                  <HoursMultiSelect
-                    hours={upDraft.cat_hours}
-                    onChange={(next) => patchUp('cat_hours', next)}
-                    ariaLabel={tp('夜猫时刻')}
+                  <UnifiedTaskRow
+                    checked={upDraft.cat_enabled}
+                    onCheckedChange={(v) => patchUp('cat_enabled', v)}
+                    label={tp('夜猫任务')}
+                    description={tp('在夜猫窗口（23:00–08:00）补做一次夜猫任务；窗口外会自动跳过')}
+                    controls={
+                      <HoursMultiSelect
+                        hours={upDraft.cat_hours}
+                        onChange={(next) => patchUp('cat_hours', next)}
+                        ariaLabel={tp('夜猫时刻')}
+                      />
+                    }
+                    runDisabled
+                    runTitle={t('tasks.scheduledOnlyTip')}
                   />
-                }
-                runDisabled
-                runTitle={t('tasks.scheduledOnlyTip')}
-              />
+                </>
+              )}
             </>
           ) : unreadableMsg ? (
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-600 dark:text-amber-400">

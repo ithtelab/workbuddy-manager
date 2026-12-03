@@ -278,7 +278,9 @@ class SchedulerOwnershipTest(unittest.TestCase):
                               'schedule': {'checkin_enabled': True,
                                            'activity_enabled': True}}):
             status = accounts_router._task_scheduler_status()
-        self.assertEqual(status['conflicts'], ['checkin', 'compensation'])
+        # 补偿重叠是幂等兜底，不再算冲突：为它关 activity 会停掉国际版每日积分
+        # 与国内版成长奖励（issue #513）。
+        self.assertEqual(status['conflicts'], ['checkin'])
         self.assertTrue(status['upstream']['available'])
 
     def test_upstream_unavailable_is_not_a_crash(self) -> None:
@@ -306,8 +308,7 @@ class KeepSchedulerEndpointTest(unittest.TestCase):
                                   return_value=True):
             out = asyncio.run(accounts_router.keep_task_scheduler(
                 {'keep': 'upstream'}, user={'role': 'admin'}))
-        save.assert_called_once_with({'schedule': {
-            'checkin_enabled': True, 'activity_enabled': True}})
+        save.assert_called_once_with({'schedule': {'checkin_enabled': True}})
         self.assertFalse(out['plan']['checkin']['enabled'])
         self.assertFalse(out['plan']['compensation']['enabled'])
         self.assertTrue(out['plan']['claim']['enabled'])
@@ -316,12 +317,12 @@ class KeepSchedulerEndpointTest(unittest.TestCase):
         patcher, _ = _patch_db({'daily_tasks_plan': _body(checkin=(False, 9))})
         with patcher,                 mock.patch.object(accounts_router.security, 'audit'),                 mock.patch.object(accounts_router.wb2api, 'save_upstream_config',
                                   return_value={'available': True}) as save,                 mock.patch.object(accounts_router.wb2api, 'load_upstream_config',
-                                  return_value={'available': True, 'schedule': {}}),                 mock.patch.object(accounts_router.reload, 'request_restart',
+                                  return_value={'available': True, 'schedule': {
+                                      'activity_enabled': False}}),                 mock.patch.object(accounts_router.reload, 'request_restart',
                                   return_value=True):
             out = asyncio.run(accounts_router.keep_task_scheduler(
                 {'keep': 'panel'}, user={'role': 'admin'}))
-        save.assert_called_once_with({'schedule': {
-            'checkin_enabled': False, 'activity_enabled': False}})
+        save.assert_called_once_with({'schedule': {'checkin_enabled': False}})
         self.assertTrue(out['plan']['checkin']['enabled'])
         self.assertTrue(out['plan']['compensation']['enabled'])
         self.assertTrue(out['reload_scheduled'])

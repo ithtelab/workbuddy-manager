@@ -1170,7 +1170,7 @@
     "filterEmptyTitle": "{label}：目前範圍內沒有紀錄",
     "filterNoRecords": "「{label}」在目前時間範圍內沒有紀錄。",
     "filterHint": "點上方的「全部」可看其它類型，也可以放寬時間範圍再試。",
-    "globalNoTasks": "國際版（workbuddy.ai）**沒有簽到 / 貓貓旅行 / 開學季 / 夜貓任務**——上游對這類帳號直接跳過、不發起請求（避免風控）；積分只來自一次性 trial。",
+    "globalNoTasks": "國際版（workbuddy.ai）**沒有簽到 / 貓貓旅行 / 開學季 / 夜貓任務**——上游對這類帳號直接跳過、不發起請求（避免風控）。每日積分主要來自**活躍回報**（每天約 30 分），不要關閉它。",
     "globalKeepalive": "**保活與活躍回報照常執行**，有紀錄時會顯示在這裡。要看簽到與旅行請切回「中國版」。",
     "noTaskRecords": "暫無自動任務紀錄。上游的簽到 / 貓貓旅行 / 活躍回報 / 保活結果會寫在容器日誌裡，後台每 45 秒擷取一次並長期保留（容器重建也不會遺失）。",
     "noTaskRecordsHint": "想立刻看到結果，點右上角「立即擷取」。",
@@ -1226,7 +1226,7 @@
     "schedulerKeepUpstream": "只保留上游",
     "schedulerKeepPanel": "只保留面板",
     "schedulerKeptUpstream": "已改為上游排程（面板的簽到/領取補償已關閉）",
-    "schedulerKeptPanel": "已改為面板計畫（上游的簽到/活躍回報已關閉）",
+    "schedulerKeptPanel": "已改為面板簽到（上游簽到已關閉；活躍回報保持不變）",
     "schedulerReloadPending": "上游重新載入未完成",
     "dailyRan": "今日已跑",
     "dailyRunDone": "已執行",
@@ -1288,7 +1288,9 @@
     "addHour": "新增時刻",
     "removeHour": "移除時刻",
     "reportCountOutOfRange": "後端允許 {min}-{max} 條，目前值超出範圍，請重新選擇",
-    "schedulerKeepNote": "「只保留上游」會重新開啟上游的簽到與活躍上報；「只保留面板」會關閉它們。"
+    "schedulerKeepNote": "「只保留上游」會重新開啟上游簽到；「只保留面板」只關閉上游簽到。活躍回報面板沒有等價任務，不會被關閉。",
+    "activityOffTitle": "上游「活躍回報」已關閉",
+    "activityOffDesc": "面板沒有等價的活躍回報任務。國際版每天約 30 積分、國內版連登兌換/抽獎/禮包都依賴它，建議在下方重新開啟。"
   },
   "addAccount": {
     "title": "新增騰訊帳號 · {realm}",

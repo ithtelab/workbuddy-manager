@@ -2858,13 +2858,18 @@ def _task_scheduler_status() -> dict:
     conflicts: list[str] = []
     if panel['checkin'] and upstream['checkin']:
         conflicts.append('checkin')
-    if panel['compensation'] and upstream['activity']:
-        conflicts.append('compensation')
+    # 「领取补偿」不再算冲突：上游 activity 内部会领补偿，但面板 compensation
+    # 是幂等兜底；为了消掉这点重复去关 activity 会连带停掉国际版每日 30 积分
+    # 与国内版成长奖励（issue #513）。冲突只保留真正重复的签到。
     return {'upstream': upstream, 'panel': panel, 'conflicts': conflicts}
 
 
 def _set_upstream_overlap(enabled: bool) -> bool:
-    """把上游 checkin/activity 设成指定状态；返回是否真的改了配置。
+    """只切换上游的 `checkin_enabled`；返回是否真的改了配置。
+
+    **绝不能一起关 `activity_enabled`**（issue #513）：面板的 compensation 只领
+    活动补偿，不包含活跃上报（`/v2/report`）与成长奖励（连登兑换 / 抽奖 / 礼包）。
+    国际版没有签到体系，活跃上报是它每天约 30 积分的唯一来源；关掉是净损失。
 
     只在状态不一致时写文件 + 触发重载：点「只保留上游」时上游通常本来就开着，
     没必要为一次无变化的保存重启容器（会打断正在跑的请求）。
@@ -2873,10 +2878,10 @@ def _set_upstream_overlap(enabled: bool) -> bool:
     if cfg.get('available') is False:
         raise HTTPException(status_code=409, detail=str(cfg.get('error') or '上游配置不可用'))
     sched = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
-    keys = ('checkin_enabled', 'activity_enabled')
-    if all(bool(sched.get(k, True)) == enabled for k in keys):
+    key = 'checkin_enabled'
+    if bool(sched.get(key, True)) == enabled:
         return False
-    wb2api.save_upstream_config({'schedule': {k: enabled for k in keys}})
+    wb2api.save_upstream_config({'schedule': {key: enabled}})
     return True
 
 
@@ -2891,15 +2896,16 @@ async def keep_task_scheduler(body: dict, user: dict = Depends(security.require_
     """只保留一套调度（issue #375）。
 
     - `upstream`：关闭面板的签到 / 领取补偿；领奖与做任务仍留在面板（上游没有）。
-    - `panel`：开启面板的签到 / 领取补偿，并关闭上游的 checkin / activity，
-      避免两套同时跑。会写上游 config 并触发热重载；改完需等容器重启生效。
+    - `panel`：开启面板的签到 / 领取补偿，并关闭上游的**签到**；活跃上报不在此列
+      （面板没有等价任务，关掉会损失国际版每日积分与国内版成长奖励，issue #513）。
+      会写上游 config 并触发热重载；改完需等容器重启生效。
     """
     keep = str((body or {}).get('keep') or '').strip()
     if keep not in ('upstream', 'panel'):
         raise HTTPException(status_code=400, detail="keep 只能是 upstream 或 panel")
     if keep == 'upstream':
-        # 对称：若之前选过「只保留面板」，上游的 checkin/activity 已被关掉；
-        # 现在切回上游必须把它们重新打开，否则会变成「两边都没跑」。
+        # 若之前选过「只保留面板」，上游的签到被关掉了；切回上游要重新打开。
+        # 活跃上报不由这里管理，保持用户在上游设置里的选择。
         try:
             changed = _set_upstream_overlap(True)
         except FileNotFoundError as exc:
@@ -2909,7 +2915,7 @@ async def keep_task_scheduler(body: dict, user: dict = Depends(security.require_
         plan = dailyplan.set_overlap_enabled(False)
         reloaded = reload.request_restart() if changed else None
         security.audit(user, 'keep_task_scheduler', 'upstream',
-                       '关闭面板签到/领取补偿，恢复上游 checkin/activity')
+                       '关闭面板签到/领取补偿，恢复上游 checkin')
         result = {'plan': plan, 'scheduler': _task_scheduler_status(),
                   'reload_scheduled': None if not changed else bool(reloaded)}
         if changed and not reloaded:
@@ -2927,7 +2933,7 @@ async def keep_task_scheduler(body: dict, user: dict = Depends(security.require_
     plan = dailyplan.set_overlap_enabled(True)
     reloaded = reload.request_restart() if changed else None
     security.audit(user, 'keep_task_scheduler', 'panel',
-                   '关闭上游 checkin/activity，改由面板签到/领取补偿')
+                   '关闭上游 checkin，改由面板签到/领取补偿；活跃上报保持不变')
     result = {'plan': plan, 'scheduler': _task_scheduler_status(),
               'reload_scheduled': None if not changed else bool(reloaded)}
     if changed and not reloaded:

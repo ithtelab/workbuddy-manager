@@ -1197,7 +1197,7 @@
     "filterEmptyTitle": "{label}: no records in this range",
     "filterNoRecords": "“{label}” has no records in the selected time range.",
     "filterHint": "Pick All above to see other types, or widen the time range.",
-    "globalNoTasks": "The Global edition (workbuddy.ai) has **no check-in / cat travel / school season / night cat tasks** — upstream skips such accounts entirely and sends no request (to avoid risk control); credits come only from the one-off trial.",
+    "globalNoTasks": "The Global edition (workbuddy.ai) has **no check-in / cat travel / school season / night cat tasks** — upstream skips such accounts entirely and sends no request (to avoid risk control). Its daily credits come mainly from **activity reporting** (about 30 per day), so do not turn that off.",
     "globalKeepalive": "**Keep-alive and activity reporting still run**, and will show up here when there are records. Switch back to the China edition to see check-ins and travel.",
     "noTaskRecords": "No automatic task records yet. Upstream prints check-in / cat travel / activity / keep-alive results to the container log; the backend collects them every 45 seconds and keeps them long-term (container rebuilds do not lose them).",
     "noTaskRecordsHint": "Use Collect now in the top right to see results immediately.",
@@ -1253,7 +1253,7 @@
     "schedulerKeepUpstream": "Keep upstream",
     "schedulerKeepPanel": "Keep panel",
     "schedulerKeptUpstream": "Now using the upstream scheduler for overlapping tasks (panel check-in/compensation disabled)",
-    "schedulerKeptPanel": "Now using the panel plan for overlapping tasks (upstream check-in/activity disabled)",
+    "schedulerKeptPanel": "Now using the panel plan for check-in (upstream check-in disabled; activity reporting is unchanged)",
     "schedulerReloadPending": "Upstream reload pending",
     "dailyRan": "Ran today",
     "dailyRunDone": "Started",
@@ -1315,7 +1315,9 @@
     "addHour": "Add hour",
     "removeHour": "Remove hour",
     "reportCountOutOfRange": "The backend accepts {min}-{max} reports; the current value is out of range — pick a valid one",
-    "schedulerKeepNote": "Keep upstream re-enables upstream check-in and activity reporting; keep panel turns them off."
+    "schedulerKeepNote": "Keep upstream re-enables upstream check-in; keep panel turns upstream check-in off. Activity reporting has no panel equivalent and is left untouched.",
+    "activityOffTitle": "Upstream activity reporting is off",
+    "activityOffDesc": "The panel has no equivalent activity-reporting task. Global-edition daily credits (about 30/day) and China-edition growth rewards depend on it; re-enable it below."
   },
   "addAccount": {
     "title": "Add Tencent account · {realm}",
