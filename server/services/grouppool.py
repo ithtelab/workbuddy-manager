@@ -1335,7 +1335,10 @@ def group_pool_status(upstream: dict) -> dict:
     """
     auth_dir_raw = str(upstream.get('auth_dir') or '').strip()
     if not auth_dir_raw:
-        return {'connected': False, 'accounts': [], 'total': 0, 'healthy': 0, 'cooling': 0, 'disabled': 0}
+        zero = {'total': 0, 'healthy': 0, 'cooling': 0, 'disabled': 0}
+        return {'connected': False, 'accounts': [], 'total': 0, 'healthy': 0,
+                'cooling': 0, 'disabled': 0,
+                'realm_totals': {'cn': dict(zero), 'global': dict(zero)}}
     accounts = _load_group_accounts(Path(auth_dir_raw))
     gkey = _group_key(upstream)
     now = time.time()
@@ -1352,6 +1355,12 @@ def group_pool_status(upstream: dict) -> dict:
     healthy = 0
     cooling = 0
     disabled = 0
+    # 与上游 `/status` 的 realm_totals 同形：仪表盘按当前版本取数，缺了它
+    # 会把两个版本合计当成单版本显示。
+    realm_totals = {
+        'cn': {'total': 0, 'healthy': 0, 'cooling': 0, 'disabled': 0},
+        'global': {'total': 0, 'healthy': 0, 'cooling': 0, 'disabled': 0},
+    }
 
     with _lock:
         for acct in accounts:
@@ -1367,13 +1376,17 @@ def group_pool_status(upstream: dict) -> dict:
             if rate_models and not is_cooling:
                 is_cooling = True
             is_dis = rt.disabled
+            bucket = realm_totals.get(acct['realm']) or realm_totals['cn']
+            bucket['total'] += 1
             if is_dis:
                 disabled += 1
+                bucket['disabled'] += 1
             elif is_cooling or rt.manual_disabled:
-                if is_cooling:
-                    cooling += 1
+                cooling += 1
+                bucket['cooling'] += 1
             else:
                 healthy += 1
+                bucket['healthy'] += 1
             pool_accounts.append({
                 'uid': uid,
                 'nickname': acct['nickname'],
@@ -1401,4 +1414,5 @@ def group_pool_status(upstream: dict) -> dict:
         'healthy': healthy,
         'cooling': cooling,
         'disabled': disabled,
+        'realm_totals': realm_totals,
     }
