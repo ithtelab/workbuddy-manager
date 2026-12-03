@@ -52,6 +52,15 @@ _RESET_AT_RE = re.compile(
     r'(?:\s*UTC\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?'
 )
 _STICKY_TTL_SECONDS = 1800
+# 每个分组最多保留多少个会话粘性键：客户端可用一把组密钥持续发送唯一
+# conversation_id，不设上限会把内存与每次请求的清理扫描拖垮。
+_MAX_STICKY_PER_GROUP = 4096
+# 单账号同时在途的组内请求上限；上游默认 max_in_flight=2，这里取同一保守值。
+_MAX_IN_FLIGHT_PER_ACCOUNT = 2
+# 一次请求最多换几个组内账号 / 最长总耗时（秒）。上游 MaxRotate=3~6；
+# 组内账号多时不能无限轮换，否则一个坏账池会把请求挂到超时。
+_MAX_RETRY_ATTEMPTS = 6
+_MAX_REQUEST_SECONDS = 300.0
 _DEFAULT_SOFT_COOLDOWN = 60.0
 _DEFAULT_CREDIT_COOLDOWN = 300.0
 _DEFAULT_SERVER_COOLDOWN = 15.0
@@ -206,7 +215,13 @@ def _load_group_accounts(auth_dir: Path) -> list[dict]:
             'domain': domain,
             'realm': acct_realm,
             'proxy': str(raw.get('proxy') or '').strip(),
+            'proxy_session': str(raw.get('proxy_session') or '').strip(),
             'device_token': str(raw.get('device_token') or '').strip(),
+            # 与其它直连腾讯的路径同口径：带目录后，refresh_token 与出站客户端
+            # 都能检查「保护性暂停」，不会绕过账号预警继续发请求。
+            # 分组账号不在上游实例里，风险状态只能读本端表（不发 /status 探测）。
+            '_risk_auth_dir': str(auth_dir),
+            '_risk_cached': True,
             'pick_weight': _pick_weight(raw.get('weight')),
         })
     return out
@@ -255,6 +270,8 @@ def _select_next_account(
             rt = _runtime_for(gkey, uid)
             if not rt.healthy_for_model(now, bare_model):
                 continue
+            if rt.in_flight >= _MAX_IN_FLIGHT_PER_ACCOUNT:
+                continue
             by_uid[uid] = acct
             live.append(acct)
 
@@ -284,11 +301,16 @@ def _select_next_account(
 
         if sticky_key:
             sticky_map = _sticky_by_group.setdefault(gkey, {})
-            if len(sticky_map) > 2048:
+            sticky_map[sticky_key] = (best_acct['uid'], now)
+            if len(sticky_map) > _MAX_STICKY_PER_GROUP:
                 expired_keys = [k for k, (_, ts) in sticky_map.items() if now - ts > _STICKY_TTL_SECONDS]
                 for k in expired_keys:
                     sticky_map.pop(k, None)
-            sticky_map[sticky_key] = (best_acct['uid'], now)
+                if len(sticky_map) > _MAX_STICKY_PER_GROUP:
+                    # 仍在窗口内的也按最旧淘汰，保证硬上限。
+                    overflow = len(sticky_map) - _MAX_STICKY_PER_GROUP
+                    for k, _ in sorted(sticky_map.items(), key=lambda kv: kv[1][1])[:overflow]:
+                        sticky_map.pop(k, None)
 
         return best_acct
 
@@ -362,11 +384,23 @@ def _enum_scalar_type(vals: list) -> str:
 
 
 def _prepare_outbound_body(body: dict, bare_model: str) -> dict:
-    """归一化发往腾讯对话接口的请求体：裸模型名、强制流式、首条 system 保障与工具枚举补全。"""
+    """归一化发往腾讯对话接口的请求体：裸模型名、强制流式、工具枚举补全。
+
+    与上游 `PrepareBody` 保持关键口径一致：强制 stream（腾讯拒绝非流式）、
+    未显式带 `stream_options` 时补 `include_usage`（否则流式 usage/credit 会丢）、
+    `max_completion_tokens` 翻译成腾讯认识的 `max_tokens`。
+    """
     payload = copy.deepcopy(body)
     payload['model'] = bare_model
     payload['stream'] = True
-    payload.pop('stream_options', None)
+    # 上游 D7：官方 CLI 流式必发 include_usage；未带则补，显式带则不覆盖。
+    if 'stream_options' not in payload:
+        payload['stream_options'] = {'include_usage': True}
+    # 上游只认 max_tokens；OpenAI 新客户端只发 max_completion_tokens。
+    if 'max_tokens' not in payload and 'max_completion_tokens' in payload:
+        alias = payload.pop('max_completion_tokens')
+        if isinstance(alias, int) and not isinstance(alias, bool) and alias > 0:
+            payload['max_tokens'] = alias
 
     msgs = payload.get('messages')
     if isinstance(msgs, list):
@@ -378,8 +412,9 @@ def _prepare_outbound_body(body: dict, bare_model: str) -> dict:
             if item.get('role') == 'developer':
                 item['role'] = 'system'
             normalized.append(item)
-        if not normalized or normalized[0].get('role') != 'system':
-            normalized.insert(0, {'role': 'system', 'content': 'You are a helpful assistant.'})
+        # 不在这里凭空插入 system：上游 passthrough 模式原样转发客户端消息，
+        # 没有 system 也是合法请求；强塞一句通用提示词会改变模型行为并制造
+        # 与上游不一致的出站指纹。
         payload['messages'] = normalized
 
     for key in ('tools', 'functions'):
@@ -404,6 +439,8 @@ def _classify_failure(
     status_code: int,
     code: object,
     raw_text: str,
+    *,
+    path: str = '',
 ) -> str:
     """根据上游失败响应更新组内账号状态，返回处置类别：
     `'model_missing'` | `'rate_limit'` | `'rotate'` | `'client_error'`。
@@ -412,19 +449,29 @@ def _classify_failure(
     code_str = str(code or '').strip()
     low = (raw_text or '').lower()
 
+    # 渠道校验（11-128 / 11128）是**请求级**拒绝，不是账号被封。它的封套可能
+    # 带历史遗留的 `msg: request illegal`；必须先于「账号封禁」判断，且不改
+    # 任何账号状态（上游补丁 0006/0039 的事故就是把它当封禁，整池被杀）。
+    if tencent._is_channel_check(code_str, raw_text) or code_str in ('11-128', '11128'):
+        return 'rotate'
+
+    # 该账号无此模型（11102）：仅屏蔽该模型，账号对其它模型仍健康。
+    # `/console` 兜底路径的 11102 只说明这条路径没有该模型，不代表账号缺模型；
+    # 不写模型负缓存、不喂连败，直接换下一个账号/路径（上游 0018/0031）。
+    if code_str == '11102' or '11102' in raw_text or 'service info not found' in low:
+        if bare_model and '/console' not in path:
+            with _lock:
+                _runtime_for(gkey, uid).model_blocks[bare_model] = (
+                    now + _MODEL_MISSING_TTL, '11102 model not available')
+        return 'model_missing'
+
     with _lock:
         rt = _runtime_for(gkey, uid)
         rt.err_total += 1
         rt.consecutive_fails += 1
         rt.last_err = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
 
-        # 1) 该账号无此模型（11102）：仅屏蔽该模型，账号对其它模型仍健康
-        if code_str == '11102' or '11102' in raw_text or 'service info not found' in low:
-            if bare_model:
-                rt.model_blocks[bare_model] = (now + _MODEL_MISSING_TTL, '11102 model not available')
-            return 'model_missing'
-
-        # 2) 模型级 / 账号级限流（6004 / 429）
+        # 1) 模型级 / 账号级限流（6004 / 429）
         if status_code == 429 or code_str == '6004':
             until = _parse_reset_until(raw_text, now)
             if bare_model and code_str == '6004':
@@ -434,13 +481,13 @@ def _classify_failure(
                 rt.cool_reason = '429 rate limit'
             return 'rate_limit'
 
-        # 3) 账号封禁
+        # 2) 账号封禁（渠道校验已在前面排除）
         if 'request illegal' in low or 'account banned' in low:
             rt.disabled = True
             rt.disabled_reason = f'account banned ({code_str or status_code}, request illegal)'
             return 'rotate'
 
-        # 4) 积分耗尽（402 / 14018）
+        # 3) 积分耗尽（402 / 14018）
         if (status_code == 402 or code_str == '14018'
                 or any(h in raw_text for h in tencent._PROBE_CREDIT_HINTS)
                 or 'insufficient credit' in low):
@@ -448,15 +495,15 @@ def _classify_failure(
             rt.cool_reason = '14018 credit exhausted'
             return 'rotate'
 
-        # 5) 鉴权拒绝 / 会话失效 / 渠道灰度未过 / 403 WAF / 5xx 服务端异常 → 软冷却并换号
+        # 4) 鉴权拒绝 / 会话失效 / 403 WAF / 5xx 服务端异常 → 软冷却并换号
         if (status_code in (401, 403, 404) or status_code >= 500
-                or code_str in ('12153', '14017', '11-128', '11128')):
+                or code_str in ('12153', '14017')):
             cooldown = _DEFAULT_SERVER_COOLDOWN if status_code >= 500 else _DEFAULT_SOFT_COOLDOWN
             rt.cool_until = max(rt.cool_until, now + cooldown)
             rt.cool_reason = f'upstream {code_str or status_code}'
             return 'rotate'
 
-        # 6) 明确的客户端请求体格式错误（如 11133 参数 schema 错 / 11148 历史不匹配）：不轮转
+        # 5) 明确的客户端请求体格式错误（如 11133 参数 schema 错 / 11148 历史不匹配）：不轮转
         rt.consecutive_fails = max(0, rt.consecutive_fails - 1)
         return 'client_error'
 
@@ -468,6 +515,24 @@ def _note_success(gkey: str, uid: str) -> None:
         rt.success_count += 1
         rt.consecutive_fails = 0
         rt.last_success = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+
+
+async def _account_paused(acct: dict) -> bool:
+    """该账号是否处于保护性暂停；读不到风险状态时按暂停处理（fail closed）。
+
+    与 `tencent._risk_checked_client` 同一语义：被预警暂停的账号不向腾讯发请求。
+    这里在直连前显式检查，避免绕开 `_account_http_client` 的暂停闸门。
+    """
+    directory = str(acct.get('_risk_auth_dir') or '').strip()
+    if not directory:
+        return False
+    try:
+        from . import accountrisk
+        return accountrisk.paused_cached(str(acct.get('uid') or ''), directory)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('分组账号风险状态读取失败 uid=%s: %s',
+                       str(acct.get('uid') or '')[:8], exc)
+        return True
 
 
 async def _try_refresh_account_token(acct: dict) -> bool:
@@ -704,8 +769,13 @@ class GroupPoolClient:
         last_error_msg = ''
         last_account_label = ''
 
-        max_attempts = max(3, len(accounts))
+        deadline = time.monotonic() + min(max(float(self.timeout), 30.0),
+                                          _MAX_REQUEST_SECONDS)
+        max_attempts = min(max(3, len(accounts)), _MAX_RETRY_ATTEMPTS)
         for _ in range(max_attempts):
+            if time.monotonic() >= deadline:
+                last_error_msg = '组内重试超出总时长预算'
+                break
             acct = _select_next_account(
                 gkey,
                 accounts,
@@ -815,6 +885,9 @@ class GroupPoolClient:
         refreshed_once: bool,
     ) -> dict:
         uid = acct['uid']
+        if await _account_paused(acct):
+            return {'kind': 'rotate',
+                    'message': f'分组账号 {label} 已保护性暂停，未向腾讯发送请求'}
         acct_realm, base, headers = tencent.build_chat_headers_for_account(
             acct,
             conversation_id=conv_id,
@@ -855,7 +928,7 @@ class GroupPoolClient:
                                 acct, conversation_id=conv_id, request_id=turn_req_id, trace_id=trace_id,
                             )
                             continue
-                    verdict = _classify_failure(gkey, uid, bare_model, status_code, code, text)
+                    verdict = _classify_failure(gkey, uid, bare_model, status_code, code, text, path=path)
                     err_msg = f'{code}: {msg}' if code and msg else (msg or text[:300])
                     if verdict == 'client_error':
                         return {
@@ -878,7 +951,7 @@ class GroupPoolClient:
                     if tencent._is_channel_check(s_code, s_raw) and idx < len(paths) - 1:
                         idx += 1
                         continue
-                    verdict = _classify_failure(gkey, uid, bare_model, 502, s_code, s_raw)
+                    verdict = _classify_failure(gkey, uid, bare_model, 502, s_code, s_raw, path=path)
                     return {
                         'kind': 'rotate' if verdict == 'client_error' else verdict,
                         'message': str(stream_err.get('message') or s_raw)[:500],
@@ -929,7 +1002,7 @@ class GroupPoolClient:
                             acct, conversation_id=conv_id, request_id=turn_req_id, trace_id=trace_id,
                         )
                         continue
-                verdict = _classify_failure(gkey, uid, bare_model, status_code, code, text)
+                verdict = _classify_failure(gkey, uid, bare_model, status_code, code, text, path=path)
                 err_msg = f'{code}: {msg}' if code and msg else (msg or text[:300])
                 if verdict == 'client_error':
                     return {
@@ -969,7 +1042,7 @@ class GroupPoolClient:
                 if tencent._is_channel_check(e_code, first_text) and idx < len(paths) - 1:
                     idx += 1
                     continue
-                verdict = _classify_failure(gkey, uid, bare_model, 502, e_code, first_text)
+                verdict = _classify_failure(gkey, uid, bare_model, 502, e_code, first_text, path=path)
                 return {
                     'kind': 'rotate' if verdict == 'client_error' else verdict,
                     'message': e_msg or first_text[:300],
@@ -992,15 +1065,12 @@ class GroupPoolClient:
                         rt.in_flight = max(0, rt.in_flight - 1)
 
             async def _stream_bytes() -> AsyncIterator[bytes]:
-                saw_done = b'[DONE]' in first_chunk
+                # 只透传上游 chunk：网关的 SSE 不变量禁止自造 `[DONE]` 帧
+                # （自造帧会引入重编码/兼容风险，客户端应按 EOF 收尾）。
                 try:
                     yield first_chunk
                     async for chunk in byte_iter:
-                        if b'[DONE]' in chunk:
-                            saw_done = True
                         yield chunk
-                    if not saw_done:
-                        yield b'data: [DONE]\n\n'
                     _note_success(gkey, uid)
                 finally:
                     await _close_resources()
@@ -1024,6 +1094,10 @@ class GroupPoolClient:
         """仅使用本分组目录内的可用账号拉取模型清单（绝不穿透到默认上游池）。"""
         group_dir = self._auth_dir()
         accounts = _load_group_accounts(group_dir)
+        if not accounts:
+            return _oai_err_response(
+                f'分组「{self._group_name()}」内没有可用账号（未回退至分组外账号池）',
+                503, code='no_healthy_account')
         now = int(time.time())
         entries: list[dict] = []
         seen: set[str] = set()
@@ -1036,6 +1110,8 @@ class GroupPoolClient:
                 and not (a['expires_at'] > 0 and now >= a['expires_at'])
             ]
             for acct in realm_accts[:3]:
+                if await _account_paused(acct):
+                    continue
                 try:
                     ok, models = await tencent.fetch_models(acct)
                 except Exception:  # noqa: BLE001
@@ -1071,6 +1147,10 @@ class GroupPoolClient:
                     entries.append(item)
                 break
 
+        if not entries:
+            return _oai_err_response(
+                f'分组「{self._group_name()}」暂时取不到模型清单（组内账号均不可用）',
+                503, code='model_catalog_unavailable')
         return _GroupResponse(200, json_data={'object': 'list', 'data': entries})
 
     async def _handle_tool_search(self, body: dict) -> _GroupResponse:
@@ -1108,7 +1188,7 @@ class GroupPoolClient:
         last_err = ''
         last_label = ''
 
-        for _ in range(max(3, len(accounts))):
+        for _ in range(min(max(3, len(accounts)), _MAX_RETRY_ATTEMPTS)):
             # 搜索无模型维度，国内与国际账号均可参与，优先挑当前未试过的健康账号
             acct = None
             for r_candidate in ('cn', 'global'):
@@ -1124,6 +1204,9 @@ class GroupPoolClient:
             tried.add(uid)
             label = format_account_label(acct.get('nickname', ''), uid)
             last_label = label
+            if await _account_paused(acct):
+                last_err = f'分组账号 {label} 已保护性暂停'
+                continue
 
             acct_realm, _, headers = tencent.build_chat_headers_for_account(acct)
             headers['Accept'] = 'application/json'

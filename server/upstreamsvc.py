@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import config, db
 
@@ -282,9 +283,33 @@ def resolve_for_key(key: dict | None) -> dict:
     return row
 
 
+def _base_key(raw: object) -> str:
+    """把 Base URL 归一成可比较的 scheme://host:port/path 形式。
+
+    只做逐字比较会把 `http://localhost:7863` 与 `http://127.0.0.1:7863`
+    当成两套实例；此时同址分组会被误判为异址、请求重新落回默认池（issue #510）。
+    这里统一大小写、默认端口与回环别名，路径保留但去掉末尾斜杠。
+    """
+    text = str(raw or '').strip()
+    if not text:
+        return ''
+    if '://' not in text:
+        text = 'http://' + text
+    try:
+        parts = urlsplit(text)
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or '').lower()
+        if host in ('localhost', '::1'):
+            host = '127.0.0.1'
+        port = parts.port or (443 if scheme == 'https' else 80)
+        return f'{scheme}://{host}:{port}{parts.path.rstrip("/")}'
+    except ValueError:
+        return text.rstrip('/')
+
+
 def _same_base(a: object, b: object) -> bool:
-    """两个 Base URL 是否指同一套实例（去首尾空白与末尾斜杠后逐字比较）。"""
-    return str(a or '').strip().rstrip('/') == str(b or '').strip().rstrip('/')
+    """两个 Base URL 是否指同一套实例（归一化 scheme/host/port 后比较）。"""
+    return _base_key(a) == _base_key(b)
 
 
 def _same_dir(a: object, b: object) -> bool:

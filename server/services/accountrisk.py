@@ -175,6 +175,24 @@ async def paused(uid: str, directory: Path | str | None) -> bool:
     return uid in await paused_targets(directory)
 
 
+def paused_cached(uid: str, directory: Path | str | None) -> bool:
+    """只读本端风险表判断暂停，不向上游拉状态。
+
+    分组账号池（issue #510）在同址分组里无法向上游查询本组账号，调用
+    `paused()` 会去问默认上游并把组外池的数据带进来；这里只认本端已有的
+    暂停记录，供直连前做本地闸门。新预警由面板心跳照常写入本表。
+    """
+    if not uid:
+        return False
+    initialize()
+    scope = scope_of(directory)
+    row = db.query_one(
+        'SELECT 1 FROM account_risk_events WHERE scope=? AND uid=? '
+        'AND (pause_until>? OR needs_review=1) LIMIT 1',
+        (scope, uid, int(time.time())))
+    return row is not None
+
+
 async def pause_refresh(uid: str, directory: Path | str | None, *, ts: int | None = None,
                         retry_after: int = MIN_WAIT, detail: str = '') -> bool:
     now = int(time.time()) if ts is None else ts

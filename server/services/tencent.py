@@ -155,7 +155,13 @@ def _refresh_retry_after(resp: httpx.Response) -> int:
 @asynccontextmanager
 async def _risk_checked_client(client, auth: dict):
     from . import accountrisk
-    if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
+    uid = str(auth.get('uid') or '')
+    directory = auth['_risk_auth_dir']
+    # 分组账号池的账号不在上游实例里，查 /status 会把默认池数据带进来；
+    # 这类调用方标记 _risk_cached，只读本端风险表。
+    paused = (accountrisk.paused_cached(uid, directory)
+              if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+    if paused:
         raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
     async with client as active:
         yield active
@@ -620,7 +626,11 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     refresh = str(auth.get('refresh_token') or '').strip()
     if '_risk_auth_dir' in auth:
         from . import accountrisk
-        if await accountrisk.paused(str(auth.get('uid') or ''), auth['_risk_auth_dir']):
+        uid = str(auth.get('uid') or '')
+        directory = auth['_risk_auth_dir']
+        paused = (accountrisk.paused_cached(uid, directory)
+                  if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+        if paused:
             return False, '账号已保护性暂停，未发送刷新请求；请先检查账号预警；限时暂停到期自动允许重试，需人工复核时使用预警中的解除暂停', {}
     if not refresh:
         return False, '该账号没有 refreshToken（只能重新扫码或登录）', {}
@@ -694,7 +704,7 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     if isinstance(body.get('domain'), str) and body['domain']:
         out['domain'] = body['domain']
 
-    if '_risk_auth_dir' in auth:
+    if '_risk_auth_dir' in auth and not auth.get('_risk_cached'):
         from . import accountrisk
         await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'])
     when = out.get('expires_at')
@@ -1887,6 +1897,7 @@ def aggregate_chat_sse(
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_by_idx: dict[int, dict] = {}
+    tool_id_slot: dict[str, int] = {}
     finish_reason: str | None = None
     usage: dict = {}
     valid_frames = 0
@@ -1958,7 +1969,25 @@ def aggregate_chat_sse(
         for tc in delta.get('tool_calls') or []:
             if not isinstance(tc, dict):
                 continue
-            idx = int(tc.get('index') or 0)
+            # 腾讯偶尔省略 index。此时按 id 归槽；同一调用的后续参数帧通常
+            # 只带 index、不带 id，所以已有 id 映射优先。都没有时沿用最后
+            # 一个槽位（参数续传），避免把多个调用错误合并/拆开。
+            raw_idx = tc.get('index')
+            if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                idx = raw_idx
+            elif isinstance(raw_idx, str) and raw_idx.strip().isdigit():
+                idx = int(raw_idx.strip())
+            else:
+                tc_id = str(tc.get('id') or '').strip()
+                if tc_id and tc_id in tool_id_slot:
+                    idx = tool_id_slot[tc_id]
+                elif tc_id:
+                    idx = len(tool_by_idx)
+                    tool_id_slot[tc_id] = idx
+                elif tool_by_idx:
+                    idx = max(tool_by_idx)
+                else:
+                    idx = 0
             slot = tool_by_idx.setdefault(idx, {
                 'id': '',
                 'type': 'function',
