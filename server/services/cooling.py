@@ -32,7 +32,7 @@ async def _loop() -> None:
     while True:
         try:
             # 先做便宜的两道检查：更新中 / 没有到期条目都不碰上游。
-            if not updater.read_status().get('running') and \
+            if not updater.is_running() and \
                     wb2api.expired_manual_cooling_uids():
                 status = await wb2api.get_status()
                 if status.get('connected'):

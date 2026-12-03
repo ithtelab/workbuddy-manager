@@ -51,7 +51,7 @@ async def _probe(group: dict, filename: str, model: str) -> dict:
 
 async def run_once(now: float | None = None) -> dict:
     now = time.time() if now is None else now
-    if not enabled() or updater.read_status().get('running'):
+    if not enabled() or updater.is_running():
         return {'checked': 0, 'recovered': 0}
     # 巡检每 INTERVAL 秒跑一次；没有待复查项时不该反复重写状态文件。
     before = json.dumps(_entries, sort_keys=True)

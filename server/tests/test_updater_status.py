@@ -128,5 +128,51 @@ class RemoteCheckOnlyManager(unittest.TestCase):
                         f'版本检测请求了非管理端仓库：{calls}')
 
 
+class CanControlDockerAndIsRunningTests(unittest.TestCase):
+    """非 docker 模式不探测 docker CLI，is_running 不触发 docker 探测。"""
+
+    def setUp(self) -> None:
+        self._orig_mode = updater.config.WB2API_MODE
+        self._orig_cache = updater._docker_ok_cache
+        updater._docker_ok_cache = None
+
+    def tearDown(self) -> None:
+        updater.config.WB2API_MODE = self._orig_mode
+        updater._docker_ok_cache = self._orig_cache
+
+    def test_non_docker_modes_skip_docker_info(self) -> None:
+        for mode in ('native', 'systemd'):
+            updater.config.WB2API_MODE = mode
+            updater._docker_ok_cache = None
+            with mock.patch.object(updater.subprocess, 'run') as run:
+                self.assertFalse(updater.can_control_docker(), f'{mode} 模式不应声称可控 docker')
+            run.assert_not_called()
+
+    def test_docker_mode_probes_docker_info(self) -> None:
+        updater.config.WB2API_MODE = 'docker'
+        proc = mock.Mock(returncode=0)
+        with mock.patch.object(updater.subprocess, 'run', return_value=proc) as run:
+            self.assertTrue(updater.can_control_docker())
+        run.assert_called_once()
+
+    def test_is_running_lightweight_without_docker_probe(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            status_file = Path(tmp) / 'update-status.json'
+            with mock.patch.object(updater, 'STATUS_FILE', status_file), \
+                 mock.patch.object(updater, '_lock_active', return_value=False), \
+                 mock.patch.object(updater, 'can_control_docker') as probe_docker:
+                self.assertFalse(updater.is_running())
+
+                status_file.write_text(json.dumps({'running': True, 'pid': 12345}), encoding='utf-8')
+                with mock.patch.object(updater, '_pid_alive', return_value=True):
+                    self.assertTrue(updater.is_running())
+                with mock.patch.object(updater, '_pid_alive', return_value=False):
+                    self.assertFalse(updater.is_running())
+            probe_docker.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

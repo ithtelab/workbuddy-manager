@@ -179,7 +179,12 @@ def can_control_docker() -> bool:
     为什么不用「是否容器」来判断（初版就是这么写的，是错的）：容器挂了 socket
     后**完全能**做到这些事，而宿主没装 docker 时反而做不到。按能力判定才不会
     把可用场景误判为不可用（也会在真的不可用时给出准确提示）。
+
+    非 docker 部署模式（native / systemd）上游不由 docker 托管，直接返回 False，
+    避免无意义地拉起 `docker info` 子进程（Windows 上每次加载 docker.exe 会读取约 43 MB）。
     """
+    if config.WB2API_MODE != 'docker':
+        return False
     global _docker_ok_cache
     now = time.time()
     if _docker_ok_cache is not None and now - _docker_ok_cache[0] < 30:
@@ -206,6 +211,20 @@ def redact_credentials(text: str) -> str:
     redact_proxy），这里是**存量文件**的兜底 —— 旧版本已经写进去的日志同样会被洗。
     """
     return _PROXY_CRED_RE.sub(lambda m: f'{m.group(1)}://***@', str(text))
+
+
+def is_running() -> bool:
+    """轻量判断是否有更新任务正在运行（不触发 docker 探测与日志脱敏）。"""
+    if _lock_active():
+        return True
+    if STATUS_FILE.is_file():
+        try:
+            data = json.loads(STATUS_FILE.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and data.get('running'):
+                return _pid_alive(data.get('pid'))
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def read_status() -> dict:

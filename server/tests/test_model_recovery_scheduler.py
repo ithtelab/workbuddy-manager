@@ -16,7 +16,7 @@ class ModelRecoverySchedulerTests(unittest.IsolatedAsyncioTestCase):
             {'model': 'deepseek-v4.1-flash', 'reason': '11102 model not available'}]}
         self.patches = [
             patch.object(recovery.config, 'DATA_DIR', Path(self.temp.name)),
-            patch.object(recovery.updater, 'read_status', return_value={}),
+            patch.object(recovery.updater, 'is_running', return_value=False),
             patch.object(recovery.upstreamsvc, 'list_upstreams', return_value=[self.group]),
             patch.object(recovery.wb2api, 'get_status', new=AsyncMock(return_value={'connected': True, 'accounts': [self.account]})),
             patch.object(recovery.wb2api, 'list_auth_accounts', return_value=[{'uid': 'u1', 'file': 'workbuddy-u1.json'}]),
@@ -76,3 +76,16 @@ class ModelRecoverySchedulerTests(unittest.IsolatedAsyncioTestCase):
             await recovery.run_once(1000)
             self.assertEqual((await recovery.run_once(1030))['checked'], 1)
             self.assertEqual(probe.await_count, 1)
+
+    async def test_skips_when_update_running_without_calling_read_status(self):
+        with patch.object(recovery.updater, 'is_running', return_value=True), \
+             patch.object(recovery.updater, 'read_status') as read_status:
+            self.assertEqual(await recovery.run_once(1000), {'checked': 0, 'recovered': 0})
+        read_status.assert_not_called()
+
+    async def test_run_once_never_calls_read_status_or_docker(self):
+        with patch.object(recovery.updater, 'read_status') as read_status, \
+             patch.object(recovery.updater, 'can_control_docker') as probe_docker:
+            await recovery.run_once(1000)
+        read_status.assert_not_called()
+        probe_docker.assert_not_called()
