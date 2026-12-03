@@ -1,0 +1,1310 @@
+"""同址账号分组的本端选号与直连转发引擎（issue #510）。
+
+背景
+----
+账号页「+ 添加分组」的默认形态与默认分组共用同一套上游地址（`base_url` 相同），
+但拥有独立的本地账号目录（`auth_dir = auths-<分组名>`）。默认上游进程只加载
+`config.AUTH_DIR`，对分组目录一无所知；此前网关把绑定了该分组的密钥直接转发给
+默认上游，导致请求 100% 路由到了分组外的默认池账号。
+
+本模块为 `upstreamsvc.uses_local_group_pool(upstream) == True` 的分组提供严格隔离的
+本端分组账号池（`GroupPoolClient`）：
+  · **零越界**：只从该分组自身的 `auth_dir` 加载账号；组内空号、全停用、版本不匹配
+    或全部冷却/故障时直接返回明确错误，绝不回退默认上游或其它分组；
+  · **均衡与粘性**：显式携带会话 ID 时保持组内会话粘性，常规请求采用平滑加权轮询
+    （Smooth Weighted Round-Robin，尊重账号手写 `weight` 乘数）；
+  · **容错自愈**：组内单请求自动换号重试、6004 模型级冷却隔离、11102 单号缺模型换号、
+    11-128 渠道校验 `/v2` → `/console` 路径回落、401 令牌过期自动 `refresh_token` 续期；
+  · **协议透明**：对外暴露与 `httpx.AsyncClient` 一致的接口，使 `/v1/chat/completions`、
+    `/v2/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/models`、
+    `/v1/tools/search` 共用网关既有记账、抓包与流式透传管线。
+"""
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import json
+import logging
+import math
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import AsyncIterator
+
+import httpx
+
+from .. import config, upstreamsvc
+from . import credits as creditsvc, realm as realmsvc, tencent, wb2api
+from .filelock import file_lock
+
+logger = logging.getLogger('workbuddy.grouppool')
+
+# 响应头内部传递键：告知网关层本次请求实际命中的组内账号标签 `昵称(uid8)`，
+# 供 `request_logs.account` 直接落库，无需依赖默认上游容器日志回填。
+GROUP_ACCOUNT_HEADER = 'x-wb-group-account'
+
+_VALID_AUTH_FILE_RE = re.compile(r'^workbuddy[0-9A-Za-z_-]{0,80}\.json$')
+_RESET_AT_RE = re.compile(
+    r'将在\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})'
+    r'(?:\s*UTC\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?'
+)
+_STICKY_TTL_SECONDS = 1800
+_DEFAULT_SOFT_COOLDOWN = 60.0
+_DEFAULT_CREDIT_COOLDOWN = 300.0
+_DEFAULT_SERVER_COOLDOWN = 15.0
+_MODEL_MISSING_TTL = 600.0
+
+AGENTTOOL_BASE_CN = 'https://www.workbuddy.cn'
+AGENTTOOL_BASE_GLOBAL = 'https://www.workbuddy.ai'
+AGENTTOOL_SEARCH_PATH = '/agenttool/v1/search'
+
+
+@dataclass
+class _AccountRuntime:
+    """单个分组内单个账号的进程内运行时状态。"""
+    disabled: bool = False
+    disabled_reason: str = ''
+    manual_disabled: bool = False
+    manual_reason: str = ''
+    cool_until: float = 0.0
+    cool_reason: str = ''
+    # bare_model -> (until_ts, reason)
+    model_blocks: dict[str, tuple[float, str]] = field(default_factory=dict)
+    swrr_current: float = 0.0
+    in_flight: int = 0
+    success_count: int = 0
+    err_total: int = 0
+    consecutive_fails: int = 0
+    last_success: str | None = None
+    last_err: str | None = None
+
+    def healthy_for_model(self, now: float, bare_model: str) -> bool:
+        if self.disabled or self.manual_disabled:
+            return False
+        if self.cool_until > now:
+            return False
+        if bare_model:
+            block = self.model_blocks.get(bare_model)
+            if block and block[0] > now:
+                return False
+        return True
+
+
+_lock = threading.RLock()
+# group_key -> {uid: _AccountRuntime}
+_runtime_by_group: dict[str, dict[str, _AccountRuntime]] = {}
+# group_key -> {sticky_key: (uid, last_active_ts)}
+_sticky_by_group: dict[str, dict[str, tuple[str, float]]] = {}
+
+
+def reset_state() -> None:
+    """清空所有分组运行时状态（供测试隔离使用）。"""
+    with _lock:
+        _runtime_by_group.clear()
+        _sticky_by_group.clear()
+
+
+def _group_key(upstream: dict) -> str:
+    gid = upstream.get('id')
+    auth_dir = str(upstream.get('auth_dir') or '').strip()
+    return f'{gid}:{auth_dir}'
+
+
+def _runtime_for(gkey: str, uid: str) -> _AccountRuntime:
+    bucket = _runtime_by_group.setdefault(gkey, {})
+    rt = bucket.get(uid)
+    if rt is None:
+        rt = _AccountRuntime()
+        bucket[uid] = rt
+    return rt
+
+
+def format_account_label(nickname: str, uid: str) -> str:
+    """构造与上游日志回填及日志筛选器完全同构的 `昵称(uid8)` 标签。"""
+    uid_clean = str(uid or '').strip()
+    uid8 = uid_clean[:8]
+    nick = str(nickname or '').strip()
+    if not uid8:
+        return nick or '-'
+    if not nick:
+        return uid8
+    # 截断过长昵称，确保末尾 `(uid8)` 不被 `db._clean(..., 64)` 切掉
+    return f'{nick[:52]}({uid8})'
+
+
+def split_model_realm(model: object) -> tuple[realmsvc.Realm, str]:
+    """拆分请求模型名的版本前缀与裸模型名（无前缀默认 `cn`）。"""
+    raw = str(model or '').strip()
+    low = raw.lower()
+    if low.startswith('global:'):
+        return 'global', raw[7:].strip()
+    if low.startswith('cn:'):
+        return 'cn', raw[3:].strip()
+    return 'cn', raw
+
+
+def _pick_weight(raw_weight: object) -> float:
+    """与上游 `Auth.PickWeight` 同口径：未设置/非法给 1.0，其余钳制在 [0.1, 100.0]。"""
+    try:
+        w = float(raw_weight or 0.0)
+    except (TypeError, ValueError):
+        return 1.0
+    if math.isnan(w) or math.isinf(w) or w <= 0:
+        return 1.0
+    return max(wb2api.WEIGHT_MIN, min(wb2api.WEIGHT_MAX, w))
+
+
+def _load_group_accounts(auth_dir: Path) -> list[dict]:
+    """只从指定分组目录加载可用账号文件（严格排除 `.disabled` 与外部目录）。"""
+    if not auth_dir.is_dir():
+        return []
+    out: list[dict] = []
+    for path in sorted(auth_dir.iterdir()):
+        if not path.is_file() or path.is_symlink():
+            continue
+        if not _VALID_AUTH_FILE_RE.match(path.name):
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding='utf-8'))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(raw, dict):
+            continue
+        nested_acct = raw.get('account') if isinstance(raw.get('account'), dict) else {}
+        nested_auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+
+        uid = str(nested_acct.get('uid') or raw.get('uid') or '').strip()
+        access_token = str(nested_auth.get('accessToken') or raw.get('accessToken')
+                           or raw.get('access_token') or '').strip()
+        refresh_token = str(nested_auth.get('refreshToken') or raw.get('refreshToken')
+                            or raw.get('refresh_token') or '').strip()
+        if not uid or (not access_token and not refresh_token):
+            continue
+        try:
+            expires_at = int(nested_auth.get('expiresAt') or raw.get('expiresAt')
+                             or raw.get('expires_at') or 0)
+        except (TypeError, ValueError):
+            expires_at = 0
+        domain = str(nested_auth.get('domain') or raw.get('domain') or '').strip()
+        explicit_realm = str(raw.get('realm') or nested_auth.get('realm') or '').strip()
+        acct_realm = realmsvc.realm_of({'realm': explicit_realm, 'domain': domain})
+        nickname = str(nested_acct.get('nickname') or raw.get('nickname') or '').strip()
+        enterprise_id = str(nested_acct.get('enterpriseId') or raw.get('enterpriseId')
+                            or raw.get('enterprise_id') or '').strip()
+        out.append({
+            'file': path.name,
+            'path': path,
+            'uid': uid,
+            'nickname': nickname,
+            'enterprise_id': enterprise_id,
+            'access_token': access_token,
+            'refresh_token': refresh_token,
+            'expires_at': expires_at,
+            'domain': domain,
+            'realm': acct_realm,
+            'proxy': str(raw.get('proxy') or '').strip(),
+            'device_token': str(raw.get('device_token') or '').strip(),
+            'pick_weight': _pick_weight(raw.get('weight')),
+        })
+    return out
+
+
+def _extract_sticky_key(body: dict) -> str:
+    """提取显式会话粘性键；未显式提供时返回空串（常规请求走平滑加权轮询）。"""
+    if not isinstance(body, dict):
+        return ''
+    meta = body.get('metadata') if isinstance(body.get('metadata'), dict) else {}
+    for src in (meta, body):
+        for k in ('conversation_id', 'conversationId'):
+            val = src.get(k)
+            if isinstance(val, str) and val.strip():
+                return f'conv:{val.strip()[:128]}'
+    pck = body.get('prompt_cache_key')
+    if isinstance(pck, str) and pck.strip():
+        return f'pck:{pck.strip()[:128]}'
+    return ''
+
+
+def _select_next_account(
+    gkey: str,
+    accounts: list[dict],
+    *,
+    target_realm: str,
+    bare_model: str,
+    tried: set[str],
+    sticky_key: str = '',
+) -> dict | None:
+    """在分组账号集合内选出下一个候选账号（版本过滤 → 健康检查 → 粘性 / 平滑加权轮询）。"""
+    now = time.time()
+    by_uid: dict[str, dict] = {}
+    live: list[dict] = []
+
+    with _lock:
+        for acct in accounts:
+            uid = acct['uid']
+            if uid in tried:
+                continue
+            if acct['realm'] != target_realm:
+                continue
+            # 已过期且无 refresh_token 的账号无法续期，直接排除
+            if acct['expires_at'] > 0 and now >= acct['expires_at'] and not acct['refresh_token']:
+                continue
+            rt = _runtime_for(gkey, uid)
+            if not rt.healthy_for_model(now, bare_model):
+                continue
+            by_uid[uid] = acct
+            live.append(acct)
+
+        if not live:
+            return None
+
+        if sticky_key:
+            sticky_map = _sticky_by_group.setdefault(gkey, {})
+            hit = sticky_map.get(sticky_key)
+            if hit is not None:
+                bound_uid, last_ts = hit
+                if now - last_ts <= _STICKY_TTL_SECONDS and bound_uid in by_uid:
+                    sticky_map[sticky_key] = (bound_uid, now)
+                    return by_uid[bound_uid]
+
+        # 标准平滑加权轮询（Smooth Weighted Round-Robin）
+        total_weight = sum(float(c['pick_weight']) for c in live)
+        best_acct = live[0]
+        best_score = -float('inf')
+        for acct in live:
+            rt = _runtime_for(gkey, acct['uid'])
+            rt.swrr_current += float(acct['pick_weight'])
+            if rt.swrr_current > best_score:
+                best_score = rt.swrr_current
+                best_acct = acct
+        _runtime_for(gkey, best_acct['uid']).swrr_current -= total_weight
+
+        if sticky_key:
+            sticky_map = _sticky_by_group.setdefault(gkey, {})
+            if len(sticky_map) > 2048:
+                expired_keys = [k for k, (_, ts) in sticky_map.items() if now - ts > _STICKY_TTL_SECONDS]
+                for k in expired_keys:
+                    sticky_map.pop(k, None)
+            sticky_map[sticky_key] = (best_acct['uid'], now)
+
+        return best_acct
+
+
+def _parse_reset_until(text: str, now: float) -> float:
+    """解析上游 6004 文案中的重置时刻；无法解析时默认冷却 60 秒。"""
+    m = _RESET_AT_RE.search(text or '')
+    if not m:
+        return now + _DEFAULT_SOFT_COOLDOWN
+    try:
+        y, mo, d, h, mi, sec = (int(g) for g in m.groups()[:6])
+        sign, hours, minutes = m.group(7), m.group(8), m.group(9)
+        tz = None
+        if sign:
+            offset = _dt.timedelta(hours=int(hours), minutes=int(minutes or 0))
+            tz = _dt.timezone(-offset if sign == '-' else offset)
+        when = _dt.datetime(y, mo, d, h, mi, sec, tzinfo=tz)
+        cur = _dt.datetime.now(tz) if tz is not None else _dt.datetime.now()
+        delta = (when - cur).total_seconds()
+        if delta > 1:
+            return now + min(delta, 86400.0)
+    except (TypeError, ValueError):
+        pass
+    return now + _DEFAULT_SOFT_COOLDOWN
+
+
+def _infer_enum_types(node: object) -> None:
+    """为工具参数中仅有 `enum` 而无 `type` 的节点补齐标量类型（对齐上游 0025 补丁）。"""
+    if isinstance(node, dict):
+        enum_vals = node.get('enum')
+        if isinstance(enum_vals, list) and enum_vals and 'type' not in node:
+            inferred = _enum_scalar_type(enum_vals)
+            if inferred:
+                node['type'] = inferred
+        for k, v in node.items():
+            if k in ('properties', 'patternProperties', 'definitions', '$defs') and isinstance(v, dict):
+                for sub in v.values():
+                    _infer_enum_types(sub)
+            elif k in ('items', 'additionalProperties', 'not', 'contains'):
+                _infer_enum_types(v)
+            elif k in ('anyOf', 'oneOf', 'allOf', 'prefixItems') and isinstance(v, list):
+                for sub in v:
+                    _infer_enum_types(sub)
+    elif isinstance(node, list):
+        for item in node:
+            _infer_enum_types(item)
+
+
+def _enum_scalar_type(vals: list) -> str:
+    typ = ''
+    for v in vals:
+        if isinstance(v, bool):
+            cur = 'boolean'
+        elif isinstance(v, int):
+            cur = 'integer'
+        elif isinstance(v, float):
+            cur = 'integer' if v.is_integer() else 'number'
+        elif isinstance(v, str):
+            cur = 'string'
+        else:
+            return ''
+        if not typ:
+            typ = cur
+        elif typ == cur:
+            continue
+        elif {typ, cur} == {'integer', 'number'}:
+            typ = 'number'
+        else:
+            return ''
+    return typ
+
+
+def _prepare_outbound_body(body: dict, bare_model: str) -> dict:
+    """归一化发往腾讯对话接口的请求体：裸模型名、强制流式、首条 system 保障与工具枚举补全。"""
+    payload = copy.deepcopy(body)
+    payload['model'] = bare_model
+    payload['stream'] = True
+    payload.pop('stream_options', None)
+
+    msgs = payload.get('messages')
+    if isinstance(msgs, list):
+        normalized: list[dict] = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            item = dict(m)
+            if item.get('role') == 'developer':
+                item['role'] = 'system'
+            normalized.append(item)
+        if not normalized or normalized[0].get('role') != 'system':
+            normalized.insert(0, {'role': 'system', 'content': 'You are a helpful assistant.'})
+        payload['messages'] = normalized
+
+    for key in ('tools', 'functions'):
+        items = payload.get(key)
+        if not isinstance(items, list):
+            continue
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            fn = entry.get('function')
+            if isinstance(fn, dict) and 'parameters' in fn:
+                _infer_enum_types(fn['parameters'])
+            if 'parameters' in entry:
+                _infer_enum_types(entry['parameters'])
+    return payload
+
+
+def _classify_failure(
+    gkey: str,
+    uid: str,
+    bare_model: str,
+    status_code: int,
+    code: object,
+    raw_text: str,
+) -> str:
+    """根据上游失败响应更新组内账号状态，返回处置类别：
+    `'model_missing'` | `'rate_limit'` | `'rotate'` | `'client_error'`。
+    """
+    now = time.time()
+    code_str = str(code or '').strip()
+    low = (raw_text or '').lower()
+
+    with _lock:
+        rt = _runtime_for(gkey, uid)
+        rt.err_total += 1
+        rt.consecutive_fails += 1
+        rt.last_err = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+
+        # 1) 该账号无此模型（11102）：仅屏蔽该模型，账号对其它模型仍健康
+        if code_str == '11102' or '11102' in raw_text or 'service info not found' in low:
+            if bare_model:
+                rt.model_blocks[bare_model] = (now + _MODEL_MISSING_TTL, '11102 model not available')
+            return 'model_missing'
+
+        # 2) 模型级 / 账号级限流（6004 / 429）
+        if status_code == 429 or code_str == '6004':
+            until = _parse_reset_until(raw_text, now)
+            if bare_model and code_str == '6004':
+                rt.model_blocks[bare_model] = (until, '6004 model rate limit')
+            else:
+                rt.cool_until = max(rt.cool_until, until)
+                rt.cool_reason = '429 rate limit'
+            return 'rate_limit'
+
+        # 3) 账号封禁
+        if 'request illegal' in low or 'account banned' in low:
+            rt.disabled = True
+            rt.disabled_reason = f'account banned ({code_str or status_code}, request illegal)'
+            return 'rotate'
+
+        # 4) 积分耗尽（402 / 14018）
+        if (status_code == 402 or code_str == '14018'
+                or any(h in raw_text for h in tencent._PROBE_CREDIT_HINTS)
+                or 'insufficient credit' in low):
+            rt.cool_until = max(rt.cool_until, now + _DEFAULT_CREDIT_COOLDOWN)
+            rt.cool_reason = '14018 credit exhausted'
+            return 'rotate'
+
+        # 5) 鉴权拒绝 / 会话失效 / 渠道灰度未过 / 403 WAF / 5xx 服务端异常 → 软冷却并换号
+        if (status_code in (401, 403, 404) or status_code >= 500
+                or code_str in ('12153', '14017', '11-128', '11128')):
+            cooldown = _DEFAULT_SERVER_COOLDOWN if status_code >= 500 else _DEFAULT_SOFT_COOLDOWN
+            rt.cool_until = max(rt.cool_until, now + cooldown)
+            rt.cool_reason = f'upstream {code_str or status_code}'
+            return 'rotate'
+
+        # 6) 明确的客户端请求体格式错误（如 11133 参数 schema 错 / 11148 历史不匹配）：不轮转
+        rt.consecutive_fails = max(0, rt.consecutive_fails - 1)
+        return 'client_error'
+
+
+def _note_success(gkey: str, uid: str) -> None:
+    now = time.time()
+    with _lock:
+        rt = _runtime_for(gkey, uid)
+        rt.success_count += 1
+        rt.consecutive_fails = 0
+        rt.last_success = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+
+
+async def _try_refresh_account_token(acct: dict) -> bool:
+    """用账号自带的 refreshToken 续期并原子写回本分组目录。"""
+    rt_val = str(acct.get('refresh_token') or '').strip()
+    if not rt_val:
+        return False
+    try:
+        ok, _msg, refreshed = await tencent.refresh_token(acct)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('分组账号令牌自动续期失败 uid=%s: %s', acct.get('uid', '')[:8], exc)
+        return False
+    if not ok or not isinstance(refreshed, dict):
+        return False
+    new_at = str(refreshed.get('access_token') or '').strip()
+    if not new_at:
+        return False
+    new_rt = str(refreshed.get('refresh_token') or rt_val).strip()
+    new_exp = int(refreshed.get('expires_at') or 0)
+    new_domain = str(refreshed.get('domain') or '').strip()
+    acct['access_token'] = new_at
+    acct['refresh_token'] = new_rt
+    if new_exp > 0:
+        acct['expires_at'] = new_exp
+    if new_domain:
+        acct['domain'] = new_domain
+    path = acct.get('path')
+    if isinstance(path, Path) and path.is_file() and not path.is_symlink():
+        try:
+            with file_lock(path):
+                raw = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(raw, dict):
+                    auth_obj = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+                    auth_obj['accessToken'] = new_at
+                    auth_obj['refreshToken'] = new_rt
+                    if new_exp > 0:
+                        auth_obj['expiresAt'] = new_exp
+                    if new_domain:
+                        auth_obj['domain'] = new_domain
+                    raw['auth'] = auth_obj
+                    tencent._atomic_write_json(path, raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('写回分组账号新令牌失败 file=%s: %s', path.name, exc)
+    return True
+
+
+class _GroupResponse:
+    """与 `httpx.Response` 读写接口完全兼容的响应包装对象。"""
+
+    def __init__(
+        self,
+        status_code: int,
+        *,
+        json_data: object = None,
+        raw_bytes: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        byte_stream: AsyncIterator[bytes] | None = None,
+        closer=None,
+        account_label: str = '',
+    ) -> None:
+        self.status_code = status_code
+        self.wb_group_account = str(account_label or '').strip()
+        self._json_data = json_data
+        if raw_bytes is not None:
+            self._raw = raw_bytes
+        elif json_data is not None:
+            self._raw = json.dumps(json_data, ensure_ascii=False).encode('utf-8')
+        else:
+            self._raw = b''
+        base_headers = {'content-type': 'application/json'}
+        if headers:
+            for k, v in headers.items():
+                if k.lower() == GROUP_ACCOUNT_HEADER:
+                    if not self.wb_group_account and v:
+                        self.wb_group_account = str(v).strip()
+                    continue
+                base_headers[k.lower()] = v
+        self.headers = httpx.Headers(base_headers)
+        self._stream = byte_stream
+        self._closer = closer
+        self._closed = False
+
+    @property
+    def text(self) -> str:
+        return self._raw.decode('utf-8', errors='replace')
+
+    def json(self) -> object:
+        if self._json_data is not None:
+            return self._json_data
+        return json.loads(self.text)
+
+    async def aread(self) -> bytes:
+        if self._stream is not None:
+            chunks: list[bytes] = []
+            async for chunk in self._stream:
+                chunks.append(chunk)
+            self._stream = None
+            self._raw = b''.join(chunks)
+        return self._raw
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        if self._stream is not None:
+            stream, self._stream = self._stream, None
+            async for chunk in stream:
+                yield chunk
+        elif self._raw:
+            yield self._raw
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._closer is not None:
+            await self._closer()
+
+
+def _oai_err_response(
+    message: str,
+    status_code: int,
+    *,
+    err_type: str = 'api_error',
+    code: str | None = None,
+    account_label: str = '',
+) -> _GroupResponse:
+    headers = {GROUP_ACCOUNT_HEADER: account_label} if account_label else None
+    return _GroupResponse(
+        status_code,
+        json_data={'error': {'message': message, 'type': err_type, 'code': code}},
+        headers=headers,
+    )
+
+
+class GroupPoolClient:
+    """面向单个同址账号分组的异步上游客户端（替代直连默认上游的 `httpx.AsyncClient`）。"""
+
+    def __init__(self, upstream: dict, timeout: float = 120, *, connect: float = 5) -> None:
+        self.upstream = upstream
+        self.timeout = timeout
+        self.connect = connect
+
+    async def __aenter__(self) -> 'GroupPoolClient':
+        return self
+
+    async def __aexit__(self, *args: object) -> bool:
+        await self.aclose()
+        return False
+
+    async def aclose(self) -> None:
+        return None
+
+    def build_request(self, method: str, url: str, *, json: object = None,
+                      headers: dict | None = None, **kwargs: object) -> dict:
+        return {
+            'method': method.upper(),
+            'url': url,
+            'json': json,
+            'headers': dict(headers or {}),
+        }
+
+    async def get(self, url: str, *, headers: dict | None = None, **kwargs: object) -> _GroupResponse:
+        if url.rstrip('/').endswith('/v1/models'):
+            return await self._handle_models()
+        return _oai_err_response(f'不支持的分组端点：{url}', 404, code='not_found')
+
+    async def post(self, url: str, *, json: object = None,
+                   headers: dict | None = None, **kwargs: object) -> _GroupResponse:
+        body = json if isinstance(json, dict) else {}
+        hdrs = dict(headers or {})
+        if url.rstrip('/').endswith('/v1/tools/search'):
+            return await self._handle_tool_search(body)
+        return await self._handle_chat(body, hdrs, want_stream=False)
+
+    async def send(self, req: dict, *, stream: bool = False) -> _GroupResponse:
+        method = str(req.get('method') or 'POST').upper()
+        url = str(req.get('url') or '')
+        if method == 'GET':
+            return await self.get(url, headers=req.get('headers'))
+        body = req.get('json') if isinstance(req.get('json'), dict) else {}
+        hdrs = dict(req.get('headers') or {})
+        if url.rstrip('/').endswith('/v1/tools/search'):
+            return await self._handle_tool_search(body)
+        return await self._handle_chat(body, hdrs, want_stream=stream)
+
+    def _auth_dir(self) -> Path:
+        return Path(str(self.upstream.get('auth_dir') or '').strip())
+
+    def _group_name(self) -> str:
+        return str(self.upstream.get('name') or f"#{self.upstream.get('id')}")
+
+    async def _open_account_client(self, acct: dict):
+        proxy = config.account_proxy(acct)
+        if proxy is None:
+            return config.http_client(self.timeout, connect=self.connect)
+        return config.http_client(self.timeout, connect=self.connect, proxy=proxy)
+
+    async def _handle_chat(
+        self,
+        body: dict,
+        inbound_headers: dict,
+        *,
+        want_stream: bool,
+    ) -> _GroupResponse:
+        group_dir = self._auth_dir()
+        group_name = self._group_name()
+        gkey = _group_key(self.upstream)
+        accounts = _load_group_accounts(group_dir)
+        requested_model = str(body.get('model') or '').strip()
+        target_realm, bare_model = split_model_realm(requested_model)
+        if not bare_model:
+            return _oai_err_response('model 不能为空', 400, err_type='invalid_request_error', code='invalid_model')
+
+        if not accounts:
+            return _oai_err_response(
+                f'分组「{group_name}」内没有可用账号（未回退至分组外账号池）',
+                503,
+                code='no_healthy_account',
+            )
+
+        sticky_key = _extract_sticky_key(body)
+        outbound_body = _prepare_outbound_body(body, bare_model)
+        trace_id = inbound_headers.get('X-Trace-ID') or inbound_headers.get('x-trace-id')
+        conv_id = ''
+        if sticky_key.startswith('conv:'):
+            conv_id = sticky_key[5:]
+        if not conv_id:
+            conv_id = uuid.uuid4().hex
+        turn_req_id = uuid.uuid4().hex
+
+        tried: set[str] = set()
+        saw_any_attempt = False
+        all_model_missing = True
+        best_rate_limit_msg: str | None = None
+        best_rate_limit_until: float = float('inf')
+        last_error_msg = ''
+        last_account_label = ''
+
+        max_attempts = max(3, len(accounts))
+        for _ in range(max_attempts):
+            acct = _select_next_account(
+                gkey,
+                accounts,
+                target_realm=target_realm,
+                bare_model=bare_model,
+                tried=tried,
+                sticky_key=sticky_key,
+            )
+            if acct is None:
+                break
+
+            uid = acct['uid']
+            tried.add(uid)
+            saw_any_attempt = True
+            label = format_account_label(acct.get('nickname', ''), uid)
+            last_account_label = label
+
+            # 已过期但持有 refresh_token 时先自动续期
+            now = time.time()
+            refreshed_once = False
+            if (acct['expires_at'] > 0 and now >= acct['expires_at']) or not acct['access_token']:
+                refreshed_once = True
+                if not await _try_refresh_account_token(acct):
+                    _classify_failure(gkey, uid, bare_model, 401, '12153', 'token expired and refresh failed')
+                    all_model_missing = False
+                    last_error_msg = f'分组账号 {label} 令牌已过期且自动续期失败'
+                    continue
+
+            with _lock:
+                _runtime_for(gkey, uid).in_flight += 1
+
+            try:
+                outcome = await self._attempt_single_account_chat(
+                    gkey=gkey,
+                    acct=acct,
+                    label=label,
+                    bare_model=bare_model,
+                    requested_model=requested_model,
+                    outbound_body=outbound_body,
+                    conv_id=conv_id,
+                    turn_req_id=turn_req_id,
+                    trace_id=trace_id,
+                    want_stream=want_stream,
+                    refreshed_once=refreshed_once,
+                )
+            finally:
+                # 流式成功接管时 in_flight 在流关闭时扣减；非流式或失败在此处立即释放
+                if not getattr(outcome if 'outcome' in locals() else None, '_holds_inflight', False):
+                    with _lock:
+                        rt = _runtime_for(gkey, uid)
+                        rt.in_flight = max(0, rt.in_flight - 1)
+
+            kind = outcome['kind']
+            if kind == 'ok':
+                return outcome['response']
+            if kind == 'client_error':
+                return outcome['response']
+            if kind == 'model_missing':
+                last_error_msg = outcome['message']
+                continue
+
+            all_model_missing = False
+            last_error_msg = outcome['message']
+            if kind == 'rate_limit':
+                until = float(outcome.get('until') or float('inf'))
+                if until <= best_rate_limit_until or best_rate_limit_msg is None:
+                    best_rate_limit_until = until
+                    best_rate_limit_msg = outcome['message']
+
+        if saw_any_attempt and all_model_missing:
+            return _oai_err_response(
+                last_error_msg or '11102: service info not found',
+                503,
+                code='model_not_found',
+                account_label=last_account_label,
+            )
+        if best_rate_limit_msg is not None:
+            return _oai_err_response(
+                best_rate_limit_msg,
+                429,
+                err_type='rate_limit_error',
+                code='rate_limit_exceeded',
+                account_label=last_account_label,
+            )
+        detail = f'（最后原因：{last_error_msg}）' if last_error_msg else ''
+        return _oai_err_response(
+            f'分组「{group_name}」内当前没有可用的{("国际版" if target_realm == "global" else "国内版")}账号'
+            f'{detail}；已严格阻断向分组外账号池回退',
+            503,
+            code='no_healthy_account',
+            account_label=last_account_label,
+        )
+
+    async def _attempt_single_account_chat(
+        self,
+        *,
+        gkey: str,
+        acct: dict,
+        label: str,
+        bare_model: str,
+        requested_model: str,
+        outbound_body: dict,
+        conv_id: str,
+        turn_req_id: str,
+        trace_id: str | None,
+        want_stream: bool,
+        refreshed_once: bool,
+    ) -> dict:
+        uid = acct['uid']
+        acct_realm, base, headers = tencent.build_chat_headers_for_account(
+            acct,
+            conversation_id=conv_id,
+            request_id=turn_req_id,
+            trace_id=trace_id,
+        )
+        paths = realmsvc.chat_paths(acct_realm)
+        did_refresh = refreshed_once
+
+        idx = 0
+        while idx < len(paths):
+            path = paths[idx]
+            url = f'{base}{path}'
+
+            if not want_stream:
+                try:
+                    async with (await self._open_account_client(acct)) as client:
+                        resp = await client.post(url, json=outbound_body, headers=headers)
+                        raw = await resp.aread()
+                        status_code = resp.status_code
+                except Exception as exc:  # noqa: BLE001
+                    _classify_failure(gkey, uid, bare_model, 502, 'transport_error', str(exc))
+                    return {'kind': 'rotate', 'message': str(exc)}
+
+                if status_code >= 400:
+                    text = raw.decode('utf-8', errors='replace')
+                    code, msg = tencent._parse_error_body(text, status_code)
+                    if tencent._is_channel_check(code, text) and idx < len(paths) - 1:
+                        idx += 1
+                        continue
+                    if status_code in (404, 405) and str(code) != '11102' and '11102' not in text and idx < len(paths) - 1:
+                        idx += 1
+                        continue
+                    if (status_code == 401 or str(code) == '12153') and not did_refresh and acct.get('refresh_token'):
+                        did_refresh = True
+                        if await _try_refresh_account_token(acct):
+                            _, base, headers = tencent.build_chat_headers_for_account(
+                                acct, conversation_id=conv_id, request_id=turn_req_id, trace_id=trace_id,
+                            )
+                            continue
+                    verdict = _classify_failure(gkey, uid, bare_model, status_code, code, text)
+                    err_msg = f'{code}: {msg}' if code and msg else (msg or text[:300])
+                    if verdict == 'client_error':
+                        return {
+                            'kind': 'client_error',
+                            'response': _oai_err_response(
+                                err_msg, status_code, err_type='invalid_request_error',
+                                code=str(code or 'invalid_request'), account_label=label,
+                            ),
+                        }
+                    return {
+                        'kind': verdict,
+                        'message': text[:500] if status_code == 429 or str(code) == '6004' else err_msg,
+                        'until': _parse_reset_until(text, time.time()) if verdict == 'rate_limit' else None,
+                    }
+
+                completion, stream_err = tencent.aggregate_chat_sse(raw, fallback_model=requested_model)
+                if stream_err is not None:
+                    s_code = stream_err.get('code')
+                    s_raw = str(stream_err.get('raw') or stream_err.get('message') or '')
+                    if tencent._is_channel_check(s_code, s_raw) and idx < len(paths) - 1:
+                        idx += 1
+                        continue
+                    verdict = _classify_failure(gkey, uid, bare_model, 502, s_code, s_raw)
+                    return {
+                        'kind': 'rotate' if verdict == 'client_error' else verdict,
+                        'message': str(stream_err.get('message') or s_raw)[:500],
+                        'until': _parse_reset_until(s_raw, time.time()) if verdict == 'rate_limit' else None,
+                    }
+
+                _note_success(gkey, uid)
+                return {
+                    'kind': 'ok',
+                    'response': _GroupResponse(
+                        200,
+                        json_data=completion,
+                        headers={
+                            'content-type': 'application/json',
+                            GROUP_ACCOUNT_HEADER: label,
+                        },
+                    ),
+                }
+
+            # 流式路径：先建连并预读首块，以拦截 HTTP >= 400、空流或首帧渠道校验失败
+            client = await self._open_account_client(acct)
+            resp = None
+            try:
+                req = client.build_request('POST', url, json=outbound_body, headers=headers)
+                resp = await client.send(req, stream=True)
+            except Exception as exc:  # noqa: BLE001
+                await client.aclose()
+                _classify_failure(gkey, uid, bare_model, 502, 'transport_error', str(exc))
+                return {'kind': 'rotate', 'message': str(exc)}
+
+            if resp.status_code >= 400:
+                raw = await resp.aread()
+                status_code = resp.status_code
+                await resp.aclose()
+                await client.aclose()
+                text = raw.decode('utf-8', errors='replace')
+                code, msg = tencent._parse_error_body(text, status_code)
+                if tencent._is_channel_check(code, text) and idx < len(paths) - 1:
+                    idx += 1
+                    continue
+                if status_code in (404, 405) and str(code) != '11102' and '11102' not in text and idx < len(paths) - 1:
+                    idx += 1
+                    continue
+                if (status_code == 401 or str(code) == '12153') and not did_refresh and acct.get('refresh_token'):
+                    did_refresh = True
+                    if await _try_refresh_account_token(acct):
+                        _, base, headers = tencent.build_chat_headers_for_account(
+                            acct, conversation_id=conv_id, request_id=turn_req_id, trace_id=trace_id,
+                        )
+                        continue
+                verdict = _classify_failure(gkey, uid, bare_model, status_code, code, text)
+                err_msg = f'{code}: {msg}' if code and msg else (msg or text[:300])
+                if verdict == 'client_error':
+                    return {
+                        'kind': 'client_error',
+                        'response': _oai_err_response(
+                            err_msg, status_code, err_type='invalid_request_error',
+                            code=str(code or 'invalid_request'), account_label=label,
+                        ),
+                    }
+                return {
+                    'kind': verdict,
+                    'message': text[:500] if status_code == 429 or str(code) == '6004' else err_msg,
+                    'until': _parse_reset_until(text, time.time()) if verdict == 'rate_limit' else None,
+                }
+
+            byte_iter = resp.aiter_bytes()
+            try:
+                first_chunk = await anext(byte_iter)
+            except StopAsyncIteration:
+                await resp.aclose()
+                await client.aclose()
+                _classify_failure(gkey, uid, bare_model, 502, 'empty_stream', 'empty stream')
+                return {'kind': 'rotate', 'message': '上游返回空流'}
+            except Exception as exc:  # noqa: BLE001
+                await resp.aclose()
+                await client.aclose()
+                _classify_failure(gkey, uid, bare_model, 502, 'stream_error', str(exc))
+                return {'kind': 'rotate', 'message': str(exc)}
+
+            # 检查首块是否已经是无 choices 的立即业务错误帧（如 6004 / 11102 / 11-128）
+            first_text = first_chunk.decode('utf-8', errors='replace')
+            early_err = _detect_first_chunk_error(first_text)
+            if early_err is not None:
+                await resp.aclose()
+                await client.aclose()
+                e_code, e_msg = early_err
+                if tencent._is_channel_check(e_code, first_text) and idx < len(paths) - 1:
+                    idx += 1
+                    continue
+                verdict = _classify_failure(gkey, uid, bare_model, 502, e_code, first_text)
+                return {
+                    'kind': 'rotate' if verdict == 'client_error' else verdict,
+                    'message': e_msg or first_text[:300],
+                    'until': _parse_reset_until(first_text, time.time()) if verdict == 'rate_limit' else None,
+                }
+
+            closed = False
+
+            async def _close_resources() -> None:
+                nonlocal closed
+                if closed:
+                    return
+                closed = True
+                try:
+                    await resp.aclose()
+                finally:
+                    await client.aclose()
+                    with _lock:
+                        rt = _runtime_for(gkey, uid)
+                        rt.in_flight = max(0, rt.in_flight - 1)
+
+            async def _stream_bytes() -> AsyncIterator[bytes]:
+                saw_done = b'[DONE]' in first_chunk
+                try:
+                    yield first_chunk
+                    async for chunk in byte_iter:
+                        if b'[DONE]' in chunk:
+                            saw_done = True
+                        yield chunk
+                    if not saw_done:
+                        yield b'data: [DONE]\n\n'
+                    _note_success(gkey, uid)
+                finally:
+                    await _close_resources()
+
+            out_resp = _GroupResponse(
+                200,
+                headers={
+                    'content-type': resp.headers.get('content-type', 'text/event-stream'),
+                    GROUP_ACCOUNT_HEADER: label,
+                },
+                byte_stream=_stream_bytes(),
+                closer=_close_resources,
+            )
+            res_dict = {'kind': 'ok', 'response': out_resp}
+            # 标记该返回由流生成器自行释放 in_flight
+            return _InFlightHandOff(res_dict)
+
+        return {'kind': 'rotate', 'message': '所有候选对话路径均不可用'}
+
+    async def _handle_models(self) -> _GroupResponse:
+        """仅使用本分组目录内的可用账号拉取模型清单（绝不穿透到默认上游池）。"""
+        group_dir = self._auth_dir()
+        accounts = _load_group_accounts(group_dir)
+        now = int(time.time())
+        entries: list[dict] = []
+        seen: set[str] = set()
+
+        for target_realm in ('cn', 'global'):
+            realm_accts = [
+                a for a in accounts
+                if a['realm'] == target_realm
+                and a['access_token']
+                and not (a['expires_at'] > 0 and now >= a['expires_at'])
+            ]
+            for acct in realm_accts[:3]:
+                try:
+                    ok, models = await tencent.fetch_models(acct)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not ok or not isinstance(models, list) or not models:
+                    continue
+                for m in models:
+                    if not isinstance(m, dict) or not m.get('id'):
+                        continue
+                    raw_id = str(m['id']).strip()
+                    mid = (f'global:{raw_id}' if target_realm == 'global'
+                           and not raw_id.lower().startswith('global:') else raw_id)
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                    item: dict = {
+                        'id': mid,
+                        'object': 'model',
+                        'created': now,
+                        'owned_by': 'workbuddy',
+                    }
+                    if m.get('name'):
+                        item['name'] = m['name']
+                    ctx_len = m.get('context_length') or m.get('max_input_tokens')
+                    if ctx_len:
+                        item['context_length'] = ctx_len
+                    if m.get('max_output_tokens'):
+                        item['max_output_tokens'] = m['max_output_tokens']
+                    if m.get('supports_images') is not None:
+                        item['supports_images'] = bool(m['supports_images'])
+                    if m.get('efforts'):
+                        item['reasoning_supported_efforts'] = list(m['efforts'])
+                    entries.append(item)
+                break
+
+        return _GroupResponse(200, json_data={'object': 'list', 'data': entries})
+
+    async def _handle_tool_search(self, body: dict) -> _GroupResponse:
+        """在分组内轮换账号执行 `/v1/tools/search`（绝不转发到默认上游池）。"""
+        group_dir = self._auth_dir()
+        group_name = self._group_name()
+        gkey = _group_key(self.upstream)
+        accounts = _load_group_accounts(group_dir)
+        if not accounts:
+            return _oai_err_response(
+                f'分组「{group_name}」内没有可用账号执行搜索',
+                503,
+                code='no_healthy_account',
+            )
+
+        q = str(body.get('query') or '').strip()
+        for dom in body.get('blocked_domains') or []:
+            d = str(dom or '').strip()
+            if d:
+                q += f' -site:{d}'
+        max_results = int(body.get('max_results') or 5)
+        max_results = max(1, min(20, max_results))
+        up_payload: dict = {
+            'query': q,
+            'type': 'text2text',
+            'max_results': max_results,
+        }
+        if body.get('allowed_domains'):
+            up_payload['allowed_domains'] = body['allowed_domains']
+        if body.get('freshness'):
+            up_payload['freshness'] = body['freshness']
+
+        tried: set[str] = set()
+        quota_exhausted = 0
+        last_err = ''
+        last_label = ''
+
+        for _ in range(max(3, len(accounts))):
+            # 搜索无模型维度，国内与国际账号均可参与，优先挑当前未试过的健康账号
+            acct = None
+            for r_candidate in ('cn', 'global'):
+                acct = _select_next_account(
+                    gkey, accounts, target_realm=r_candidate, bare_model='', tried=tried,
+                )
+                if acct is not None:
+                    break
+            if acct is None:
+                break
+
+            uid = acct['uid']
+            tried.add(uid)
+            label = format_account_label(acct.get('nickname', ''), uid)
+            last_label = label
+
+            acct_realm, _, headers = tencent.build_chat_headers_for_account(acct)
+            headers['Accept'] = 'application/json'
+            search_base = AGENTTOOL_BASE_GLOBAL if acct_realm == 'global' else AGENTTOOL_BASE_CN
+            try:
+                async with (await self._open_account_client(acct)) as client:
+                    resp = await client.post(
+                        f'{search_base}{AGENTTOOL_SEARCH_PATH}',
+                        json=up_payload,
+                        headers=headers,
+                    )
+                    raw = await resp.aread()
+                    status_code = resp.status_code
+            except Exception as exc:  # noqa: BLE001
+                _classify_failure(gkey, uid, '', 502, 'transport_error', str(exc))
+                last_err = str(exc)
+                continue
+
+            text = raw.decode('utf-8', errors='replace')
+            if status_code >= 400:
+                code, msg = tencent._parse_error_body(text, status_code)
+                verdict = _classify_failure(gkey, uid, '', status_code, code, text)
+                last_err = msg or text[:300]
+                if verdict == 'client_error':
+                    return _oai_err_response(last_err, 400, err_type='invalid_request_error',
+                                             code='invalid_search_request', account_label=label)
+                continue
+
+            try:
+                data = json.loads(text)
+            except ValueError:
+                last_err = text[:300]
+                continue
+
+            if isinstance(data, dict) and data.get('code') == 15001:
+                quota_exhausted += 1
+                with _lock:
+                    rt = _runtime_for(gkey, uid)
+                    rt.cool_until = max(rt.cool_until, time.time() + 600.0)
+                    rt.cool_reason = '15001 web search quota'
+                last_err = str(data.get('msg') or 'quota_web_search')
+                continue
+
+            _note_success(gkey, uid)
+            return _GroupResponse(
+                200,
+                json_data=data,
+                headers={'content-type': 'application/json', GROUP_ACCOUNT_HEADER: label},
+            )
+
+        if quota_exhausted > 0 and quota_exhausted == len(tried):
+            return _oai_err_response(
+                last_err or '搜索配额已耗尽',
+                429,
+                err_type='rate_limit_error',
+                code='quota_web_search',
+                account_label=last_label,
+            )
+        return _oai_err_response(
+            f'分组「{group_name}」内没有可用账号完成搜索' + (f'：{last_err}' if last_err else ''),
+            503,
+            code='no_healthy_account',
+            account_label=last_label,
+        )
+
+
+class _InFlightHandOff(dict):
+    """带 `_holds_inflight=True` 标记的返回字典，表明流式生成器负责最终释放 in_flight。"""
+    _holds_inflight = True
+
+
+def _detect_first_chunk_error(text: str) -> tuple[object, str] | None:
+    """检查流式首块是否只包含立即返回的错误帧（尚无正常 choices 输出）。"""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith('data:'):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == '[DONE]':
+            continue
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        if obj.get('choices'):
+            return None
+        if obj.get('error'):
+            err = obj['error']
+            if isinstance(err, dict):
+                return err.get('code'), str(err.get('message') or err.get('msg') or '')
+            return None, str(err)
+        if obj.get('code') not in (None, 0, 200):
+            return obj.get('code'), str(obj.get('msg') or obj.get('message') or '')
+    return None
+
+
+def upstream_client(upstream: dict | None, timeout: float, *, connect: float = 5):
+    """按分组路由形态返回对应的异步客户端：
+    · 同址独立账号目录分组 → `GroupPoolClient`（严格组内选号直连）；
+    · 默认分组或异址独立上游实例 → `config.http_client`（既有远端转发路径，零改动）。
+    """
+    if upstreamsvc.uses_local_group_pool(upstream):
+        assert upstream is not None
+        return GroupPoolClient(upstream, timeout=timeout, connect=connect)
+    return config.http_client(timeout, connect=connect)
+
+
+def group_pool_status(upstream: dict) -> dict:
+    """汇总同址分组的本端账号池运行时状态（与上游 `/status` 结构完全对齐）。
+
+    用于余额接口（`routers/balance.py`）统计该分组自身的可用积分，避免把默认池的
+    组外账号积分误算进分组密钥的余额里。
+    """
+    auth_dir_raw = str(upstream.get('auth_dir') or '').strip()
+    if not auth_dir_raw:
+        return {'connected': False, 'accounts': [], 'total': 0, 'healthy': 0, 'cooling': 0, 'disabled': 0}
+    accounts = _load_group_accounts(Path(auth_dir_raw))
+    gkey = _group_key(upstream)
+    now = time.time()
+
+    snap_by_uid: dict[str, float] = {}
+    try:
+        for row in creditsvc.snapshot_entries().get('accounts') or []:
+            if isinstance(row, dict) and row.get('uid') and isinstance(row.get('credits'), (int, float)):
+                snap_by_uid[str(row['uid'])] = float(row['credits'])
+    except Exception:  # noqa: BLE001
+        pass
+
+    pool_accounts: list[dict] = []
+    healthy = 0
+    cooling = 0
+    disabled = 0
+
+    with _lock:
+        for acct in accounts:
+            uid = acct['uid']
+            rt = _runtime_for(gkey, uid)
+            is_cooling = rt.cool_until > now
+            cool_rem = max(0, int(rt.cool_until - now)) if is_cooling else 0
+            rate_models = [
+                {'model': m, 'reason': reason, 'remaining_sec': max(0, int(until - now))}
+                for m, (until, reason) in rt.model_blocks.items()
+                if until > now
+            ]
+            if rate_models and not is_cooling:
+                is_cooling = True
+            is_dis = rt.disabled
+            if is_dis:
+                disabled += 1
+            elif is_cooling or rt.manual_disabled:
+                if is_cooling:
+                    cooling += 1
+            else:
+                healthy += 1
+            pool_accounts.append({
+                'uid': uid,
+                'nickname': acct['nickname'],
+                'realm': acct['realm'],
+                'credits': snap_by_uid.get(uid),
+                'cooling': is_cooling,
+                'cool_remaining_sec': cool_rem or None,
+                'rate_limited_models': rate_models,
+                'disabled': is_dis,
+                'disabled_reason': rt.disabled_reason,
+                'manual_disabled': rt.manual_disabled,
+                'manual_reason': rt.manual_reason,
+                'in_flight': rt.in_flight,
+                'success_count': rt.success_count,
+                'err_total': rt.err_total,
+                'consecutive_fails': rt.consecutive_fails,
+                'last_success': rt.last_success,
+                'last_err': rt.last_err,
+            })
+
+    return {
+        'connected': True,
+        'accounts': pool_accounts,
+        'total': len(pool_accounts),
+        'healthy': healthy,
+        'cooling': cooling,
+        'disabled': disabled,
+    }

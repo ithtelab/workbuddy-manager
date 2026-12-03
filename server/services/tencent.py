@@ -1824,3 +1824,190 @@ async def claim_trial(auth: dict) -> tuple[bool, str]:
         return False, f'领取 trial 失败 code={code}'
     except Exception as exc:  # noqa: BLE001
         return False, f'领取 trial 异常: {err_text(exc)}'
+
+
+def build_chat_headers_for_account(
+    auth: dict,
+    *,
+    conversation_id: str = '',
+    request_id: str = '',
+    trace_id: str | None = None,
+) -> tuple[Realm, str, dict]:
+    """构造单账号直连腾讯对话接口的完整请求头，返回 `(realm, base_url, headers)`。
+
+    与 `probe_account` 共用同一套官方客户端指纹与身份头规范（Origin / Referer / UA /
+    X-User-Id / 企业与域头 / 用量归因头 / X-Device-Token / 会话头族），确保分组账号池
+    出站流量与上游网关保持完全一致的协议形态。
+    """
+    realm = realm_of(auth)
+    access_token = str(auth.get('access_token') or '')
+    uid = str(auth.get('uid') or '')
+    enterprise_id = str(auth.get('enterprise_id') or '')
+    domain = str(auth.get('domain') or '')
+    base = domain.rstrip('/') if domain.startswith('http') else chat_base(realm)
+
+    headers = _hdr(realm, access_token, uid)
+    headers['Accept'] = 'application/json, text/event-stream'
+    headers['X-User-Id' if uid else 'X-No-User-Id'] = uid or '1'
+    if realm == GLOBAL:
+        headers['X-No-Enterprise-Id'] = '1'
+        headers['X-Domain'] = 'www.workbuddy.ai'
+    else:
+        headers['X-Enterprise-Id' if enterprise_id else 'X-No-Enterprise-Id'] = enterprise_id or '1'
+        headers['X-Domain' if domain else 'X-No-Department-Info'] = domain or '1'
+    headers['X-Product'] = 'SaaS'
+    headers.update(attribution_headers())
+    dt = device_token_for(auth)
+    if dt:
+        headers['X-Device-Token'] = dt
+    headers.update({
+        'X-Conversation-ID': conversation_id or uuid.uuid4().hex,
+        'X-Conversation-Request-ID': request_id or uuid.uuid4().hex,
+        'X-Conversation-Message-ID': uuid.uuid4().hex,
+        'X-Root-Request-ID': uuid.uuid4().hex,
+        'X-Trace-ID': trace_id or uuid.uuid4().hex,
+    })
+    return realm, base, headers
+
+
+def aggregate_chat_sse(
+    raw_sse: bytes,
+    fallback_model: str = '',
+) -> tuple[dict | None, dict | None]:
+    """将腾讯对话接口返回的 SSE 字节流聚合为标准 OpenAI 非流式 `chat.completion` 对象。
+
+    返回 `(completion_dict, error_dict)`：
+      · 正常收尾：`(completion_dict, None)`；
+      · 流内返回业务错误或空流：`(None, {'code': ..., 'message': ...})`。
+    """
+    text = raw_sse.decode('utf-8', errors='replace')
+    resp_id = ''
+    created = int(time.time())
+    model = fallback_model
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_by_idx: dict[int, dict] = {}
+    finish_reason: str | None = None
+    usage: dict = {}
+    valid_frames = 0
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith('data:'):
+            continue
+        payload = line[5:].strip()
+        if not payload:
+            continue
+        if payload == '[DONE]':
+            break
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        if event.get('error') and not event.get('choices'):
+            err = event['error']
+            if isinstance(err, dict):
+                msg = str(err.get('message') or err.get('msg') or err)
+                code = err.get('code')
+                try:
+                    nested = json.loads(msg)
+                    if isinstance(nested, dict):
+                        code = nested.get('code', code)
+                        msg = str(nested.get('msg') or nested.get('message') or msg)
+                except ValueError:
+                    pass
+                return None, {'code': code, 'message': msg, 'raw': payload}
+            return None, {'code': None, 'message': str(err), 'raw': payload}
+
+        if event.get('code') not in (None, 0, 200) and not event.get('choices'):
+            return None, {
+                'code': event.get('code'),
+                'message': str(event.get('msg') or event.get('message') or payload),
+                'raw': payload,
+            }
+
+        valid_frames += 1
+        if isinstance(event.get('id'), str) and event['id']:
+            resp_id = event['id']
+        if isinstance(event.get('created'), int) and event['created'] > 0:
+            created = event['created']
+        if isinstance(event.get('model'), str) and event['model']:
+            model = event['model']
+        if isinstance(event.get('usage'), dict):
+            usage.update(event['usage'])
+
+        choices = event.get('choices')
+        if not isinstance(choices, list) or not choices:
+            continue
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        if choice.get('finish_reason'):
+            finish_reason = str(choice['finish_reason'])
+        delta = choice.get('delta') or choice.get('message') or {}
+        if not isinstance(delta, dict):
+            continue
+        c_piece = delta.get('content')
+        if isinstance(c_piece, str) and c_piece:
+            content_parts.append(c_piece)
+        r_piece = delta.get('reasoning_content')
+        if isinstance(r_piece, str) and r_piece:
+            reasoning_parts.append(r_piece)
+
+        for tc in delta.get('tool_calls') or []:
+            if not isinstance(tc, dict):
+                continue
+            idx = int(tc.get('index') or 0)
+            slot = tool_by_idx.setdefault(idx, {
+                'id': '',
+                'type': 'function',
+                'function': {'name': '', 'arguments': ''},
+            })
+            if isinstance(tc.get('id'), str) and tc['id']:
+                slot['id'] = tc['id']
+            if isinstance(tc.get('type'), str) and tc['type']:
+                slot['type'] = tc['type']
+            fn = tc.get('function')
+            if isinstance(fn, dict):
+                if isinstance(fn.get('name'), str) and fn['name']:
+                    if not slot['function']['name']:
+                        slot['function']['name'] = fn['name']
+                    elif fn['name'] != slot['function']['name']:
+                        slot['function']['name'] += fn['name']
+                if isinstance(fn.get('arguments'), str) and fn['arguments']:
+                    slot['function']['arguments'] += fn['arguments']
+
+    if valid_frames == 0:
+        return None, {'code': 'empty_stream', 'message': '上游流为空（未收到有效数据帧）', 'raw': text[:500]}
+
+    message: dict = {
+        'role': 'assistant',
+        'content': ''.join(content_parts) if content_parts or not tool_by_idx else None,
+    }
+    if reasoning_parts:
+        message['reasoning_content'] = ''.join(reasoning_parts)
+    if tool_by_idx:
+        ordered = []
+        for idx in sorted(tool_by_idx):
+            item = tool_by_idx[idx]
+            if not item['id']:
+                item['id'] = f'call_{uuid.uuid4().hex[:12]}'
+            ordered.append(item)
+        message['tool_calls'] = ordered
+        if not finish_reason:
+            finish_reason = 'tool_calls'
+
+    return {
+        'id': resp_id or f'chatcmpl-{uuid.uuid4().hex[:16]}',
+        'object': 'chat.completion',
+        'created': created,
+        'model': model or fallback_model,
+        'choices': [{
+            'index': 0,
+            'message': message,
+            'finish_reason': finish_reason or 'stop',
+        }],
+        'usage': usage,
+    }, None
+

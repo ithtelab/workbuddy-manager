@@ -16,7 +16,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import modelcatalog, modelmap, proxyroutes, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, modelcatalog, modelmap, proxyroutes, tap as tap_svc, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -599,7 +599,19 @@ def _account_expected_after_error(exc: Exception) -> bool:
     return not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account_expected: bool = True) -> None:
+def _response_account(resp: object) -> str | None:
+    """提取本端分组账号池实际选中的账号标签（远端转发响应无此属性，返回 None）。"""
+    direct = getattr(resp, 'wb_group_account', None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    hdrs = getattr(resp, 'headers', None)
+    if hdrs is None or not hasattr(hdrs, 'get'):
+        return None
+    val = hdrs.get(grouppool.GROUP_ACCOUNT_HEADER)
+    return str(val).strip() if val else None
+
+
+def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True) -> None:
     """记录调用日志与用量。
 
     credit 为上游返回的真实扣费（usage.credit）。None 表示上游没给，
@@ -667,6 +679,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             stream=1 if stream else 0,
             credit=credit,
             realm=realm,
+            account=db._clean(account, 64) if account else None,
             cache_hit_tokens=cache_hit,
             cache_miss_tokens=cache_miss,
             cache_write_tokens=cache_write,
@@ -1051,7 +1064,7 @@ async def list_models(request: Request):
         return upstream_err
     started = time.time()
     try:
-        async with config.http_client(30, connect=3) as client:
+        async with grouppool.upstream_client(upstream, 30, connect=3) as client:
             resp = await client.get(f'{upstream["base_url"]}/v1/models',
                                     headers=_upstream_headers(upstream))
         latency = int((time.time() - started) * 1000)
@@ -1060,7 +1073,9 @@ async def list_models(request: Request):
         # 目录收缩（issue #239）：上游模型表可能仍列着腾讯已经下架的 id，
         # 客户端选中后才 503。模型中心直连腾讯的目录是当前可用的权威清单，
         # 取得到且来源是腾讯时按它裁一次；取不到就原样透传。
-        payload = await _drop_models_outside_catalog(payload, key)
+        # 同址账号分组已由本组账号直连腾讯拉取实时目录，不再读取默认分组目录。
+        if not upstreamsvc.uses_local_group_pool(upstream):
+            payload = await _drop_models_outside_catalog(payload, key)
         # 能力字段兜底（issue #211）：随包上游的版本可能比面板旧 —— 补丁只在上游
         # 侧时，下游经面板拿到的清单仍缺字段，客户端会整条跳过模型。
         payload = _listing_compat_models(payload)
@@ -1416,7 +1431,7 @@ async def _chat(request: Request, upstream_path: str):
 
     if not stream:
         try:
-            async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
+            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
                 resp = await client.post(url, json=body, headers=up_headers)
             latency = int((time.time() - started) * 1000)
             usage = {}
@@ -1438,6 +1453,7 @@ async def _chat(request: Request, upstream_path: str):
             _record(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error, False, usage=usage, effort=effort,
+                account=_response_account(resp),
             )
             # 抓包（Trace Tap）：在记账之后、响应返回之前落库。放在这里而不是
             # 转发之前，是因为非流式要拿到完整响应体才算「这一轮到底回了什么」。
@@ -1471,7 +1487,7 @@ async def _chat(request: Request, upstream_path: str):
             return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
 
     # 流式转发
-    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
+    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
         req = client.build_request('POST', url, json=body, headers=up_headers)
         resp = await client.send(req, stream=True)
@@ -1484,6 +1500,7 @@ async def _chat(request: Request, upstream_path: str):
 
     status_code = resp.status_code
     content_type = resp.headers.get('content-type', 'text/event-stream')
+    picked_account = _response_account(resp)
 
     # 上游的 4xx/5xx 不是 SSE（正文是一小段 JSON），原先按流原样透传：客户端
     # 拿不到 Retry-After，11102 也只能以 503 出现。这里读完整段错误体后按 JSON
@@ -1501,7 +1518,7 @@ async def _chat(request: Request, upstream_path: str):
         missing = _model_missing_body(payload, text) if status_code >= 500 else None
         rec_status = 404 if missing is not None else status_code
         _record(key, ip, requested_model or '', mapped or '', rec_status, 0, 0,
-                latency, ua, text[:500], True, effort=effort)
+                latency, ua, text[:500], True, effort=effort, account=picked_account)
         if missing is not None:
             return JSONResponse(missing, status_code=404)
         headers = _retry_after_header(
@@ -1602,6 +1619,7 @@ async def _chat(request: Request, upstream_path: str):
                 key, ip, requested_model or '', mapped or '', status_code, pt, ct,
                 latency, ua, error_text, True, usage=usage,
                 first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
+                account=picked_account,
             )
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
@@ -1743,7 +1761,7 @@ async def tools_search(request: Request):
 
     started = time.time()
     try:
-        async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
+        async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
             resp = await client.post(url, json=body, headers=up_headers)
         latency = int((time.time() - started) * 1000)
         try:
@@ -1756,7 +1774,8 @@ async def tools_search(request: Request):
             str(data)[:500] if data is not None else resp.text[:500])
         # 客户端语义化：全池 15001 时上游网关回 429 + quota_web_search，
         # 原样透传（客户端按 code 路由提示语）。
-        _record(key, ip, '', '', resp.status_code, 0, 0, latency, ua, error, False)
+        _record(key, ip, '', '', resp.status_code, 0, 0, latency, ua, error, False,
+                account=_response_account(resp))
         tap_svc.capture(
             body=body, headers=request.headers.items(), key=key, ua=ua,
             path=SEARCH_UPSTREAM_PATH, protocol='chat', status=resp.status_code,

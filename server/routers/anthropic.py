@@ -37,7 +37,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
-from ..services import tap as tap_svc, upstreamtimeout
+from ..services import grouppool, tap as tap_svc, upstreamtimeout
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
 # Anthropic 的 `signature` 与 Responses 的 `encrypted_content` 语义完全相同——
 # 都是「客户端原样搬来搬去的不透明串」，两边编解码必须一致，否则同一轮对话在
@@ -1044,7 +1044,7 @@ async def messages(request: Request):
 
     if not stream:
         try:
-            async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
+            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
                 resp = await client.post(url, json=payload,
                                          headers=up_headers)
             latency = int((time.time() - started) * 1000)
@@ -1060,7 +1060,7 @@ async def messages(request: Request):
                 key, ip, model, mapped or '', resp.status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
-                usage=usage, effort=effort,
+                usage=usage, effort=effort, account=gateway._response_account(resp),
             )
             # 抓包：body 是 Anthropic 原形（客户端意图），payload 是转换后真正
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
@@ -1111,7 +1111,7 @@ async def messages(request: Request):
             return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
-    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
+    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
         req = client.build_request('POST', url, json=payload,
                                    headers=up_headers)
@@ -1124,6 +1124,7 @@ async def messages(request: Request):
         return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     status_code = resp.status_code
+    picked_account = gateway._response_account(resp)
 
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，存不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
@@ -1276,7 +1277,7 @@ async def messages(request: Request):
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error_text, True,
                 usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                effort=effort,
+                effort=effort, account=picked_account,
             )
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
