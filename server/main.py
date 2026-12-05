@@ -787,6 +787,13 @@ async def _json_http_error(request: Request, exc: _StarletteHTTPException) -> JS
 
 
 if config.STATIC_DIR.is_dir():
+    html_files = StaticFiles(directory=str(config.STATIC_DIR))
+
+    def _html_response(path: Path, request: Request):
+        # FileResponse emits validators but does not evaluate conditional requests.
+        # Reuse StaticFiles so unchanged HTML returns 304 without a response body.
+        return html_files.file_response(path, path.stat(), request.scope)
+
     app.mount('/_next', StaticFiles(directory=str(config.STATIC_DIR / '_next')), name='next-assets')
     if (config.STATIC_DIR / 'favicon.ico').exists():
         @app.get('/favicon.ico', include_in_schema=False)
@@ -794,8 +801,8 @@ if config.STATIC_DIR.is_dir():
             return FileResponse(config.STATIC_DIR / 'favicon.ico')
 
     @app.get('/', include_in_schema=False)
-    def index() -> FileResponse:
-        return FileResponse(config.STATIC_DIR / 'index.html')
+    def index(request: Request):
+        return _html_response(config.STATIC_DIR / 'index.html', request)
 
     @app.get('/{full_path:path}', include_in_schema=False)
     def spa(full_path: str, request: Request):
@@ -824,10 +831,12 @@ if config.STATIC_DIR.is_dir():
                 return RedirectResponse(f'{config.BASE_PATH}{page}', status_code=302)
         target = _safe_static_path(full_path)
         if target is not None:
+            if target.suffix.lower() == '.html':
+                return _html_response(target, request)
             return FileResponse(target)
         index_candidate = _safe_static_path(f'{full_path}/index.html')
         if index_candidate is not None:
-            return FileResponse(index_candidate)
+            return _html_response(index_candidate, request)
         not_found = config.STATIC_DIR / '404.html'
         if not_found.is_file():
             return FileResponse(not_found, status_code=404)
