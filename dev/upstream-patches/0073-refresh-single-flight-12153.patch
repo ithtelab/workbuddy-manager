@@ -1,0 +1,200 @@
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 1b11ca3..65fd56c 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -6,12 +6,14 @@ import (
+ 	"bytes"
+ 	"compress/gzip"
+ 	"context"
++	"crypto/sha256"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+ 	"log"
+ 	"net/http"
++	"os"
+ 	"regexp"
+ 	"strings"
+ 	"sync"
+@@ -789,6 +791,15 @@ type Client struct {
+ 	// 只压 chat：refresh/checkin/billing 的请求体都在几 KB 量级，压了纯耗 CPU。
+ 	GzipBody bool
+ 
++	// refreshMu/refreshInFlight 同账号刷新单飞（issue:RT 一次性轮换）：
++	// WorkBuddy 的 refreshToken 是**一次性**的，同账号并发 refresh 会把同一个 RT
++	// 重复送上游，第二条必然撞 12153（invalid_grant: refresh token revoked）→ 整条
++	// RT 链作废、账号恒 401 只能人工重登。这里按 UID 串行化：同 UID 同时只允许一个
++	// 刷新在途，其余等待并复用其结果（single-flight）。无 UID 的临时 auth 退化为按
++	// 对象指针去重，仍保证同一对象串行。
++	refreshMu       sync.Mutex
++	refreshInFlight map[string]*refreshFlight
++
+ 	// channelBlocked 记录被渠道校验拦过的账号 → 到期时间（issue #296）。
+ 	// 命中后该账号后续请求**优先走 /console**（官方客户端路径），不必每次都先
+ 	// 撞一次 /v2 的 11128 再换路径 —— 既省一次往返，也避免同一账号在一轮对话里
+@@ -1131,19 +1142,127 @@ const refreshIOTimeout = 30 * time.Second
+ // 防止 NeedsRefresh 永假导致 token 永不刷新反而真过期失效。
+ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
+ 
++// refreshFlight 一个在途刷新的共享票据：等待方在 done 关闭后读 err 即得首发结果。
++type refreshFlight struct {
++	done chan struct{}
++	err  error
++}
++
+ // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
+ // 调用方负责 SaveAtomic。
+ //
++// 单飞（single-flight）+ 跨进程兜底（issue:RT 一次性轮换）：
++//   - 同 UID 并发刷新时只放第一个真正打上游，其余等在 done 上复用其结果。
++//     WorkBuddy 的 refreshToken 是一次性轮换的，重复送同一个 RT 会让上游判重放，
++//     直接作废整条 RT 链（12153 invalid_grant）——这是「随机掉登录」的根因。
++//   - 12153 兜底：若磁盘 auth 文件已被其他进程（server 与 cmd/signin 双进程部署）
++//     刷新过，则采纳磁盘上更新的 token 并重试一次——进程内单飞挡不住跨进程竞态。
++//
+ // 并发安全模型（两段式，缩小持锁窗口）：
+ //   - 锁内仅做「读 refreshToken 快照」与「校验未变后写回新 token」两小段内存操作；
+ //   - 网络 I/O（doJSON）在**锁外**执行，带 30s ctx 超时——避免上游 hang 时长时间
+ //     独占 a.mu，阻塞同账号的 SaveAtomic / 其他刷新（issue:持锁 120s I/O）。
+ //   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
+ //     已变），本次结果直接采用（新 token 已生效），不再重复写回。
+-func (c *Client) RefreshToken(a *auth.Auth) (err error) {
++func (c *Client) RefreshToken(a *auth.Auth) error {
++	key := a.UID
++	if key == "" {
++		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
++		key = fmt.Sprintf("%p", a)
++	}
++	c.refreshMu.Lock()
++	if c.refreshInFlight == nil {
++		c.refreshInFlight = make(map[string]*refreshFlight)
++	}
++	if f, ok := c.refreshInFlight[key]; ok {
++		c.refreshMu.Unlock()
++		<-f.done
++		return f.err
++	}
++	f := &refreshFlight{done: make(chan struct{})}
++	c.refreshInFlight[key] = f
++	c.refreshMu.Unlock()
++
++	err := c.refreshTokenOnce(a)
++
++	c.refreshMu.Lock()
++	delete(c.refreshInFlight, key)
++	c.refreshMu.Unlock()
++	f.err = err
++	close(f.done)
++	return err
++}
++
++// refreshTokenOnce 单飞收敛后的实际刷新体（原 RefreshToken 两段式实现）。
++// 12153（session dead）时回读磁盘采纳新 token 重试一次，覆盖双进程竞态。
++func (c *Client) refreshTokenOnce(a *auth.Auth) (err error) {
++	if err := c.refreshTokenCore(a); err != nil {
++		if !isRefreshSessionDead(err) || !adoptNewerTokensFromDisk(a) {
++			return err
++		}
++		// 磁盘上 token 已被另一进程换新：用它重试一次。
++		return c.refreshTokenCore(a)
++	}
++	return nil
++}
++
++// isRefreshSessionDead 判定 refresh 失败是否为「会话已死」（12153）——这类才可能
++// 是另一进程已轮换 RT 导致我们手上的 RT 失效，值得回读磁盘重试。
++func isRefreshSessionDead(err error) bool {
++	var ue *Error
++	return errors.As(err, &ue) && ue.Kind == ErrSessionDead
++}
++
++// adoptNewerTokensFromDisk 从 a.FilePath 回读 auth 文件；若磁盘上的 refreshToken
++// 与内存快照不同（= 别的进程已刷新写回），采纳磁盘值到 a 并返回 true。
++// 读失败/解析失败/无 FilePath 一律返回 false（保持内存态，不误伤）。
++func adoptNewerTokensFromDisk(a *auth.Auth) bool {
++	if a == nil || a.FilePath == "" {
++		return false
++	}
++	raw, err := os.ReadFile(a.FilePath)
++	if err != nil {
++		return false
++	}
++	disk, err := auth.Parse(raw)
++	if err != nil || disk.RefreshToken == "" {
++		return false
++	}
++	a.Lock()
++	changed := disk.RefreshToken != a.RefreshToken
++	if changed {
++		a.AccessToken = disk.AccessToken
++		a.RefreshToken = disk.RefreshToken
++		a.ExpiresAt = disk.ExpiresAt
++		if disk.Domain != "" {
++			a.Domain = disk.Domain
++		}
++	}
++	a.Unlock()
++	return changed
++}
++
++// refreshTokenCore 一次实际刷新：读 RT 快照 → 打上游 → 校验未变后写回。
++func (c *Client) refreshTokenCore(a *auth.Auth) (err error) {
+ 	if c.RefreshPaused != nil && c.RefreshPaused(a.UID) {
+ 		return &Error{Kind: ErrSoftRate, Status: http.StatusTooManyRequests, Msg: "token refresh safety pause active"}
+ 	}
++	// 失败留痕（issue #515/#516）：批量掉登录时，只有「哪枚 RT 在什么时刻
++	// 刷新失败」能把「并发重放」与「平台侧作废」分开。只记 RT 的 sha256 前
++	// 12 位，不可逆、不会把凭证写进日志；成功轮换已有上层日志，不在这里刷屏。
++	defer func() {
++		if err != nil {
++			a.Lock()
++			rt := a.RefreshToken
++			a.Unlock()
++			fp := "-"
++			if rt != "" {
++				sum := sha256.Sum256([]byte(rt))
++				fp = fmt.Sprintf("%x", sum)[:12]
++			}
++			log.Printf("WARN: [upstream] refresh failed uid=%s rt_fp12=%s: %v", a.UID, fp, err)
++		}
++	}()
+ 	defer func() {
+ 		if err == nil && c.OnRefreshSuccess != nil {
+ 			c.OnRefreshSuccess(a.UID)
+diff --git a/internal/upstream/refresh_adopt_test.go b/internal/upstream/refresh_adopt_test.go
+new file mode 100644
+index 0000000..371674e
+--- /dev/null
++++ b/internal/upstream/refresh_adopt_test.go
+@@ -0,0 +1,30 @@
++package upstream
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++// 12153 跨进程兜底：磁盘上的 RT 已被另一进程轮换时，采纳磁盘值并重试。
++func TestAdoptNewerTokensFromDisk(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	raw := []byte(`{"account":{"uid":"u1"},"auth":{"accessToken":"new-at","refreshToken":"new-rt","expiresAt":123}}`)
++	if err := os.WriteFile(path, raw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	a := &auth.Auth{UID: "u1", AccessToken: "old-at", RefreshToken: "old-rt", FilePath: path}
++	if !adoptNewerTokensFromDisk(a) {
++		t.Fatal("磁盘 RT 已变化，应返回 true")
++	}
++	if a.AccessToken != "new-at" || a.RefreshToken != "new-rt" || a.ExpiresAt != 123 {
++		t.Fatalf("未采纳磁盘 token: at=%q rt=%q exp=%d", a.AccessToken, a.RefreshToken, a.ExpiresAt)
++	}
++	// 第二次调用磁盘与内存一致，不应再标记 changed。
++	if adoptNewerTokensFromDisk(a) {
++		t.Fatal("磁盘与内存一致时应返回 false")
++	}
++}

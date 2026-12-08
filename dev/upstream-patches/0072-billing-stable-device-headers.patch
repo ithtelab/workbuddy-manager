@@ -1,0 +1,48 @@
+diff --git a/internal/upstream/headers.go b/internal/upstream/headers.go
+index 023e50b..4134a52 100644
+--- a/internal/upstream/headers.go
++++ b/internal/upstream/headers.go
+@@ -440,6 +440,11 @@ func ExtractClientIP(r *http.Request) string {
+ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
+ 	// AccessToken 加锁快照（同 ChatHeaders：keepalive 可在 a.mu 内改写）。
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
++	// 账号级稳定设备头（X-Machine-ID / X-Session-ID）。billing 域不走
++	// CommonHeaders，必须在这里显式注入，否则同一个 token 在 chat 与
++	// billing 两条路上呈现为「设备 A」与「无设备身份」，容易触发上游的
++	// 设备一致性判断。
++	c.injectAccountStableHeaders(req, a)
+ 	req.Header.Set("Accept", "application/json")
+ 	req.Header.Set("Content-Type", "application/json")
+ 	c.injectCodeBuddyRequest(req)
+diff --git a/internal/upstream/headers_p0_test.go b/internal/upstream/headers_p0_test.go
+index 4707792..ade1460 100644
+--- a/internal/upstream/headers_p0_test.go
++++ b/internal/upstream/headers_p0_test.go
+@@ -112,3 +112,27 @@ func TestAcceptHeaderStreamVsNonStream(t *testing.T) {
+ 		t.Errorf("refresh Accept = %q want %q", got, "application/json")
+ 	}
+ }
++
++// TestBillingHeadersAccountStableIdentity billing 域必须与 chat 使用同一组
++// 账号级设备身份头（X-Machine-ID / X-Session-ID）。缺了它们，同一个 token
++// 在 chat 与 billing 两条路上就是两种设备形态。
++func TestBillingHeadersAccountStableIdentity(t *testing.T) {
++	a := &auth.Auth{AccessToken: "at", UID: "billing-u1"}
++	c := &Client{}
++
++	chatReq := mustRequest(t)
++	c.ChatHeaders(chatReq, a, "", ChatMeta{})
++	billReq := mustRequest(t)
++	c.BillingHeaders(billReq, a)
++
++	for _, h := range []string{"X-Machine-ID", "X-Session-ID"} {
++		chatVal := chatReq.Header.Get(h)
++		billVal := billReq.Header.Get(h)
++		if billVal == "" {
++			t.Errorf("billing %s empty; want account-stable value", h)
++		}
++		if billVal != chatVal {
++			t.Errorf("billing %s = %q, chat = %q; want identical", h, billVal, chatVal)
++		}
++	}
++}
