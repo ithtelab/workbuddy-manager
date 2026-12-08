@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.staticfiles import NotModifiedResponse
 from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -792,7 +793,15 @@ if config.STATIC_DIR.is_dir():
     def _html_response(path: Path, request: Request):
         # FileResponse emits validators but does not evaluate conditional requests.
         # Reuse StaticFiles so unchanged HTML returns 304 without a response body.
-        return html_files.file_response(path, path.stat(), request.scope)
+        response = html_files.file_response(path, path.stat(), request.scope)
+        # Starlette 1.3 handles weak/list ETags but not the wildcard form. `*`
+        # means "the representation exists"; a matching HTML file is therefore
+        # not modified for conditional GET purposes.
+        if response.status_code == 200:
+            inm = request.headers.get('if-none-match', '')
+            if any(tag.strip() == '*' for tag in inm.split(',')):
+                return NotModifiedResponse(response.headers)
+        return response
 
     app.mount('/_next', StaticFiles(directory=str(config.STATIC_DIR / '_next')), name='next-assets')
     if (config.STATIC_DIR / 'favicon.ico').exists():

@@ -17,7 +17,8 @@ from server.services import accountlog
 SCHEMA = (
     'CREATE TABLE request_logs ('
     'id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, model TEXT, mapped_model TEXT, '
-    'status INTEGER, latency_ms INTEGER, account TEXT, account_expected INTEGER)'
+    'status INTEGER, latency_ms INTEGER, completion_tokens INTEGER, '
+    'account TEXT, account_expected INTEGER)'
 )
 
 MATCHES = (

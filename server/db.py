@@ -1681,10 +1681,19 @@ def add_request_log(**fields: object) -> None:
 # 上游日志的时间戳是「请求结束」时刻，与本端 `request_logs.ts` 同义（也在
 # 请求结束时取的 `int(time.time())`），所以能直接比。实测两者相差 < 1 秒
 # （RTT + 双方时钟），窗口给 3 秒覆盖慢链路与时钟漂移。
+# 它只管「窗口里挑哪条」；窗口够不着的情形见 _ACCOUNT_LAG_WINDOW。
 _ACCOUNT_MATCH_WINDOW = 3
 
+# 面板这边流收尾晚于上游时（客户端迟迟不读完流），请求行落在 ±3 秒窗口之外，
+# 最多往后找这么多秒。实测 4276 对真实配对里 96% 相差不到 1 秒，约 0.4% 超过
+# 3 秒，最远的 46 秒。这个窗口只决定往后找多久，真正认请求的是 token 数与开始时刻。
+_ACCOUNT_LAG_WINDOW = 120
 
-def _pick_account_row(rows, total_ms):
+# 开始时刻的容差（秒）：两边的秒级时间戳各自截断了不到 1 秒。
+_START_SLACK = 2.5
+
+
+def _pick_account_row(rows, total_ms, tok: int | None = None):
     """从候选行里挑出唯一最可能的一条；不确定就返回 None。
 
     原先的规则是「时间距离最近者，等距就放弃」。放弃本身是对的（v2.11.10 修
@@ -1703,9 +1712,19 @@ def _pick_account_row(rows, total_ms):
 
     `rows` 已按 (distance, id) 排序。并列的候选可能多于两条，因此要把整个
     并列集合纳入比较，而不是只看前两条。
+
+    `tok` 是上游行里的 completion tokens（有则传），比耗时更硬：两条并发请求各自
+    的耗时也可以相等，token 数却几乎不会。所以先只在 token 数相等的行里挑；没有
+    相等的时只剩「用量未知」（0/NULL）的行可以照旧猜——token 数不同且非零的行
+    一定是别的请求，不能碰。
     """
     if not rows:
         return None
+    if tok:
+        same = [r for r in rows if r['completion_tokens'] == tok]
+        rows = same or [r for r in rows if not r['completion_tokens']]
+        if not rows:
+            return None
     best = rows[0]
     if len(rows) == 1:
         return best
@@ -1728,13 +1747,70 @@ def _pick_account_row(rows, total_ms):
     return scored[0][1]
 
 
+def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
+                        no_account: bool = False) -> list[sqlite3.Row]:
+    """某个上游事件的候选请求行：±3 秒、同模型、本该有账号、还没被事件占用。
+
+    按 (距离, id) 排序。回填（`attach_request_accounts`）与无账号标记
+    （`mark_no_account_requests`）共用这一条候选规则，两种事件看到的「这是谁的
+    请求」因此是同一批行；差别只在 `no_account` 多收紧的两条，见那边的说明。
+    """
+    return conn.execute(
+        'SELECT r.id, r.account, r.latency_ms, r.completion_tokens, ABS(r.ts - ?) AS distance '
+        'FROM request_logs r '
+        'WHERE COALESCE(r.account_expected, 1) = 1 '
+        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
+        + ('  AND r.account IS NULL AND COALESCE(r.status, 0) <> 200 '
+           if no_account else '')
+        # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
+        # 未建立关联的历史已填行保留，保护升级首次采集不串填。
+        + '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
+          '                  WHERE a.request_log_id = r.id) '
+        # 并列候选可能超过 2 条（同一秒 3 条并发），取够再消歧。
+        'ORDER BY distance, r.id LIMIT 8',
+        (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW, model, model),
+    ).fetchall()
+
+
+def _lagging_row(conn: sqlite3.Connection, ts: int, model: str, tok: int,
+                 total_ms: object) -> sqlite3.Row | None:
+    """窗口之外、token 数相等的唯一一条请求行；找不到或有歧义返回 None。
+
+    面板 `request_logs.ts` 记的是面板这边流结束的时刻，客户端读得慢时会比上游
+    日志的结束时刻晚几秒，±3 秒窗口够不着。token 数相等已经是很强的证据，再加
+    开始时刻（上游 = 结束 − total，本端 = ts − latency）作旁证，排除 token 数撞巧
+    的别的请求。只认还没回填、也没被事件占用的行。
+    """
+    if not isinstance(total_ms, int) or isinstance(total_ms, bool) or total_ms <= 0:
+        return None
+    start = ts - total_ms / 1000
+    rows = conn.execute(
+        'SELECT r.id, r.account, r.latency_ms, r.ts, r.completion_tokens '
+        'FROM request_logs r '
+        'WHERE COALESCE(r.account_expected, 1) = 1 AND r.account IS NULL '
+        '  AND r.completion_tokens = ? '
+        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
+        # 开始时刻（本端 = ts − latency）与上游对得上：token 数撞巧的别的请求过不了这一条
+        '  AND r.ts - COALESCE(r.latency_ms, 0) / 1000.0 BETWEEN ? AND ? '
+        '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
+        '                  WHERE a.request_log_id = r.id) '
+        'ORDER BY ABS(r.ts - ?), r.id LIMIT 2',
+        (tok, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_LAG_WINDOW, model, model,
+         start - _START_SLACK, start + _START_SLACK, ts),
+    ).fetchall()
+    return rows[0] if len(rows) == 1 else None
+
+
 def attach_request_accounts(entries: Iterable[dict]) -> int:
     """把从上游日志采集到的账号回填到对应的请求日志行（issue #69）。返回回填条数。
 
     entries 形如 `[{'ts': 结束时刻(epoch 秒), 'model': 上游侧模型名,
-    'account': '昵称(uid8)'}]`。
+    'account': '昵称(uid8)'}]`，另可带 `'total_ms'`（总耗时）与 `'tok'`
+    （completion tokens）。
 
-    匹配规则：**同模型 + 时间最接近 + 尚未回填 + 事件尚未消费**。
+    匹配规则：**同模型 + 时间最接近 + 尚未回填 + 事件尚未消费**；上游行带
+    token 数时先只在 completion_tokens 相等的行里挑（`_pick_account_row`），
+    窗口里没有相等的再往后找收尾晚了几秒的那一行（`_lagging_row`）。
 
     两端时刻只有秒级精度，就近匹配仍是启发式。最近候选等距时留空，不能猜。
     事件消费与回填在同一事务里提交：重复 tail、重启和并发采集都不能把一条日志
@@ -1770,24 +1846,16 @@ def attach_request_accounts(entries: Iterable[dict]) -> int:
                                     (event_id,)).fetchone():
                         conn.rollback()
                         continue
-                    rows = conn.execute(
-                        'SELECT r.id, r.account, r.latency_ms, ABS(r.ts - ?) AS distance '
-                        'FROM request_logs r '
-                        'WHERE COALESCE(r.account_expected, 1) = 1 '
-                        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
-                        # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
-                        # 未建立关联的历史已填行保留，保护升级首次采集不串填。
-                        '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
-                        '                  WHERE a.request_log_id = r.id) '
-                        # 并列候选可能超过 2 条（同一秒 3 条并发），取够再消歧。
-                        'ORDER BY distance, r.id LIMIT 8',
-                        (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW,
-                         model, model),
-                    ).fetchall()
-                    if not rows:
-                        conn.rollback()
-                        continue
-                    row = _pick_account_row(rows, e.get('total_ms'))
+                    tok = e.get('tok')
+                    tok = tok if isinstance(tok, int) and not isinstance(tok, bool) and tok > 0 else None
+                    row = _pick_account_row(_account_candidates(conn, ts, model),
+                                            e.get('total_ms'), tok)
+                    # 窗口里没有 token 数相等的行：面板这边收尾晚了几秒的话，真正的
+                    # 行在窗口之外。
+                    if tok and (row is None or row['completion_tokens'] != tok):
+                        lagging = _lagging_row(conn, ts, model, tok, e.get('total_ms'))
+                        if lagging is not None:
+                            row = lagging
                     if row is None:
                         conn.rollback()
                         continue
@@ -1810,6 +1878,60 @@ def attach_request_accounts(entries: Iterable[dict]) -> int:
             # 回填是旁路：任何异常都不能影响采集循环的其余部分
             continue
     return filled
+
+
+def mark_no_account_requests(entries: Iterable[dict]) -> int:
+    """把上游记为「没选出账号」的请求行标成不需要回填。返回标记条数。
+
+    entries 形如 `[{'ts': 结束时刻, 'model': 上游侧模型名, 'total_ms': 可选}]`，
+    来自账号列为 `-` 的上游请求行（`accountlog.parse_no_account_lines`）：池里没有
+    可用账号，请求没发出去就被拒了。这类行永远等不到账号，不处理有两个后果：
+
+      · 顶部提示一直亮着「存在超过 60 秒仍未回填账号的近期请求」；
+      · 它以「未回填」的身份参与就近匹配，把邻行真正的账号抢过来。
+
+    匹配规则与回填完全一致（同模型、±3 秒、最近者、并列按耗时消歧），只多两条
+    收紧，方向都是「宁可漏标，不可标错」：只认还没回填的行；不认 200 行——成功的
+    请求一定经过了账号，上游不会把它记成 `-`，200 行却还没回填只说明它的事件
+    还没处理到。
+
+    不写 `request_account_matches`：标记本身就让这一行退出候选（`account_expected`
+    不再是 1），事件不需要消费记录来防重放。
+    """
+    marked = 0
+    for e in entries:
+        ts = e.get('ts')
+        # 与 attach_request_accounts 同样的防御：bool 是 int 的子类。
+        if not isinstance(ts, int) or isinstance(ts, bool):
+            continue
+        model = _clean(e.get('model'), 128)
+        # 模型名为空时不能匹配，理由同回填：会命中模型列也为空的无关行。
+        if not model:
+            continue
+        try:
+            with _lock:
+                rows = _account_candidates(connect(), ts, model, no_account=True)
+                row = _pick_account_row(rows, e.get('total_ms'))
+                if row is None:
+                    continue
+                conn = connect()
+                try:
+                    # WHERE 重复候选条件：只落在「仍未回填且本该有账号」的行上。
+                    marked += max(conn.execute(
+                        'UPDATE request_logs SET account_expected = 0 '
+                        'WHERE id = ? AND account IS NULL '
+                        'AND COALESCE(account_expected, 1) = 1',
+                        (row['id'],)).rowcount, 0)
+                    conn.commit()
+                except Exception:
+                    # 同 execute()：抛错时 sqlite3 不会自动结束隐式事务，连接上
+                    # 会留着写锁，之后所有写操作都变成 "database is locked"。
+                    conn.rollback()
+                    raise
+        except Exception:  # noqa: BLE001
+            # 与回填同口径：旁路，任何异常都不能影响采集循环的其余部分
+            continue
+    return marked
 
 
 def add_ip_access_log(ip: object, path: object, blocked: bool, ua: object,

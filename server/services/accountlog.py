@@ -26,6 +26,12 @@ mtime 作日期锚点、再按行内时钟还原秒数，见 `_native_timestamps
 ------------
 填不上就留空（界面显示「—」）。回填是**旁路**：docker 不可用、日志已滚掉、
 模型对不上，都只是少几行数据，绝不能影响转发——与 tasklog / 用量统计同口径。
+
+没选出账号的请求
+----------------
+池里没有可用账号时，上游没把请求发出去就回了 503，日志行的账号列是 `-`。
+这种行永远等不到账号：采集器把对应的请求行标成「本来就没有账号」
+（`account_expected = 0`），它不再算未回填，也不再参与匹配（`parse_no_account_lines`）。
 """
 from __future__ import annotations
 
@@ -92,6 +98,22 @@ def _total_ms(line: str) -> int | None:
         return int(round(float(m.group('sec')) * 1000))
     except (TypeError, ValueError):
         return None
+
+
+# 上游请求行里的 `tok=144`：该请求的 completion tokens（usage 缺失时是 `tok=-`）。
+#
+# 它与本端 `request_logs.completion_tokens` 是同一个数——两边都取自上游 usage 的
+# completion_tokens，chat / Responses / Anthropic 三种协议都一样——所以是**认请求
+# 最硬的依据**。结束秒只是近似：并发请求前后脚结束时，就近匹配会把一条的账号填给
+# 另一条，被挤掉的那条永远留空（实测 10 分钟 179 条里 22 条配错）。回填时先按它
+# 对号，见 db._pick_account_row。
+TOK_FIELD = re.compile(r'\btok=(?P<n>\d+)\b')
+
+
+def _tok(line: str) -> int | None:
+    """从上游请求行里取出 completion tokens；usage 缺失（`tok=-`）返回 None。"""
+    m = TOK_FIELD.search(line)
+    return int(m.group('n')) if m and int(m.group('n')) > 0 else None
 
 
 # 原生写日志时上游只有时钟，没有日期：| #971 | 14:58:13 | ...
@@ -178,6 +200,72 @@ def _native_timestamps(lines: list[str], mtime: float | None) -> list[int | None
     return out
 
 
+# 上游没选出账号时，账号列写的是 `-`（也可能被归一成空串）。
+_NO_ACCOUNT = ('', '-')
+
+
+def _has_account(entry: dict) -> bool:
+    """上游这一行有没有选出账号。没选出时账号列是 `-`，见 `parse_no_account_lines`。"""
+    return entry['account'] not in _NO_ACCOUNT
+
+
+def _request_entry(line: str, ts: int) -> dict | None:
+    """一行上游对话日志 → 采集条目；不是对话行或没有模型名返回 None。
+
+    账号列**原样保留**（没选出账号时是 `-`）：是当作账号事件还是「无账号」事件，
+    由调用方按 `_has_account` 分流，两种事件用的是同一条日志行、同一个时刻。
+    """
+    m = _CHAT_LINE.search(line)
+    if not m:
+        return None
+    parts = [p.strip() for p in line.split('|')]
+    model = parts[_MODEL_POS] if len(parts) > _MODEL_POS else ''
+    # 模型名为空时**不能**参与匹配：`model = ''` 会命中「模型列也是空」的那些行
+    # （历史记录里存在），等于把账号填到一条毫不相干的日志上。宁可漏填。
+    if not model:
+        return None
+    entry = {'ts': ts, 'model': model, 'account': _normalize_account(m.group('acct')),
+             'event_id': _event_id(line, ts)}
+    total_ms = _total_ms(line)
+    if total_ms is not None:
+        entry['total_ms'] = total_ms
+    tok = _tok(line)
+    if tok:
+        entry['tok'] = tok
+    return entry
+
+
+def _docker_entries(lines: list[str]) -> list[dict]:
+    """行首带 docker 时间戳前缀的对话行：结束时刻取自前缀。"""
+    out: list[dict] = []
+    for line in lines:
+        t = _TS_PREFIX.match(line)
+        ts = _parse_docker_ts(t.group('stamp')) if t else None
+        entry = _request_entry(line, ts) if ts is not None else None
+        if entry:
+            out.append(entry)
+    return out
+
+
+def _native_entries(lines: list[str], mtime: float) -> list[dict]:
+    """原生写文件的对话行：行内只有 `HH:MM:SS`，日期靠文件 mtime 还原。"""
+    out: list[dict] = []
+    for line, ts in zip(lines, _native_timestamps(lines, mtime)):
+        entry = _request_entry(line, ts) if ts is not None else None
+        if entry:
+            out.append(entry)
+    return out
+
+
+def _entries(lines: list[str], mtime: float | None) -> list[dict]:
+    """解析出**全部**对话行，含没选出账号的。`mtime` 为 None 时只认 docker 前缀。"""
+    docker = _docker_entries(lines)
+    # 有带账号的 docker 行就只认 docker 行；没有才按原生行靠 mtime 还原日期。
+    if any(_has_account(e) for e in docker) or mtime is None:
+        return docker
+    return _native_entries(lines, mtime)
+
+
 def parse_request_lines(lines: list[str]) -> list[dict]:
     """从上游日志里解析出对话请求记录。
 
@@ -187,30 +275,10 @@ def parse_request_lines(lines: list[str]) -> list[dict]:
       · Docker 日志行：用行首的 RFC3339 UTC 时间戳；
       · 原生日志行：只有 `HH:MM:SS`，由调用方结合日志文件 mtime 恢复（见
         `parse_request_lines_with_mtime`）；直接调用本函数时仍跳过，避免猜日期。
+
+    没选出账号的行（账号列是 `-`）不在这里返回，见 `parse_no_account_lines`。
     """
-    out: list[dict] = []
-    for line in lines:
-        m = _CHAT_LINE.search(line)
-        if not m:
-            continue
-
-        t = _TS_PREFIX.match(line)
-        ts = _parse_docker_ts(t.group('stamp')) if t else None
-        if ts is None:
-            continue
-
-        parts = [p.strip() for p in line.split('|')]
-        model = parts[_MODEL_POS] if len(parts) > _MODEL_POS else ''
-        acct = _normalize_account(m.group('acct'))
-        if not model or not acct or acct == '-':
-            continue
-        entry = {'ts': ts, 'model': model, 'account': acct,
-                 'event_id': _event_id(line, ts)}
-        total_ms = _total_ms(line)
-        if total_ms is not None:
-            entry['total_ms'] = total_ms
-        out.append(entry)
-    return out
+    return [e for e in _docker_entries(lines) if _has_account(e)]
 
 
 def _event_id(line: str, ts: int) -> str:
@@ -220,27 +288,22 @@ def _event_id(line: str, ts: int) -> str:
 
 def parse_request_lines_with_mtime(lines: list[str], mtime: float | None) -> list[dict]:
     """解析日志行；原生无日期行用 mtime 恢复时间，Docker 行照旧解析。"""
-    docker = parse_request_lines(lines)
-    if docker or mtime is None:
-        return docker
-    native_ts = _native_timestamps(lines, mtime)
-    out: list[dict] = []
-    for line, ts in zip(lines, native_ts):
-        m = _CHAT_LINE.search(line)
-        if not m or ts is None:
-            continue
-        parts = [p.strip() for p in line.split('|')]
-        model = parts[_MODEL_POS] if len(parts) > _MODEL_POS else ''
-        acct = _normalize_account(m.group('acct'))
-        if not model or not acct or acct == '-':
-            continue
-        entry = {'ts': ts, 'model': model, 'account': acct,
-                 'event_id': _event_id(line, ts)}
-        total_ms = _total_ms(line)
-        if total_ms is not None:
-            entry['total_ms'] = total_ms
-        out.append(entry)
-    return out
+    return [e for e in _entries(lines, mtime) if _has_account(e)]
+
+
+def parse_no_account_lines(lines: list[str], mtime: float | None = None) -> list[dict]:
+    """上游记为「没选出账号」的请求行：账号列是 `-`。
+
+    返回 `[{'ts': 结束时刻, 'model': 模型名, 'account': '-', 'total_ms': 可选}]`，
+    时刻与模型名的取法同 `parse_request_lines`。
+
+    池里没有可用账号时，上游没把请求发出去就回了 503，照样落一行表格日志，只是
+    账号列是 `-`（`acct==nil` 属它的本地调度类错误）。这类行永远等不到账号：采集器
+    拿它把对应的本端请求行标成「本来就没有账号」（`db.mark_no_account_requests`），
+    否则那一行会一直挂着「未回填」。别的失败（4xx/5xx 但选过号）账号列照常有值，
+    走正常的回填。
+    """
+    return [e for e in _entries(lines, mtime) if not _has_account(e)]
 
 
 # 最近一次采集的事实快照，供「为什么账号列一直是空的」自诊断用。
@@ -287,13 +350,22 @@ def _collect_once() -> int:
     lines, mtime = wb2api.read_container_logs(
         _TAIL, timestamps=True, with_mtime=True, path=config.WB2API_CHAT_LOG_FILE,
     )
-    entries = parse_request_lines_with_mtime(lines, mtime) if lines else []
+    # 同一批日志行分成两种事件：没选出账号的（账号列 `-`）与其余带账号的。
+    parsed = _entries(lines, mtime) if lines else []
+    no_account = [e for e in parsed if not _has_account(e)]
+    entries = [e for e in parsed if _has_account(e)]
     mode = config.WB2API_MODE
     source = (str(config.WB2API_CHAT_LOG_FILE) if mode == 'native'
               else config.WB2API_SERVICE if mode == 'systemd'
               else config.WB2API_CONTAINER)
     for entry in entries:
         entry['source'] = f'{mode}:{source}'
+    # 无账号事件必须排在账号事件前面。池子拒绝的请求（503、耗时零点几秒）常与
+    # 成功请求在同一秒结束；它若还挂着「未回填」，就近匹配会因为它早一秒而把邻行
+    # 真正的账号填给它，真正用了账号的那一行反而留空（2026-12-05 实测三例）。
+    # 先把它标成「本来就没有账号」，它就退出了候选。
+    if no_account:
+        db.mark_no_account_requests(no_account)
     filled = db.attach_request_accounts(entries) if entries else 0
     # 一次性发布完整快照，读侧不会看到新 parsed 配上上一轮 filled。
     global _last
