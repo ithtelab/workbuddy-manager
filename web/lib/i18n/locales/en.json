@@ -478,7 +478,7 @@
     "weight": "Weight",
     "weightTitle": "Account weight",
     "weightDesc": "Set the selection weight for {name}.",
-    "weightHint": "This is a multiplier: 2 means roughly twice the chance of being picked under equal conditions, 0.5 means half. Default 1, range 0.1–100. It does not change whether the account is usable (cooling, disabled and in-flight limits still apply), and it will not starve low-weight accounts completely. Saving reloads the upstream automatically.",
+    "weightHint": "This is a multiplier: 2 means roughly twice the chance of being picked under equal conditions, 0.5 means half. Default 1, range 0.1–100. It does not change whether the account is usable (cooling, disabled and in-flight limits still apply), and it will not starve low-weight accounts completely. Saving reloads the upstream automatically. Cost tier takes precedence: once an account is measured as paid, a higher weight cannot make it outrank a free one; weight only amplifies selection within the same cost tier.",
     "weightSaved": "Weight saved: ×{weight}",
     "weightCleared": "Weight reset to default (1)",
     "skipTasksBadge": "No tasks",

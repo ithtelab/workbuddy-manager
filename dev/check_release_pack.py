@@ -42,6 +42,11 @@ def main() -> int:
     if work.exists():
         shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
+    # 组装目录里带着上游的 .cmd 脚本（LF），跑完必须删掉：`test_windows_scripts`
+    # 会扫描整个仓库的 .cmd 并断言 CRLF，残留会让一次正常的全量测试出现 3 个假失败。
+    import atexit
+
+    atexit.register(shutil.rmtree, work, True)
     # 搭一个「checkout 现场」：照 CI 的 checkout 结果复制需要的路径。
     # 不用 git archive + tar 解：本机 tar 对中文文件名会报 Invalid empty pathname
     # （Windows 上的编码怪癖，CI 跑在 Linux 没这问题）。

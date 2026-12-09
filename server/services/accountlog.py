@@ -415,7 +415,9 @@ def status() -> dict:
         elif not snap['lines']:
             info['hint'] = (f'journalctl 读不到 {config.WB2API_SERVICE} 的日志：确认 unit 名正确，'
                             '且面板进程能读 journal（加入 systemd-journal 组，或改用 '
-                            'WB2API_MODE=native + WB2API_LOG_FILE）。')
+                            'WB2API_MODE=native + WB2API_LOG_FILE）。如果 unit 的 drop-in '
+                            '配置了 LogNamespace=，面板会按 `systemctl show -p LogNamespace` '
+                            '自动加上 --namespace；systemctl 不可用时请手动确认这个值。')
         if info.get('hint'):
             return info
     else:

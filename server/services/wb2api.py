@@ -1704,6 +1704,39 @@ _JOURNAL_LINE = re.compile(
     r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)[+-]00:?00\s+[^\s:]+(?:\[\d+\])?:\s?(.*)$')
 
 
+# LogNamespace（systemd 236+）会把某个 unit 的日志写进独立 journal namespace：
+# `journalctl -u <unit>` 只在默认 namespace 里找，于是读到空列表。issue #516 的
+# 现场就是这个组合——unit drop-in 写了 `LogNamespace=workbuddy`，面板的 `-u`
+# 查询永远为空，账号回填静默失效。`systemctl show` 会合并 drop-in，能拿到最终值。
+#
+# 缓存：采集器每 15 秒跑一轮，不能每轮都拉起一个 systemctl。namespace 是 unit
+# 配置，运行期基本不变；service 改名时按 service 键失效。
+_JOURNAL_NS_CACHE: dict[str, tuple[str, float]] = {}
+_JOURNAL_NS_TTL = 300.0
+
+
+def _journal_namespace() -> str:
+    """当前 unit 的 LogNamespace；没配置 / systemctl 不可用返回空串。"""
+    service = config.WB2API_SERVICE
+    now = time.monotonic()
+    cached = _JOURNAL_NS_CACHE.get(service)
+    if cached and now - cached[1] < _JOURNAL_NS_TTL:
+        return cached[0]
+    ns = ''
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            ['systemctl', 'show', '-p', 'LogNamespace', '--value', service],
+            capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0:
+            ns = (proc.stdout or '').strip()
+    except Exception:  # noqa: BLE001
+        ns = ''
+    _JOURNAL_NS_CACHE[service] = (ns, now)
+    return ns
+
+
 def _journal_lines(limit: int, timestamps: bool) -> list[str]:
     """systemd 托管上游的日志（issue #329）。
 
@@ -1714,6 +1747,9 @@ def _journal_lines(limit: int, timestamps: bool) -> list[str]:
 
     cmd = ['journalctl', '-u', config.WB2API_SERVICE, '-n', str(limit),
            '--no-pager', '--utc', '-o', 'short-iso-precise']
+    ns = _journal_namespace()
+    if ns:
+        cmd.append(f'--namespace={ns}')
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
     except Exception:  # noqa: BLE001
