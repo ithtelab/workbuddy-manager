@@ -64,11 +64,20 @@ class NoAccountParseTest(unittest.TestCase):
         self.assertEqual(with_mtime, accounts)
 
     def test_native_rejected_line_needs_mtime(self) -> None:
-        """与带账号的原生行同一口径：没有 mtime 锚定日期就不猜。"""
+        """与带账号的原生行同一口径：没有 mtime 锚定日期就不猜。
+
+        mtime 只提供**日期**，行内时钟按本机时区还原；所以锚点不能直接用 UTC
+        的 TS——CI 跑在 UTC 时 19:01:20 会被算成 8 小时之后（2026-12-09 实踩，
+        本地 UTC+8 全绿、CI 单项红）。这里按本机时区造锚点与期望值。
+        """
+        import time
+
         bare = LINE_REJECTED.split(' ', 1)[1]
         self.assertEqual(accountlog.parse_no_account_lines([bare]), [])
-        got = accountlog.parse_no_account_lines([bare], TS)
-        self.assertEqual([(e['ts'], e['account']) for e in got], [(TS, '-')])
+        anchor = time.mktime((2026, 12, 5, 12, 0, 0, 0, 0, -1))
+        want = int(time.mktime((2026, 12, 5, 19, 1, 20, 0, 0, -1)))
+        got = accountlog.parse_no_account_lines([bare], anchor)
+        self.assertEqual([(e['ts'], e['account']) for e in got], [(want, '-')])
 
 
 class _TempRequestLogs(unittest.TestCase):
