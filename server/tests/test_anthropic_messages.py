@@ -18,6 +18,7 @@ from server.routers.anthropic import (  # noqa: E402
     to_anthropic_response,
     to_openai_request,
 )
+from server.routers.responses import _decode_credential  # noqa: E402
 
 
 class RequestTranslationTest(unittest.TestCase):
@@ -169,6 +170,34 @@ class RequestTranslationTest(unittest.TestCase):
         self.assertEqual(msgs[0]['content'], '25 度')
         self.assertEqual(msgs[1], {'role': 'user', 'content': '那要不要带伞'})
 
+    def test_tool_result_is_error_is_marked(self) -> None:
+        """Anthropic 的 is_error 在 OpenAI 的 role:tool 消息里没有对应字段。
+
+        不能静默丢掉：否则模型会把失败的调用当成正常结果继续推理。这里把
+        语义写进文本前缀，至少让模型看得到「这是工具错误」。
+        """
+        out = to_openai_request({
+            'model': 'x', 'max_tokens': 10,
+            'messages': [{'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'toolu_1',
+                 'is_error': True, 'content': 'permission denied'},
+            ]}],
+        })
+        msg = out['messages'][0]
+        self.assertEqual(msg['role'], 'tool')
+        self.assertIn('[tool error]', msg['content'])
+        self.assertIn('permission denied', msg['content'])
+
+    def test_tool_result_without_error_has_no_marker(self) -> None:
+        out = to_openai_request({
+            'model': 'x', 'max_tokens': 10,
+            'messages': [{'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'toolu_1',
+                 'is_error': False, 'content': 'ok'},
+            ]}],
+        })
+        self.assertEqual(out['messages'][0]['content'], 'ok')
+
     def test_tools_schema_mapping(self) -> None:
         """Anthropic 的 {name, input_schema} → OpenAI 的 type:function 包装。"""
         out = to_openai_request({
@@ -244,6 +273,13 @@ class RequestTranslationTest(unittest.TestCase):
         self.assertEqual(out['stop'], ['\n\n'])
         self.assertEqual(out['user'], 'u1')
 
+    def test_top_k_is_forwarded(self) -> None:
+        """top_k 不是 OpenAI 标准字段，但上游是透传；丢掉会让采样设置静默失效。"""
+        out = to_openai_request({
+            'model': 'x', 'max_tokens': 55, 'top_k': 40, 'messages': [],
+        })
+        self.assertEqual(out['top_k'], 40)
+
 
 class ResponseTranslationTest(unittest.TestCase):
     """OpenAI 响应 → Anthropic 响应。"""
@@ -296,7 +332,8 @@ class ResponseTranslationTest(unittest.TestCase):
         self.assertEqual(out['content'][0]['input'], {'_raw': '{"broken'})
 
     def test_finish_reason_mapping(self) -> None:
-        for oai, anth in (('stop', 'end_turn'), ('length', 'max_tokens'), ('tool_calls', 'tool_use')):
+        for oai, anth in (('stop', 'end_turn'), ('length', 'max_tokens'),
+                          ('tool_calls', 'tool_use'), ('content_filter', 'refusal')):
             out = to_anthropic_response(
                 {'choices': [{'message': {'content': 'x'}, 'finish_reason': oai}]}, 'm')
             self.assertEqual(out['stop_reason'], anth, oai)
@@ -402,6 +439,33 @@ class StreamTranslatorTest(unittest.TestCase):
         events = _parse(t.finish(None, force=True))
         msg_delta = next(e for e in events if e[0] == 'message_delta')
         self.assertEqual(msg_delta[1]['delta']['stop_reason'], 'tool_use')
+
+    def test_interleaved_thinking_blocks_have_independent_signatures(self) -> None:
+        """interleaved thinking：每段思考的 signature 只能覆盖本段。
+
+        上游若在正文之后再次输出 reasoning_content，必须先把正文块关掉再开
+        新的 thinking 块；否则 content block 的 index 会重叠，客户端解析错位。
+        同时 signature 不能累积上一段，否则客户端回传两段时推理内容会重复。
+        """
+        t = _StreamTranslator('m', thinking=True)
+        events: list[tuple[str, dict]] = []
+        events += _parse(t.feed({'choices': [{'delta': {'reasoning_content': 'first'}}]}))
+        events += _parse(t.feed({'choices': [{'delta': {'content': 'answer'}}]}))
+        events += _parse(t.feed({'choices': [{'delta': {'reasoning_content': 'second'}}]}))
+        events += _parse(t.feed({'choices': [{'delta': {'content': 'more'}}]}))
+        events += _parse(t.finish('stop'))
+
+        starts = [e for e in events if e[0] == 'content_block_start']
+        self.assertEqual(
+            [e[1]['content_block']['type'] for e in starts],
+            ['thinking', 'text', 'thinking', 'text'],
+        )
+        signatures = [
+            e[1]['delta']['signature'] for e in events
+            if e[0] == 'content_block_delta'
+            and e[1]['delta'].get('type') == 'signature_delta'
+        ]
+        self.assertEqual([_decode_credential(s) for s in signatures], ['first', 'second'])
 
 
 class StreamBufferBoundTest(unittest.TestCase):
