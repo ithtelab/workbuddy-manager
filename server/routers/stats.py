@@ -19,6 +19,26 @@ router = APIRouter(prefix='/api/stats', tags=['stats'])
 _DAYS_MAX = 3650
 
 
+def _notes_by_uid8() -> dict[str, str]:
+    """账号备注按 uid 前 8 位建索引，供用量表按日志里的 uid8 反查。
+
+    备注存的是完整 uid（`db.account_notes`）；日志里的账号列只有 `昵称(uid8)`，
+    所以这里按前 8 位截断。uid8 理论碰撞时保留第一条非空备注（与日志筛选项
+    把同 uid8 合并的口径一致）。
+    """
+    out: dict[str, str] = {}
+    try:
+        notes = db.account_notes()
+    except Exception:  # noqa: BLE001 - 备注是展示增强，读失败不能拖垮统计
+        return out
+    for uid, note in notes.items():
+        note = str(note or '').strip()
+        if not note:
+            continue
+        out.setdefault(str(uid)[:8].lower(), note)
+    return out
+
+
 def _clamp_days(days: int | None, default: int) -> int:
     """把 days 钳到 [1, _DAYS_MAX]；非法值退回默认。"""
     try:
@@ -762,15 +782,18 @@ def by_account(days: int = 30, realm: str | None = None,
         f'{rf} GROUP BY day, account ORDER BY day DESC, credit DESC LIMIT ?',
         args + (capped + 1,),
     )
+    notes = _notes_by_uid8()
     items: list[dict] = []
     for r in rows[:capped]:
         label = str(r['account'] or '')
         m = _re.match(r'^(.*)\(([A-Za-z0-9_-]{4,16})\)$', label)
+        uid8 = m.group(2) if m else ''
         items.append({
             'day': str(r['day'] or ''),
             'account': label,
             'nickname': (m.group(1).strip() if m else label),
-            'uid8': (m.group(2) if m else ''),
+            'uid8': uid8,
+            'note': notes.get(uid8.lower(), ''),
             'requests': int(r['requests'] or 0),
             'tokens': int(r['tokens'] or 0),
             'credit': float(r['credit'] or 0),
@@ -807,14 +830,17 @@ def by_account_model(days: int = 30, realm: str | None = None,
         f'{rf} GROUP BY account, model_name ORDER BY tokens DESC LIMIT ?',
         args + (capped + 1,),
     )
+    notes = _notes_by_uid8()
     items: list[dict] = []
     for r in rows[:capped]:
         label = str(r['account'] or '')
         m = _re.match(r'^(.*)\(([A-Za-z0-9_-]{4,16})\)$', label)
+        uid8 = m.group(2) if m else ''
         items.append({
             'account': label,
             'nickname': (m.group(1).strip() if m else label),
-            'uid8': (m.group(2) if m else ''),
+            'uid8': uid8,
+            'note': notes.get(uid8.lower(), ''),
             'model': str(r['model_name'] or '未知'),
             'requests': int(r['requests'] or 0),
             'tokens': int(r['tokens'] or 0),

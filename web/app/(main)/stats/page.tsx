@@ -734,8 +734,14 @@ function AccountModelUsagePanel({items}: {items: AccountModelUsageRow[]}) {
             <TableBody>
               {items.map((row, i) => (
                 <TableRow key={`${row.account}-${row.model}-${i}`} className="border-b border-border/40">
-                  <TableCell className="max-w-[220px] truncate text-xs" title={row.account}>
+                  <TableCell
+                    className="max-w-[220px] truncate text-xs"
+                    title={`${row.account} (${row.note || t('accounts.noNote')})`}
+                  >
                     {row.nickname || row.uid8 || row.account}
+                    <span className="ml-1 text-[11px] text-muted-foreground">
+                      ({row.note || t('accounts.noNote')})
+                    </span>
                   </TableCell>
                   <TableCell className="max-w-[240px] truncate text-xs font-mono" title={row.model}>
                     {row.model}
@@ -780,8 +786,14 @@ function AccountUsagePanel({items}: {items: AccountUsageRow[]}) {
               {items.map((row, i) => (
                 <TableRow key={`${row.day}-${row.account}-${i}`} className="border-b border-border/40">
                   <TableCell className="whitespace-nowrap text-xs tabular-nums">{row.day}</TableCell>
-                  <TableCell className="max-w-[240px] truncate text-xs" title={row.account}>
+                  <TableCell
+                    className="max-w-[240px] truncate text-xs"
+                    title={`${row.account} (${row.note || t('accounts.noNote')})`}
+                  >
                     {row.nickname || row.uid8 || row.account}
+                    <span className="ml-1 text-[11px] text-muted-foreground">
+                      ({row.note || t('accounts.noNote')})
+                    </span>
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">{fmtNumber(row.requests)}</TableCell>
                   <TableCell className="text-xs tabular-nums">{fmtCompact(row.tokens)}</TableCell>

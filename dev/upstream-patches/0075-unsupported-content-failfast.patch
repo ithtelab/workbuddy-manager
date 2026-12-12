@@ -1,0 +1,217 @@
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 56a1168..89832fd 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -1036,6 +1036,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				st.status = http.StatusBadRequest
+ 				return
+ 			}
++			// 11101 unsupported content type（input_audio / video 等）：请求内容决定，
++			// 同 body 换任何账号都是同一个解析错误。首遇 400 透传原文，不轮转、不罚号
++			// （issue #530：此前按 ErrBadParams 轮完整池，最后把 400 包装成 503）。
++			if kind == upstream.ErrUnsupportedContent {
++				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
++				fail(acct.UID)
++				msg := string(respBody)
++				if strings.TrimSpace(msg) == "" {
++					msg = "request contains a content type this model does not accept"
++				}
++				writeOpenAIErrorHint(w, http.StatusBadRequest, "unsupported_content", msg,
++					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
++				st.status = http.StatusBadRequest
++				return
++			}
+ 			// 11151「对话里有空消息」：请求内容的问题（同一 body 换任何号都一样）。
+ 			// 以前它落通用 4xx → 只换号不罚号，轮一圈后拿 503 收场（issue #203：客户端
+ 			// 看到「服务暂时不可用」，而真实原因只是某条消息内容为空）。这里直接 400 +
+@@ -1301,6 +1316,8 @@ func rotateBackoff(i int, ctx context.Context) bool {
+ //   - ErrImageInvalid → 图片格式/数据无效：请求的问题不是账号的问题（同一 body
+ //     换任何号都会得到相同的解析错误）。零动作（不冷却/不熔断/不 NoteError、
+ //     不喂连败），chatCompletions 已直接透传原文返回不轮转。
++//   - ErrUnsupportedContent → 11101 不支持的内容类型（input_audio / video 等）：
++//     同属请求内容决定的错误，零动作、fail-fast 透传，不轮转。
+ //   - ErrServer → NoteError：喂单一连续失败计数器 fails + 累计错误 errTotal，
+ //     达到 breakerThreshold 触发熔断（指数退避）。
+ //   - ErrModelBlocked → BlockModelBackoff：(账号, 模型) 11102 负缓存避让（复用 modelCooldowns
+@@ -1468,6 +1485,9 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 	case upstream.ErrImageInvalid:
+ 		// 图片格式/数据无效：请求的问题不是账号的问题（同一 body 换任何号都会
+ 		// 得到相同解析错误）。零动作，chatCompletions 已 fail-fast 透传。
++	case upstream.ErrUnsupportedContent:
++		// 11101 unsupported content type（input_audio / video 等）：同样是请求内容
++		// 决定的错误（issue #530）。零动作，chatCompletions 已 fail-fast 透传。
+ 	case upstream.ErrBadParams:
+ 		// 请求体解析失败（400 + Unmarshal chat params failed / 11101）：发给上游的 body
+ 		// 有问题（网关截断已由 413 消灭，剩余为客户端畸形 JSON）。换了账号照样 400，
+diff --git a/internal/server/handler_prompt_too_long_test.go b/internal/server/handler_prompt_too_long_test.go
+index 67560a1..39d92c9 100644
+--- a/internal/server/handler_prompt_too_long_test.go
++++ b/internal/server/handler_prompt_too_long_test.go
+@@ -116,6 +116,53 @@ func TestChatImageInvalidPassesThroughWithoutRotation(t *testing.T) {
+ 	}
+ }
+ 
++// TestChatUnsupportedContentPassesThroughWithoutRotation 11101 unsupported
++// content type（input_audio）是请求内容决定的错误：多账号池只调用一次，
++// 400 透传上游原文，不冷却/禁用/累计失败（issue #530）。
++func TestChatUnsupportedContentPassesThroughWithoutRotation(t *testing.T) {
++	const raw = `{"code":11101,"msg":"Parse message failed: unsupported content type at index 4: input_audio","requestId":"req-audio-abc"}`
++	calls := map[string]int{}
++	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
++		calls[authz]++
++		return http.StatusBadRequest, raw, false
++	})
++	p := testPoolWith(
++		&auth.Auth{UID: "audio-a1", AccessToken: "at-audio-1", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "audio-a2", AccessToken: "at-audio-2", ExpiresAt: 9999999999},
++	)
++	h := NewHandler(Config{Pool: p, Upstream: up})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"mimo-v2.6-pro","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"QUJD","format":"wav"}}]}]}`)))
++
++	if rec.Code != http.StatusBadRequest {
++		t.Fatalf("code=%d body=%s want 400", rec.Code, rec.Body)
++	}
++	var e struct {
++		Error struct {
++			Code    string `json:"code"`
++			Message string `json:"message"`
++		} `json:"error"`
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
++		t.Fatalf("resp not json: %v body=%s", err, rec.Body)
++	}
++	if e.Error.Code != "unsupported_content" {
++		t.Errorf("code=%q want unsupported_content", e.Error.Code)
++	}
++	if e.Error.Message != raw {
++		t.Errorf("message=%q want raw upstream body passthrough %q", e.Error.Message, raw)
++	}
++	if calls["Bearer at-audio-1"]+calls["Bearer at-audio-2"] != 1 {
++		t.Errorf("upstream calls=%v want exactly 1 (no rotation for unsupported content)", calls)
++	}
++	for _, uid := range []string{"audio-a1", "audio-a2"} {
++		st, _ := p.Status(uid)
++		if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.BreakerFails != 0 {
++			t.Errorf("%s must not be penalized for request-level content error: %+v", uid, st)
++		}
++	}
++}
++
+ // TestChatPromptTooLongSingleAccount 413/404 状态码上的 11115 同样走透传分支
+ // （promptTooLongRule 认请求级 4xx 家族）。
+ func TestChatPromptTooLongSingleAccount(t *testing.T) {
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 65fd56c..75e96f1 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -27,21 +27,22 @@ import (
+ type ErrKind int
+ 
+ const (
+-	ErrNone             ErrKind = iota // 成功
+-	ErrHardCredit                      // 余额不足（402 或 body 关键词）→ 长冷却
+-	ErrSoftRate                        // 429 软限流 → 短冷却
+-	ErrSessionDead                     // 401 + 12153 offline session 失效 → 禁用
+-	ErrNotFound                        // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
+-	ErrServer                          // 5xx 上游故障
+-	ErrContentBlocked                  // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
+-	ErrBadParams                       // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 不罚账号，仍轮转
+-	ErrAccountFault                    // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
+-	ErrModelBlocked                    // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
+-	ErrWafBlock                        // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
+-	ErrPromptTooLong                   // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
+-	ErrImageInvalid                    // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
+-	ErrClient                          // 其他 4xx / 业务错误
+-	ErrToolCallMismatch                // 11148 工具调用/结果历史错配 → 请求级错误：不罚号、不轮转
++	ErrNone               ErrKind = iota // 成功
++	ErrHardCredit                        // 余额不足（402 或 body 关键词）→ 长冷却
++	ErrSoftRate                          // 429 软限流 → 短冷却
++	ErrSessionDead                       // 401 + 12153 offline session 失效 → 禁用
++	ErrNotFound                          // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
++	ErrServer                            // 5xx 上游故障
++	ErrContentBlocked                    // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
++	ErrBadParams                         // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 不罚账号，仍轮转
++	ErrAccountFault                      // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
++	ErrModelBlocked                      // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
++	ErrWafBlock                          // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避（WAF 403 修复 P0-1）
++	ErrPromptTooLong                     // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
++	ErrImageInvalid                      // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
++	ErrUnsupportedContent                // 11101 unsupported content type（input_audio / video 等）→ 请求级错误：不罚号、不轮转，末端透传原文
++	ErrClient                            // 其他 4xx / 业务错误
++	ErrToolCallMismatch                  // 11148 工具调用/结果历史错配 → 请求级错误：不罚号、不轮转
+ 	// ErrEmptyMessage 11151「a message has empty content」→ 请求级错误：同 body 换
+ 	// 任何账号都是同一结果，换号只会白扔健康号配额、最后把 400 包装成 503（issue #203）。
+ 	ErrEmptyMessage
+@@ -92,6 +93,8 @@ func (k ErrKind) String() string {
+ 		return "prompt_too_long"
+ 	case ErrImageInvalid:
+ 		return "image_invalid"
++	case ErrUnsupportedContent:
++		return "unsupported_content"
+ 	case ErrEmptyMessage:
+ 		return "empty_message"
+ 	case ErrToolCallMismatch:
+@@ -251,6 +254,22 @@ var invalidImageRule = errorRule{kind: ErrImageInvalid, mode: matchFold, pattern
+ 	"replace the image",
+ }}
+ 
++// unsupportedContentRule 11101 的**内容类型**形态（issue #530）：
++// `Parse message failed: unsupported content type at index N: input_audio`。
++//
++// 它与 invalidImageRule 同属「请求内容决定」的 400：同一 body 换任何账号都会得到
++// 同一个解析错误。此前它落 ErrBadParams（不罚号但**仍轮转**），一条 AstrBot 语音消息
++// 会把整池轮一遍，最后对外 503 no_healthy_account，错误码与真实原因不符，还白耗
++// N 个账号的上游配额。这里单独分类，handler 首遇即 400 透传原文、不换号。
++//
++// 不带 code 限制：11101 是上游的通用解析错误码，但这段文案本身已经足够具体；
++// 只认原文里的 "unsupported content type"，其余 11101（畸形 JSON / Unmarshal
++// chat params failed）继续走 ErrBadParams 的旧语义。
++var unsupportedContentRule = errorRule{kind: ErrUnsupportedContent, mode: matchFold, patterns: []string{
++	"unsupported content type",
++	"unsupported_content_type",
++}}
++
+ // alreadyCheckinRule "今天已签到"关键词（上游对重复签到返回 code!=0，
+ // 实测 code=10001/14001 "今天已签到"/"今日已签到"）。只对 *Error.Msg 做包含匹配，
+ // 网络层/解析层错误不在此识别（见 IsAlreadyCheckin）。
+@@ -714,6 +733,12 @@ func Classify(status int, body string) ErrKind {
+ 	if status == http.StatusBadRequest && (invalidImageRule.hit(body, lower) || codeMarker(lower, "11135")) {
+ 		return ErrImageInvalid
+ 	}
++	// 11101 的「不支持的内容类型」形态（issue #530）：input_audio / video 等 part
++	// 由请求内容决定，同 body 换账号结果不变。首遇 fail-fast，不再按 ErrBadParams
++	// 轮完整池后把 400 包装成 503。
++	if status == http.StatusBadRequest && unsupportedContentRule.hit(body, lower) {
++		return ErrUnsupportedContent
++	}
+ 	// 11148 is deterministic for this request body, so switching accounts cannot fix it.
+ 	if status == http.StatusBadRequest && isToolCallMismatch(lower) {
+ 		return ErrToolCallMismatch
+diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
+index 6165e4c..1a7b2fc 100644
+--- a/internal/upstream/client_test.go
++++ b/internal/upstream/client_test.go
+@@ -58,6 +58,9 @@ func TestClassify(t *testing.T) {
+ 		{400, `{"code":11101,"msg":"Unmarshal chat params failed with error: unexpected EOF"}`, ErrBadParams},
+ 		{400, `Unmarshal chat params failed`, ErrBadParams},
+ 		{400, `{"code":11101,"msg":"x"}`, ErrBadParams},
++		// 11101 的「不支持内容类型」形态（issue #530）：请求内容决定，fail-fast 不轮转。
++		{400, `{"code":11101,"msg":"Parse message failed: unsupported content type at index 4: input_audio","requestId":"r"}`, ErrUnsupportedContent},
++		{400, `unsupported content type: video_data`, ErrUnsupportedContent},
+ 		// 图片格式/数据错误是确定性请求错误，分类后不轮转、不罚号。
+ 		{400, `{"code":11101,"msg":"Parse message failed: invalid image_url content at index 2: json: cannot unmarshal string into Go value of type v2.ImageContent"}`, ErrImageInvalid},
+ 		{400, `{"code":11135,"msg":"invalid_image_data"}`, ErrImageInvalid},
+diff --git a/internal/upstream/hint.go b/internal/upstream/hint.go
+index 2a89378..121e959 100644
+--- a/internal/upstream/hint.go
++++ b/internal/upstream/hint.go
+@@ -47,6 +47,8 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
+ 		return "request context exceeds the model's limit; reduce history/message size"
+ 	case ErrImageInvalid:
+ 		return "image request was rejected by upstream; check image_url format and image data"
++	case ErrUnsupportedContent:
++		return "request contains a content type the model does not accept (e.g. input_audio); convert it to text or remove it"
+ 	case ErrWafBlock:
+ 		// 账号级 WAF 403 与 IP 级 fail-fast 同 hint：两者对客户端的动作一致
+ 		// （等待窗口过去再试，换号/立刻重试无意义）。

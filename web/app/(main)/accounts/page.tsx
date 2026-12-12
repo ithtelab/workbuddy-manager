@@ -51,6 +51,7 @@ import {
   availabilityLabelKey,
   availabilityOf,
   isAccountBanned,
+  isLongIdle,
   needsRelogin,
   disabledReasonText,
   isDegraded,
@@ -1899,6 +1900,14 @@ export default function AccountsPage() {
                         {t('accounts.noteLabel')}{a.note}
                       </div>
                     ) : null}
+                    {isLongIdle(a) && (
+                      <div
+                        className="truncate text-[11px] text-amber-600 dark:text-amber-400"
+                        title={t('accounts.longIdleTitle')}
+                      >
+                        {t('accounts.longIdleBadge')}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center justify-end gap-1.5">
@@ -1981,6 +1990,14 @@ export default function AccountsPage() {
                           {t('accounts.noteLabel')}{a.note}
                         </div>
                       ) : null}
+                      {isLongIdle(a) && (
+                        <div
+                          className="truncate text-[11px] text-amber-600 dark:text-amber-400"
+                          title={t('accounts.longIdleTitle')}
+                        >
+                          {t('accounts.longIdleBadge')}
+                        </div>
+                      )}
                     </div>
                     {/* 版本徽章不再逐行重复：账号表本来就按当前版本过滤，每行都是
                         同一版本，右上角的切换按钮已经说明了这件事（issue #313）。 */}

@@ -1017,6 +1017,14 @@ export default function DashboardPage() {
                       {statusLabel}
                     </span>
                   </div>
+                  {/* 备注单独一行（#528）：第一行已经挤了昵称 + 分组 + 状态，
+                      再塞会把昵称压没；无备注也显式写出来，避免看起来像渲染失败。 */}
+                  <div
+                    className="mt-0.5 truncate text-[11px] text-muted-foreground"
+                    title={a.note || undefined}
+                  >
+                    ({a.note || t('accounts.noNote')})
+                  </div>
                   <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-border">
                     <div
                       className="h-full rounded-full transition-all"

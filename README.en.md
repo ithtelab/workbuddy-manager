@@ -165,7 +165,7 @@ This project is open source under the MIT licence, and anyone may use, modify an
 
 ## Quick start
 
-You need a server that can run Docker (1 vCPU / 1 GB is enough). Pick one:
+You need a server that can run Docker (1 vCPU / 1 GB is enough to run; **source-based one-click updates build upstream locally, so 2 vCPU / 2 GB + SSD is recommended** — on smaller hosts prefer image-mode updates). Pick one:
 
 **① Docker (run the container yourself)**
 

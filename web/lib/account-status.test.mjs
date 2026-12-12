@@ -31,6 +31,7 @@ import {
   availabilityOf,
   degradedCount,
   interleave,
+  isLongIdle,
   mergePoolStatus,
   modelLimitEnd,
   poolTotals,
@@ -354,6 +355,23 @@ check(
   now + 9_000,
 );
 check('没有可解析时间时返回 null', modelLimitEnd({}), null);
+
+// issue #523：长期未活动只做弱提示，不能把正常空闲/任务号/已明确故障的号再标一遍。
+const idleAgo = new Date(now - 8 * 24 * 3600 * 1000).toISOString();
+check('成功过且 8 天无成功对话 → 长期未活动', isLongIdle({
+  uid: 'u', file: 'a.json', in_pool: true, success_count: 5, last_success: idleAgo,
+}), true);
+check('7 天内有过成功对话 → 不标', isLongIdle({
+  uid: 'u', file: 'a.json', in_pool: true, success_count: 5,
+  last_success: new Date(now - 2 * 24 * 3600 * 1000).toISOString(),
+}), false);
+check('从未成功过 → 不标（已有 neverSucceeded 分档）', isLongIdle({
+  uid: 'u', file: 'a.json', in_pool: true, success_count: 0, last_success: idleAgo,
+}), false);
+check('已需重登/禁用/冷却 → 不重复标', isLongIdle({
+  uid: 'u', file: 'a.json', in_pool: true, success_count: 5, last_success: idleAgo,
+  needs_relogin: true,
+}), false);
 
 console.log(failed ? `\n${failed} failed` : '\nall passed');
 process.exit(failed ? 1 : 0);

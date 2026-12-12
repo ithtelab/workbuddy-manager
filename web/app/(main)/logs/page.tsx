@@ -124,6 +124,8 @@ function accountFilterOptions(
   realm: 'cn' | 'global',
   format: (name: string, uid8: string) => string,
   formatCollision: (names: string, count: number, uid8: string) => string,
+  noteOf: (uid8: string) => string,
+  noNote: string,
 ): {value: string; label: string}[] {
   // 按 uid8 归组，保留账号列表里的先后顺序
   const byUid8 = new Map<string, string[]>();
@@ -151,6 +153,9 @@ function accountFilterOptions(
     } else {
       label = (nameCount.get(names[0]) ?? 0) > 1 ? format(names[0], uid8) : names[0];
     }
+    // 备注拼在最后（#528）：重名补 uid8 的现有格式不动，只在末尾追加
+    // 「(备注)」；无备注显式写出来，避免下拉里看不出这个号是谁。
+    label += ` (${noteOf(uid8) || noNote})`;
     out.push({value: uid8, label});
   }
   return out;
@@ -179,17 +184,27 @@ function cachePct(l: RequestLog): string {
  * uid 用于和账号页/上游日志对齐（重名的账号靠它区分）。
  * 对不上这个形状时原样显示——上游改格式我们也不该丢信息。
  */
-function AccountCell({account}: {account: string | null}) {
+function AccountCell({account, notes, noNote}: {
+  account: string | null;
+  notes: Map<string, string>;
+  noNote: string;
+}) {
   if (!account) {
     return <span className="text-muted-foreground/50">—</span>;
   }
   const m = account.match(/^(.*?)\(([^()]*)\)$/);
+  const uid8 = m && m[2] ? m[2].toLowerCase() : '';
+  const note = uid8 ? notes.get(uid8) : '';
   return (
     <>
       <span>{m ? m[1] : account}</span>
       {m && m[2] && (
         <span className="ml-1 font-mono text-[11px] text-muted-foreground">{m[2]}</span>
       )}
+      {/* 备注来自账号页（#528）：日志本身只存 `昵称(uid8)`，按 uid8 反查。 */}
+      <span className="ml-1 text-[11px] text-muted-foreground">
+        ({note || noNote})
+      </span>
     </>
   );
 }
@@ -340,6 +355,12 @@ export default function LogsPage() {
   const total = values.logs?.total ?? 0;
   const keys: ApiKey[] = keyValues.keys ?? EMPTY_KEYS;
   const accounts: Account[] = accountValues.accounts?.accounts ?? EMPTY_ACCOUNTS;
+  /** uid8 → 备注（#528）：日志里只有 `昵称(uid8)`，靠账号列表反查备注。 */
+  const notesByUid8 = new Map<string, string>();
+  for (const a of accounts) {
+    const uid8 = (a.uid || '').slice(0, 8).toLowerCase();
+    if (uid8 && a.note) notesByUid8.set(uid8, a.note);
+  }
 
   /** 下拉选项：只列当前版本的账号；昵称重名 / uid8 碰撞时追加 uid8（见 accountFilterOptions） */
   const accountOptions = accountFilterOptions(
@@ -347,6 +368,8 @@ export default function LogsPage() {
     realm,
     (name, uid8) => t('logs.accountNameWithUid', {name, uid8}),
     (names, count, uid8) => t('logs.accountCollisionLabel', {names, count, uid8}),
+    (uid8) => notesByUid8.get(uid8) ?? '',
+    t('accounts.noNote'),
   );
 
   /**
@@ -629,7 +652,7 @@ export default function LogsPage() {
                     这一列是采集它的容器日志后按时间对回来的——比请求晚几秒，
                     所以刚打完的请求可能还是「—」，稍后刷新就有。 */}
                 <TableCell className="text-xs">
-                  <AccountCell account={l.account} />
+                  <AccountCell account={l.account} notes={notesByUid8} noNote={t('accounts.noNote')} />
                 </TableCell>
                 {/* 客户端渠道（issue #233）：按 UA 归类，用来定位「哪类客户端在把
                     账号打进 429」。旧记录没有这一列，显示「—」而不是猜一个。 */}

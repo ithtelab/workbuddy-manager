@@ -842,6 +842,8 @@ export interface AccountUsageRow {
   account: string;
   nickname: string;
   uid8: string;
+  /** 账号备注（#528）；空串表示未设置，界面显示「无备注」。 */
+  note: string;
   requests: number;
   tokens: number;
   credit: number;
@@ -852,6 +854,8 @@ export interface AccountModelUsageRow {
   account: string;
   nickname: string;
   uid8: string;
+  /** 账号备注（#528）；空串表示未设置，界面显示「无备注」。 */
+  note: string;
   model: string;
   requests: number;
   tokens: number;

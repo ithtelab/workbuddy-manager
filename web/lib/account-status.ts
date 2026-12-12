@@ -277,6 +277,29 @@ export function isAccountBanned(a?: Account): boolean {
     || (/\b11140\b/.test(reason) && /request illegal|account banned/i.test(reason));
 }
 
+/** 长期未活动阈值（#523）：只做弱提示，不参与可用性分档、不自动禁用。 */
+const LONG_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * 是否「长期没有成功对话」。
+ *
+ * 为什么只做弱提示：`last_success` / `success_count` 只统计 chat，签到、旅行、
+ * 活跃上报这些任务成功不会刷新它；一个只跑任务的账号看起来也会「长期未活动」。
+ * 因此不能据此判失效，更不能自动禁用——只在账号行尾给一个可用「刷新积分」验证
+ * 的提示。`needs_relogin` / 禁用 / 冷却 / 未加载等状态已经有更明确的徽章，这里不重复。
+ */
+export function isLongIdle(a: Account): boolean {
+  if (a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
+      || a.cooling === true || a.is_expired === true || a.in_pool === false) {
+    return false;
+  }
+  const oks = typeof a.success_count === 'number' ? a.success_count : 0;
+  if (oks <= 0) return false;
+  const last = Date.parse(a.last_success || '');
+  if (!Number.isFinite(last)) return false;
+  return Date.now() - last > LONG_IDLE_MS;
+}
+
 export function needsRelogin(a: Account): boolean {
   // 两种来源：① 上游已判定禁用且不是封禁（历史口径）；
   // ② 后端新加的 billing 连续 401 标记（issue #490）。

@@ -57,6 +57,15 @@ class ByAccountTest(unittest.TestCase):
         self.assertEqual(by_acct['乙(bbbbbbbb)']['requests'], 1)
         self.assertNotIn('', by_acct)
 
+    def test_note_is_joined_by_uid8(self) -> None:
+        """#528：账号备注按完整 uid 存，用量行只有 uid8，需要截断反查。"""
+        db.set_account_note('cccccccc9999', '备用号')
+        self._log(day=TODAY, account='丙(cccccccc)')
+        out = stats.by_account(days=1, user=USER)
+        self.assertEqual(out['items'][0]['note'], '备用号')
+        out2 = stats.by_account_model(days=1, user=USER)
+        self.assertEqual(out2['items'][0]['note'], '备用号')
+
     def test_custom_range_filters_days(self) -> None:
         self._log(day='2026-01-01', account='旧(xxxxxxxx)')
         self._log(day=TODAY, account='新(yyyyyyyy)')
