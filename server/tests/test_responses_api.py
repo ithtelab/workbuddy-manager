@@ -90,6 +90,19 @@ def sse(*objs: dict) -> list[bytes]:
     return [f'data: {json.dumps(o, ensure_ascii=False)}\n\n'.encode() for o in objs]
 
 
+def event_payloads(chunks: list[bytes]) -> list[dict]:
+    """把事件流拆成 payload 列表（测试用，不模拟客户端槽位）。"""
+    out: list[dict] = []
+    for chunk in chunks:
+        for line in chunk.decode('utf-8').splitlines():
+            if not line.startswith('data:'):
+                continue
+            raw = line[5:].strip()
+            if raw and raw != '[DONE]':
+                out.append(json.loads(raw))
+    return out
+
+
 def delta(content: str | None = None, reasoning: str | None = None,
           tool: dict | None = None, finish: str | None = None,
           usage: dict | None = None) -> dict:
@@ -541,6 +554,21 @@ class RequestConversionTest(unittest.TestCase):
         ]})
         self.assertEqual(out['tools'][0]['function']['name'], 'get')
 
+    def test_function_tool_strict_is_forwarded(self) -> None:
+        """Responses 的 strict 不能静默丢掉；上游是否强制执行是另一回事。"""
+        out = R.to_chat_request({'model': 'm', 'input': 'x', 'tools': [
+            {'type': 'function', 'name': 'get', 'strict': True,
+             'parameters': {'type': 'object', 'properties': {}}},
+        ]})
+        self.assertIs(out['tools'][0]['function']['strict'], True)
+
+    def test_nested_function_tool_strict_is_forwarded(self) -> None:
+        out = R.to_chat_request({'model': 'm', 'input': 'x', 'tools': [
+            {'type': 'function', 'function': {
+                'name': 'get', 'strict': False, 'parameters': {}}},
+        ]})
+        self.assertIs(out['tools'][0]['function']['strict'], False)
+
     def test_namespaced_history_uses_qualified_tool_mapping(self) -> None:
         tools = [
             {'type': 'namespace', 'name': 'collaboration', 'tools': [
@@ -683,6 +711,37 @@ class NonStreamingResponseTest(unittest.TestCase):
         self.assertEqual(obj['usage']['output_tokens'], 3)
         self.assertEqual(obj['usage']['total_tokens'], 13)
 
+    def test_response_echoes_supported_request_fields(self) -> None:
+        """官方 Response 物件會回顯這些請求欄位；SDK 有時會讀它們。"""
+        request = {
+            'instructions': 'be brief',
+            'max_output_tokens': 99,
+            'temperature': 0.2,
+            'top_p': 0.9,
+            'metadata': {'trace': 't1'},
+            'user': 'u1',
+            'reasoning': {'effort': 'high'},
+            'text': {'format': {'type': 'text'}},
+            'tools': [{'type': 'function', 'name': 'get'}],
+            'tool_choice': 'auto',
+        }
+        obj = R.to_responses_object({
+            'choices': [{'message': {'content': 'ok'}, 'finish_reason': 'stop'}],
+        }, 'm', 'resp_1', request=request)
+        for key, value in request.items():
+            self.assertEqual(obj.get(key), value, key)
+
+    def test_response_does_not_echo_stateful_fields(self) -> None:
+        """store / previous_response_id 本层没有状态语义，不能回显误导客户端。"""
+        obj = R.to_responses_object({
+            'choices': [{'message': {'content': 'ok'}, 'finish_reason': 'stop'}],
+        }, 'm', 'resp_1', request={
+            'store': True,
+            'previous_response_id': 'resp_prev',
+        })
+        self.assertNotIn('store', obj)
+        self.assertNotIn('previous_response_id', obj)
+
     def test_cached_tokens_are_not_subtracted_from_input(self) -> None:
         """OpenAI 口径里 input_tokens 含缓存命中；客户端自己会减。我们先减就重复了。"""
         obj = R.to_responses_object({
@@ -699,6 +758,14 @@ class NonStreamingResponseTest(unittest.TestCase):
         }, 'm', 'resp_1')
         self.assertEqual(obj['status'], 'incomplete')
         self.assertEqual(obj['incomplete_details'], {'reason': 'max_output_tokens'})
+
+    def test_content_filter_finish_becomes_incomplete(self) -> None:
+        """安全拦截不是正常完成；客户端要能看出是 content_filter。"""
+        obj = R.to_responses_object({
+            'choices': [{'message': {'content': ''}, 'finish_reason': 'content_filter'}],
+        }, 'm', 'resp_1')
+        self.assertEqual(obj['status'], 'incomplete')
+        self.assertEqual(obj['incomplete_details'], {'reason': 'content_filter'})
 
     def test_tool_call_becomes_function_call_item(self) -> None:
         obj = R.to_responses_object({
@@ -777,6 +844,32 @@ class StreamContractTest(unittest.TestCase):
         t = R._StreamTranslator('m', 'resp_1')
         first = t.feed(delta(content='x'))
         self.assertIn(b'response.created', first[0])
+
+    def test_stream_emits_in_progress_and_echoes_request_fields(self) -> None:
+        t = R._StreamTranslator('m', 'resp_1', request={
+            'instructions': 'be brief',
+            'max_output_tokens': 99,
+            'metadata': {'trace': 't1'},
+        })
+        chunks = t.feed(delta(content='x'))
+        chunks += t.feed(delta(finish='stop'))
+        events = event_payloads(chunks)
+        self.assertEqual(events[0]['type'], 'response.created')
+        self.assertEqual(events[1]['type'], 'response.in_progress')
+        self.assertEqual(events[1]['response']['instructions'], 'be brief')
+        self.assertEqual(events[1]['response']['max_output_tokens'], 99)
+        completed = next(e for e in events if e['type'] == 'response.completed')
+        self.assertEqual(completed['response']['metadata'], {'trace': 't1'})
+
+    def test_content_filter_stream_ends_incomplete(self) -> None:
+        t = R._StreamTranslator('m', 'resp_1')
+        chunks = t.feed(delta(content='x'))
+        chunks += t.feed(delta(finish='content_filter'))
+        _text, _tools, terminal = parse_events(chunks)
+        self.assertEqual(terminal['type'], 'response.incomplete')
+        self.assertEqual(terminal['response']['status'], 'incomplete')
+        self.assertEqual(terminal['response']['incomplete_details'],
+                         {'reason': 'content_filter'})
 
     def test_terminal_event_always_emitted(self) -> None:
         """没有终止事件客户端会直接抛错（不是"空回答"）。"""
