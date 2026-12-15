@@ -1,0 +1,127 @@
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 546b9fc..1d94ea5 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -2157,6 +2157,11 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain
+ 		return 0, CreditBuckets{}, err
+ 	}
+ 	for _, acct := range resp.Response.Data.Accounts {
++		// 资源点包（CapacityUnit=point，如「Buddy AI体验版资源点包」）不是
++		// 对话积分，不能计入余额与分桶（issue #534，与面板同口径）。
++		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
++			continue
++		}
+ 		r, _, _ := packageRemainUsed(respAccount{
+ 			CapacityRemain:      acct.CapacityRemain,
+ 			CapacityUsed:        acct.CapacityUsed,
+@@ -2199,6 +2204,8 @@ type userResourceResp struct {
+ 				CycleCapacitySize   int64  `json:"CycleCapacitySize"`
+ 				CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
+ 				CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
++				CapacityUnit        string `json:"CapacityUnit"`
++				OriginUnit          string `json:"OriginUnit"`
+ 			} `json:"Accounts"`
+ 		} `json:"Data"`
+ 	} `json:"Response"`
+@@ -2240,7 +2247,12 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs
+ 	if err != nil {
+ 		return 0, 0, 0, 0, err
+ 	}
++	packs = 0
+ 	for _, acct := range resp.Response.Data.Accounts {
++		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
++			continue
++		}
++		packs++
+ 		r, u, s := packageRemainUsed(respAccount{
+ 			CapacityRemain:      acct.CapacityRemain,
+ 			CapacityUsed:        acct.CapacityUsed,
+@@ -2253,7 +2265,6 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs
+ 		used += u
+ 		size += s
+ 	}
+-	packs = len(resp.Response.Data.Accounts)
+ 	// TotalDosage 作 size 下限（历史口径：已消耗的不该比总剂量小）。
+ 	if size > 0 {
+ 		if derived := size - remain; derived > used {
+@@ -2269,6 +2280,19 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs
+ 	return remain, used, size, packs, nil
+ }
+ 
++// isCreditPackage 判断套餐是否为对话积分（CapacityUnit/OriginUnit = credits）。
++// 字段缺失/为空按 credits 兼容旧响应；point 等其它单位不计入积分（issue #534）。
++func isCreditPackage(capacityUnit, originUnit string) bool {
++	unit := strings.TrimSpace(capacityUnit)
++	if unit == "" {
++		unit = strings.TrimSpace(originUnit)
++	}
++	if unit == "" {
++		return true
++	}
++	return strings.EqualFold(unit, "credits")
++}
++
+ // respAccount 供 packageRemainUsed 解析的套餐字段（与 cmd/credit resourcePackage 同构）。
+ type respAccount struct {
+ 	CapacityRemain      int64
+diff --git a/internal/upstream/credits_capacity_unit_test.go b/internal/upstream/credits_capacity_unit_test.go
+new file mode 100644
+index 0000000..830c57e
+--- /dev/null
++++ b/internal/upstream/credits_capacity_unit_test.go
+@@ -0,0 +1,55 @@
++package upstream
++
++import (
++	"net/http"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++// issue #534：CapacityUnit=point 的资源点包不能计入对话积分。
++func TestResourceIgnoresPointPackages(t *testing.T) {
++	c := testClient(func(r *http.Request) (*http.Response, error) {
++		return mkDetailedResp(
++			`{"PackageName":"基础","CapacityUnit":"credits","OriginUnit":"credits","CycleCapacitySize":500,"CycleCapacityRemain":500},` +
++				`{"PackageName":"Buddy AI体验版资源点包","CapacityUnit":"point","OriginUnit":"point","CycleCapacitySize":15000,"CycleCapacityRemain":15000},` +
++				`{"PackageName":"奖励","CapacityUnit":"credits","OriginUnit":"credits","CycleCapacitySize":1500,"CycleCapacityRemain":1500},` +
++				`{"PackageName":"赠送","CapacityUnit":"credits","OriginUnit":"credits","CycleCapacitySize":100,"CycleCapacityRemain":100}`), nil
++	})
++	a := &auth.Auth{AccessToken: "at", UID: "u1"}
++	remain, used, size, packs, err := c.ResourceSummary(a)
++	if err != nil {
++		t.Fatalf("ResourceSummary: %v", err)
++	}
++	if remain != 2100 {
++		t.Errorf("remain=%d want 2100 (point 包不计入)", remain)
++	}
++	if size != 2100 || used != 0 {
++		t.Errorf("size/used=%d/%d want 2100/0", size, used)
++	}
++	if packs != 3 {
++		t.Errorf("packs=%d want 3", packs)
++	}
++	r2, buckets, err := c.UserResourceDetailed(a, 0)
++	if err != nil {
++		t.Fatalf("UserResourceDetailed: %v", err)
++	}
++	if r2 != 2100 || buckets.Stable != 2100 {
++		t.Errorf("detailed remain=%d stable=%d want 2100/2100", r2, buckets.Stable)
++	}
++}
++
++// 字段缺失时按 credits 兼容旧响应。
++func TestResourceMissingUnitStillCounted(t *testing.T) {
++	c := testClient(func(r *http.Request) (*http.Response, error) {
++		return mkDetailedResp(
++			`{"PackageName":"旧包","CycleCapacitySize":100,"CycleCapacityRemain":42}`), nil
++	})
++	remain, _, _, packs, err := c.ResourceSummary(&auth.Auth{AccessToken: "at"})
++	if err != nil {
++		t.Fatalf("ResourceSummary: %v", err)
++	}
++	if remain != 42 || packs != 1 {
++		t.Errorf("remain=%d packs=%d want 42/1", remain, packs)
++	}
++}

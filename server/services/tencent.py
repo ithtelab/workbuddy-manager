@@ -943,6 +943,11 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         for item in accounts:
             if not isinstance(item, dict):
                 continue
+            # 资源点包（CapacityUnit=point，例如「Buddy AI体验版资源点包」15000）
+            # 不是对话积分，不能计入余额/到期列表（issue #534）。字段缺失时按
+            # credits 兼容旧响应。
+            if not _is_credit_package(item):
+                continue
             # 逐个套餐钳负值**再**累加，与上游同序（其 `if r < 0 { r = 0 }` 在
             # `remain += r` 之前）。顺序不能换：先求和再钳的话，一个 -100 的坏
             # 套餐会从合计里扣掉 100，而上游只把它当 0 —— 同一个账号我们显示的
@@ -1340,6 +1345,20 @@ def _num(item: dict, key: str) -> float:
 def _round_credits(v: float) -> int | float:
     """积分的对外形态：整数去掉小数尾（1000.0 → 1000），否则保留两位。"""
     return int(v) if float(v).is_integer() else round(float(v), 2)
+
+
+def _is_credit_package(item: dict) -> bool:
+    """该套餐是否是对话积分（CapacityUnit=credits）。
+
+    腾讯账单里混着「资源点包」：CapacityUnit/OriginUnit 是 `point`，属于云服务
+    资源点，不是对话积分（issue #534：15000 资源点包被算进余额，17100 vs 实际
+    2100）。只认 credits；字段缺失/为空按 credits 兼容旧响应与测试夹具。
+    """
+    unit = (item.get('CapacityUnit') or item.get('capacityUnit')
+            or item.get('OriginUnit') or item.get('originUnit'))
+    if not isinstance(unit, str) or not unit.strip():
+        return True
+    return unit.strip().lower() == 'credits'
 
 
 def _package_remain(item: dict) -> float:

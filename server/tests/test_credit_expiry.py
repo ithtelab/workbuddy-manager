@@ -235,6 +235,36 @@ class FetchCreditsExpiriesTest(unittest.TestCase):
         self.assertEqual(len(expiries), 1)
         self.assertEqual(expiries[0]['amount'], 120)
 
+    def test_point_packages_are_excluded(self) -> None:
+        """资源点包（CapacityUnit=point）不是对话积分（issue #534）。"""
+        now = int(time.time())
+        ok, credits, _, expiries = self._fetch([
+            {'CycleCapacitySize': 500, 'CycleCapacityRemain': 500,
+             'CycleEndTime': _stamp(now + 86400), 'CapacityUnit': 'credits',
+             'OriginUnit': 'credits'},
+            {'CycleCapacitySize': 15000, 'CycleCapacityRemain': 15000,
+             'CycleEndTime': _stamp(now + 86400), 'CapacityUnit': 'point',
+             'OriginUnit': 'point',
+             'PackageName': 'Buddy AI体验版资源点包'},
+            {'CycleCapacitySize': 1500, 'CycleCapacityRemain': 1500,
+             'CycleEndTime': _stamp(now + 86400),
+             'CapacityUnit': 'credits', 'OriginUnit': 'credits'},
+            {'CycleCapacitySize': 100, 'CycleCapacityRemain': 100,
+             'CycleEndTime': _stamp(now + 86400), 'CapacityUnit': 'credits',
+             'OriginUnit': 'credits'},
+        ])
+        self.assertTrue(ok)
+        self.assertEqual(credits, 2100)
+        self.assertEqual([e['amount'] for e in expiries], [500, 1500, 100])
+
+    def test_missing_capacity_unit_is_treated_as_credits(self) -> None:
+        """旧响应/夹具没有 CapacityUnit 字段时保持原口径（按 credits 计入）。"""
+        ok, credits, _, _ = self._fetch([
+            {'CycleCapacitySize': 100, 'CycleCapacityRemain': 42},
+        ])
+        self.assertTrue(ok)
+        self.assertEqual(credits, 42)
+
     def test_sorted_ascending_by_expiry(self) -> None:
         """升序是前端的隐含契约：它直接取 [0] 当「最近一笔」显示倒计时。"""
         now = int(time.time())

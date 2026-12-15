@@ -301,6 +301,12 @@ def _parse(row) -> dict:
     }
 
 
+def get_key(key_id: int) -> dict | None:
+    """按 id 取一把密钥的公开字段（不含明文 token）；不存在返回 None。"""
+    row = db.query_one('SELECT * FROM api_keys WHERE id = ?', (int(key_id),))
+    return _parse(row) if row else None
+
+
 def list_keys() -> list[dict]:
     """全部密钥，附带 `packet_id`（来源红包）。
 

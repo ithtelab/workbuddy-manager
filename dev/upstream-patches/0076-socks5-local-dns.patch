@@ -1,0 +1,472 @@
+diff --git a/internal/upstream/socks5_dial.go b/internal/upstream/socks5_dial.go
+new file mode 100644
+index 0000000..16d659a
+--- /dev/null
++++ b/internal/upstream/socks5_dial.go
+@@ -0,0 +1,223 @@
++package upstream
++
++import (
++	"context"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"net"
++	"net/url"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// newLocalSocks5Dialer 构造 `socks5://` 的拨号器：**本机解析**目标域名，再把
++// IP 交给 SOCKS5 代理（curl 的 socks5:// 语义，issue #503）。
++//
++// 为什么不能直接用 http.Transport.Proxy：Go 标准库的 socks5 拨号一律把域名发
++// 给代理解析（等于 socks5h://）。有些代理（或代理的远端 DNS）解析不了目标域名，
++// curl --socks5 能通而网关报错/超时。这里把 Transport.Proxy 设为 nil，由
++// DialContext 完成 SOCKS5 握手；http.Transport 仍按原始 URL 的域名做 TLS SNI
++// 与证书校验，不因拨号使用 IP 而受影响。
++func newLocalSocks5Dialer(proxyURL *url.URL) func(ctx context.Context, network, addr string) (net.Conn, error) {
++	proxyAddr := proxyURL.Host
++	var user, pass string
++	if proxyURL.User != nil {
++		user = proxyURL.User.Username()
++		pass, _ = proxyURL.User.Password()
++	}
++	base := newDialer()
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		if network != "tcp" && network != "tcp4" && network != "tcp6" {
++			return nil, fmt.Errorf("socks5: unsupported network %q", network)
++		}
++		host, portStr, err := net.SplitHostPort(addr)
++		if err != nil {
++			return nil, fmt.Errorf("socks5: invalid target %q: %w", addr, err)
++		}
++		portNum, err := strconv.ParseUint(portStr, 10, 16)
++		if err != nil {
++			return nil, fmt.Errorf("socks5: invalid target port %q", portStr)
++		}
++		ips, err := resolveLocalTarget(ctx, network, host)
++		if err != nil {
++			return nil, err
++		}
++		var lastErr error
++		for _, ip := range ips {
++			conn, derr := dialSocks5(ctx, base, proxyAddr, user, pass, ip, uint16(portNum))
++			if derr == nil {
++				return conn, nil
++			}
++			lastErr = derr
++			if ctx.Err() != nil {
++				break
++			}
++		}
++		if lastErr == nil {
++			lastErr = fmt.Errorf("socks5: no usable address for %s", host)
++		}
++		return nil, lastErr
++	}
++}
++
++// resolveLocalTarget 本机解析目标主机；IP 字面量直接使用，不做 DNS 查询。
++func resolveLocalTarget(ctx context.Context, network, host string) ([]net.IP, error) {
++	if ip := net.ParseIP(host); ip != nil {
++		return []net.IP{ip}, nil
++	}
++	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
++	if err != nil {
++		return nil, fmt.Errorf("socks5: local resolve %q failed: %w", host, err)
++	}
++	out := make([]net.IP, 0, len(addrs))
++	for _, a := range addrs {
++		if network == "tcp4" && a.IP.To4() == nil {
++			continue
++		}
++		if network == "tcp6" && a.IP.To4() != nil {
++			continue
++		}
++		out = append(out, a.IP)
++	}
++	if len(out) == 0 {
++		return nil, fmt.Errorf("socks5: local resolve %q returned no matching address", host)
++	}
++	return out, nil
++}
++
++// dialSocks5 与代理建立 TCP 连接并完成 SOCKS5 握手（支持无认证与用户名/密码）。
++// 目标用已解析的 IP 发送（ATYP IPv4/IPv6），域名不会发给代理。
++func dialSocks5(ctx context.Context, base *net.Dialer, proxyAddr, user, pass string,
++	target net.IP, port uint16) (net.Conn, error) {
++	conn, err := base.DialContext(ctx, "tcp", proxyAddr)
++	if err != nil {
++		return nil, fmt.Errorf("socks5 proxy %s: %w", proxyAddr, err)
++	}
++	if dl, ok := ctx.Deadline(); ok {
++		_ = conn.SetDeadline(dl)
++	}
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++	defer stop()
++	fail := func(err error) (net.Conn, error) {
++		_ = conn.Close()
++		return nil, err
++	}
++	// 1. 问候：有凭据时同时提供无认证与用户名/密码两种方法，由代理选择。
++	methods := []byte{0x00}
++	if user != "" || pass != "" {
++		methods = append(methods, 0x02)
++	}
++	greet := []byte{0x05, byte(len(methods))}
++	greet = append(greet, methods...)
++	if err := writeFull(conn, greet); err != nil {
++		return fail(fmt.Errorf("socks5 proxy %s: greeting write: %w", proxyAddr, err))
++	}
++	var resp [2]byte
++	if _, err := io.ReadFull(conn, resp[:]); err != nil {
++		return fail(fmt.Errorf("socks5 proxy %s: greeting read: %w", proxyAddr, err))
++	}
++	if resp[0] != 0x05 {
++		return fail(fmt.Errorf("socks5 proxy %s: malformed greeting version %d", proxyAddr, resp[0]))
++	}
++	switch resp[1] {
++	case 0x00:
++		// 无需认证
++	case 0x02:
++		if len(user) > 255 || len(pass) > 255 || (user == "" && pass == "") {
++			return fail(fmt.Errorf("socks5 proxy %s: requested username/password auth but credentials are invalid", proxyAddr))
++		}
++		auth := []byte{0x01, byte(len(user))}
++		auth = append(auth, user...)
++		auth = append(auth, byte(len(pass)))
++		auth = append(auth, pass...)
++		if err := writeFull(conn, auth); err != nil {
++			return fail(fmt.Errorf("socks5 proxy %s: auth write: %w", proxyAddr, err))
++		}
++		var ar [2]byte
++		if _, err := io.ReadFull(conn, ar[:]); err != nil {
++			return fail(fmt.Errorf("socks5 proxy %s: auth read: %w", proxyAddr, err))
++		}
++		if ar[0] != 0x01 || ar[1] != 0x00 {
++			return fail(fmt.Errorf("socks5 proxy %s: username/password auth failed (status %d)", proxyAddr, ar[1]))
++		}
++	default:
++		return fail(fmt.Errorf("socks5 proxy %s: no acceptable auth method (server chose %d)", proxyAddr, resp[1]))
++	}
++	// 2. CONNECT：目标只发送 IP（本地已解析），ATYP 分别为 IPv4 / IPv6。
++	req := make([]byte, 0, 4+16+2)
++	req = append(req, 0x05, 0x01, 0x00)
++	if ip4 := target.To4(); ip4 != nil {
++		req = append(req, 0x01)
++		req = append(req, ip4...)
++	} else if ip16 := target.To16(); ip16 != nil {
++		req = append(req, 0x04)
++		req = append(req, ip16...)
++	} else {
++		return fail(fmt.Errorf("socks5 proxy %s: invalid target IP", proxyAddr))
++	}
++	req = binary.BigEndian.AppendUint16(req, port)
++	if err := writeFull(conn, req); err != nil {
++		return fail(fmt.Errorf("socks5 proxy %s: connect write: %w", proxyAddr, err))
++	}
++	var hdr [4]byte
++	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
++		return fail(fmt.Errorf("socks5 proxy %s: connect read: %w", proxyAddr, err))
++	}
++	if hdr[0] != 0x05 {
++		return fail(fmt.Errorf("socks5 proxy %s: malformed connect reply version %d", proxyAddr, hdr[0]))
++	}
++	if hdr[1] != 0x00 {
++		return fail(fmt.Errorf("socks5 proxy %s: connect failed: reply code %d", proxyAddr, hdr[1]))
++	}
++	var addrLen int
++	switch hdr[3] {
++	case 0x01:
++		addrLen = 4
++	case 0x04:
++		addrLen = 16
++	case 0x03:
++		var l [1]byte
++		if _, err := io.ReadFull(conn, l[:]); err != nil {
++			return fail(fmt.Errorf("socks5 proxy %s: connect read: %w", proxyAddr, err))
++		}
++		addrLen = int(l[0])
++	default:
++		return fail(fmt.Errorf("socks5 proxy %s: unsupported bound address type %d", proxyAddr, hdr[3]))
++	}
++	if _, err := io.CopyN(io.Discard, conn, int64(addrLen+2)); err != nil {
++		return fail(fmt.Errorf("socks5 proxy %s: connect read: %w", proxyAddr, err))
++	}
++	if err := ctx.Err(); err != nil {
++		return fail(err)
++	}
++	// 握手完成后清掉临时 deadline，连接交给 http.Transport 管理。
++	_ = conn.SetDeadline(time.Time{})
++	return conn, nil
++}
++
++func writeFull(w io.Writer, b []byte) error {
++	for len(b) > 0 {
++		n, err := w.Write(b)
++		if err != nil {
++			return err
++		}
++		if n <= 0 {
++			return io.ErrShortWrite
++		}
++		b = b[n:]
++	}
++	return nil
++}
++
++// socks5HostPort 从 URL 取 host:port；缺少端口时返回错误，避免拨号到空地址。
++func socks5HostPort(u *url.URL) (string, error) {
++	if strings.TrimSpace(u.Host) == "" {
++		return "", fmt.Errorf("proxy address has no host")
++	}
++	if _, _, err := net.SplitHostPort(u.Host); err != nil {
++		return "", fmt.Errorf("proxy address has no valid host:port: %w", err)
++	}
++	return u.Host, nil
++}
+diff --git a/internal/upstream/socks5_local_dial_test.go b/internal/upstream/socks5_local_dial_test.go
+new file mode 100644
+index 0000000..e45d74a
+--- /dev/null
++++ b/internal/upstream/socks5_local_dial_test.go
+@@ -0,0 +1,174 @@
++package upstream
++
++import (
++	"context"
++	"encoding/binary"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"testing"
++)
++
++type fakeSocksReq struct {
++	atyp byte
++	host string
++	port uint16
++}
++
++func startFakeSocks5(t *testing.T, wantUser, wantPass string) (string, <-chan fakeSocksReq) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatalf("listen: %v", err)
++	}
++	t.Cleanup(func() { _ = ln.Close() })
++	ch := make(chan fakeSocksReq, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		var head [2]byte
++		if _, err := io.ReadFull(conn, head[:]); err != nil || head[0] != 0x05 {
++			return
++		}
++		methods := make([]byte, int(head[1]))
++		if _, err := io.ReadFull(conn, methods); err != nil {
++			return
++		}
++		wantAuth := wantUser != "" || wantPass != ""
++		if wantAuth {
++			hasUserPass := false
++			for _, m := range methods {
++				if m == 0x02 {
++					hasUserPass = true
++				}
++			}
++			if !hasUserPass {
++				return
++			}
++			_, _ = conn.Write([]byte{0x05, 0x02})
++			var ah [2]byte
++			if _, err := io.ReadFull(conn, ah[:]); err != nil || ah[0] != 0x01 {
++				return
++			}
++			user := make([]byte, int(ah[1]))
++			if _, err := io.ReadFull(conn, user); err != nil {
++				return
++			}
++			var pl [1]byte
++			if _, err := io.ReadFull(conn, pl[:]); err != nil {
++				return
++			}
++			pass := make([]byte, int(pl[0]))
++			if _, err := io.ReadFull(conn, pass); err != nil {
++				return
++			}
++			if string(user) != wantUser || string(pass) != wantPass {
++				_, _ = conn.Write([]byte{0x01, 0x01})
++				return
++			}
++			_, _ = conn.Write([]byte{0x01, 0x00})
++		} else {
++			_, _ = conn.Write([]byte{0x05, 0x00})
++		}
++		var rq [4]byte
++		if _, err := io.ReadFull(conn, rq[:]); err != nil || rq[0] != 0x05 || rq[1] != 0x01 {
++			return
++		}
++		rec := fakeSocksReq{atyp: rq[3]}
++		switch rq[3] {
++		case 0x01:
++			ip := make([]byte, 4)
++			if _, err := io.ReadFull(conn, ip); err != nil {
++				return
++			}
++			rec.host = net.IP(ip).String()
++		case 0x04:
++			ip := make([]byte, 16)
++			if _, err := io.ReadFull(conn, ip); err != nil {
++				return
++			}
++			rec.host = net.IP(ip).String()
++		case 0x03:
++			var l [1]byte
++			if _, err := io.ReadFull(conn, l[:]); err != nil {
++				return
++			}
++			name := make([]byte, int(l[0]))
++			if _, err := io.ReadFull(conn, name); err != nil {
++				return
++			}
++			rec.host = string(name)
++		default:
++			return
++		}
++		var pb [2]byte
++		if _, err := io.ReadFull(conn, pb[:]); err != nil {
++			return
++		}
++		rec.port = binary.BigEndian.Uint16(pb[:])
++		ch <- rec
++		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
++		// 保持片刻，让客户端读到握手成功后关闭。
++		_, _ = io.Copy(io.Discard, conn)
++	}()
++	return ln.Addr().String(), ch
++}
++
++func TestSocks5LocalSchemeResolvesLocally(t *testing.T) {
++	addr, got := startFakeSocks5(t, "u1", "p1")
++	u := &url.URL{Scheme: "socks5", User: url.UserPassword("u1", "p1"), Host: addr}
++	dial := newLocalSocks5Dialer(u)
++	conn, err := dial(context.Background(), "tcp", "localhost:443")
++	if err != nil {
++		t.Fatalf("dial through fake socks5: %v", err)
++	}
++	defer conn.Close()
++	rec := <-got
++	if rec.atyp == 0x03 {
++		t.Fatalf("socks5:// 不应把域名交给代理，收到 ATYP=domain(%q)", rec.host)
++	}
++	if rec.host != "127.0.0.1" && rec.host != "::1" {
++		t.Fatalf("本机解析结果不对：%q", rec.host)
++	}
++	if rec.port != 443 {
++		t.Fatalf("端口 = %d, want 443", rec.port)
++	}
++}
++
++func TestTransportForSocks5UsesLocalDialer(t *testing.T) {
++	ConfigureProxies(map[string]string{
++		"local":  "socks5://u:p@127.0.0.1:1080",
++		"remote": "socks5h://u:p@127.0.0.1:1080",
++		"http":   "http://127.0.0.1:8080",
++	})
++	t.Cleanup(func() { ConfigureProxies(nil) })
++
++	// socks5://：Proxy 必须为 nil（否则标准库会远端解析），DialContext 必须是自定义的。
++	local, err := TransportFor("local")
++	if err != nil {
++		t.Fatalf("local: %v", err)
++	}
++	if local.Proxy != nil {
++		t.Fatal("socks5:// 不能设置 Proxy（Go 的 socks5 拨号会远端解析）")
++	}
++	if local.DialContext == nil {
++		t.Fatal("socks5:// 缺自定义 DialContext")
++	}
++	// socks5h://：继续交给标准库（远端解析）。
++	remote, err := TransportFor("remote")
++	if err != nil {
++		t.Fatalf("remote: %v", err)
++	}
++	req := &http.Request{URL: &url.URL{Scheme: "https", Host: "api.example"}}
++	pu, perr := remote.Proxy(req)
++	if perr != nil || pu == nil || pu.Host != "127.0.0.1:1080" {
++		t.Fatalf("socks5h Proxy 不对：%v %v", pu, perr)
++	}
++	if pu.Scheme != "socks5" {
++		t.Fatalf("socks5h 交给标准库前应改写成 socks5，got %q", pu.Scheme)
++	}
++}
+diff --git a/internal/upstream/transport.go b/internal/upstream/transport.go
+index 1315c1d..9d55252 100644
+--- a/internal/upstream/transport.go
++++ b/internal/upstream/transport.go
+@@ -181,8 +181,15 @@ func RouteNames() []string {
+ 	return out
+ }
+ 
+-// normalizeProxyURL 归一化代理地址：`socks5h://` 与 `socks5://` 等价（Go 的 socks5
+-// 拨号本身把域名交给代理解析），统一成 `socks5://`；其余 scheme 原样。
++// normalizeProxyURL 校验并归一化代理地址。
++//
++// `socks5://` 与 `socks5h://` 的 DNS 语义不同（curl 口径，issue #503）：
++//   - socks5://  → 本机解析目标域名，把 IP 交给代理（很多代理的远端 DNS 不可用）；
++//   - socks5h:// → 把域名交给代理解析。
++//
++// 因此不能再像以前那样把 socks5h 归一成 socks5（Go 标准库的 socks5 拨号本身
++// 一律远端解析，会把 socks5:// 也当成 socks5h，导致本机能解析、代理不能解析的
++// 域名全部失败）。scheme 保留原样，由 TransportFor 分别构造。
+ func normalizeProxyURL(raw string) (*url.URL, error) {
+ 	v := strings.TrimSpace(raw)
+ 	if v == "" {
+@@ -193,9 +200,8 @@ func normalizeProxyURL(raw string) (*url.URL, error) {
+ 		return nil, fmt.Errorf("invalid proxy address: %w", err)
+ 	}
+ 	switch strings.ToLower(u.Scheme) {
+-	case "socks5h":
+-		u.Scheme = "socks5"
+-	case "socks5", "http", "https":
++	case "socks5", "socks5h", "http", "https":
++		u.Scheme = strings.ToLower(u.Scheme)
+ 	default:
+ 		return nil, fmt.Errorf("unsupported proxy scheme %q (want http/https/socks5/socks5h)", u.Scheme)
+ 	}
+@@ -238,7 +244,27 @@ func TransportFor(name string) (*http.Transport, error) {
+ 		return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
+ 	}
+ 	tr := newTransport()
+-	tr.Proxy = http.ProxyURL(u)
++	if strings.EqualFold(u.Scheme, "socks5") {
++		if _, err := socks5HostPort(u); err != nil {
++			return nil, fmt.Errorf("出口线路 %q 的地址无效：%w", name, err)
++		}
++		// socks5:// = 本机解析 DNS 后把 IP 交给代理（issue #503）。标准库的
++		// ProxyURL(socks5) 一律远端解析，所以这里不能用 Proxy，改用自己的
++		// DialContext 完成 SOCKS5 握手；TLS 的 SNI/证书校验仍由
++		// http.Transport 用原始域名完成。
++		tr.Proxy = nil
++		tr.DialContext = newLocalSocks5Dialer(u)
++	} else {
++		// socks5h:// 与 http/https 继续交给标准库处理（socks5h 在标准库里
++		// 只认 socks5 这个 scheme 名，这里只改副本，不影响缓存/展示）。
++		if strings.EqualFold(u.Scheme, "socks5h") {
++			u2 := *u
++			u2.Scheme = "socks5"
++			tr.Proxy = http.ProxyURL(&u2)
++		} else {
++			tr.Proxy = http.ProxyURL(u)
++		}
++	}
+ 	routes.mu.Lock()
+ 	if routes.cache == nil {
+ 		routes.cache = map[string]*http.Transport{}

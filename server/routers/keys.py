@@ -224,6 +224,34 @@ def update_key(key_id: int, body: KeyPatch, user: dict = Depends(security.requir
     return updated
 
 
+@router.get('/{key_id}/usage')
+def key_usage(key_id: int, user: dict = Depends(security.current_user)) -> dict:
+    """单把密钥的额度与已用明细（issue #531）。
+
+    之前要判断「一个用户还剩多少」只能拉 `/api/keys` 全量列表再筛选；
+    这里按 id 直接返回同一把 key 的公开字段，并附上 remaining_* 便于消费。
+    不含明文 token（明文仍只走创建响应与 reveal）。
+    """
+    key = keysvc.get_key(key_id)
+    if not key:
+        raise HTTPException(status_code=404, detail='密钥不存在')
+    quota_credit = float(key.get('quota_credit') or 0)
+    used_credit = float(key.get('used_credit') or 0)
+    quota = int(key.get('quota') or 0)
+    used_tokens = int(key.get('used_tokens') or 0)
+    daily_quota = int(key.get('daily_quota') or 0)
+    daily_used = int(key.get('daily_used_tokens') or 0)
+    out = dict(key)
+    out.update({
+        'remaining_credit': (round(max(0.0, quota_credit - used_credit), 2)
+                             if quota_credit > 0 else None),
+        'remaining_tokens': (max(0, quota - used_tokens) if quota > 0 else None),
+        'daily_remaining_tokens': (max(0, daily_quota - daily_used)
+                                   if daily_quota > 0 else None),
+    })
+    return out
+
+
 @router.post('/{key_id}/reset-usage')
 def reset_usage(key_id: int, user: dict = Depends(security.require_admin)) -> dict:
     # 不存在的 id 应报 404，而不是静默成功：否则前端会提示「已重置」，
