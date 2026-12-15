@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import time
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -100,8 +101,8 @@ def list_logs(
     status: str | None = None,
     ip: str | None = None,
     days: int | None = None,
-    from_ts: int | None = Query(default=None, alias='from'),
-    to_ts: int | None = Query(default=None, alias='to'),
+    from_ts: Annotated[int | None, Query(alias='from')] = None,
+    to_ts: Annotated[int | None, Query(alias='to')] = None,
     realm: str | None = None,
     account: str | None = None,
     user: dict = Depends(security.current_user),
