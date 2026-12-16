@@ -88,7 +88,7 @@ python3 tools/turing-token/turing_token.py \
 
 ## 批量刷新账号的 device_token
 
-项目账号 auth JSON 已支持顶层 `device_token` 字段（`realm.device_token_for()` 会优先读取它并注入 `X-Device-Token`）。`sync_accounts.py` 可以遍历账号目录，为每个账号生成 Token，并原子写回顶层 `device_token`：
+项目账号 auth JSON 已支持顶层 `device_token` 字段（`realm.device_token_for()` 会优先读取它并注入 `X-Device-Token`）。`sync_accounts.py` 只遍历**国际版账号**（`auth.realm == "global"`，或缺少 realm 时域名为 `workbuddy.ai`），为这些账号生成 Token，并原子写回顶层 `device_token`。国内版账号（`realm=cn` / `codebuddy.cn`）会被跳过，保持原有写法不变：
 
 ```bash
 python3 tools/turing-token/sync_accounts.py \
@@ -101,6 +101,7 @@ python3 tools/turing-token/sync_accounts.py \
 
 行为：
 
+- 只处理国际版账号；国内版账号直接跳过，不读取也不改写其 `device_token`；
 - 以账号 `account.uid` 作为账号绑定 ID（缺失时退回文件名 stem）；
 - 只改顶层 `device_token`，保留 `account`、`auth` 及其它字段；
 - 原子替换，并保留原文件 owner / mode，避免上游容器无法继续更新；
