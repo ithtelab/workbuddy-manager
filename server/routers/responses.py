@@ -1779,6 +1779,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
 
     if mapped:
         payload['model'] = mapped
+    gateway.pin_key_realm_model(payload, key)
     if stream:
         payload.setdefault('stream_options', {})
         if isinstance(payload['stream_options'], dict):
