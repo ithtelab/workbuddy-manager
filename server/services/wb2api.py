@@ -1662,16 +1662,27 @@ def read_container_logs(limit: int = 200, timestamps: bool = True,
     `WB2API_CHAT_LOG_FILE`：上游把对话行写 stdout、业务行写 stderr，原生模式两者
     是两个文件。Docker 模式忽略它 —— `docker logs` 本来就把两路合并在一起。
     """
-    if container is None and config.WB2API_MODE == 'native':
+    if container is None and config.WB2API_MODE in ('native', 'systemd'):
         source = path or config.WB2API_LOG_FILE
-        try:
-            count = max(1, min(5000, limit))
-            mtime = source.stat().st_mtime
-            with source.open('r', encoding='utf-8', errors='replace') as fh:
-                lines = [ln.rstrip('\r\n') for ln in deque(fh, maxlen=count) if ln.strip()]
-            return (lines, mtime) if with_mtime else lines
-        except Exception:  # noqa: BLE001
-            return ([], None) if with_mtime else []
+        # systemd unit 若把 stdout/stderr 重定向到文件（StandardOutput=append:...），
+        # journal 里只有 systemd 自己的启停行、没有 chat 行；文件存在且非空时优先读
+        # 文件（issue #539），否则再回退 journalctl。
+        use_file = config.WB2API_MODE == 'native'
+        if not use_file:
+            try:
+                use_file = source.is_file() and source.stat().st_size > 0
+            except OSError:
+                use_file = False
+        if use_file:
+            try:
+                count = max(1, min(5000, limit))
+                mtime = source.stat().st_mtime
+                with source.open('r', encoding='utf-8', errors='replace') as fh:
+                    lines = [ln.rstrip('\r\n') for ln in deque(fh, maxlen=count) if ln.strip()]
+                return (lines, mtime) if with_mtime else lines
+            except Exception:  # noqa: BLE001
+                if config.WB2API_MODE == 'native':
+                    return ([], None) if with_mtime else []
 
     import subprocess
 
@@ -1701,7 +1712,10 @@ def read_container_logs(limit: int = 200, timestamps: bool = True,
 # 而带冒号的 `+00:00` 只在别的工具里常见。两种都收，否则 systemd 部署下**每一行**
 # 都匹配不上、日志静默为空 —— 账号回填与任务日志会一起失效，且没有任何报错。
 _JOURNAL_LINE = re.compile(
-    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)[+-]00:?00\s+[^\s:]+(?:\[\d+\])?:\s?(.*)$')
+    # journalctl short-iso-precise 实际带主机名字段：`<ts> <host> <ident>:`；
+    # 某些输出/测试夹具没有 host（`<ts> <ident>:`）。两者都兼容（issue #539）。
+    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)[+-]00:?00\s+'
+    r'(?:\S+\s+)?[^\s:]+(?:\[\d+\])?:\s?(.*)$')
 
 
 # LogNamespace（systemd 236+）会把某个 unit 的日志写进独立 journal namespace：

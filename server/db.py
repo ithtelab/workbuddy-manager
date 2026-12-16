@@ -631,7 +631,11 @@ def _explain_db_open_failure(exc: Exception) -> str:
         '       WB_DATA_VOLUME=wb-manager-data\n'
         '     再执行 docker compose up -d —— 命名卷首次创建会继承镜像内目录的\n'
         '     属主，不需要 chown。旧版 compose 没有这个变量时，把挂载整行改成\n'
-        '     `- wb-manager-data:/app/data`，并在文件末尾加顶层 `volumes:` 声明。'
+        '     `- wb-manager-data:/app/data`，并在文件末尾加顶层 `volumes:` 声明。\n'
+        '  ③ 权限已确认（目录 777 / 属主 10001）但仍报 `disk I/O error`：\n'
+        '     文件系统可能不支持 SQLite 的锁/WAL（SMB/NFS/部分虚拟化盘、老内核\n'
+        '     bind mount）。新版会自动尝试降级 DELETE 模式；仍失败请把数据目录\n'
+        '     换到本地盘或命名卷（见上一条 WB_DATA_VOLUME）。'
     )
     return '\n'.join(lines)
 
@@ -657,6 +661,27 @@ def _recover_interrupted_swap() -> None:
         pass
 
 
+def _set_journal_mode(conn: sqlite3.Connection) -> str:
+    """优先 WAL；文件系统不支持 WAL 时降级 DELETE（issue #538）。
+
+    某些文件系统（SMB/NFS、部分虚拟化/网络盘、老内核上的 bind mount）无法创建
+    SQLite 的 WAL 共享内存文件，`PRAGMA journal_mode=WAL` 会报 `disk I/O error`，
+    即使目录权限已经是 777。WAL 只是并发性能优化；降级 DELETE 后单进程面板仍可
+    正常读写，不让整个服务因为文件系统能力起不来。若 DELETE 也失败，抛出原始
+    WAL 错误（交给 connect 的统一说明）。
+    """
+    try:
+        conn.execute('PRAGMA journal_mode=WAL')
+        return 'wal'
+    except sqlite3.OperationalError as wal_exc:
+        try:
+            conn.execute('PRAGMA journal_mode=DELETE')
+        except sqlite3.OperationalError:
+            raise wal_exc from None
+        logger.warning('WAL 不可用（%s），已降级为 DELETE journal 模式', wal_exc)
+        return 'delete'
+
+
 def connect() -> sqlite3.Connection:
     global _conn
     if _conn is None:
@@ -668,7 +693,7 @@ def connect() -> sqlite3.Connection:
         try:
             _conn = sqlite3.connect(str(config.DB_PATH), check_same_thread=False)
             _conn.row_factory = sqlite3.Row
-            _conn.execute('PRAGMA journal_mode=WAL')
+            _set_journal_mode(_conn)
             _conn.execute('PRAGMA synchronous=NORMAL')
             # WAL 单文件上限（issue #492）：大 DELETE 后不会自动缩文件，但 checkpoint
             # 时超过这个上限的 `-wal` 会被截断，避免长期运行后伴生文件无限增长。
