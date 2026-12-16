@@ -465,6 +465,7 @@
     "skipTasksSavedOff": "已恢復該帳號參與定時任務",
     "weightInvalid": "請填 0.1 到 100 之間的數字（留空 = 預設 1）",
     "checkinSkippedNote": "（另有 {skipped} 個帳號不支援簽到，已跳過）",
+    "checkinInactiveNote": "（另有 {inactive} 個帳號已停用或登入狀態失效，未傳送簽到請求）",
     "checkinSkipTasksNote": "（另有 {n} 個帳號已設定不參與定時任務，已跳過）",
     "checkinDoneTitle": "今日已簽到（{at}），無需重複",
     "checkinAlreadyNote": "（{n} 個帳號今日已簽到，已跳過）",

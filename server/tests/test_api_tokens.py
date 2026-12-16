@@ -66,11 +66,15 @@ class ApiTokenTest(unittest.TestCase):
     def setUp(self) -> None:
         # 令牌校验失败会走按 IP 的失败计数（防爆破）。用例里会刻意发坏令牌，
         # 必须每次清干净，否则后面的登录会被自己锁掉（429）。
+        self._orig_checkin_delay = (config.CHECKIN_DELAY_MIN_SECONDS,
+                                    config.CHECKIN_DELAY_MAX_SECONDS)
+        config.CHECKIN_DELAY_MIN_SECONDS = config.CHECKIN_DELAY_MAX_SECONDS = 0
         security._fail.clear()
         security._user_fail.clear()
         self.c.cookies.clear()
 
     def tearDown(self) -> None:
+        config.CHECKIN_DELAY_MIN_SECONDS, config.CHECKIN_DELAY_MAX_SECONDS = self._orig_checkin_delay
         security._fail.clear()
         security._user_fail.clear()
         self.c.cookies.clear()

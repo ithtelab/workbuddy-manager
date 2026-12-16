@@ -110,6 +110,33 @@ class GlobalCheckinRequestTest(unittest.TestCase):
         self.assertRegex(second, r'^[0-9a-f]{32}$')
         self.assertNotEqual(first, second)
 
+    def test_global_checkin_pins_complete_desktop_profile(self) -> None:
+        """通用出站默认 5.11.3 时，签到不能拼成 5.11.3 + 5.12.5 的 Chromium 内核。"""
+        with mock.patch.object(realm, 'client_version', return_value='5.11.3'):
+            h = realm.checkin_headers('global', GLOBAL_AUTH)
+            ua = realm.checkin_ua('global')
+        self.assertEqual(h['X-Client-Version'], '5.12.5')
+        self.assertEqual(ua, CAPTURED_UA)
+        self.assertIn('WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5', ua)
+        self.assertNotIn('5.11.3', ua)
+
+    def test_global_without_device_token_uses_stable_fingerprint(self) -> None:
+        """没有真实 X-Device-Token 时退回与 chat/billing 同源的稳定设备头。"""
+        auth = dict(GLOBAL_AUTH)
+        auth.pop('device_token')
+        with mock.patch.object(realm, 'device_token_for', return_value=''):
+            h = realm.checkin_headers('global', auth)
+        fp = realm.device_fingerprint_headers(auth['uid'])
+        self.assertNotIn('X-Device-Token', h)
+        self.assertEqual(h.get('X-Machine-ID'), fp['X-Machine-ID'])
+        self.assertEqual(h.get('X-Session-ID'), fp['X-Session-ID'])
+        self.assertRegex(h['X-Machine-ID'], r'^[0-9a-f]{36}$')
+        self.assertRegex(h['X-Session-ID'], r'^[0-9a-f]{36}$')
+        # 稳定头不能把被禁的 Origin/Referer/X-CodeBuddy-Request 又带回来。
+        for key in ('Origin', 'Referer', 'X-CodeBuddy-Request', 'X-Requested-With',
+                    'Accept-Language'):
+            self.assertNotIn(key, h)
+
     def test_global_already_checked_in_english(self) -> None:
         code, message, _ = self._run({'code': 10001, 'msg': 'Already checked in today'})
         self.assertEqual(code, 10001)

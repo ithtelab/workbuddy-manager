@@ -51,8 +51,10 @@ DEFAULT_GLOBAL_BASE = 'https://www.workbuddy.ai'
 GLOBAL_ORIGIN = 'https://www.workbuddy.ai'
 CN_ORIGIN = 'https://www.codebuddy.cn'
 
-# 2026-12-16 抓包：官方 WorkBuddy AI 5.12.5 国际版桌面端签到请求的浏览器运行时版本段。
-# 客户端版本号仍取 client_version()（upstream.client_version），不写死为抓包版本。
+# 2026-12-16 抓包：官方 WorkBuddy AI 5.12.5 国际版桌面端签到请求的完整运行时画像。
+# 版本号、Chrome、Electron 必须成套使用：通用出站默认值是 5.11.3，若只取它拼
+# 5.12.5 抓包里的浏览器内核，会得到「旧版本号 + 新内核」的自相矛盾指纹。
+GLOBAL_CHECKIN_CLIENT_VERSION = '5.12.5'
 GLOBAL_CHECKIN_CHROME_VERSION = '138.0.7204.251'
 GLOBAL_CHECKIN_ELECTRON_VERSION = '37.10.3'
 
@@ -492,7 +494,7 @@ def checkin_ua(realm: Realm) -> str:
     """签到接口的 User-Agent。
 
     国内版沿用单段 `WorkBuddy/<ver>`（billing_ua）。
-    国际版按 2026-12-16 抓包使用官方桌面端完整 Electron UA：
+    国际版按 2026-12-16 抓包使用官方桌面端完整 Electron UA（版本与内核成套固定）：
 
         Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
         (KHTML, like Gecko) WorkBuddyAI/<ver> workbuddy-ai/<ver>
@@ -504,7 +506,7 @@ def checkin_ua(realm: Realm) -> str:
         return ''
     if realm != GLOBAL:
         return billing_ua()
-    ver = client_version()
+    ver = GLOBAL_CHECKIN_CLIENT_VERSION
     return (
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
         '(KHTML, like Gecko) '
@@ -530,6 +532,10 @@ def checkin_headers(realm: Realm, auth: dict | str | None = None) -> dict:
 
     因此国际版**不**复用通用 billing_headers 里的 Origin/Referer/
     X-CodeBuddy-Request/X-Requested-With/Accept-Language 或单段 billing UA。
+
+    设备身份：真实 X-Device-Token 来自官方桌面端 SDK，不能伪造。若账号/配置里
+    没有真实凭据，就退回到与国内版、chat/billing 完全一致的稳定派生头
+    X-Machine-ID / X-Session-ID，避免同账号在签到与聊天链路上呈现不同设备。
     """
     if realm != GLOBAL:
         if isinstance(auth, str):
@@ -538,7 +544,7 @@ def checkin_headers(realm: Realm, auth: dict | str | None = None) -> dict:
     if isinstance(auth, str):
         auth = {'access_token': auth}
     auth = auth if isinstance(auth, dict) else {}
-    ver = client_version()
+    ver = GLOBAL_CHECKIN_CLIENT_VERSION
     h: dict[str, str] = {
         'Accept': 'application/json',
         'Content-Type': 'application/json',
@@ -566,6 +572,10 @@ def checkin_headers(realm: Realm, auth: dict | str | None = None) -> dict:
     dt = device_token_for(auth)
     if dt:
         h['X-Device-Token'] = dt
+    else:
+        # 没有真实设备凭据时不能空着：复用按 uid 稳定派生的虚拟设备指纹，
+        # 与 billing_headers / 上游 CommonHeaders 的 chat 路径保持同源。
+        h.update(device_fingerprint_headers(uid))
     return h
 
 

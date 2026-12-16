@@ -58,6 +58,9 @@ class _GroupCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self._orig = (config.AUTH_DIR, config.DB_PATH, config.USERS_FILE)
+        self._orig_checkin_delay = (config.CHECKIN_DELAY_MIN_SECONDS,
+                                    config.CHECKIN_DELAY_MAX_SECONDS)
+        config.CHECKIN_DELAY_MIN_SECONDS = config.CHECKIN_DELAY_MAX_SECONDS = 0
         root = Path(self._tmp.name)
         config.AUTH_DIR = root / 'default-auths'
         config.AUTH_DIR.mkdir()
@@ -85,6 +88,7 @@ class _GroupCase(unittest.TestCase):
             db._conn.close()
         db._conn = None
         config.AUTH_DIR, config.DB_PATH, config.USERS_FILE = self._orig
+        config.CHECKIN_DELAY_MIN_SECONDS, config.CHECKIN_DELAY_MAX_SECONDS = self._orig_checkin_delay
         try:
             self._tmp.cleanup()
         except PermissionError:

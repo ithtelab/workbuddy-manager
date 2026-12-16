@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import sys
 import tempfile
 import unittest
@@ -50,6 +51,9 @@ class CheckinAllScopeTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self._orig = (config.AUTH_DIR, config.DB_PATH, config.USERS_FILE)
+        self._orig_checkin_delay = (config.CHECKIN_DELAY_MIN_SECONDS,
+                                    config.CHECKIN_DELAY_MAX_SECONDS)
+        config.CHECKIN_DELAY_MIN_SECONDS = config.CHECKIN_DELAY_MAX_SECONDS = 0
         root = Path(self._tmp.name)
         config.AUTH_DIR = root / 'auths'
         config.DB_PATH = root / 'm.db'
@@ -77,6 +81,7 @@ class CheckinAllScopeTest(unittest.TestCase):
             self._db._conn.close()
         self._db._conn = None
         config.AUTH_DIR, config.DB_PATH, config.USERS_FILE = self._orig
+        config.CHECKIN_DELAY_MIN_SECONDS, config.CHECKIN_DELAY_MAX_SECONDS = self._orig_checkin_delay
         self._tmp.cleanup()
 
     def _run(self, accounts: list, realm_by_uid: dict) -> dict:
@@ -163,6 +168,58 @@ class CheckinAllScopeTest(unittest.TestCase):
         self.assertEqual(out['total'], 2)
         self.assertEqual(out['succeeded'], 2)
         self.assertEqual(out['skipped'], 0)
+
+    def test_disabled_and_invalid_accounts_are_not_contacted(self) -> None:
+        """已禁用 / 登录态失效 / 令牌过期的账号不应再被拿去打上游。"""
+        accounts = [
+            _acc('workbuddy-ok.json', GL_UID, '正常号'),
+            _acc('workbuddy-ban.json', CN_UID, '被限制号', disabled=True,
+                 invalid_reason='账号存在异常行为'),
+            _acc('workbuddy-dead.json', CN2_UID, '失效号', needs_relogin=True,
+                 invalid_reason='登录态失效（被上游作废），需重登'),
+            _acc('workbuddy-manual.json', ENT_UID, '手停号', manual_disabled=True),
+        ]
+        realm_by = {GL_UID: 'global', CN_UID: 'cn', CN2_UID: 'cn', ENT_UID: 'cn'}
+        out = self._run(accounts, realm_by)
+        self.assertEqual(out['total'], 1)
+        self.assertEqual(out['succeeded'], 1)
+        self.assertEqual(out['inactive'], 3)
+        self.assertEqual(out['skipped'], 0)
+        self.assertEqual(out['__checkin_calls'], 1, '只有正常号可以发签到请求')
+        rows = {r['nickname']: r for r in out['results']}
+        for name in ('被限制号', '失效号', '手停号'):
+            self.assertTrue(rows[name]['inactive'])
+            self.assertTrue(rows[name]['skipped'])
+            self.assertEqual(rows[name]['code'], -2)
+
+    def test_manual_batch_is_serial_with_random_gaps(self) -> None:
+        """手动全部签到也必须有随机间隔，不能再 5 并发秒签。"""
+        from server.services import taskpacing
+        accounts = [_acc('workbuddy-a.json', CN_UID, '甲'),
+                    _acc('workbuddy-b.json', CN2_UID, '乙'),
+                    _acc('workbuddy-g.json', GL_UID, '丙')]
+        config.CHECKIN_DELAY_MIN_SECONDS, config.CHECKIN_DELAY_MAX_SECONDS = 4, 9
+        slept: list[float] = []
+
+        async def fake_sleep(delay):
+            slept.append(delay)
+
+        with mock.patch.object(taskpacing.asyncio, 'sleep', side_effect=fake_sleep), \
+             mock.patch.object(taskpacing.random, 'randint', return_value=7) as draw:
+            out = self._run(accounts, {CN_UID: 'cn', CN2_UID: 'cn', GL_UID: 'global'})
+        self.assertEqual(out['succeeded'], 3)
+        self.assertEqual(slept, [7, 7], '3 个真实请求之间应有 2 个随机间隔')
+        self.assertEqual([c.args for c in draw.call_args_list], [(4, 9), (4, 9)])
+
+    def test_soft_reject_is_not_retried_automatically(self) -> None:
+        """歧义的 10001 软拒绝只上报一次，不能再 5s/15s 自动追打。"""
+        from server.routers import accounts as accounts_router
+        call = mock.AsyncMock(return_value=(-3, '签到失败，请稍后重试'))
+        with mock.patch.object(accounts_router.tencent, 'checkin', call):
+            code, msg = asyncio.run(accounts_router._checkin_with_retry({}, 'global'))
+        self.assertEqual(code, -3)
+        self.assertIn('稍后重试', msg)
+        self.assertEqual(call.await_count, 1)
 
 
 if __name__ == '__main__':

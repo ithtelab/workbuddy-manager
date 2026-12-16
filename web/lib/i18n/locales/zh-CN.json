@@ -465,6 +465,7 @@
     "skipTasksSavedOff": "已恢复该账号参与定时任务",
     "weightInvalid": "请填 0.1 到 100 之间的数字（留空 = 默认 1）",
     "checkinSkippedNote": "（另有 {skipped} 个账号不支持签到，已跳过）",
+    "checkinInactiveNote": "（另有 {inactive} 个账号已禁用或登录态失效，未发送签到请求）",
     "checkinSkipTasksNote": "（另有 {n} 个账号已设置不参与定时任务，已跳过）",
     "checkinDoneTitle": "今日已签到（{at}），无需重复",
     "checkinAlreadyNote": "（{n} 个账号今日已签到，已跳过）",
