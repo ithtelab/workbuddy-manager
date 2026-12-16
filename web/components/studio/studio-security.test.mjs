@@ -760,6 +760,8 @@ test('the poller hands the result link to the page when a task completes', async
   assert.equal(updates.at(-1).status, 'completed');
   assert.equal(done.length, 1);
   assert.equal(done[0].url, link);
+  assert.equal(done[0].credit, 57.14);
+  assert.equal(updates.at(-1).credit, 57.14);
   poller.stop();
 });
 

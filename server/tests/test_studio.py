@@ -568,7 +568,7 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(row['completion_tokens'], 120)
         self.assertAlmostEqual(row['credit'], 57.14)
 
-    def test_studio_task_404_immediately_settles_failed(self) -> None:
+    def test_studio_task_404_remains_retryable(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             if request.method == 'POST':
                 return httpx.Response(200, json={'id': 'gone-task', 'status': 'queued'})
@@ -579,8 +579,8 @@ class StudioTest(unittest.TestCase):
             response = self.client.get('/api/studio/videos/gone-task')
         self.assertEqual(response.status_code, 404, response.text)
         row = self._log('gone-task')
-        self.assertEqual(row['settled'], 1)
-        self.assertEqual(row['task_status'], 'failed')
+        self.assertEqual(row['settled'], 0)
+        self.assertEqual(row['task_status'], 'query_error')
 
     def test_clean_optimized_strips_wrappers(self) -> None:
         self.assertEqual(studio._clean_optimized('  「一只猫」 '), '一只猫')

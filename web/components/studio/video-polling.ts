@@ -162,8 +162,8 @@ export function createVideoPoller(options: VideoPollerOptions) {
     options.onUpdate(taskId, patch);
   };
 
-  const finish = (job: VideoPollJob, status: string, error: string, url = '') => {
-    const patch: VideoPollPatch = {status, error};
+  const finish = (job: VideoPollJob, status: string, error: string, url = '', metadata: VideoPollPatch = {}) => {
+    const patch: VideoPollPatch = {...metadata, status, error};
     // 回执没带直链时保留已有的（例如重新打开页面后补取到的那一条）。
     if (url) patch.url = url;
     const finished = {...job, ...patch};
@@ -212,13 +212,7 @@ export function createVideoPoller(options: VideoPollerOptions) {
           const status = normaliseVideoStatus(response.status) || latest.status;
           const error = videoErrorText(response.error);
           failures.delete(job.id);
-          if (isFinalVideoStatus(status)) {
-            finish(latest, status, error, isDoneVideoStatus(status) ? videoResultUrl(response) : '');
-            continue;
-          }
-
-          updateJob(job.id, {
-            status,
+          const metadata: VideoPollPatch = {
             progress:
               typeof response.progress === 'number' && Number.isFinite(response.progress)
                 ? clampProgress(response.progress)
@@ -234,8 +228,13 @@ export function createVideoPoller(options: VideoPollerOptions) {
               String(response.seconds).trim()
                 ? String(response.seconds)
                 : latest.seconds,
-            error,
-          });
+          };
+          if (isFinalVideoStatus(status)) {
+            const url = isDoneVideoStatus(status) ? videoResultUrl(response) : '';
+            finish(latest, status, error, url, metadata);
+          } else {
+            updateJob(job.id, {...metadata, status, error});
+          }
         } catch (error) {
           if (!active || currentController.signal.aborted) return;
           const latest = jobs.find((item) => item.id === job.id);

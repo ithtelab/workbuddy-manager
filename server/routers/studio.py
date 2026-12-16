@@ -303,15 +303,7 @@ def _observe_studio_video(*, ip: str, ua: str | None, payload: object, status: i
 def _note_studio_video_error(task_id: str, status: int, latency: int,
                              ip: str, ua: str | None, error: str | None) -> None:
     try:
-        if status == 404:
-            db.settle_studio_video_log(
-                ts=int(time.time()), key_id=None, ip=db._clean(ip, 64),
-                model='', mapped_model='', task_id=task_id,
-                task_status='failed', status=404, latency_ms=latency,
-                ua=db._clean(ua, 512), error=db._clean(error, 500) if error else None,
-                prompt_tokens=0, completion_tokens=0, credit=None,
-                account=None, account_expected=0)
-            return
+        # 网关重启后可能暂时找不到任务，保留待对账状态直到明确终态或 TTL 到期。
         if db.update_studio_video_status(task_id, 'query_error', error=error):
             return
         gateway._record(None, ip, '', '', status, 0, 0, latency, ua, error, False,

@@ -233,7 +233,7 @@ def _first_int(usage: dict, names: tuple[str, ...]) -> int:
 def _media_usage(usage: object) -> tuple[dict, int, int, float | None]:
     data = usage if isinstance(usage, dict) else {}
     pt = _first_int(data, ('prompt_tokens', 'input_tokens', 'input_image_tokens'))
-    ct = _first_int(data, ('completion_tokens', 'output_tokens', 'output_video_tokens',
+    ct = _first_int(data, ('completion_tokens', 'output_tokens', 'output_image_tokens', 'output_video_tokens',
                            'image_tokens', 'total_tokens'))
     return data, pt, ct, gateway._usage_credit(data)
 
@@ -272,13 +272,23 @@ def _safe_task_id(task_id: str) -> tuple[str | None, Response | None]:
     return value, None
 
 
-def _video_task_owned(key_id: int, task_id: str) -> bool:
-    """任务归属只看本端已登记的 (key_id, task_id) video 记录，不向上游探口风。"""
-    return db.query_one(
-        "SELECT 1 FROM request_logs WHERE key_id = ? AND task_id = ? "
+def _video_task_upstream(key_id: int, task_id: str) -> tuple[dict | None, Response | None]:
+    """只按提交记录选路；密钥改绑后也不能向其他上游发送任务号。"""
+    row = db.query_one(
+        "SELECT video_upstream_id FROM request_logs WHERE key_id = ? AND task_id = ? "
         "AND COALESCE(protocol, 'chat') = 'video' LIMIT 1",
         (key_id, _clean_task_id(task_id)),
-    ) is not None
+    )
+    if row is None:
+        return None, _video_task_not_found()
+    upstream = _upstream_from_snapshot(row['video_upstream_id'])
+    if upstream is None:
+        return None, gateway._oai_error('该任务的原上游不可用', 503, 'api_error', 'upstream_unavailable')
+    return upstream, None
+
+
+def _authorize_video_read(request: Request):
+    return gateway._authorize(request, None, is_model_list=True, video_task_read=True, protocol='video')
 
 
 def _clean_task_id(task_id: str) -> str:
@@ -387,16 +397,14 @@ def _video_read_timeout(body: dict) -> float:
     timeout = float(upstreamtimeout.read_timeout_seconds())
     if body.get('wait') is not True:
         return timeout
+    # 与随包网关 videoWait 一致，默认 15 分钟，最多 30 分钟。
     raw = body.get('timeout_seconds')
-    if raw is None or isinstance(raw, bool):
-        return timeout
     try:
-        requested = float(raw)
-    except (TypeError, ValueError):
-        return timeout
-    if requested <= 0:
-        return timeout
-    return max(timeout, min(requested, 3600.0) + 30.0)
+        seconds = 0 if isinstance(raw, bool) else int(raw)
+    except (TypeError, ValueError, OverflowError):
+        seconds = 0
+    wait = min(seconds, 1800) if seconds > 0 else 900
+    return max(timeout, wait + 30.0)
 
 
 def _settle_video(*, key: dict, ip: str, model: str, mapped: str, task_id: str,
@@ -408,6 +416,14 @@ def _settle_video(*, key: dict, ip: str, model: str, mapped: str, task_id: str,
     _, pt, ct, credit = _media_usage(usage)
     ts = int(time.time())
     try:
+        # 查询可能省略模型或只返回裸名，不能覆盖提交时的别名及跨区映射。
+        row = db.query_one(
+            'SELECT model, mapped_model FROM request_logs WHERE key_id = ? AND task_id = ? '
+            "AND protocol = 'video' LIMIT 1", (key['id'], task_id),
+        )
+        if row:
+            model = row['model'] or model
+            mapped = row['mapped_model'] or mapped
         claimed = db.settle_video_request_log(
             key_id=key['id'], ip=ip, model=model, mapped_model=mapped, task_id=task_id,
             task_status=task_status, status=status, latency_ms=latency, ua=ua,
@@ -424,17 +440,6 @@ def _settle_video(*, key: dict, ip: str, model: str, mapped: str, task_id: str,
                 return
             if not db.enrich_video_request_log_usage(key['id'], task_id, pt, ct, credit):
                 return
-        if not model or not mapped:
-            # 下载口只有字节、查询回执也可能省略 model；沿用提交时记录的模型，
-            # 避免 usage_daily 分裂出一个空模型行。
-            row = db.query_one(
-                'SELECT model, mapped_model FROM request_logs WHERE key_id = ? AND task_id = ? '
-                "AND COALESCE(protocol, 'chat') = 'video' LIMIT 1",
-                (key['id'], task_id),
-            )
-            if row:
-                model = model or str(row['model'] or '')
-                mapped = mapped or str(row['mapped_model'] or '')
         total = pt + ct
         keysvc.touch(key, ip, total, credit)
         db.bump_usage(key['id'], db._clean(mapped or model, 128), pt, ct, credit,
@@ -474,12 +479,8 @@ def _note_video_error(*, key: dict, ip: str, ua: str | None, task_id: str,
             (key['id'], task_id),
         )
         if exists:
-            if status == 404:
-                _settle_video(key=key, ip=ip, model='', mapped='', task_id=task_id,
-                              task_status='failed', status=status, latency=latency,
-                              ua=ua, usage={}, error=error)
-            else:
-                db.update_video_task_status(key['id'], task_id, 'query_error', error=error)
+            # 网关重启后的分批探测也会返回 404。只有明确终态或 TTL 到期才能结算。
+            db.update_video_task_status(key['id'], task_id, 'query_error', error=error)
         else:
             gateway._record(
                 key, ip, '', '', status, 0, 0, latency, ua, error, False,
@@ -642,10 +643,15 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
     if upstream_err:
         return upstream_err
     reservation_id = uuid.uuid4().hex
+    read_timeout = _video_read_timeout(body)
+    submitted_at = int(time.time())
+    # 同步生成额外覆盖连接及回执落库时间，异步丢回执仍按普通 TTL 回收。
+    deadline = submitted_at + int(read_timeout) + 30 if body.get('wait') is True else None
     try:
         reserved = db.reserve_video_task(
             reservation_id=reservation_id, key_id=key['id'], max_pending=VIDEO_TASK_MAX_PENDING,
-            ts=int(time.time()), ip=ip, model=requested_model or '', mapped_model=mapped or '',
+            ts=submitted_at, submit_deadline=deadline, ip=ip,
+            model=requested_model or '', mapped_model=mapped or '',
             ua=request.headers.get('user-agent'), upstream_id=upstream.get('id'))
         if reserved != 'ok':
             if reserved == 'task_limit':
@@ -666,7 +672,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
     started = time.time()
     try:
         async with grouppool.upstream_client(
-                upstream, _video_read_timeout(body), connect=5) as client:
+                upstream, read_timeout, connect=5) as client:
             async with client.stream('POST', url, json=body, headers=headers) as resp:
                 payload, response_raw = await _read_response_payload(resp, VIDEO_TASK_RESPONSE_MAX_BYTES)
         latency = int((time.time() - started) * 1000)
@@ -765,14 +771,11 @@ async def _proxy_video_task(request: Request, task_id: str) -> Response:
     if err:
         return err
     assert task_id is not None
-    key, ip, err = gateway._authorize(request, None, is_model_list=True, protocol='video')
+    key, ip, err = _authorize_video_read(request)
     if err:
         return err
     assert key is not None
-    if not _video_task_owned(key['id'], task_id):
-        return _video_task_not_found()
-    upstream, upstream_err = gateway._upstream_for(
-        key, ip=ip, model='', mapped='', ua=request.headers.get('user-agent'), protocol='video')
+    upstream, upstream_err = _video_task_upstream(key['id'], task_id)
     if upstream_err:
         return upstream_err
     slot_err = _acquire_media_slot(key['id'])
@@ -832,14 +835,11 @@ async def _proxy_video_content(request: Request, task_id: str) -> Response:
     if err:
         return err
     assert task_id is not None
-    key, ip, err = gateway._authorize(request, None, is_model_list=True, protocol='video')
+    key, ip, err = _authorize_video_read(request)
     if err:
         return err
     assert key is not None
-    if not _video_task_owned(key['id'], task_id):
-        return _video_task_not_found()
-    upstream, upstream_err = gateway._upstream_for(
-        key, ip=ip, model='', mapped='', ua=request.headers.get('user-agent'), protocol='video')
+    upstream, upstream_err = _video_task_upstream(key['id'], task_id)
     if upstream_err:
         return upstream_err
     slot_err = _acquire_media_slot(key['id'])
@@ -964,7 +964,7 @@ async def videos_generations(request: Request) -> Response:
 
 @router.post('/v1/videos/tasks')
 async def videos_tasks(request: Request) -> Response:
-    key, ip, err = _authorize_before_body(request, 'video')
+    key, ip, err = _authorize_video_read(request)
     if err:
         return err
     assert key is not None
@@ -991,10 +991,7 @@ async def _videos_tasks_authorized(request: Request, key: dict, ip: str) -> Resp
     if err:
         return err
     assert task_id is not None
-    if not _video_task_owned(key['id'], task_id):
-        return _video_task_not_found()
-    upstream, upstream_err = gateway._upstream_for(
-        key, ip=ip, model='', mapped='', ua=request.headers.get('user-agent'), protocol='video')
+    upstream, upstream_err = _video_task_upstream(key['id'], task_id)
     if upstream_err:
         return upstream_err
     started = time.time()

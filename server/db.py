@@ -228,6 +228,7 @@ CREATE TABLE IF NOT EXISTS video_task_reservations (
   task_status   TEXT,
   error         TEXT,
   settled       INTEGER NOT NULL DEFAULT 0,
+  submit_deadline INTEGER,
   token_released INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_video_reservations_pending
@@ -991,6 +992,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('request_logs', 'settled', 'INTEGER NOT NULL DEFAULT 1'),
     ('request_logs', 'reservation_id', 'TEXT'),
     ('request_logs', 'video_upstream_id', 'INTEGER'),
+    ('video_task_reservations', 'submit_deadline', 'INTEGER'),
     # DeepSeek 官方价估算的费用（issue #380）。三张表都要加：
     #   · request_logs —— 日志页逐条显示；
     #   · usage_daily / usage_hourly —— 统计页按模型 / 按密钥 / 趋势图求和。
@@ -1831,7 +1833,8 @@ def _release_video_token_locked(conn: sqlite3.Connection, key_id: int,
 
 def reserve_video_task(*, reservation_id: str, key_id: int, max_pending: int,
                        ts: int, ip: str = '', model: str = '', mapped_model: str = '',
-                       ua: str | None = None, upstream_id: int | None = None) -> str:
+                       ua: str | None = None, upstream_id: int | None = None,
+                       submit_deadline: int | None = None) -> str:
     """原子占一个视频槽并预留 1 token；返回 ok / task_limit / 拒绝码。
 
     上限同时统计「已拿到 task_id 的 pending 日志」与「还在等上游回执的占槽」，
@@ -1881,10 +1884,10 @@ def reserve_video_task(*, reservation_id: str, key_id: int, max_pending: int,
                     return 'task_limit'
             conn.execute(
                 'INSERT INTO video_task_reservations '
-                '(id, key_id, ts, ip, model, mapped_model, ua, upstream_id, task_status) '
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'submitting')",
+                '(id, key_id, ts, ip, model, mapped_model, ua, upstream_id, submit_deadline, task_status) '
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitting')",
                 (rid, kid, int(ts), _clean(ip, 64), _clean(model, 128),
-                 _clean(mapped_model, 128), _clean(ua, 512), upstream_id),
+                 _clean(mapped_model, 128), _clean(ua, 512), upstream_id, submit_deadline),
             )
             conn.execute(
                 'UPDATE api_keys SET reserved_video_tokens = '
@@ -1936,6 +1939,7 @@ def attach_video_task(*, reservation_id: str, key_id: int, task_id: str,
             _insert_request_log(conn, {
                 'ts': int(ts), 'key_id': int(key_id), 'ip': slot['ip'],
                 'model': slot['model'], 'mapped_model': slot['mapped_model'],
+                'realm': realm_of_model(slot['mapped_model'] or slot['model']),
                 'status': int(status), 'latency_ms': int(latency),
                 'ua': slot['ua'], 'error': error, 'account': account,
                 'account_expected': 1, 'protocol': 'video', 'task_id': tid,
@@ -1964,7 +1968,8 @@ def release_video_reservation(reservation_id: str, key_id: int,
                 "task_status = 'submission_failed' WHERE id = ? AND key_id = ? AND settled = 0",
                 (_clean(error, 500), rid, int(key_id)))
             changed = bool(cur.rowcount)
-            _release_video_token_locked(conn, int(key_id), rid)
+            if changed:  # 对账读取后可能已收到回执，此时预留由任务结算释放。
+                _release_video_token_locked(conn, int(key_id), rid)
             conn.commit()
             return changed
         except Exception:
@@ -1983,8 +1988,9 @@ def due_video_tasks(*, now: int, ttl: int, limit: int = 25) -> list[dict]:
     )
     slots = query(
         'SELECT id, key_id, ts, ip, model, mapped_model, ua, upstream_id '
-        'FROM video_task_reservations WHERE settled = 0 ORDER BY ts ASC, id ASC LIMIT ?',
-        (max(1, int(limit)),),
+        'FROM video_task_reservations WHERE settled = 0 AND (submit_deadline IS NULL OR submit_deadline <= ?) '
+        'ORDER BY ts ASC, id ASC LIMIT ?',
+        (now, max(1, int(limit))),
     )
     return ([dict(r) for r in logs]
             + [dict(r, task_id='', video_upstream_id=r['upstream_id']) for r in slots])
@@ -2019,12 +2025,15 @@ def settle_video_request_log(**fields: object) -> bool:
                 return False
             if row is None:
                 payload = dict(fields)
-                payload.update(key_id=key_id, task_id=task_id, protocol='video', settled=1)
+                payload.update(key_id=key_id, task_id=task_id, protocol='video', settled=1,
+                               realm=realm_of_model(fields.get('mapped_model') or fields.get('model')))
                 _insert_request_log(conn, payload)
             else:
                 # 查询回执可能没有 model；空值不覆盖提交时已记录的名字。
                 updates = {
                     'ts': fields.get('ts') or int(time.time()),
+                    'realm': row['realm'] or realm_of_model(row['mapped_model'] or fields.get('mapped_model')
+                                                            or row['model'] or fields.get('model')),
                     'status': fields.get('status') if fields.get('status') is not None else row['status'],
                     'latency_ms': fields.get('latency_ms') if fields.get('latency_ms') is not None else row['latency_ms'],
                     'error': fields.get('error'),

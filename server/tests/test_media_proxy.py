@@ -5,10 +5,12 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -86,6 +88,109 @@ class MediaProxyTest(unittest.TestCase):
     @staticmethod
     def _auth(token: str | None = None) -> dict:
         return {'Authorization': f'Bearer {token}'} if token else {}
+
+    def _submit_review_video(self, **extra):
+        return self.client.post('/v1/videos', headers=self.headers,
+                                json={'model': 'global:minimax-video-h3', 'prompt': 'x', **extra})
+
+    def test_image_only_output_tokens_count_against_quota(self):
+        usage = {'output_image_tokens': 35333, 'credit': 0.27}
+        with self._upstream(lambda r: httpx.Response(200, json={'data': [], 'usage': usage})):
+            r = self.client.post('/v1/images/generations', headers=self.headers,
+                                 json={'model': 'global:hy-image-3.5', 'prompt': 'x'})
+        self.assertEqual(r.status_code, 200, r.text)
+        row = db.query_one('SELECT used_tokens, daily_used_tokens FROM api_keys WHERE id=?',
+                           (self.key['id'],))
+        self.assertEqual(tuple(row), (35333, 35333))
+        self.assertEqual(media._media_usage(dict(usage, output_tokens=17))[2], 17)
+
+    def test_exhausted_key_can_read_but_not_generate(self):
+        keysvc.update_key(self.key['id'], {'quota': 1, 'daily_quota': 1, 'quota_credit': 1})
+        def handler(req):
+            if req.url.path.endswith('/content'):
+                return httpx.Response(200, headers={'content-type': 'video/mp4'},
+                                      stream=_ChunkStream([b'movie']))
+            if req.url.path == '/v1/videos':
+                return httpx.Response(200, json={'id': 'paid', 'status': 'queued'})
+            return httpx.Response(200, json={'id': 'paid', 'status': 'completed',
+                                             'usage': {'credit': 2, 'output_tokens': 10}})
+        with self._upstream(handler):
+            self.assertEqual(self._submit_review_video().status_code, 200)
+            self.assertEqual(self.client.get('/v1/videos/paid', headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.post('/v1/videos/tasks', headers=self.headers,
+                                              json={'task_id': 'paid'}).status_code, 200)
+            self.assertEqual(self.client.get('/v1/videos/paid/content', headers=self.headers).content, b'movie')
+            self.assertEqual(self.client.get('/v1/videos/other', headers=self.headers).status_code, 404)
+            self.assertEqual(self._submit_review_video().status_code, 429)
+            with mock.patch.object(gateway, '_rate_limited', return_value=(True, 100)):
+                denied = self.client.get('/v1/videos/paid', headers=self.headers)
+                self.assertEqual(denied.json()['error']['code'], 'rate_limit_exceeded')
+            keysvc.update_key(self.key['id'], {'ip_allowlist': ['192.0.2.1']})
+            denied = self.client.get('/v1/videos/paid', headers=self.headers)
+            self.assertEqual(denied.json()['error']['code'], 'ip_not_allowed')
+
+    def test_probe_miss_can_later_settle(self):
+        with self._upstream(lambda r: httpx.Response(200, json={'id': 'probe', 'status': 'queued'})):
+            self.assertEqual(self._submit_review_video().status_code, 200)
+        with self._upstream(lambda r: httpx.Response(404, json={'error': {'code': 'task_not_found'}})):
+            self.assertEqual(self.client.get('/v1/videos/probe', headers=self.headers).status_code, 404)
+        self.assertFalse(db.video_task_settled(self.key['id'], 'probe'))
+        with self._upstream(lambda r: httpx.Response(200, json={'id': 'probe', 'status': 'completed',
+                                                               'usage': {'credit': 4}})):
+            asyncio.run(media.reconcile_video_tasks_once())
+        self.assertTrue(db.video_task_settled(self.key['id'], 'probe'))
+        self.assertEqual(db.query_one('SELECT used_credit FROM api_keys')['used_credit'], 4)
+
+    def test_task_reads_follow_original_upstream(self):
+        up = upstreamsvc.create_upstream('original', 'http://original.upstream:7863', api_key='original')
+        keysvc.update_key(self.key['id'], {'upstream_id': up['id']})
+        hosts = []
+        def handler(req):
+            hosts.append(req.url.host)
+            if req.url.path.endswith('/content'):
+                return httpx.Response(200, headers={'content-type': 'video/mp4'},
+                                      stream=_ChunkStream([b'movie']))
+            return httpx.Response(200, json={'id': 'bound', 'status': 'queued'})
+        with self._upstream(handler):
+            self.assertEqual(self._submit_review_video().status_code, 200)
+            keysvc.update_key(self.key['id'], {'upstream_id': None})
+            self.assertEqual(self.client.get('/v1/videos/bound', headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.post('/v1/videos/tasks', headers=self.headers,
+                                              json={'task_id': 'bound'}).status_code, 200)
+            self.assertEqual(self.client.get('/v1/videos/bound/content', headers=self.headers).status_code, 200)
+        self.assertGreaterEqual(len(hosts), 4)
+        self.assertEqual(set(hosts), {'original.upstream'})
+        with mock.patch.object(upstreamsvc, 'get_upstream', return_value=None), self._upstream(handler):
+            response = self.client.get('/v1/videos/bound', headers=self.headers)
+            self.assertEqual(response.status_code, 503)
+
+    def test_video_log_records_global_realm(self):
+        with self._upstream(lambda r: httpx.Response(200, json={'id': 'gl', 'status': 'queued'})):
+            self.assertEqual(self._submit_review_video().status_code, 200)
+        self.assertEqual(db.query_one("SELECT realm FROM request_logs WHERE task_id='gl'")['realm'], 'global')
+        # 轮询回执可能仅有裸模型名，实时结算与重建均应沿用提交时的有效版本。
+        result = {'id': 'gl', 'status': 'completed', 'model': 'minimax-video-h3', 'usage': {'credit': 3}}
+        with self._upstream(lambda r: httpx.Response(200, json=result)):
+            self.assertEqual(self.client.get('/v1/videos/gl', headers=self.headers).status_code, 200)
+        for rebuild in (False, True):
+            if rebuild:
+                db.rebuild_usage_from_logs()
+            row = db.query_one('SELECT realm, credit FROM usage_daily WHERE key_id=?', (self.key['id'],))
+            self.assertEqual(tuple(row), ('global', 3))
+
+    def test_video_wait_default_matches_gateway(self):
+        with mock.patch.object(media.upstreamtimeout, 'read_timeout_seconds', return_value=120):
+            self.assertEqual(media._video_read_timeout({'wait': True}), 930)
+            self.assertEqual(media._video_read_timeout({'wait': False}), 120)
+
+    def test_sync_wait_survives_submission_ttl(self):
+        async def handler(req):
+            await media.reconcile_video_tasks_once(now=int(time.time()) + 400)
+            return httpx.Response(200, json={'id': 'slow', 'status': 'completed', 'usage': {'credit': 2}})
+        with self._upstream(handler), mock.patch.object(media, 'VIDEO_SUBMIT_TTL_SECONDS', 300):
+            response = self._submit_review_video(wait=True, timeout_seconds=600)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(db.video_task_settled(self.key['id'], 'slow'))
 
     def test_auth_failures_never_reach_upstream(self) -> None:
         hits: list[httpx.Request] = []

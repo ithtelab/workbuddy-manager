@@ -735,7 +735,7 @@ def _global_ip_blocked(ip: str) -> bool:
 
 
 def _authorize(request: Request, model: str | None,
-               *, is_model_list: bool = False,
+               *, is_model_list: bool = False, video_task_read: bool = False,
                mapped: str | None = None,
                protocol: str = 'chat') -> tuple[dict | None, str, JSONResponse | None]:
     """返回 (key, ip, error_response)。
@@ -780,7 +780,7 @@ def _authorize(request: Request, model: str | None,
     # 「已放行」而请求其实失败了 —— 用户对着「已放行」找问题，方向直接跑偏。
     # 因此校验失败时改写这一行为拦截（见下），放行时才落「已放行」。
     reason = keysvc.validate(key, ip, model, is_model_list=is_model_list,
-                             mapped_model=mapped)
+                             mapped_model=mapped, video_task_read=video_task_read)
     if reason:
         # 状态码由 keysvc 决定，不再一律 403：一批客户端（DeepSeek Harness 等）
         # 把 401/403 统一显示成「API 密钥无效」，一律 403 会把「密钥版本不匹配」
