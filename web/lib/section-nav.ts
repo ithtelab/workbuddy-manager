@@ -56,7 +56,9 @@ export type SectionNavIconKey =
   | 'keys'
   | 'redPackets'
   | 'models'
-  | 'playground';
+  | 'playground'
+  | 'imageStudio'
+  | 'videoStudio';
 
 export type SectionNavItem = {
   /** 稳定标识，与 `href` 一一对应。测试与调试用。 */
@@ -92,6 +94,8 @@ export const SECTION_NAV: Record<SectionKey, readonly SectionNavItem[]> = {
   models: [
     {key: 'models', href: '/models', labelKey: 'nav.models', iconKey: 'models'},
     {key: 'playground', href: '/playground', labelKey: 'nav.playground', iconKey: 'playground'},
+    {key: 'imageStudio', href: '/image-studio', labelKey: 'nav.imageStudio', iconKey: 'imageStudio'},
+    {key: 'videoStudio', href: '/video-studio', labelKey: 'nav.videoStudio', iconKey: 'videoStudio'},
   ],
 };
 
