@@ -1,0 +1,38 @@
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 1d94ea5..e0a1248 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -2290,7 +2290,7 @@ func isCreditPackage(capacityUnit, originUnit string) bool {
+ 	if unit == "" {
+ 		return true
+ 	}
+-	return strings.EqualFold(unit, "credits")
++	return strings.EqualFold(unit, "credits") || strings.EqualFold(unit, "credit")
+ }
+ 
+ // respAccount 供 packageRemainUsed 解析的套餐字段（与 cmd/credit resourcePackage 同构）。
+diff --git a/internal/upstream/credits_capacity_unit_test.go b/internal/upstream/credits_capacity_unit_test.go
+index 830c57e..4a357d7 100644
+--- a/internal/upstream/credits_capacity_unit_test.go
++++ b/internal/upstream/credits_capacity_unit_test.go
+@@ -53,3 +53,20 @@ func TestResourceMissingUnitStillCounted(t *testing.T) {
+ 		t.Errorf("remain=%d packs=%d want 42/1", remain, packs)
+ 	}
+ }
++
++// 国际版 Bonus Pack 返回单数 "credit"，必须计入对话积分。
++func TestResourceCountsSingularCreditPackages(t *testing.T) {
++	c := testClient(func(r *http.Request) (*http.Response, error) {
++		return mkDetailedResp(
++			`{"PackageName":"Free Plan Subscription","CapacityUnit":"credits","OriginUnit":"credits","CycleCapacitySize":100,"CycleCapacityRemain":100},` +
++				`{"PackageName":"Bonus Pack","CapacityUnit":"credit","OriginUnit":"credit","CycleCapacitySize":30,"CycleCapacityRemain":30}`), nil
++	})
++	a := &auth.Auth{AccessToken: "at", UID: "u1"}
++	remain, _, _, packs, err := c.ResourceSummary(a)
++	if err != nil {
++		t.Fatalf("ResourceSummary: %v", err)
++	}
++	if remain != 130 || packs != 2 {
++		t.Errorf("remain=%d packs=%d want 130/2", remain, packs)
++	}
++}

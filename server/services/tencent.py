@@ -1358,7 +1358,7 @@ def _is_credit_package(item: dict) -> bool:
             or item.get('OriginUnit') or item.get('originUnit'))
     if not isinstance(unit, str) or not unit.strip():
         return True
-    return unit.strip().lower() == 'credits'
+    return unit.strip().lower() in ('credits', 'credit')
 
 
 def _package_remain(item: dict) -> float:
