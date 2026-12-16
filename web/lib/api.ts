@@ -413,7 +413,7 @@ export const accountApi = {
       succeeded: number;
       /** 今天已签到、本次被跳过的账号数（没打上游请求） */
       already: number;
-      /** 不适用的账号数（国际版没有签到体系）。它既不算成功也不算失败 */
+      /** 不适用/不支持签到的账号数（如企业账号）。它既不算成功也不算失败 */
       skipped: number;
       /** 已设置「不参与定时任务」而跳过的账号数（issue #437，单列） */
       skip_tasks: number;
