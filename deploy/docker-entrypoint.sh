@@ -164,7 +164,29 @@ if [ "${WB_FIX_OWNERSHIP:-1}" = "1" ] && [ "$(id -u)" = "0" ]; then
 
     # 降权后 HOME 仍是 /root，会让部分工具往不可写的位置落盘，指回 app 的 home。
     export HOME=/app
-    exec su-exec "$PUID:$PGID" "$@"
+
+    # Docker socket 权限：compose 的 group_add 只给容器 init 进程附加组；
+    # su-exec 用「uid:gid」形式降权时会清空附加组，导致挂载了 docker.sock
+    # 后的业务进程仍拿到 permission denied（强制退出冷却 / 修改冷却 / 重载上游
+    # 全失败）。这里把 socket 的真实 GID 写入 /etc/group 并把 app 加进去，再用
+    # 用户名降权，让 su-exec 的 initgroups() 带上这个附加组。
+    # GID 0 或等于主组时不需要也不会额外加组。
+    if [ -S /var/run/docker.sock ]; then
+        DGID="$(stat -c %g /var/run/docker.sock 2>/dev/null || echo '')"
+        if [ -n "$DGID" ] && [ "$DGID" != "0" ] && [ "$DGID" != "$PGID" ]; then
+            DGNAME="$(awk -F: -v g="$DGID" '$3 == g { print $1; exit }' /etc/group 2>/dev/null || true)"
+            if [ -z "$DGNAME" ]; then
+                DGNAME="wbdocker"
+                echo "$DGNAME:x:$DGID:" >> /etc/group
+            fi
+            if ! id -nG app 2>/dev/null | tr ' ' '\n' | grep -qx "$DGNAME"; then
+                addgroup app "$DGNAME" >/dev/null 2>&1 || true
+                echo "[entrypoint] 已将 app 加入 Docker socket 组 $DGNAME($DGID)" >&2
+            fi
+        fi
+    fi
+
+    exec su-exec app "$@"
 fi
 
 # 走到这里的两种情况：
