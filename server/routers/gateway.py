@@ -611,7 +611,7 @@ def _response_account(resp: object) -> str | None:
     return str(val).strip() if val else None
 
 
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True) -> None:
+def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False) -> None:
     """记录调用日志与用量。
 
     credit 为上游返回的真实扣费（usage.credit）。None 表示上游没给，
@@ -660,14 +660,18 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         #     在日志页伪造出额外行，污染排查。
         # 清洗只影响入库文本，**不影响转发给上游的内容**（body 早已发走）。
         model_clean = db._clean(model, 128)
-        realm = db.realm_of_model(db._clean(mapped, 128) or model_clean)
+        mapped_clean = db._clean(mapped, 128)
+        realm = db.realm_of_model(mapped_clean or model_clean)
+        protocol_clean = protocol if protocol in ('chat', 'responses', 'anthropic', 'image', 'video') else 'chat'
+        if settled is None:
+            settled = not (protocol_clean == 'video' and task_id)
         db.add_request_log(
             ts=log_ts,
             key_id=key['id'] if key else None,
             ip=db._clean(ip, 64),
             model=model_clean,
-            mapped_model=db._clean(mapped, 128),
-            account_expected=int(account_expected and bool(model_clean or mapped)),
+            mapped_model=mapped_clean,
+            account_expected=int(account_expected and bool(model_clean or mapped_clean)),
             status=status,
             prompt_tokens=pt,
             completion_tokens=ct,
@@ -687,6 +691,10 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             effort=db._clean(effort, 16) if effort else None,
             # 客户端渠道（issue #233）：UA 归类，供日志页按来源排查限流来源。
             channel=client_channel(ua),
+            protocol=protocol_clean,
+            task_id=db._clean(task_id, 256) if task_id else None,
+            task_status=db._clean(task_status, 32) if task_status else None,
+            settled=bool(settled),
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning('写入请求日志失败（不影响请求）: %s', exc)
@@ -698,7 +706,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             # credit 一并传入：密钥的**积分额度**（issue #27）靠它累计。
             # 原先只记 token，积分用量就永远是 0，超限判定无从谈起。
             keysvc.touch(key, ip, total, credit)
-            if total or credit:
+            if count_usage or total or credit:
                 # cache 两段与时刻一并传入（issue #380）：费用要按命中价 /
                 # 未命中价、以及高峰 / 空闲两档分别计价，缺任一样就只能估成
                 # 「整段输入按未命中价」，长对话会高估好几倍。
@@ -728,7 +736,8 @@ def _global_ip_blocked(ip: str) -> bool:
 
 def _authorize(request: Request, model: str | None,
                *, is_model_list: bool = False,
-               mapped: str | None = None) -> tuple[dict | None, str, JSONResponse | None]:
+               mapped: str | None = None,
+               protocol: str = 'chat') -> tuple[dict | None, str, JSONResponse | None]:
     """返回 (key, ip, error_response)。
 
     mapped：`model` 经「模型映射」后的名字。**默认在这里算**，因为版本归属判的
@@ -763,7 +772,7 @@ def _authorize(request: Request, model: str | None,
     if _global_ip_blocked(ip):
         _log_ip(ip, path, True, ua, 'ip_blocked')
         _record(key, ip, model or '', mapped or '', 403, 0, 0, 0, ua, 'IP 被拦截', False,
-                account_expected=False)
+                account_expected=False, protocol=protocol)
         return None, ip, _oai_error(f'来源 IP {ip} 被安全策略拦截', 403, 'permission_error', 'ip_blocked')
 
     # 注意这一行**在密钥校验之前**：密钥层面的拒绝（停用 / 过期 / 配额用尽 /
@@ -778,7 +787,7 @@ def _authorize(request: Request, model: str | None,
         # 这种配置问题说成密钥坏了，用户便反复重建密钥（issue #18）。
         _record(key, ip, model or '', mapped or '',
                 getattr(reason, 'status', 403), 0, 0, 0, ua, reason, False,
-                account_expected=False)
+                account_expected=False, protocol=protocol)
         _log_ip(ip, path, True, ua, _key_reject_code(reason, is_model_list))
         reject_status = getattr(reason, 'status', 403)
         return None, ip, _oai_error(
@@ -793,7 +802,7 @@ def _authorize(request: Request, model: str | None,
     if limited:
         msg = f'请求过于频繁（{RATE_WINDOW}s 内超过 {RATE_MAX_PER_MIN} 次）'
         _record(key, ip, model or '', mapped or '', 429, 0, 0, 0, ua, msg, False,
-                account_expected=False)
+                account_expected=False, protocol=protocol)
         _log_ip(ip, path, True, ua, 'rate_limited')
         return None, ip, _oai_error(msg, 429, 'rate_limit_error', 'rate_limit_exceeded',
                                     retry_after=RATE_WINDOW)
@@ -876,21 +885,29 @@ def _upstream_hint(upstream: dict | None) -> str:
     if not base:
         return ''
     try:
-        host = urlsplit(base).hostname
+        parts = urlsplit(base)
+        host = parts.hostname
+        if not host:
+            return ''
+        # 报错只回显排障必需的 scheme/host/port/path；userinfo、query、fragment
+        # 可能带上游凭据或签名，绝不能出现在客户端响应与请求日志里。
+        hostname = f'[{host}]' if ':' in host else host
+        netloc = hostname + (f':{parts.port}' if parts.port else '')
+        safe_base = f'{parts.scheme}://{netloc}{parts.path}'
     except ValueError:
-        host = None
+        return ''
     proxy = config.effective_http_proxy()
     if proxy and host:
         if config._is_internal_host(host):       # noqa: SLF001 —— 与转发判断同一份实现
-            return f'（本次请求的上游：{base}；该地址属内网/本机，这一跳直连）'
+            return f'（本次请求的上游：{safe_base}；该地址属内网/本机，这一跳直连）'
         masked = proxyroutes.mask_url(proxy)
-        return (f'（本次请求的上游：{base}；这一跳会经出口代理 {masked} —— '
+        return (f'（本次请求的上游：{safe_base}；这一跳会经出口代理 {masked} —— '
                 f'代理到不了这个地址就会 502）')
-    return f'（本次请求的上游：{base}）'
+    return f'（本次请求的上游：{safe_base}）'
 
 
 def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
-                  ua: str | None) -> tuple[dict | None, JSONResponse | None]:
+                  ua: str | None, protocol: str = 'chat') -> tuple[dict | None, JSONResponse | None]:
     """按密钥解析本次请求该走哪个上游；不可用时返回**明确报错**。
 
     不静默回落默认上游的原因见 upstreamsvc 模块注释第 2 条：那把密钥本应只碰
@@ -901,7 +918,7 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
         return upstreamsvc.resolve_for_key(key), None
     except upstreamsvc.UpstreamUnavailable as exc:
         _record(key, ip, model, mapped, 503, 0, 0, 0, ua, str(exc), False,
-                account_expected=False)
+                account_expected=False, protocol=protocol)
         # 这里不加 _upstream_hint：本函数讲的是「密钥绑定的上游不可用」，作用域里
         # 也没有那个上游对象 —— 报出默认上游的地址只会把人带偏（异常文本已经说清
         # 是哪个分组、该启用还是改绑）。

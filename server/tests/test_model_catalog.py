@@ -17,6 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from server.routers import playground  # noqa: E402
 from server.services import modelcatalog  # noqa: E402
 from server.services.tencent import _non_chat_model as non_chat_model
 
@@ -65,6 +66,14 @@ class SummarizeTest(unittest.TestCase):
         self.assertIn('智谱 GLM', s['series'])
         self.assertIn('Kimi', s['series'])
 
+    def test_media_counts_are_separate(self) -> None:
+        s = modelcatalog.summarize([
+            _m('glm-5.2'),
+            {**_m('hunyuan-image-alpha'), 'generation_kind': 'image'},
+            {**_m('minimax-video-h3'), 'generation_kind': 'video'},
+        ])
+        self.assertEqual((s['total'], s['chat'], s['image'], s['video']), (3, 1, 1, 1))
+
     def test_empty(self) -> None:
         s = modelcatalog.summarize([])
         self.assertEqual(s['total'], 0)
@@ -97,7 +106,7 @@ class CatalogSourceTest(unittest.TestCase):
         modelcatalog.invalidate()
 
     def test_tencent_preferred(self) -> None:
-        async def fake(auth):
+        async def fake(auth, **kwargs):
             return True, [_m('glm-5.2', name='GLM-5.2', ctx=131072, out=32768,
                              efforts=['low', 'high'])]
         with mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
@@ -107,8 +116,195 @@ class CatalogSourceTest(unittest.TestCase):
         self.assertEqual(out['models'][0]['efforts'], ['low', 'high'])
         self.assertEqual(out['models'][0]['series'], '智谱 GLM')
 
+    def test_tencent_generation_models_are_kept_for_catalog(self) -> None:
+        seen = {}
+
+        async def fake(auth, **kwargs):
+            seen.update(kwargs)
+            return True, [
+                _m('glm-5.2'),
+                {**_m('hunyuan-image-alpha'), 'generation_kind': 'image',
+                 'image_generation': True},
+                {**_m('minimax-video-h3'), 'generation_kind': 'video',
+                 'video_generation': True},
+            ]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        self.assertEqual(seen.get('include_generation'), True)
+        by_id = {m['id']: m for m in out['models']}
+        self.assertTrue(by_id['hunyuan-image-alpha']['image_generation'])
+        self.assertTrue(by_id['minimax-video-h3']['video_generation'])
+        self.assertEqual(by_id['hunyuan-image-alpha']['generation_kind'], 'image')
+        self.assertEqual(by_id['minimax-video-h3']['generation_kind'], 'video')
+
+    def test_builtin_media_are_added_when_remote_has_only_chat(self) -> None:
+        async def fake(auth, **kwargs):
+            return True, [_m('glm-5.2', name='GLM-5.2')]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        by_id = {m['id']: m for m in out['models']}
+        self.assertEqual(len(out['models']), 7)
+        self.assertEqual(by_id['hunyuan-image-alpha']['generation_kind'], 'image')
+        self.assertEqual(by_id['hunyuan-image-alpha-edit']['generation_kind'], 'image')
+        self.assertEqual(by_id['kling-video-v3']['generation_kind'], 'video')
+        self.assertTrue(by_id['kling-video-v3']['video_capability']['complete'] is False)
+        self.assertEqual(by_id['kling-video-v3']['video_capability']['defaultSeconds'], 5)
+        self.assertIn('客户端内置媒体模型', out['source_label'])
+        summary = modelcatalog.summarize(out['models'])
+        self.assertEqual(summary['image'], 3)
+        self.assertEqual(summary['video'], 3)
+
+    def test_remote_media_entry_wins_over_builtin(self) -> None:
+        async def fake(auth, **kwargs):
+            return True, [
+                _m('glm-5.2'),
+                {**_m('hunyuan-image-alpha', name='远端显示名'),
+                 'generation_kind': 'image', 'tags': ['text-to-image']},
+            ]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        matches = [m for m in out['models'] if m['id'] == 'hunyuan-image-alpha']
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]['name'], '远端显示名')
+
+    def test_builtin_metadata_enriches_remote_id_without_tags(self) -> None:
+        async def fake(auth, **kwargs):
+            return True, [_m('glm-5.2'), _m('kling-v3-t2v', name='远端可灵')]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        matches = [m for m in out['models'] if m['id'] == 'kling-v3-t2v']
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]['name'], '远端可灵')
+        self.assertEqual(matches[0]['generation_kind'], 'video')
+        self.assertEqual(matches[0]['video_capability']['defaultSeconds'], 5)
+
+    def test_builtin_media_not_added_when_remote_delivers_that_kind(self) -> None:
+        """腾讯已经下发了生图 / 视频模型，就不再往清单里塞随包内置条目。
+
+        官方客户端把内置模型当最后的兜底：配置目录里有对应标签的模型就用目录
+        里的。此前无条件并入，会把目录里根本没下发的模型摆给用户选。
+        """
+        async def fake(auth, **kwargs):
+            return True, [
+                _m('glm-5.2'),
+                {**_m('hunyuan-image-alpha', name='Hunyuan Image Alpha'),
+                 'generation_kind': 'image', 'tags': ['text-to-image']},
+                {**_m('minimax-video-h3'), 'generation_kind': 'video',
+                 'tags': ['text-to-video']},
+            ]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        self.assertEqual([m['id'] for m in out['models']],
+                         ['glm-5.2', 'hunyuan-image-alpha', 'minimax-video-h3'])
+        self.assertNotIn('客户端内置', out['source_label'])
+        summary = modelcatalog.summarize(out['models'])
+        self.assertEqual((summary['image'], summary['video']), (1, 1))
+
+    def test_builtin_media_fill_only_the_missing_kind(self) -> None:
+        """只缺哪一类就只补哪一类。"""
+        remote = [{**_m('hunyuan-image-alpha'), 'generation_kind': 'image',
+                   'tags': ['text-to-image']}]
+        merged, added = modelcatalog._merge_builtin_media(remote, 'cn')
+        self.assertEqual([m['id'] for m in merged],
+                         ['hunyuan-image-alpha', 'kling-v3-t2v', 'kling-v3-i2v',
+                          'kling-video-v3'])
+        self.assertEqual(added, 3)
+
+    def test_remote_entry_with_own_tags_is_not_overwritten(self) -> None:
+        """远端已经给了类型与能力的条目，不用静态值去补。"""
+        remote = [{**_m('hunyuan-image-alpha'), 'generation_kind': 'image',
+                   'tags': ['text-to-image']},
+                  {**_m('kling-video-v3'), 'generation_kind': 'video',
+                   'tags': ['text-to-video', 'image-to-video'],
+                   'video_capability': {'minSeconds': 3, 'maxSeconds': 15}}]
+        merged, added = modelcatalog._merge_builtin_media(remote, 'cn')
+        self.assertEqual(added, 0)
+        self.assertEqual([m['id'] for m in merged], ['hunyuan-image-alpha', 'kling-video-v3'])
+        self.assertEqual(merged[1]['video_capability'], {'minSeconds': 3, 'maxSeconds': 15})
+        self.assertNotIn('modalities', merged[1])
+
+    def test_default_video_flag_reaches_catalog(self) -> None:
+        async def fake(auth, **kwargs):
+            return True, [
+                {**_m('kling-video-v3'), 'generation_kind': 'video',
+                 'video_generation': True},
+                {**_m('minimax-video-h3'), 'generation_kind': 'video',
+                 'video_generation': True, 'is_default_video': True},
+            ]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        flags = {m['id']: m['is_default_video'] for m in out['models']}
+        self.assertTrue(flags['minimax-video-h3'])
+        self.assertFalse(flags['kling-video-v3'])
+
+    def test_incomplete_fetch_is_shown_in_errors(self) -> None:
+        """/v3/config 没取到时，模型中心要把这件事列出来，而不是只显示「没有媒体模型」。"""
+        seen = {}
+
+        async def fake(auth, include_generation=False, notes=None):
+            seen['notes'] = notes
+            if notes is not None and include_generation:
+                notes.append('/v3/config 未取到（code=400），本次只有企业端点的对话菜单')
+            return True, [_m('glm-5.2', name='GLM-5.2')]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        self.assertIsInstance(seen['notes'], list)
+        self.assertIn('/v3/config 未取到', ' '.join(out['errors']))
+        self.assertEqual(out['source'], 'tencent')
+
+    def test_builtin_media_are_realm_scoped(self) -> None:
+        merged, added = modelcatalog._merge_builtin_media([], 'global')
+        self.assertEqual(merged, [])
+        self.assertEqual(added, 0)
+
+    def test_upstream_fallback_also_gets_builtin_media(self) -> None:
+        async def fail(auth, **kwargs):
+            return False, 'token 过期'
+
+        async def upstream():
+            return True, [{'id': 'cn:glm-5.2'}]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fail), \
+                mock.patch.object(modelcatalog.wb2api, 'get_models', upstream):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        by_id = {m['id']: m for m in out['models']}
+        self.assertIn('hunyuan-image-alpha', by_id)
+        self.assertIn('kling-video-v3', by_id)
+        self.assertIn('客户端内置媒体模型', out['source_label'])
+
+    def test_upstream_generation_fields_are_preserved(self) -> None:
+        async def fail(auth, **kwargs):
+            return False, 'token 过期'
+
+        async def upstream():
+            return True, [{
+                'id': 'cn:hy-image-3.5',
+                'image_generation': True,
+                'modalities': {'input': ['text', 'image'], 'output': ['image']},
+            }, {
+                'id': 'cn:minimax-video-h3',
+                'video_generation': True,
+                'modalities': {'input': ['text'], 'output': ['video']},
+            }]
+
+        with mock.patch.object(modelcatalog.tencent, 'fetch_models', fail), \
+                mock.patch.object(modelcatalog.wb2api, 'get_models', upstream):
+            out = asyncio.run(modelcatalog.catalog('cn', force=True))
+        by_id = {m['id']: m for m in out['models']}
+        self.assertEqual(by_id['hy-image-3.5']['generation_kind'], 'image')
+        self.assertEqual(by_id['minimax-video-h3']['generation_kind'], 'video')
+        self.assertEqual(by_id['hy-image-3.5']['modalities']['output'], ['image'])
+        self.assertEqual(by_id['minimax-video-h3']['modalities']['output'], ['video'])
+
     def test_falls_back_to_upstream(self) -> None:
-        async def fail(auth):
+        async def fail(auth, **kwargs):
             return False, 'token 过期'
         async def upstream():
             return True, [{'id': 'glm-5.2', 'context_length': 131072,
@@ -126,8 +322,30 @@ class CatalogSourceTest(unittest.TestCase):
         self.assertEqual(out['models'][0]['efforts'], ['high', 'xhigh'])
         self.assertTrue(out['errors'], '应保留失败原因便于排查')
 
+    def test_concurrent_catalog_requests_share_one_build(self) -> None:
+        async def scenario():
+            calls = 0
+
+            async def fake_build(realm, force=False):
+                nonlocal calls
+                calls += 1
+                await asyncio.sleep(0.01)
+                return {'models': [_m('glm-5.2')], 'source': 'tencent',
+                        'source_label': 'fake', 'via': '', 'errors': []}
+
+            with mock.patch.object(modelcatalog, '_build', fake_build):
+                results = await asyncio.gather(*(
+                    modelcatalog.catalog('cn', force=True) for _ in range(5)
+                ))
+            return calls, results
+
+        calls, results = asyncio.run(scenario())
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(results), 5)
+        self.assertTrue(all(r['models'] for r in results))
+
     def test_all_sources_failed_is_empty_not_crash(self) -> None:
-        async def fail(auth):
+        async def fail(auth, **kwargs):
             return False, 'token 过期'
         async def upstream_fail():
             return False, {'error': 'connection refused'}
@@ -150,7 +368,7 @@ class CatalogSourceTest(unittest.TestCase):
         """过期的账号不去调腾讯，直接走上游回退。"""
         calls = []
 
-        async def fake(auth):
+        async def fake(auth, **kwargs):
             calls.append(token)
             return True, [_m('glm-5.2')]
 
@@ -168,7 +386,7 @@ class CatalogSourceTest(unittest.TestCase):
 
     def test_second_account_used_when_first_fails(self) -> None:
         # fetch_models 现在收的是 auth dict（含 realm/domain），用 token 区分账号
-        async def fake(auth):
+        async def fake(auth, **kwargs):
             if auth.get('access_token') == 'tok-b':
                 return True, [_m('kimi-k3-1')]
             return False, 'first failed'
@@ -187,6 +405,18 @@ class CatalogSourceTest(unittest.TestCase):
         self.assertEqual(out['via'], '乙')
 
 
+class PlaygroundModelFilterTest(unittest.TestCase):
+    def test_generation_models_do_not_enter_chat_picker(self) -> None:
+        payload = {'models': [
+            _m('glm-5.2'),
+            {**_m('hunyuan-image-alpha'), 'generation_kind': 'image'},
+            {**_m('minimax-video-h3'), 'generation_kind': 'video'},
+        ]}
+        with mock.patch.object(modelcatalog, 'catalog', mock.AsyncMock(return_value=payload)):
+            out = asyncio.run(playground.playground_models('cn', {'role': 'admin'}))
+        self.assertEqual([m['id'] for m in out['models']], ['glm-5.2'])
+
+
 class CacheTest(unittest.TestCase):
     def setUp(self) -> None:
         modelcatalog.invalidate()
@@ -197,7 +427,7 @@ class CacheTest(unittest.TestCase):
     def test_cache_hit_marks_cached(self) -> None:
         calls = {'n': 0}
 
-        async def fake(auth):
+        async def fake(auth, **kwargs):
             calls['n'] += 1
             return True, [_m('glm-5.2')]
 
@@ -215,7 +445,7 @@ class CacheTest(unittest.TestCase):
     def test_force_bypasses_cache(self) -> None:
         calls = {'n': 0}
 
-        async def fake(auth):
+        async def fake(auth, **kwargs):
             calls['n'] += 1
             return True, [_m('glm-5.2')]
 
@@ -231,7 +461,7 @@ class CacheTest(unittest.TestCase):
 
     def test_failures_use_short_ttl(self) -> None:
         """失败结果只缓存 60 秒，避免把「恰好失败」记成 5 分钟不可用。"""
-        async def fail(auth):
+        async def fail(auth, **kwargs):
             return False, 'x'
         async def upstream_fail():
             return False, {'error': 'y'}
@@ -242,7 +472,7 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(modelcatalog._slot('cn')['ttl'], modelcatalog._TTL_FAIL)
 
     def test_tencent_success_uses_long_ttl(self) -> None:
-        async def fake(auth):
+        async def fake(auth, **kwargs):
             return True, [_m('glm-5.2')]
         with mock.patch.object(modelcatalog.wb2api, 'list_auth_accounts',
                                return_value=[{'file': 'a.json', 'uid': '1', 'realm': 'cn',
