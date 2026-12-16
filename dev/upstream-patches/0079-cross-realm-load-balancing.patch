@@ -1,0 +1,550 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index fda67b3..ae0e488 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -174,6 +174,7 @@ type Config struct {
+ 		LargeRequestBudget int `json:"large_request_budget"`
+ 		// LargeRequestBudgetWindow 预算的滑动窗口，默认 "120s"。
+ 		LargeRequestBudgetWindow string `json:"large_request_budget_window"`
++		CrossRealm               string `json:"cross_realm"`          // 跨域负载均衡："off"（默认）/ "merge" / "cn_first"
+ 		CreditFloor              int64  `json:"credit_floor"`         // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
+ 		MaxInFlight              int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
+ 		MaxInFlightGlobal        int    `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 403 风控分档），0 = 回落 max_in_flight
+@@ -394,6 +395,9 @@ func applyEnv(c *Config) {
+ 	if v := os.Getenv("WB2A_PROMPT_FILE"); v != "" {
+ 		c.Prompt.File = v
+ 	}
++	if v := strings.TrimSpace(os.Getenv("WB2A_CROSS_REALM")); v != "" {
++		c.Pool.CrossRealm = v
++	}
+ 	if v := os.Getenv("WB2A_EXPIRING_SOON"); v != "" {
+ 		c.Pool.ExpiringSoon = v
+ 	}
+@@ -495,6 +499,16 @@ func (c *Config) normalize() error {
+ 	if c.Pool.CreditFloor < 0 {
+ 		c.Pool.CreditFloor = 0
+ 	}
++	switch strings.ToLower(strings.TrimSpace(c.Pool.CrossRealm)) {
++	case "", "off":
++		c.Pool.CrossRealm = "off"
++	case "merge":
++		c.Pool.CrossRealm = "merge"
++	case "cn_first":
++		c.Pool.CrossRealm = "cn_first"
++	default:
++		return fmt.Errorf("pool.cross_realm: 不支持的模式 %q（只能是 off/merge/cn_first）", c.Pool.CrossRealm)
++	}
+ 	if c.SessionTTL, err = time.ParseDuration(c.SessionSticky.TTL); err != nil {
+ 		return fmt.Errorf("session_sticky.ttl: %w", err)
+ 	}
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index b4289e9..d4c9918 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -10,6 +10,7 @@ import (
+ 	"os/signal"
+ 	"path/filepath"
+ 	"strings"
++	"sync/atomic"
+ 	"syscall"
+ 	"time"
+ 
+@@ -113,20 +114,26 @@ func main() {
+ 	if _, ok := store.(redisstore.Noop); !ok {
+ 		redisMode = "upstash"
+ 	}
++	var handlerPtr atomic.Pointer[server.Handler]
+ 	if cfg.SessionSticky.Enabled {
+ 		sessRouter = session.New(session.Config{
+ 			TTL:        cfg.SessionTTL,
+ 			GCInterval: cfg.SessionGCInterval,
+ 			Store:      store,
+ 			Available:  p.AvailableUIDs,
+-			// 按模型的可用性口径：绑定号在当前模型被 6004 限额时重分配，
+-			// 而不是被钉在这个号上反复失败。
+-			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏，
+-			// 见 wiring.go）；裸名走 cn（现状零回归）。
+-			AvailableForModel: realmAwareAvailableForModel(p),
+-			// 首绑按三因子权重分配（issue #265）：粘性命中即定，若首绑仍按哈希取模，
+-			// 「快过期积分优先消耗」这条池权重在默认配置下就永远轮不到——带会话标识的
+-			// 请求首轮绑定后滚动续期，压根走不到 Pool.pick。
++			AvailableForModel: func(model string) []string {
++				if cur := handlerPtr.Load(); cur != nil {
++					realm, bare, crossMode := cur.ResolveEffectiveModel(model)
++					if crossMode == "cn_first" {
++						if cn := p.AvailableUIDsForModelRealm(bare, "cn"); len(cn) > 0 {
++							return cn
++						}
++						return p.AvailableUIDsForModelRealm(bare, "global")
++					}
++					return p.AvailableUIDsForModelRealm(bare, realm)
++				}
++				return realmAwareAvailableForModel(p)(model)
++			},
+ 			PickForModel: realmAwareWeightedPick(p),
+ 		})
+ 		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
+@@ -260,6 +267,7 @@ func main() {
+ 	}
+ 
+ 	h := server.NewHandler(server.Config{
++		CrossRealm:               cfg.Pool.CrossRealm,
+ 		Pool:                     p,
+ 		Upstream:                 up,
+ 		APIKey:                   cfg.APIKey,
+@@ -279,6 +287,10 @@ func main() {
+ 		// 运维管理端点开关（config admin.enabled，默认 false）。
+ 		AdminEnabled: cfg.Admin.Enabled,
+ 	})
++	handlerPtr.Store(h)
++	if cfg.Pool.CrossRealm != "off" {
++		go h.WarmCatalogs()
++	}
+ 
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ 	defer stop()
+diff --git a/internal/server/cross_realm_test.go b/internal/server/cross_realm_test.go
+new file mode 100644
+index 0000000..11051d7
+--- /dev/null
++++ b/internal/server/cross_realm_test.go
+@@ -0,0 +1,211 @@
++package server
++
++import (
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/redisstore"
++	"workbuddy2api/internal/session"
++	"workbuddy2api/internal/upstream"
++)
++
++func newCrossRealmTestHandler(t *testing.T, mode string) (*Handler, *pool.Pool) {
++	t.Helper()
++	auth.SetGlobalEnabled(true)
++	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
++	p := testPoolWith(
++		&auth.Auth{UID: "u-cn", AccessToken: "at-cn", Domain: "www.codebuddy.cn", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "u-gl", AccessToken: "at-gl", Domain: "www.workbuddy.ai", ExpiresAt: 9999999999},
++	)
++	dynamicModelsCache.Lock()
++	prevIDs := dynamicModelsCache.ids
++	prevFetched := dynamicModelsCache.fetched
++	dynamicModelsCache.ids = []upstream.ModelInfo{
++		{ID: "deepseek-v4.1-flash"},
++		{ID: "cn-only-model"},
++	}
++	dynamicModelsCache.fetched = time.Now()
++	dynamicModelsCache.Unlock()
++	t.Cleanup(func() {
++		dynamicModelsCache.Lock()
++		dynamicModelsCache.ids = prevIDs
++		dynamicModelsCache.fetched = prevFetched
++		dynamicModelsCache.Unlock()
++	})
++
++	up := &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			if strings.Contains(r.URL.Host, "workbuddy.ai") || strings.Contains(r.URL.Host, "fake.global") {
++				return &http.Response{
++					StatusCode: 200,
++					Header:     http.Header{"Content-Type": []string{"application/json"}},
++					Body:       io.NopCloser(strings.NewReader(`{"data":{"models":[{"id":"deepseek-v4.1-flash"},{"id":"global-only-model"}]}}`)),
++				}, nil
++			}
++			return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
++		})},
++		ChatBaseGlobal:    "https://fake.global",
++		BillingBaseGlobal: "https://fake.global",
++		GlobalEnabled:     true,
++	}
++	h := NewHandler(Config{
++		Pool:          p,
++		Upstream:      up,
++		GlobalEnabled: true,
++		CrossRealm:    mode,
++	})
++	h.WarmCatalogs()
++	return h, p
++}
++
++func TestResolveEffectiveModelCrossRealm(t *testing.T) {
++	hOff, _ := newCrossRealmTestHandler(t, "off")
++	if r, b, m := hOff.ResolveEffectiveModel("deepseek-v4.1-flash"); r != "cn" || b != "deepseek-v4.1-flash" || m != "" {
++		t.Fatalf("off: got (%q,%q,%q)", r, b, m)
++	}
++
++	hMerge, p := newCrossRealmTestHandler(t, "merge")
++	if r, b, m := hMerge.ResolveEffectiveModel("deepseek-v4.1-flash"); r != "" || b != "deepseek-v4.1-flash" || m != "merge" {
++		t.Fatalf("merge both: got (%q,%q,%q)", r, b, m)
++	}
++	if r, b, m := hMerge.ResolveEffectiveModel("cn-only-model"); r != "cn" || b != "cn-only-model" || m != "" {
++		t.Fatalf("merge cn-only: got (%q,%q,%q)", r, b, m)
++	}
++	if r, b, m := hMerge.ResolveEffectiveModel("global-only-model"); r != "global" || b != "global-only-model" || m != "" {
++		t.Fatalf("merge global-only: got (%q,%q,%q)", r, b, m)
++	}
++	if r, b, m := hMerge.ResolveEffectiveModel("cn:deepseek-v4.1-flash"); r != "cn" || b != "deepseek-v4.1-flash" || m != "" {
++		t.Fatalf("explicit cn: got (%q,%q,%q)", r, b, m)
++	}
++	if r, b, m := hMerge.ResolveEffectiveModel("global:deepseek-v4.1-flash"); r != "global" || b != "deepseek-v4.1-flash" || m != "" {
++		t.Fatalf("explicit global: got (%q,%q,%q)", r, b, m)
++	}
++	// merge 模式下 CN 冷却时能选到 global 号
++	p.CooldownSoftRate("u-cn", time.Minute, time.Time{}, "test")
++	acct := hMerge.pickForEffectiveRealm(nil, "deepseek-v4.1-flash", "", "merge")
++	if acct == nil || acct.UID != "u-gl" {
++		t.Fatalf("merge fallback pick=%v want u-gl", acct)
++	}
++	p.Release("u-gl")
++
++	hFirst, pFirst := newCrossRealmTestHandler(t, "cn_first")
++	a1 := hFirst.pickForEffectiveRealm(nil, "deepseek-v4.1-flash", "", "cn_first")
++	if a1 == nil || a1.UID != "u-cn" {
++		t.Fatalf("cn_first pick=%v want u-cn", a1)
++	}
++	pFirst.Release("u-cn")
++	pFirst.CooldownSoftRate("u-cn", time.Minute, time.Time{}, "test")
++	a2 := hFirst.pickForEffectiveRealm(nil, "deepseek-v4.1-flash", "", "cn_first")
++	if a2 == nil || a2.UID != "u-gl" {
++		t.Fatalf("cn_first overflow pick=%v want u-gl", a2)
++	}
++	pFirst.Release("u-gl")
++}
++
++func TestCrossRealmStickyAndCNFirstReassignment(t *testing.T) {
++	hFirst, pFirst := newCrossRealmTestHandler(t, "cn_first")
++	sess := session.New(session.Config{
++		TTL:        time.Minute,
++		GCInterval: time.Minute,
++		Store:      redisstore.Noop{},
++		Available:  pFirst.AvailableUIDs,
++		AvailableForModel: func(model string) []string {
++			realm, bare, crossMode := hFirst.ResolveEffectiveModel(model)
++			if crossMode == "cn_first" {
++				if cn := pFirst.AvailableUIDsForModelRealm(bare, "cn"); len(cn) > 0 {
++					return cn
++				}
++				return pFirst.AvailableUIDsForModelRealm(bare, "global")
++			}
++			return pFirst.AvailableUIDsForModelRealm(bare, realm)
++		},
++		PickForModel: func(model string, candidates []string) string {
++			_, bare := resolveModel(model)
++			return pFirst.WeightedPickAmong(candidates, bare)
++		},
++	})
++	uid1, ok := sess.ResolveForModel("conv-1", "deepseek-v4.1-flash")
++	if !ok || uid1 != "u-cn" {
++		t.Fatalf("initial sticky=%q ok=%v want u-cn", uid1, ok)
++	}
++	// CN 账号进入软冷却后，sticky 重分配必须无缝溢出到 global
++	pFirst.CooldownSoftRate("u-cn", time.Minute, time.Time{}, "test")
++	uid2, ok := sess.ResolveForModel("conv-1", "deepseek-v4.1-flash")
++	if !ok || uid2 != "u-gl" {
++		t.Fatalf("reassigned sticky=%q ok=%v want u-gl", uid2, ok)
++	}
++	// 同请求内 tried 排除 CN 时，pickForEffectiveRealm 也必须跳过 CN 切到 global
++	if acct := hFirst.pickForEffectiveRealm(map[string]bool{"u-cn": true}, "deepseek-v4.1-flash", "", "cn_first"); acct == nil || acct.UID != "u-gl" {
++		t.Fatalf("tried-skip pick=%v want u-gl", acct)
++	}
++}
++
++func TestCrossRealmHotPathDoesNotBlockOnSlowCatalog(t *testing.T) {
++	auth.SetGlobalEnabled(true)
++	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
++	p := testPoolWith(
++		&auth.Auth{UID: "u-cn", AccessToken: "at-cn", Domain: "www.codebuddy.cn", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "u-gl", AccessToken: "at-gl", Domain: "www.workbuddy.ai", ExpiresAt: 9999999999},
++	)
++	slow := false
++	doneSlow := make(chan struct{})
++	up := &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			if slow {
++				time.Sleep(800 * time.Millisecond)
++				select {
++				case <-doneSlow:
++				default:
++					close(doneSlow)
++				}
++			}
++			return &http.Response{
++				StatusCode: 200,
++				Header:     http.Header{"Content-Type": []string{"application/json"}},
++				Body:       io.NopCloser(strings.NewReader(`{"data":{"models":[{"id":"deepseek-v4.1-flash"}]}}`)),
++			}, nil
++		})},
++		ChatBaseGlobal:    "https://fake.global",
++		BillingBaseGlobal: "https://fake.global",
++		GlobalEnabled:     true,
++	}
++	h := NewHandler(Config{
++		Pool:          p,
++		Upstream:      up,
++		GlobalEnabled: true,
++		CrossRealm:    "merge",
++	})
++	dynamicModelsCache.Lock()
++	prevIDs := dynamicModelsCache.ids
++	prevFetched := dynamicModelsCache.fetched
++	dynamicModelsCache.ids = []upstream.ModelInfo{{ID: "deepseek-v4.1-flash"}}
++	dynamicModelsCache.fetched = time.Now()
++	dynamicModelsCache.Unlock()
++	t.Cleanup(func() {
++		dynamicModelsCache.Lock()
++		dynamicModelsCache.ids = prevIDs
++		dynamicModelsCache.fetched = prevFetched
++		dynamicModelsCache.Unlock()
++	})
++	h.WarmCatalogs()
++
++	// 让 CN 缓存过期并把上游置为慢响应：热路径必须立即使用旧快照返回，绝不等待慢探测
++	dynamicModelsCache.Lock()
++	dynamicModelsCache.fetched = time.Now().Add(-2 * time.Hour)
++	dynamicModelsCache.Unlock()
++	slow = true
++	start := time.Now()
++	r, b, m := h.ResolveEffectiveModel("deepseek-v4.1-flash")
++	elapsed := time.Since(start)
++	if r != "" || b != "deepseek-v4.1-flash" || m != "merge" {
++		t.Fatalf("stale snapshot resolve=(%q,%q,%q)", r, b, m)
++	}
++	if elapsed > 100*time.Millisecond {
++		t.Fatalf("hot path blocked for %v (>100ms)", elapsed)
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 89832fd..68c4f10 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -13,6 +13,7 @@ import (
+ 	"os"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"workbuddy2api/internal/auth"
+@@ -58,6 +59,9 @@ type Config struct {
+ 	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
+ 	PromptText string
+ 
++	// CrossRealm 裸模型跨域负载均衡模式："off"（默认，裸名走 cn）/ "merge"（双域合池）/ "cn_first"（国内优先溢出国际）。
++	CrossRealm string
++
+ 	// GlobalEnabled global realm 路由开关（config global.enabled，缺省 true）。
+ 	// handler 侧第三道闸（与 main 注入 auth 开关、upstream.GlobalEnabled 呼应）：
+ 	// false（显式逃生门）时即便 auth realm=global 也不提供 global: 模型名
+@@ -110,6 +114,9 @@ type Handler struct {
+ 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
+ 	largeMu   sync.Mutex
+ 	largeUsed map[string][]time.Time
++
++	cnCatalogRefreshing atomic.Bool
++	glCatalogRefreshing atomic.Bool
+ }
+ 
+ // largeExclusions 返回「LargeRequestCooldown 窗口内已承接过大请求」的号集合，
+@@ -635,7 +642,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	// realm 前缀解析（D6）：model 名可能带 "[realm:]" 前缀。剥出 realm + bareModel，
+ 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
+ 	// 裸名 → ("cn", 原串)，CN 现状零回归。
+-	realm, bareModel := resolveModel(peek.Model)
++	realm, bareModel, crossMode := h.ResolveEffectiveModel(peek.Model)
+ 
+ 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
+ 	st := newChatStat(time.Now(), body, peek.Stream)
+@@ -834,10 +841,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 					}
+ 				}
+ 			}
+-			acct = h.cfg.Pool.PickExcludingForRealm(pickTried, bareModel, realm)
++			acct = h.pickForEffectiveRealm(pickTried, bareModel, realm, crossMode)
+ 			if acct == nil && (rotateMode || budgetMode) {
+ 				// 所有号都在大请求窗口内：退化普通轮换，避免直接 503。
+-				acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
++				acct = h.pickForEffectiveRealm(tried, bareModel, realm, crossMode)
+ 			}
+ 		}
+ 		// 记账在选号之后统一做：粘性路径同样要计数，否则「一直粘同一个号」永远不会
+@@ -1623,3 +1630,127 @@ func (h *Handler) hintOf(kind upstream.ErrKind, body, bareModel string, hasImage
+ 	}
+ 	return upstream.GatewayHint(kind, msg, h.hintContext(bareModel, hasImage))
+ }
++
++func (h *Handler) crossRealmMode() string {
++	switch strings.ToLower(strings.TrimSpace(h.cfg.CrossRealm)) {
++	case "merge":
++		return "merge"
++	case "cn_first":
++		return "cn_first"
++	default:
++		return "off"
++	}
++}
++
++func (h *Handler) dynamicModelsSnapshot() ([]upstream.ModelInfo, bool) {
++	dynamicModelsCache.RLock()
++	defer dynamicModelsCache.RUnlock()
++	if len(dynamicModelsCache.ids) == 0 {
++		return nil, false
++	}
++	return dynamicModelsCache.ids, time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL
++}
++
++// WarmCatalogs 预热国内/国际模型目录缓存（供启动异步预热与测试使用）。
++func (h *Handler) WarmCatalogs() {
++	if h.cfg.Upstream == nil {
++		return
++	}
++	_ = h.fetchDynamicModels()
++	if h.cfg.GlobalEnabled {
++		_, _ = h.fetchGlobalModels()
++	}
++}
++
++func (h *Handler) realmHasModel(realm, bare string) bool {
++	if bare == "" || h.cfg.Upstream == nil {
++		return false
++	}
++	switch realm {
++	case "cn":
++		models, fresh := h.dynamicModelsSnapshot()
++		if !fresh && h.cnCatalogRefreshing.CompareAndSwap(false, true) {
++			go func() {
++				defer h.cnCatalogRefreshing.Store(false)
++				_ = h.fetchDynamicModels()
++			}()
++		}
++		for _, mi := range models {
++			if mi.ID == bare {
++				return true
++			}
++		}
++		return false
++	case "global":
++		if !h.cfg.GlobalEnabled {
++			return false
++		}
++		ids, fresh := h.cfg.Upstream.GlobalModelNamesSnapshot()
++		if !fresh && h.glCatalogRefreshing.CompareAndSwap(false, true) {
++			go func() {
++				defer h.glCatalogRefreshing.Store(false)
++				_, _ = h.fetchGlobalModels()
++			}()
++		}
++		for _, id := range ids {
++			if id == bare {
++				return true
++			}
++		}
++		return false
++	default:
++		return false
++	}
++}
++
++// ResolveEffectiveModel 解析模型应走的目标域：显式 cn:/global: 保持钉死；裸名在启用跨域合池时按两域目录判定。
++func (h *Handler) ResolveEffectiveModel(model string) (realm, bare, crossMode string) {
++	idx := strings.IndexByte(model, ':')
++	if idx >= 0 {
++		prefix := model[:idx]
++		if prefix == "cn" || prefix == "global" {
++			return prefix, model[idx+1:], ""
++		}
++	}
++	bare = model
++	mode := h.crossRealmMode()
++	if mode == "off" || !h.cfg.GlobalEnabled || bare == "" {
++		return "cn", bare, ""
++	}
++	cnHas := h.realmHasModel("cn", bare)
++	glHas := h.realmHasModel("global", bare)
++	switch {
++	case cnHas && glHas:
++		return "", bare, mode
++	case glHas:
++		return "global", bare, ""
++	default:
++		return "cn", bare, ""
++	}
++}
++
++func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm string) bool {
++	for _, uid := range h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm) {
++		if !tried[uid] {
++			return true
++		}
++	}
++	return false
++}
++
++func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {
++	if crossMode == "cn_first" {
++		if h.hasUntriedAvailable(tried, bareModel, "cn") {
++			if acct := h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "cn"); acct != nil {
++				return acct
++			}
++		}
++		if h.hasUntriedAvailable(tried, bareModel, "global") {
++			if acct := h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "global"); acct != nil {
++				return acct
++			}
++		}
++		return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "")
++	}
++	return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
++}
+diff --git a/internal/upstream/global_models.go b/internal/upstream/global_models.go
+index ffba01b..fe3651e 100644
+--- a/internal/upstream/global_models.go
++++ b/internal/upstream/global_models.go
+@@ -49,10 +49,11 @@ var GlobalModelNames = []string{
+ // Mutex 内嵌，与 modelList 无并发读路径竞争（唯一读写点本文件内）。
+ type fetchGlobalModelsCache struct {
+ 	sync.Mutex
+-	names    []string    // 成功缓存：探测结果（已去重）；nil = 未探测/失败
+-	infos    []ModelInfo // 成功缓存：探测对象形态的全字段条目（窄表/失败形态为 nil）
+-	fetched  time.Time
+-	lastFail time.Time
++	names      []string    // 成功缓存：探测结果（已去重）；nil = 未探测/失败
++	staleNames []string    // 最近一次成功结果，供热路径在过期/瞬时失败时非阻塞兜底
++	infos      []ModelInfo // 成功缓存：探测对象形态的全字段条目（窄表/失败形态为 nil）
++	fetched    time.Time
++	lastFail   time.Time
+ }
+ 
+ // globalModelsTTL / globalModelsFailCooldown 探测缓存时长：成功 1h，失败 5min 负缓存。
+@@ -108,6 +109,17 @@ func (c *Client) GlobalModelInfosSnapshot() []ModelInfo {
+ 	return c.globalModels.infos
+ }
+ 
++// GlobalModelNamesSnapshot 只读 global 模型名目录缓存；返回 (names, fresh)。
++// 过期或瞬时刷新失败时若曾拉取成功，仍返回旧快照且 fresh=false，供请求热路径零阻塞使用。
++func (c *Client) GlobalModelNamesSnapshot() ([]string, bool) {
++	c.globalModels.Lock()
++	defer c.globalModels.Unlock()
++	if len(c.globalModels.names) > 0 {
++		return c.globalModels.names, time.Since(c.globalModels.fetched) < globalModelsTTL
++	}
++	return c.globalModels.staleNames, false
++}
++
+ // fetchGlobalModelsOnce 单次探测决策（缓存命中/负缓存/触发探测），返回 (names, infos)。
+ // 纯动态：成功 = 探测结果去重（不与任何静态名单合并）；一切失败 = nil（不回落静态）。
+ // infos 仅对象形态成功探测时非 nil。
+@@ -161,6 +173,7 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
+ 
+ 	c.globalModels.Lock()
+ 	c.globalModels.names = merged
++	c.globalModels.staleNames = merged
+ 	c.globalModels.infos = infos
+ 	c.globalModels.fetched = time.Now()
+ 	c.globalModels.lastFail = time.Time{}

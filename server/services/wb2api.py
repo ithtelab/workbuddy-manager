@@ -2045,6 +2045,11 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if val and val != '0' and not _DURATION_RE.match(val):
                 raise ValueError('cost_explore_interval 时长格式有误，应为 30m / 1h；0 = 关停')
             out[key] = val
+        elif section == 'pool' and key == 'cross_realm':
+            val = str(raw or '').strip().lower() or 'off'
+            if val not in ('off', 'merge', 'cn_first'):
+                raise ValueError('pool.cross_realm 只能是 off、merge 或 cn_first')
+            out[key] = val
         elif section == 'pool' and key == 'expiring_soon':
             # 快过期积分窗口（上游 2026-09-14 新增）：选号时优先消耗窗口内到期的
             # 积分。语义与普通时长不同——**空串或 "0" 表示禁用分桶**，不是非法值，

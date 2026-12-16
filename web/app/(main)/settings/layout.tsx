@@ -229,6 +229,19 @@ const COOLDOWN_FIELDS: Field[] = [
 
 const POOL_FIELDS: Field[] = [
   {
+    key: 'cross_realm',
+    kind: 'select',
+    label: '跨域负载均衡',
+    desc: '控制未限定版本的密钥在调用无前缀模型（如 deepseek-v4.1-flash）时，是否把国内版与国际版合池选号；'
+      + '显式带 cn: / global: 前缀或已在「API 密钥」页限定版本的密钥不受影响',
+    options: [
+      {value: 'off', label: '关闭（off，裸模型名仅走国内版）'},
+      {value: 'merge', label: '双域合池（merge，国内与国际同名模型按权重均衡）'},
+      {value: 'cn_first', label: '国内优先（cn_first，国内全忙或冷却时溢出国际版）'},
+    ],
+    def: 'off',
+  },
+  {
     key: 'max_in_flight',
     kind: 'num',
     label: '单账号最大并发',
