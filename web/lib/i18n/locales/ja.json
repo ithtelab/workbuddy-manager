@@ -2188,7 +2188,10 @@
     "自定义密钥形态未启用：请设置环境变量 WB_KEY_CUSTOM_ENABLED=1 后重启": "カスタムキー形式は無効です：環境変数 WB_KEY_CUSTOM_ENABLED=1 を設定して再起動してください",
     "在 custom 与 append 模式下生效，必须填写上游容器内可读的提示词文件路径": "custom / append モードで有効です。上流コンテナ内で読み取り可能なプロンプトファイルのパスを入力してください",
     "路径必须存在于上游容器内且可读；留空会使用极短的中性兜底提示词。写错会导致上游启动失败、反代不可用。": "パスは上流コンテナ内に存在し、読み取り可能である必要があります。空欄の場合は極めて短い中立的なフォールバックプロンプトを使用します。誤ったパスは上流の起動失敗とリバースプロキシの停止を招きます。",
-    "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt"
+    "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt",
+    "Cookie 写请求必须携带同源 Origin": "Cookie 認証の書き込みリクエストには同一オリジンの Origin ヘッダーが必要です",
+    "禁止跨站或同站子域的 Cookie 写请求": "クロスサイトまたは同一サイトのサブドメインからの Cookie 書き込みリクエストは禁止されています",
+    "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "リクエストの Origin がパネルの配信元と一致しません（リバースプロキシで Host と X-Forwarded-Proto を渡すか、パネルの公開オリジンを WB_CORS_ORIGINS に設定してください）"
   },
   "redPacket": {
     "title": "紅包（レッドパケット）",

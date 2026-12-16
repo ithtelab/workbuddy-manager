@@ -2188,7 +2188,10 @@
     "自定义密钥形态未启用：请设置环境变量 WB_KEY_CUSTOM_ENABLED=1 后重启": "사용자 지정 키 형식이 비활성화되어 있습니다: 환경 변수 WB_KEY_CUSTOM_ENABLED=1 을 설정한 뒤 재시작하세요",
     "在 custom 与 append 模式下生效，必须填写上游容器内可读的提示词文件路径": "custom 및 append 모드에서 적용되며, 업스트림 컨테이너 안에서 읽을 수 있는 프롬프트 파일 경로를 입력해야 합니다",
     "路径必须存在于上游容器内且可读；留空会使用极短的中性兜底提示词。写错会导致上游启动失败、反代不可用。": "경로는 업스트림 컨테이너 안에 존재하고 읽을 수 있어야 합니다. 비워 두면 매우 짧은 중립 대체 프롬프트를 사용합니다. 경로가 틀리면 업스트림이 시작되지 않아 게이트웨이를 쓸 수 없습니다.",
-    "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt"
+    "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt",
+    "Cookie 写请求必须携带同源 Origin": "Cookie 인증 쓰기 요청에는 동일 출처의 Origin 헤더가 필요합니다",
+    "禁止跨站或同站子域的 Cookie 写请求": "교차 사이트 또는 같은 사이트 하위 도메인의 Cookie 쓰기 요청은 허용되지 않습니다",
+    "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "요청의 Origin이 패널의 출처와 일치하지 않습니다 (리버스 프록시가 Host와 X-Forwarded-Proto를 전달하도록 하거나, 패널의 공개 출처를 WB_CORS_ORIGINS에 입력하세요)"
   },
   "redPacket": {
     "title": "빨간 봉투",

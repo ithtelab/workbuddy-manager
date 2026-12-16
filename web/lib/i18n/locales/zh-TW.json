@@ -2188,7 +2188,10 @@
     "自定义密钥形态未启用：请设置环境变量 WB_KEY_CUSTOM_ENABLED=1 后重启": "自訂金鑰形態未啟用：請設定環境變數 WB_KEY_CUSTOM_ENABLED=1 後重新啟動",
     "在 custom 与 append 模式下生效，必须填写上游容器内可读的提示词文件路径": "在 custom 與 append 模式下生效，必須填寫上游容器內可讀的提示詞檔案路徑",
     "路径必须存在于上游容器内且可读；留空会使用极短的中性兜底提示词。写错会导致上游启动失败、反代不可用。": "路徑必須存在於上游容器內且可讀；留空會使用極短的中性備援提示詞。寫錯會導致上游啟動失敗、反向代理不可用。",
-    "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt"
+    "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt",
+    "Cookie 写请求必须携带同源 Origin": "Cookie 寫入請求必須帶同源 Origin",
+    "禁止跨站或同站子域的 Cookie 写请求": "禁止跨站或同站子網域的 Cookie 寫入請求",
+    "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "請求 Origin 與面板來源不一致（反向代理請透傳 Host 與 X-Forwarded-Proto，或把面板的公開來源填進 WB_CORS_ORIGINS）"
   },
   "redPacket": {
     "title": "紅包",

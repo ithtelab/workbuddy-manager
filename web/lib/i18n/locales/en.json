@@ -2215,7 +2215,10 @@
     "自定义密钥形态未启用：请设置环境变量 WB_KEY_CUSTOM_ENABLED=1 后重启": "Custom key format is disabled: set the WB_KEY_CUSTOM_ENABLED=1 environment variable and restart",
     "在 custom 与 append 模式下生效，必须填写上游容器内可读的提示词文件路径": "Applies in custom and append modes; a readable prompt file path inside the upstream container is required",
     "路径必须存在于上游容器内且可读；留空会使用极短的中性兜底提示词。写错会导致上游启动失败、反代不可用。": "The path must exist and be readable inside the upstream container; an empty value uses a very short neutral fallback prompt. A wrong path makes upstream fail to start and the gateway unavailable.",
-    "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt"
+    "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt",
+    "Cookie 写请求必须携带同源 Origin": "Cookie-authenticated write requests must carry a same-origin Origin header",
+    "禁止跨站或同站子域的 Cookie 写请求": "Cross-site or same-site subdomain Cookie write requests are not allowed",
+    "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "The request Origin does not match the panel origin (have the reverse proxy pass through Host and X-Forwarded-Proto, or put the panel's public origin into WB_CORS_ORIGINS)"
   },
   "redPacket": {
     "title": "Red packets",
