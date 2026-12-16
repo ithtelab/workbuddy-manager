@@ -257,6 +257,21 @@ class FetchCreditsExpiriesTest(unittest.TestCase):
         self.assertEqual(credits, 2100)
         self.assertEqual([e['amount'] for e in expiries], [500, 1500, 100])
 
+    def test_singular_credit_unit_is_counted(self) -> None:
+        """国际版 Bonus Pack 的 CapacityUnit 为单数 credit，必须计入余额。"""
+        now = int(time.time())
+        ok, credits, _, expiries = self._fetch([
+            {'CycleCapacitySize': 100, 'CycleCapacityRemain': 100,
+             'CycleEndTime': _stamp(now + 86400), 'CapacityUnit': 'credits',
+             'OriginUnit': 'credits'},
+            {'CycleCapacitySize': 30, 'CycleCapacityRemain': 30,
+             'CycleEndTime': _stamp(now + 86400), 'CapacityUnit': 'credit',
+             'OriginUnit': 'credit', 'PackageName': 'Bonus Pack'},
+        ])
+        self.assertTrue(ok)
+        self.assertEqual(credits, 130)
+        self.assertEqual([e['amount'] for e in expiries], [100, 30])
+
     def test_missing_capacity_unit_is_treated_as_credits(self) -> None:
         """旧响应/夹具没有 CapacityUnit 字段时保持原口径（按 credits 计入）。"""
         ok, credits, _, _ = self._fetch([
