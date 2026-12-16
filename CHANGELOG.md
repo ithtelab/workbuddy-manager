@@ -26,6 +26,10 @@
 
 - **国际版每日签到**：国际版（workbuddy.ai）账号现在和国内版一样支持单账号签到、全部签到、添加账号后自动签到，以及面板 / 上游的每日定时签到。签到接口为 `POST /v2/billing/meter/daily-checkin`，每次成功可获得 25 积分；国际版仍不支持猫猫旅行、开学季、夜猫与活动补偿。
 
+### 修复
+
+- **Docker 部署下强制退出冷却 / 修改冷却时间失败**：容器内业务进程降权时丢失了 `docker.sock` 的附加组权限，操作上游容器会报 `permission denied while trying to connect to the Docker daemon socket`。入口脚本现在会把挂载的 Docker socket 所属组自动授予业务进程，保留非 root 运行的同时恢复停止、重载上游等容器管理能力。
+
 ---
 
 ## [2.12.8] - 2026-12-18
