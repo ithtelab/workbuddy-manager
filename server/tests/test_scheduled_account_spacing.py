@@ -38,12 +38,12 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
 
     def raw(self, filename, *args):
         return {'auth': {'accessToken': 'test', 'refreshToken': 'test',
-                         'realm': 'global' if filename == 'global' else 'cn'},
+                         'realm': 'cn'},
                 'account': {'uid': filename}}
 
     def fixture(self, uid):
         return {'uid': uid, 'file': uid, 'nickname': uid,
-                'checkin_supported': uid != 'global'}
+                'checkin_supported': uid != 'unsupported'}
 
     async def sleep(self, delay):
         self.events.append(('wait', delay))
@@ -51,7 +51,7 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
     async def test_daily_scheduler_spaces_real_checkin_path_across_groups(self):
         self.patch(dailyplan, '_task_groups', return_value=[{'id': 1, 'name': 'one'}, {'id': 2, 'name': 'two'}])
         def listing(path):
-            names = ['one', 'done', 'global'] if path.name == '1' else ['two', 'three']
+            names = ['one', 'done', 'unsupported'] if path.name == '1' else ['two', 'three']
             return [self.fixture(n) for n in names]
         self.patch(accounts.wb2api, 'list_auth_accounts', side_effect=listing)
         async def checkin(payload, realm):

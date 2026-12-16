@@ -20,7 +20,7 @@ from ..services import (
     accountcache, accountorder, credits as creditsvc, dailyplan, grouppool,
     modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
-from ..services.realm import realm_of, supports_checkin
+from ..services.realm import realm_of, supports_compensation
 from ..services import taskpacing
 
 logger = logging.getLogger('workbuddy.accounts')
@@ -1130,7 +1130,7 @@ async def auth_poll(
             if ok_t:
                 region_msg = f'{region_msg}；{trial_msg}'.strip('；')
 
-    # 自动签到（幂等，不阻断落盘）。国际版无签到体系，checkin 会直接跳过
+    # 自动签到（幂等，不阻断落盘）。CN 与 global 都支持，按账号 realm 选端点与请求头
     code, message = await tencent.checkin(auth_probe, realm_of_result)
     db.add_checkin_log(
         str(result.get('uid', '')), str(result.get('nickname', '')),
@@ -1576,7 +1576,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         'proxy': str(raw.get('proxy') or ''),
     }, realm_of(auth))
     # 0 = 签到成功；10001 = 今日已签到，同样视为成功；
-    # -2 = 该版本无签到体系（国际版），不是失败，也不该记成失败
+    # -2 = 该版本不支持签到（保留给未来未知 realm），不是失败
     ok = code in (0, 10001)
     db.add_checkin_log(uid, nickname, 'manual', ok, code, message)
 
@@ -1872,9 +1872,10 @@ async def checkin_all(upstream_id: int | None = Query(None),
             db.add_checkin_log(uid, nickname, 'manual-batch', False, None, msg)
             return {'nickname': nickname, 'ok': False, 'message': msg}
 
-        # 国际版没有签到体系：直接跳过（不记失败，也不打上游请求）
-        if not supports_checkin(realm_of(auth)):
-            msg = '国际版无签到体系，已跳过'
+        # 不支持签到的账号（如企业账号）直接跳过：不记失败，也不打上游请求。
+        # CN 与 global 的个人账号现在都支持签到（见 realm.supports_checkin）。
+        if acc.get('checkin_supported') is False:
+            msg = '该账号不支持签到，已跳过'
             db.add_checkin_log(uid, nickname, 'manual-batch', False, -2, msg)
             return {'nickname': nickname, 'ok': False, 'skipped': True,
                     'code': -2, 'message': msg}
@@ -1912,8 +1913,8 @@ async def checkin_all(upstream_id: int | None = Query(None),
                                  and not a.get('invalid_reason')),
     )
     # 两类账号都不进 `total` 分母，各自单独报数：
-    #   · skipped：国际版没有签到体系，既不会成功也不是失败。算进 total 会显示成
-    #     「5/6 成功」，用户以为漏签了一个号、反复去点——而它永远是「已跳过」。
+    #   · skipped：账号不支持签到（如企业账号），既不会成功也不是失败。算进 total
+    #     会显示成「5/6 成功」，用户以为漏签了一个号、反复去点——而它永远是「已跳过」。
     #   · already：今日已签到，本次压根没打上游。算进 total 会把「无需重复」说成
     #     「刚签成功」，用户会以为这次点击真的又签了一次。
     # 于是 total 的含义收敛成「本次真正发起并需要结果的账号数」，
@@ -1925,8 +1926,8 @@ async def checkin_all(upstream_id: int | None = Query(None),
     if succeeded or already:
         # 有账号的「今日已签到」变化了：列表缓存作废（issue #444）。
         _invalidate_account_cache(_group(upstream_id))
-    # 「不参与定时任务」是用户显式设置，不是「国际版不适用」：单列一项，
-    # 否则界面那句「另有 N 个账号不适用：国际版无签到体系」会把它们算进去。
+    # 「不参与定时任务」是用户显式设置，不是「账号不支持签到」：单列一项，
+    # 否则界面那句「另有 N 个账号不支持签到」会把它们算进去。
     skip_tasks_n = sum(1 for r in results if r.get('skip_tasks'))
     return {
         'total': len(attempted),
@@ -2790,6 +2791,10 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
             'proxy': str(raw.get('proxy') or ''),
         }
         realm = realm_of(auth)
+        # 活动补偿仅国内版有；国际版连状态查询都不发（签到放开后仍必须跳过）。
+        if not supports_compensation(realm):
+            return {'nickname': nickname, 'status': 'skipped', 'credit': 0,
+                    'message': '国际版无此活动，已跳过'}
         async with sem:
             ok, data, _msg = await tencent.compensation_status(self_auth, realm)
             if ok and tencent.compensation_already_claimed(data):
@@ -2800,7 +2805,7 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
 
     results = await taskpacing.run_accounts(
         'compensation', accounts, one,
-        needs_request=lambda a: (supports_checkin(realm_of(a))
+        needs_request=lambda a: (supports_compensation(realm_of(a))
                                  and not a.get('skip_tasks')
                                  and not a.get('invalid_reason')),
     )
@@ -2874,7 +2879,8 @@ def _set_upstream_overlap(enabled: bool) -> bool:
 
     **绝不能一起关 `activity_enabled`**（issue #513）：面板的 compensation 只领
     活动补偿，不包含活跃上报（`/v2/report`）与成长奖励（连登兑换 / 抽奖 / 礼包）。
-    国际版没有签到体系，活跃上报是它每天约 30 积分的唯一来源；关掉是净损失。
+    国际版同样支持签到与活跃上报，两者都会带来每日积分；关掉活跃上报会损失
+    这部分积分与成长奖励，是净损失。
 
     只在状态不一致时写文件 + 触发重载：点「只保留上游」时上游通常本来就开着，
     没必要为一次无变化的保存重启容器（会打断正在跑的请求）。

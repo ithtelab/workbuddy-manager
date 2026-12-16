@@ -74,7 +74,7 @@ export function taskLogResultText(log: {message_cn?: string; message?: string}):
 /**
  * 签到记录「结果」列的文案。
  *
- * 两种来源：本端触发的写 `checkin_logs.message`（固定文案，含「国际版无签到体系，
+ * 两种来源：本端触发的写 `checkin_logs.message`（固定文案，含「该账号不支持签到，
  * 已跳过」这类），上游自动签到的写 `task_logs.message_cn`（含「本轮签到完成：共 N 个…」
  * 这类模板句）。两者都是中文原文，因此先在展示层反解模板，再走短语表兜底，
  * 都认不出来时保留中文原文（宁可显示原文，也不显示键名或空白）。
