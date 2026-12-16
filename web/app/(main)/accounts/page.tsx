@@ -445,6 +445,7 @@ export default function AccountsPage() {
       //   already — 今天已经签过，本次没再打上游（这正是「不重复签到」的效果）
       const notes = [
         r.skipped > 0 ? t('accounts.checkinSkippedNote', {skipped: r.skipped}) : '',
+        r.inactive > 0 ? t('accounts.checkinInactiveNote', {inactive: r.inactive}) : '',
         r.skip_tasks > 0 ? t('accounts.checkinSkipTasksNote', {n: r.skip_tasks}) : '',
         r.already > 0 ? t('accounts.checkinAlreadyNote', {n: r.already}) : '',
       ].filter(Boolean).join(' ');

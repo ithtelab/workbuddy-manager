@@ -492,6 +492,7 @@
     "skipTasksSavedOff": "This account now runs scheduled tasks again",
     "weightInvalid": "Enter a number between 0.1 and 100 (empty = default 1)",
     "checkinSkippedNote": "(plus {skipped} account(s) not eligible for check-in — skipped)",
+    "checkinInactiveNote": "(plus {inactive} disabled or signed-out account(s) — no check-in request sent)",
     "checkinSkipTasksNote": "(plus {n} excluded from scheduled tasks and skipped)",
     "checkinDoneTitle": "Already checked in today ({at}) — no need to repeat",
     "checkinAlreadyNote": "(plus {n} already checked in today — skipped)",

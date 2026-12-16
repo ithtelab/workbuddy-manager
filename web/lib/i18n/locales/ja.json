@@ -465,6 +465,7 @@
     "skipTasksSavedOff": "このアカウントを定期タスクの対象に戻しました",
     "weightInvalid": "0.1〜100 の数値を入力してください（空欄 = 既定値 1）",
     "checkinSkippedNote": "（ほかに {skipped} 件のアカウントはチェックイン非対応のためスキップ）",
+    "checkinInactiveNote": "（ほかに {inactive} 件は無効またはログイン状態が失効しているため、チェックインを送信していません）",
     "checkinSkipTasksNote": "（ほかに {n} 件は定期タスク対象外のためスキップしました）",
     "checkinDoneTitle": "本日はチェックイン済み（{at}）— 繰り返し不要",
     "checkinAlreadyNote": "（ほか {n} 件は本日チェックイン済みのためスキップ）",

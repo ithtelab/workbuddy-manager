@@ -94,9 +94,21 @@ UPSTREAM_TIMEOUT = _env_int('WB_UPSTREAM_TIMEOUT', 120)
 #   增量与空 delta；纯 `: keepalive` 注释不续命）。
 STREAM_IDLE_TIMEOUT = _env_int('WB_STREAM_IDLE_TIMEOUT', 120)
 TENCENT_TIMEOUT = _env_int('WB_TENCENT_TIMEOUT', 15)
-# 「全部签到」的并发上限：太低会拖到前端超时（几十个账号时），
-# 太高又容易触发腾讯风控。5 是保守且够快的取值。
-CHECKIN_CONCURRENCY = max(1, _env_int('WB_CHECKIN_CONCURRENCY', 5))
+# 「全部签到」的请求上限。批量签到按 WB_CHECKIN_DELAY_* 串行错峰，
+# 这个值保留为兼容旧配置的硬上限（默认 1）；调大也不会绕过账号间隔。
+CHECKIN_CONCURRENCY = max(1, _env_int('WB_CHECKIN_CONCURRENCY', 1))
+# 「全部签到」相邻两个真实请求之间的随机间隔（秒，闭区间）。
+# 官方桌面端是一个账号一台设备、由用户逐个触发；批量秒签多个号是明显的行为聚类。
+# 手动批量与定时计划都至少使用这个下限；上游 schedule 配了更大的
+# account_delay_min/max 时，定时任务仍以更大的配置为准。
+CHECKIN_DELAY_MIN_SECONDS = min(600, max(0, _env_int('WB_CHECKIN_DELAY_MIN_SECONDS', 5)))
+CHECKIN_DELAY_MAX_SECONDS = min(600, max(CHECKIN_DELAY_MIN_SECONDS,
+                                         _env_int('WB_CHECKIN_DELAY_MAX_SECONDS', 15)))
+
+
+def checkin_delay_bounds() -> tuple[int, int]:
+    """批量签到的最小安全间隔（秒）；测试可把两个环境常量同时 patch 为 0。"""
+    return CHECKIN_DELAY_MIN_SECONDS, CHECKIN_DELAY_MAX_SECONDS
 # 「一键刷新令牌」的并发上限：与签到同理，太低会拖到前端超时，太高容易被
 # 腾讯风控当成异常来源。刷新走的是刷新接口（比签到更敏感），默认取 3。
 REFRESH_CONCURRENCY = max(1, _env_int('WB_REFRESH_CONCURRENCY', 3))
