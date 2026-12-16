@@ -66,6 +66,18 @@ def _account_id(path: Path, data: dict[str, Any]) -> str:
     return path.stem
 
 
+def _is_global_account(data: dict[str, Any]) -> bool:
+    """只处理国际版账号；国内版账号（realm=cn / codebuddy.cn）保持原样。"""
+    auth = data.get("auth")
+    if not isinstance(auth, dict):
+        return False
+    realm = str(auth.get("realm") or "").strip().lower()
+    if realm:
+        return realm == "global"
+    domain = str(auth.get("domain") or "").strip().lower()
+    return domain.endswith("workbuddy.ai")
+
+
 def _token_command(args: argparse.Namespace, account_id: str) -> list[str]:
     cmd = [
         sys.executable,
@@ -174,6 +186,11 @@ def main() -> int:
             continue
         if not isinstance(data, dict) or not isinstance(data.get("auth"), dict):
             print(f"SKIP {path.name}: 不是账号 auth 文件", flush=True)
+            skipped += 1
+            continue
+        if not _is_global_account(data):
+            realm = str((data.get("auth") or {}).get("realm") or "")
+            print(f"SKIP {path.name}: 非国际版账号（realm={realm}），保持原样", flush=True)
             skipped += 1
             continue
         account_id = _account_id(path, data)
