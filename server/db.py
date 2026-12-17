@@ -1772,6 +1772,22 @@ def _pick_account_row(rows, total_ms, tok: int | None = None):
     return scored[0][1]
 
 
+def _strip_model_realm_prefix(model: str) -> str:
+    """去掉模型名前面的 `cn:` / `global:` 域前缀，用于回填时对齐两端名字。
+
+    2.12.7 起 `gateway.pin_key_realm_model()` 会给限定国内版密钥的裸模型名补
+    `cn:` 再发上游，上游日志因此记 `cn:xxx`，而 `request_logs` 里仍是客户端传入
+    的裸名 `xxx`。匹配时要把两者对上；但只放宽「带前缀 ↔ 裸名」，不能把
+    `cn:xxx` 与 `global:xxx` 混为同一个模型。
+    """
+    if not isinstance(model, str):
+        return model
+    for prefix in ('cn:', 'global:'):
+        if model.startswith(prefix):
+            return model[len(prefix):]
+    return model
+
+
 def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
                         no_account: bool = False) -> list[sqlite3.Row]:
     """某个上游事件的候选请求行：±3 秒、同模型、本该有账号、还没被事件占用。
@@ -1780,11 +1796,13 @@ def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
     （`mark_no_account_requests`）共用这一条候选规则，两种事件看到的「这是谁的
     请求」因此是同一批行；差别只在 `no_account` 多收紧的两条，见那边的说明。
     """
+    bare_model = _strip_model_realm_prefix(model)
     return conn.execute(
         'SELECT r.id, r.account, r.latency_ms, r.completion_tokens, ABS(r.ts - ?) AS distance '
         'FROM request_logs r '
         'WHERE COALESCE(r.account_expected, 1) = 1 '
-        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
+        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ? '
+        '                               OR r.mapped_model = ? OR r.model = ?) '
         + ('  AND r.account IS NULL AND COALESCE(r.status, 0) <> 200 '
            if no_account else '')
         # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
@@ -1793,7 +1811,8 @@ def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
           '                  WHERE a.request_log_id = r.id) '
         # 并列候选可能超过 2 条（同一秒 3 条并发），取够再消歧。
         'ORDER BY distance, r.id LIMIT 8',
-        (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW, model, model),
+        (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW,
+         model, model, bare_model, bare_model),
     ).fetchall()
 
 
@@ -1809,18 +1828,21 @@ def _lagging_row(conn: sqlite3.Connection, ts: int, model: str, tok: int,
     if not isinstance(total_ms, int) or isinstance(total_ms, bool) or total_ms <= 0:
         return None
     start = ts - total_ms / 1000
+    bare_model = _strip_model_realm_prefix(model)
     rows = conn.execute(
         'SELECT r.id, r.account, r.latency_ms, r.ts, r.completion_tokens '
         'FROM request_logs r '
         'WHERE COALESCE(r.account_expected, 1) = 1 AND r.account IS NULL '
         '  AND r.completion_tokens = ? '
-        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
+        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ? '
+        '                               OR r.mapped_model = ? OR r.model = ?) '
         # 开始时刻（本端 = ts − latency）与上游对得上：token 数撞巧的别的请求过不了这一条
         '  AND r.ts - COALESCE(r.latency_ms, 0) / 1000.0 BETWEEN ? AND ? '
         '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
         '                  WHERE a.request_log_id = r.id) '
         'ORDER BY ABS(r.ts - ?), r.id LIMIT 2',
-        (tok, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_LAG_WINDOW, model, model,
+        (tok, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_LAG_WINDOW,
+         model, model, bare_model, bare_model,
          start - _START_SLACK, start + _START_SLACK, ts),
     ).fetchall()
     return rows[0] if len(rows) == 1 else None
