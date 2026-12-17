@@ -358,7 +358,7 @@ def _collect_once() -> int:
     source = (str(config.WB2API_CHAT_LOG_FILE) if mode == 'native'
               else config.WB2API_SERVICE if mode == 'systemd'
               else config.WB2API_CONTAINER)
-    for entry in entries:
+    for entry in parsed:
         entry['source'] = f'{mode}:{source}'
     # 无账号事件必须排在账号事件前面。池子拒绝的请求（503、耗时零点几秒）常与
     # 成功请求在同一秒结束；它若还挂着「未回填」，就近匹配会因为它早一秒而把邻行

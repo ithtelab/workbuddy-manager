@@ -501,6 +501,18 @@ class DbOpenFailureMessageTest(unittest.TestCase):
         self.assertIn('WB_DATA_VOLUME', msg,
                       '要给出能直接照做的一行配置，而不只是描述思路')
 
+    def test_full_compose_io_error_requires_local_shared_directory(self) -> None:
+        """#538：双容器共享数据根目录，不能推荐只适合单容器的命名卷。"""
+        from server import config, db
+        path = Path('/opt/workbuddy/manager/manager.db')
+        with mock.patch.object(config, 'DB_PATH', path):
+            msg = db._explain_db_open_failure(sqlite3.OperationalError('disk I/O error'))
+        for hint in (str(path), 'disk I/O error', 'docker-compose.full.yml', '本地盘',
+                     '10001', './data', '备份', 'workbuddy2api', '不能使用命名卷'):
+            self.assertIn(hint, msg)
+        self.assertNotIn('WB_DATA_VOLUME=wb-manager-data', msg)
+        self.assertNotIn('/app/data', msg)
+
     def test_connect_wraps_into_runtime_error(self) -> None:
         """connect() 要把 sqlite 的原始错误换成上面那条说明。
 

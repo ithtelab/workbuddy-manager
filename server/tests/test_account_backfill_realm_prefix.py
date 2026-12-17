@@ -131,3 +131,74 @@ class RealmPrefixMatchTest(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertEqual(self._row(exact)['account'], 'H(22222222)')
         self.assertIsNone(self._row(bare)['account'])
+
+    def test_mapped_realm_beats_original_alias(self) -> None:
+        # 网关按映射后名字路由。即便别名与事件的裸名或全名一致，也不能串域。
+        for i, (requested, target, event) in enumerate((
+            (MODEL, f'global:{MODEL}', f'cn:{MODEL}'),
+            (MODEL, f'cn:{MODEL}', f'global:{MODEL}'),
+            (f'cn:{MODEL}', f'global:{MODEL}', f'cn:{MODEL}'),
+        )):
+            with self.subTest(requested=requested, target=target):
+                ts = TS + i * 20
+                rid = self._log(ts, model=requested, status=503)
+                db.execute('UPDATE request_logs SET mapped_model = ? WHERE id = ?', (target, rid))
+                entry = {'ts': ts, 'model': event, 'account': 'A(11111111)'}
+                self.assertEqual(db.attach_request_accounts([entry]), 0)
+                self.assertEqual(db.mark_no_account_requests([entry]), 0)
+                self.assertEqual(db.attach_request_accounts([{**entry, 'model': target}]), 1)
+                self.assertEqual(self._row(rid)['account'], 'A(11111111)')
+
+    def test_lagging_row_respects_mapped_realm(self) -> None:
+        rid = self._log(TS + 6)
+        db.execute('UPDATE request_logs SET mapped_model = ?, completion_tokens = 2129, '
+                   'latency_ms = 17978 WHERE id = ?', (f'global:{MODEL}', rid))
+        n = db.attach_request_accounts([{
+            'ts': TS, 'model': f'cn:{MODEL}', 'account': 'E(55555555)',
+            'total_ms': 11800, 'tok': 2129,
+        }])
+        self.assertEqual(n, 0)
+        self.assertIsNone(self._row(rid)['account'])
+
+    def test_bare_fallback_uses_target_or_unmapped_original(self) -> None:
+        for i, (requested, target) in enumerate((('alias', MODEL), (MODEL, ''), (MODEL, None))):
+            with self.subTest(target=target):
+                ts = TS + i * 20
+                rid = self._log(ts, model=requested)
+                db.execute('UPDATE request_logs SET mapped_model = ? WHERE id = ?', (target, rid))
+                self.assertEqual(db.attach_request_accounts(
+                    [{'ts': ts, 'model': f'cn:{MODEL}', 'account': 'A(11111111)'}]), 1)
+                self.assertEqual(self._row(rid)['account'], 'A(11111111)')
+
+    def test_empty_and_nested_realm_prefixes_never_fall_back(self) -> None:
+        for i, (event, target) in enumerate((('cn:', ''), ('global:   ', '   '),
+                                             (f'cn:global:{MODEL}', f'global:{MODEL}'))):
+            with self.subTest(event=event):
+                ts = TS + i * 20
+                rid = self._log(ts, model='other', status=503)
+                db.execute('UPDATE request_logs SET mapped_model = ? WHERE id = ?', (target, rid))
+                entry = {'ts': ts, 'model': event, 'account': 'A(11111111)'}
+                self.assertEqual(db.attach_request_accounts([entry]), 0)
+                self.assertEqual(db.mark_no_account_requests([entry]), 0)
+
+    def test_replayed_no_account_event_does_not_consume_bare_neighbour(self) -> None:
+        exact = self._log(TS, model=f'cn:{MODEL}', status=503)
+        bare = self._log(TS, status=503)
+        event = {'ts': TS, 'model': f'cn:{MODEL}', 'event_id': 'line-1'}
+        self.assertEqual(db.mark_no_account_requests([event]), 1)
+        self.assertEqual(self._row(exact)['account_expected'], 0)
+        self.assertEqual(db.mark_no_account_requests([event]), 0)
+        self.assertNotEqual(self._row(bare)['account_expected'], 0)
+        self.assertEqual(db.mark_no_account_requests([{**event, 'event_id': 'line-2'}]), 1)
+
+    def test_failed_no_account_consumption_rolls_back_and_can_retry(self) -> None:
+        rid = self._log(TS, status=503)
+        event = {'ts': TS, 'model': f'cn:{MODEL}', 'event_id': 'line-1'}
+        db.execute("CREATE TRIGGER reject_no_account BEFORE INSERT ON request_account_matches "
+                   "BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        try:
+            self.assertEqual(db.mark_no_account_requests([event]), 0)
+            self.assertNotEqual(self._row(rid)['account_expected'], 0)
+        finally:
+            db.execute('DROP TRIGGER reject_no_account')
+        self.assertEqual(db.mark_no_account_requests([event]), 1)
