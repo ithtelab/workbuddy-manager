@@ -99,3 +99,35 @@ class RealmPrefixMatchTest(unittest.TestCase):
             [{'ts': TS, 'model': f'cn:{MODEL}', 'total_ms': 1000}])
         self.assertEqual(n, 1)
         self.assertEqual(self._row(rid)['account_expected'], 0)
+
+    def test_exact_prefixed_row_wins_over_bare_row(self) -> None:
+        # 同一秒同时有精确带前缀行和裸名行：裸名行的耗时更接近事件，也不能被选中。
+        exact = self._log(TS, model=f'global:{MODEL}')
+        bare = self._log(TS, model=MODEL)
+        db.execute('UPDATE request_logs SET latency_ms = ?, completion_tokens = ? WHERE id = ?',
+                   (5000, 100, exact))
+        db.execute('UPDATE request_logs SET latency_ms = ?, completion_tokens = ? WHERE id = ?',
+                   (3000, 100, bare))
+        n = db.attach_request_accounts([{
+            'ts': TS, 'model': f'global:{MODEL}', 'account': 'G(11111111)',
+            'total_ms': 3000, 'tok': 100,
+        }])
+        self.assertEqual(n, 1)
+        self.assertEqual(self._row(exact)['account'], 'G(11111111)')
+        self.assertIsNone(self._row(bare)['account'])
+
+    def test_lagging_row_exact_prefixed_wins_over_bare(self) -> None:
+        # 窗口外回退同样 exact-first：精确行存在时不能被裸名行抢走。
+        exact = self._log(TS + 6, model=f'global:{MODEL}')
+        bare = self._log(TS + 6, model=MODEL)
+        db.execute('UPDATE request_logs SET completion_tokens = ?, latency_ms = ? WHERE id = ?',
+                   (2129, 17978, exact))
+        db.execute('UPDATE request_logs SET completion_tokens = ?, latency_ms = ? WHERE id = ?',
+                   (2129, 17978, bare))
+        n = db.attach_request_accounts([{
+            'ts': TS, 'model': f'global:{MODEL}', 'account': 'H(22222222)',
+            'total_ms': 11800, 'tok': 2129,
+        }])
+        self.assertEqual(n, 1)
+        self.assertEqual(self._row(exact)['account'], 'H(22222222)')
+        self.assertIsNone(self._row(bare)['account'])

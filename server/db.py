@@ -1795,25 +1795,36 @@ def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
     按 (距离, id) 排序。回填（`attach_request_accounts`）与无账号标记
     （`mark_no_account_requests`）共用这一条候选规则，两种事件看到的「这是谁的
     请求」因此是同一批行；差别只在 `no_account` 多收紧的两条，见那边的说明。
+
+    模型名先按原始名字（含 `cn:` / `global:` 前缀）精确查；只有精确候选为 0 时
+    才去掉前缀按裸名回退。不能把两种名字放进同一次 OR 查询：同一秒里若同时有
+    `global:x` 和裸名 `x` 行，裸名行也会进入候选，`_pick_account_row()` 按耗时
+    消歧时可能把账号填到裸名行上（跨 realm 误配）。
     """
+    def query(name: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            'SELECT r.id, r.account, r.latency_ms, r.completion_tokens, ABS(r.ts - ?) AS distance '
+            'FROM request_logs r '
+            'WHERE COALESCE(r.account_expected, 1) = 1 '
+            '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
+            + ('  AND r.account IS NULL AND COALESCE(r.status, 0) <> 200 '
+               if no_account else '')
+            # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
+            # 未建立关联的历史已填行保留，保护升级首次采集不串填。
+            + '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
+              '                  WHERE a.request_log_id = r.id) '
+            # 并列候选可能超过 2 条（同一秒 3 条并发），取够再消歧。
+            'ORDER BY distance, r.id LIMIT 8',
+            (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW, name, name),
+        ).fetchall()
+
+    rows = query(model)
+    if rows:
+        return rows
     bare_model = _strip_model_realm_prefix(model)
-    return conn.execute(
-        'SELECT r.id, r.account, r.latency_ms, r.completion_tokens, ABS(r.ts - ?) AS distance '
-        'FROM request_logs r '
-        'WHERE COALESCE(r.account_expected, 1) = 1 '
-        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ? '
-        '                               OR r.mapped_model = ? OR r.model = ?) '
-        + ('  AND r.account IS NULL AND COALESCE(r.status, 0) <> 200 '
-           if no_account else '')
-        # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
-        # 未建立关联的历史已填行保留，保护升级首次采集不串填。
-        + '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
-          '                  WHERE a.request_log_id = r.id) '
-        # 并列候选可能超过 2 条（同一秒 3 条并发），取够再消歧。
-        'ORDER BY distance, r.id LIMIT 8',
-        (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW,
-         model, model, bare_model, bare_model),
-    ).fetchall()
+    if bare_model == model:
+        return rows
+    return query(bare_model)
 
 
 def _lagging_row(conn: sqlite3.Connection, ts: int, model: str, tok: int,
@@ -1824,27 +1835,36 @@ def _lagging_row(conn: sqlite3.Connection, ts: int, model: str, tok: int,
     日志的结束时刻晚几秒，±3 秒窗口够不着。token 数相等已经是很强的证据，再加
     开始时刻（上游 = 结束 − total，本端 = ts − latency）作旁证，排除 token 数撞巧
     的别的请求。只认还没回填、也没被事件占用的行。
+
+    模型名同样 exact-first：先按原始名字（含前缀）找，精确候选为 0 时才用裸名
+    回退，避免裸名行与精确带前缀行在同一窗口里竞争。
     """
     if not isinstance(total_ms, int) or isinstance(total_ms, bool) or total_ms <= 0:
         return None
     start = ts - total_ms / 1000
-    bare_model = _strip_model_realm_prefix(model)
-    rows = conn.execute(
-        'SELECT r.id, r.account, r.latency_ms, r.ts, r.completion_tokens '
-        'FROM request_logs r '
-        'WHERE COALESCE(r.account_expected, 1) = 1 AND r.account IS NULL '
-        '  AND r.completion_tokens = ? '
-        '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ? '
-        '                               OR r.mapped_model = ? OR r.model = ?) '
-        # 开始时刻（本端 = ts − latency）与上游对得上：token 数撞巧的别的请求过不了这一条
-        '  AND r.ts - COALESCE(r.latency_ms, 0) / 1000.0 BETWEEN ? AND ? '
-        '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
-        '                  WHERE a.request_log_id = r.id) '
-        'ORDER BY ABS(r.ts - ?), r.id LIMIT 2',
-        (tok, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_LAG_WINDOW,
-         model, model, bare_model, bare_model,
-         start - _START_SLACK, start + _START_SLACK, ts),
-    ).fetchall()
+
+    def query(name: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            'SELECT r.id, r.account, r.latency_ms, r.ts, r.completion_tokens '
+            'FROM request_logs r '
+            'WHERE COALESCE(r.account_expected, 1) = 1 AND r.account IS NULL '
+            '  AND r.completion_tokens = ? '
+            '  AND r.ts BETWEEN ? AND ? AND (r.mapped_model = ? OR r.model = ?) '
+            # 开始时刻（本端 = ts − latency）与上游对得上：token 数撞巧的别的请求过不了这一条
+            '  AND r.ts - COALESCE(r.latency_ms, 0) / 1000.0 BETWEEN ? AND ? '
+            '  AND NOT EXISTS (SELECT 1 FROM request_account_matches a '
+            '                  WHERE a.request_log_id = r.id) '
+            'ORDER BY ABS(r.ts - ?), r.id LIMIT 2',
+            (tok, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_LAG_WINDOW,
+             name, name,
+             start - _START_SLACK, start + _START_SLACK, ts),
+        ).fetchall()
+
+    rows = query(model)
+    if not rows:
+        bare_model = _strip_model_realm_prefix(model)
+        if bare_model != model:
+            rows = query(bare_model)
     return rows[0] if len(rows) == 1 else None
 
 
