@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -743,6 +744,146 @@ def current_user(request: Request) -> dict:
     if token:
         return _token_identity(request, token)
     raise session_err or HTTPException(status_code=401, detail='未登录')
+
+
+def _origin(value: str) -> tuple[str, str, int] | None:
+    """把 Origin 归一化成 (scheme, host, port)；拒绝路径、userinfo 与非法端口。"""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(str(value or '').strip())
+        if parts.scheme not in ('http', 'https') or not parts.hostname:
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+        if parts.path not in ('', '/') or parts.query or parts.fragment:
+            return None
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+        return parts.scheme.lower(), parts.hostname.lower(), port
+    except ValueError:
+        return None
+
+
+def _first_header(request: Request, name: str) -> str:
+    """多级反代会往同一个头里追加；最左边是第一层代理写入的原始值。"""
+    return (request.headers.get(name) or '').split(',', 1)[0].strip()
+
+
+def _split_host(value: str) -> tuple[str, int | None] | None:
+    """把 `host[:port]` 拆成 (主机名, 端口)。带路径 / 凭据 / 非法端口的形态返回 None。"""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit('//' + (value or '').strip())
+        if (not parts.hostname or parts.username is not None or parts.password is not None
+                or parts.path or parts.query or parts.fragment):
+            return None
+        return parts.hostname.lower(), parts.port
+    except ValueError:
+        return None
+
+
+def _is_private_host(hostname: str) -> bool:
+    """回环 / 私网地址 / 单段内网名。
+
+    这类 Host 不可能是用户在公网地址栏里填的面板地址，只会出现在「本机直连」或
+    「反代把 Host 改写成上游地址」两种情况 —— 后者恰恰是还原不出公网来源的场景。
+    """
+    if hostname == 'localhost' or ('.' not in hostname and ':' not in hostname):
+        return True
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return (addr.is_loopback or addr.is_private or addr.is_link_local
+            or addr.is_reserved or addr.is_unspecified)
+
+
+def panel_origin_candidates(request: Request) -> set[tuple[str, str, int]]:
+    """浏览器访问面板时**可能**使用的来源集合 `(scheme, host, port)`。
+
+    默认按后端看到的协议与 Host 推算。请求来自可信反代时，用 X-Forwarded-Proto /
+    X-Forwarded-Host / X-Forwarded-Port 还原成用户地址栏里的那个来源 —— 反代经常
+    改写 Host（nginx 默认 `$proxy_host`）或去掉端口（`$host`），直接拿它比对会把
+    同源请求误判成跨站。
+    """
+    peer = request.client.host if request.client else ''
+    trusted = bool(config.TRUST_PROXY and _is_trusted_proxy(peer))
+    schemes = {request.scope.get('scheme') or request.url.scheme or 'http'}
+    host_header = (request.headers.get('host') or request.url.netloc or '').strip()
+    port: int | None = None
+    if trusted:
+        proto = _first_header(request, 'x-forwarded-proto').lower()
+        if proto in ('http', 'https'):
+            schemes = {proto}
+        else:
+            schemes = {'http', 'https'}   # 反代没透传协议：两种都算，主机与端口仍须精确匹配
+        forwarded_port = _first_header(request, 'x-forwarded-port')
+        if forwarded_port.isdigit() and 1 <= int(forwarded_port) <= 65535:
+            port = int(forwarded_port)
+        forwarded_host = _first_header(request, 'x-forwarded-host')
+        parsed = _split_host(forwarded_host) if forwarded_host else None
+        if parsed:
+            host_header = forwarded_host
+    parts = _split_host(host_header)
+    if parts is None:
+        return set()
+    hostname, explicit = parts
+    # Host / X-Forwarded-Host 自带的端口最准；没有时才用 X-Forwarded-Port 补。
+    port = explicit if explicit is not None else port
+    return {(scheme, hostname, port or (443 if scheme == 'https' else 80))
+            for scheme in schemes}
+
+
+def require_cookie_write(request: Request) -> None:
+    """Cookie 写请求的 CSRF 防线：拒绝跨站与同站子域，只认同源 Origin。
+
+    `application/json` 会触发预检，但 text/plain 是简单请求；这里同时检查
+    Sec-Fetch-Site，避免同站子域借助 FormData/text/plain 携带管理员 Cookie。
+    无 Origin 的旧客户端只有在明确 `Sec-Fetch-Site: same-origin/none` 时才放行。
+
+    Origin 的比对分三层，缺一层就会在反向代理后面误伤正常用户：
+
+      1. 与按反代头还原出的面板来源、或 `WB_CORS_ORIGINS` 里登记的来源**精确一致**；
+      2. 浏览器已声明 `Sec-Fetch-Site: same-origin`，且 Origin 的主机名对得上 ——
+         只放宽端口与协议，因为反代用 `$host` 时端口本来就被抹掉了；
+      3. 浏览器已声明同源，而本地只看得到回环 / 私网 / 容器名这类 Host（说明反代把
+         Host 改写成了上游地址，公网来源在服务端无从得知）。
+
+    第 2、3 层依赖的是浏览器的同源声明：该头由浏览器写入、页面脚本改不了，且
+    会话 Cookie 只会发给设置它的那个主机名，所以「同源 + 带着管理员 Cookie」
+    已经说明发起页就是面板自己。不发该头的旧浏览器仍走第 1 层的严格比对。
+    """
+    site = (request.headers.get('sec-fetch-site') or '').strip().lower()
+    if site and site not in ('same-origin', 'none'):
+        raise HTTPException(status_code=403, detail='禁止跨站或同站子域的 Cookie 写请求')
+    origin = _origin(request.headers.get('origin') or '')
+    if origin is None:
+        if site in ('same-origin', 'none'):
+            return
+        raise HTTPException(status_code=403, detail='Cookie 写请求必须携带同源 Origin')
+    allowed = panel_origin_candidates(request)
+    for item in config.CORS_ORIGINS:
+        parsed = _origin(item)
+        if parsed:
+            allowed.add(parsed)
+    if origin in allowed:
+        return
+    if site == 'same-origin':
+        hostnames = {candidate[1] for candidate in allowed}
+        if origin[1] in hostnames or (hostnames and all(_is_private_host(h) for h in hostnames)):
+            return
+    raise HTTPException(
+        status_code=403,
+        detail='请求 Origin 与面板来源不一致'
+               '（反向代理请透传 Host 与 X-Forwarded-Proto，'
+               '或把面板的公网来源填进 WB_CORS_ORIGINS）',
+    )
+
+
+def require_json_content_type(request: Request) -> None:
+    """Studio 的 Cookie 写端点只接受 JSON，杜绝 text/plain 简单请求。"""
+    content_type = (request.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
+    if content_type != 'application/json':
+        raise HTTPException(status_code=415, detail='该接口只接受 application/json')
 
 
 def require_admin(user: dict = Depends(current_user)) -> dict:

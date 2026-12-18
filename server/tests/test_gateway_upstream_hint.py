@@ -53,6 +53,12 @@ class UpstreamHintTest(unittest.TestCase):
     def test_empty_base_yields_nothing(self) -> None:
         self.assertEqual(self._hint(''), '')
 
+    def test_upstream_credentials_query_and_fragment_are_not_leaked(self) -> None:
+        hint = self._hint('https://user:super-secret@up.example.com:7863/api?token=abc#sig')
+        self.assertIn('https://up.example.com:7863/api', hint)
+        for secret in ('user', 'super-secret', 'token=abc', 'sig'):
+            self.assertNotIn(secret, hint)
+
 
 if __name__ == '__main__':
     unittest.main()

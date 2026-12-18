@@ -1,15 +1,18 @@
 'use client';
 
+import Link from 'next/link';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Boxes,
   Brain,
   Gauge,
+  Image as ImageIcon,
   Layers,
   Loader2,
-  Maximize2,
+  MessageSquare,
   RefreshCw,
   Search,
+  Video,
 } from 'lucide-react';
 
 import {PageHeader} from '@/components/common/layout/PageHeader';
@@ -46,6 +49,42 @@ function fmtCtx(n: number): string {
   }
   if (n >= 1024) return `${Math.round(n / 1024)}K`;
   return String(n);
+}
+
+type ModelKind = 'chat' | 'image' | 'video';
+
+function modelKind(m: CatalogModel): ModelKind {
+  if (m.generation_kind === 'image' || m.image_generation) return 'image';
+  if (m.generation_kind === 'video' || m.video_generation) return 'video';
+  return 'chat';
+}
+
+/**
+ * 媒体模型紧跟名称显示类型，避免被误当成聊天模型选进测试台。
+ *
+ * 徽章本身是**入口**：点它直接进对应的台并预选这个模型 —— 在列表里看到「这个模型
+ * 能出图」，下一步就是去试，不必先去台里再在下拉里找一遍同名的它。
+ */
+function ModelKindBadge({kind, modelId}: {kind: ModelKind; modelId: string}) {
+  const t = useT();
+  if (kind === 'chat') return null;
+  const image = kind === 'image';
+  const href = `${image ? '/image-studio' : '/video-studio'}?model=${encodeURIComponent(modelId)}`;
+  return (
+    <Link
+      href={href}
+      className={cn(
+        'inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium',
+        'transition-colors hover:brightness-110',
+        image
+          ? 'border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-400'
+          : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+      )}
+      title={t(image ? 'models.imageGenerationTitle' : 'models.videoGenerationTitle')}
+    >
+      {t(image ? 'models.image' : 'models.video')}
+    </Link>
+  );
 }
 
 /**
@@ -120,6 +159,8 @@ export default function ModelsPage() {
 
   const [q, setQ] = useState('');
   const [series, setSeries] = useState('all');
+  /** 类型筛选：全部 / 聊天 / 生图 / 视频生成 */
+  const [kind, setKind] = useState<'all' | ModelKind>('all');
   /** 能力筛选：全部 / 支持推理 / 大上下文 / 多模态 */
   const [cap, setCap] = useState<'all' | 'reasoning' | 'large' | 'vision'>('all');
   /**
@@ -164,6 +205,7 @@ export default function ModelsPage() {
    */
   useEffect(() => {
     setSeries('all');
+    setKind('all');
     setCap('all');
     setQ('');
   }, [realm]);
@@ -190,6 +232,7 @@ export default function ModelsPage() {
   const filtered = useMemo(() => {
     const kw = q.trim().toLowerCase();
     const list = models.filter((m) => {
+      if (kind !== 'all' && modelKind(m) !== kind) return false;
       if (series !== 'all' && m.series !== series) return false;
       if (cap === 'reasoning' && m.efforts.length === 0) return false;
       if (cap === 'large' && (m.context_length || 0) < 131072) return false;
@@ -218,7 +261,7 @@ export default function ModelsPage() {
       });
     }
     return list;
-  }, [models, q, series, cap, sort]);
+  }, [models, q, series, kind, cap, sort]);
 
   const summary = data?.summary;
   const seriesOptions = summary?.series ?? [];
@@ -311,21 +354,18 @@ export default function ModelsPage() {
         </div>
       )}
 
-      {/* 统计卡 */}
+      {/* 统计卡：聊天与媒体模型分开展示，避免媒体条目混在总数里看不出来。 */}
       {summary && (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
           <StatCard icon={Boxes} label={t('models.available')} value={String(summary.total)} />
+          <StatCard icon={MessageSquare} label={t('models.chat')} value={String(summary.chat)} />
+          <StatCard icon={ImageIcon} label={t('models.image')} value={String(summary.image)} />
+          <StatCard icon={Video} label={t('models.video')} value={String(summary.video)} />
           <StatCard
             icon={Brain}
             label={t('models.reasoning')}
             value={String(summary.reasoning)}
             hint={t('models.reasoningHint')}
-          />
-          <StatCard
-            icon={Maximize2}
-            label={t('models.largeContext')}
-            value={String(summary.large_context)}
-            hint="≥128K"
           />
           <StatCard
             icon={Gauge}
@@ -374,6 +414,29 @@ export default function ModelsPage() {
                 onClick={() => setSeries(s)}
               >
                 {seriesLabel(s, t)}
+              </Button>
+            ))}
+            <span className="ml-1 h-4 w-px shrink-0 bg-border" />
+            <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+              <Boxes className="h-3.5 w-3.5" />
+              {t('models.type')}
+            </span>
+            {(
+              [
+                ['all', t('common.all')],
+                ['chat', t('models.chat')],
+                ['image', t('models.image')],
+                ['video', t('models.video')],
+              ] as const
+            ).map(([k, label]) => (
+              <Button
+                key={k}
+                variant={kind === k ? 'default' : 'outline'}
+                size="sm"
+                className="h-7 shrink-0 rounded-full px-2.5 text-[11px]"
+                onClick={() => setKind(k)}
+              >
+                {label}
               </Button>
             ))}
             <span className="ml-1 h-4 w-px shrink-0 bg-border" />
@@ -440,13 +503,16 @@ export default function ModelsPage() {
                         {/* 模型描述（腾讯的 descriptionZh）挂在名称上做悬浮提示：
                             它通常是一两句话，铺在表格里会把行高撑开 */}
                         <div className="flex flex-col gap-0.5 py-0.5" title={m.description || undefined}>
-                          {m.name ? (
-                            <>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {m.name ? (
                               <span className="text-xs font-medium">{m.name}</span>
-                              <span className="font-mono text-[11px] text-muted-foreground">{m.id}</span>
-                            </>
-                          ) : (
-                            <span className="font-mono text-xs font-medium">{m.id}</span>
+                            ) : (
+                              <span className="font-mono text-xs font-medium">{m.id}</span>
+                            )}
+                            <ModelKindBadge kind={modelKind(m)} modelId={m.id} />
+                          </div>
+                          {m.name && (
+                            <span className="font-mono text-[11px] text-muted-foreground">{m.id}</span>
                           )}
                         </div>
                       </TableCell>
@@ -493,7 +559,7 @@ export default function ModelsPage() {
                               {m.credits}
                             </Badge>
                           )}
-                          {(
+                          {modelKind(m) === 'chat' && (
                             <Badge variant="secondary" className="rounded-md text-[10px]" title={t('models.visionTitle') + ' · ' + (m.native_modality_source || '') + ' ' + (m.native_modality_verified_at || '')}>
                               {t(m.native_modality === 'multimodal' ? 'models.vision' : m.native_modality === 'text' ? 'models.visionNo' : m.native_modality === 'router' ? 'models.visionRouter' : 'models.visionUnknown')}
                             </Badge>
@@ -520,7 +586,7 @@ export default function ModelsPage() {
                 </TableBody>
               </Table>
             </div>
-            {(filtered.length !== models.length || q.trim() || series !== 'all' || cap !== 'all') && (
+            {(filtered.length !== models.length || q.trim() || series !== 'all' || kind !== 'all' || cap !== 'all') && (
               <div className="border-t border-border/40 px-4 py-2 text-[11px] text-muted-foreground">
                 {t('models.filteredCount', {n: filtered.length, total: models.length})}
               </div>

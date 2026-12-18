@@ -293,6 +293,8 @@ def _parse(row) -> dict:
         'used_tokens': row['used_tokens'],
         'quota_credit': row['quota_credit'],
         'used_credit': row['used_credit'],
+        # 未结算视频占槽预留的 token；只参与限额判断，不计入真实已用量。
+        'reserved_video_tokens': int(_row_get(row, 'reserved_video_tokens') or 0),
         # 每日 token 限额：0 = 不限。已用量只算今天（本地日期），记账日不是今天即为 0。
         'daily_quota': int(_row_get(row, 'daily_quota') or 0),
         'daily_used_tokens': _daily_used(row),
@@ -676,7 +678,7 @@ def unknown_whitelist_entries(models: list[str], known_by_realm: dict,
 
 
 def validate(key: dict, ip: str, model: str | None,
-             *, is_model_list: bool = False,
+             *, is_model_list: bool = False, video_task_read: bool = False,
              mapped_model: str | None = None) -> str | None:
     """返回 None 表示放行，否则返回拒绝原因（`Rejection`，自带状态码）。
 
@@ -699,21 +701,27 @@ def validate(key: dict, ip: str, model: str | None,
         return Rejection('密钥已停用', 403, 'permission_error', 'key_disabled')
     if key['expires_at'] and key['expires_at'] < time.time():
         return Rejection('密钥已过期', 403, 'permission_error', 'key_expired')
-    if key['quota'] and key['used_tokens'] >= key['quota']:
+    # 已提交视频的查询与下载不产生新任务，仍需通过下方 IP 等检查及路由的归属检查。
+    # 视频提交在事务里预留 1 token/槽；这里把预留计入两种 token 限额，
+    # 防止客户端在首个任务终态前并发提交无限多个付费任务。
+    reserved = max(0, int(key.get('reserved_video_tokens') or 0))
+    projected_used = int(key['used_tokens']) + reserved
+    if not video_task_read and key['quota'] and projected_used >= key['quota']:
         # 配额用尽与认证无关，用 429 才对（403 会被客户端读成「密钥无效」：
         # 用户于是去查密钥、而不是去调额度，方向就被带偏了）。
-        return Rejection('密钥配额已用尽', 429, 'insufficient_quota', 'quota_exhausted')
+        return Rejection('密钥配额已用尽（含未结算视频任务预留）', 429,
+                         'insufficient_quota', 'quota_exhausted')
     # 每日 token 限额：与总额度各自独立；按本地日期计，次日 0 点自动恢复。
     daily_quota = int(key.get('daily_quota') or 0)
-    daily_used = int(key.get('daily_used_tokens') or 0)
-    if daily_quota and daily_used >= daily_quota:
+    daily_used = int(key.get('daily_used_tokens') or 0) + reserved
+    if not video_task_read and daily_quota and daily_used >= daily_quota:
         return Rejection(
-            f'密钥今日 token 额度已用尽（已用 {daily_used} / 上限 {daily_quota}），次日 0 点恢复',
+            f'密钥今日 token 额度已用尽（已用 {daily_used} / 上限 {daily_quota}，含视频预留），次日 0 点恢复',
             429, 'insufficient_quota', 'daily_quota_exhausted')
     # 积分额度（issue #27）：与 token 额度**各自独立**，任一超限即拦。
     # 文案里带上具体数字：这个额度是按真实扣费算的，用户需要知道「超了多少、
     # 该充多少」，只说「已用尽」会让他去翻日志。
-    if key['quota_credit'] and key['used_credit'] >= key['quota_credit']:
+    if not video_task_read and key['quota_credit'] and key['used_credit'] >= key['quota_credit']:
         return Rejection(
             f'密钥积分额度已用尽（已用 {key["used_credit"]:g} / 上限 {key["quota_credit"]:g}）',
             429, 'insufficient_quota', 'credit_quota_exhausted')

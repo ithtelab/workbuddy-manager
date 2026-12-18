@@ -50,10 +50,13 @@ const PREFIX = '/workbuddy-manager';
 
 check('三节', [...SECTIONS], ['accounts', 'keys', 'models']);
 
+// 「模型」节比另外两节多两项：生图台与生视频台是模型中心的两个独立动作（各占
+// 一整屏的表单与结果区），塞进模型列表页会把它撑成两页。写死数量是为了让
+// 「有人又往某节塞了一项」这件事被看见。
 check(
-  '每节两项（只有一项就不该叫「二级导航」）',
+  '每节的项数（模型节含生图台 / 生视频台）',
   SECTIONS.map((s) => SECTION_NAV[s].length),
-  [2, 2, 2],
+  [2, 2, 4],
 );
 
 check(
@@ -123,6 +126,8 @@ check('/keys', at('/keys'), ['keys', 'keys']);
 check('/red-packets', at('/red-packets'), ['keys', 'redPackets']);
 check('/models', at('/models'), ['models', 'models']);
 check('/playground', at('/playground'), ['models', 'playground']);
+check('/image-studio', at('/image-studio'), ['models', 'imageStudio']);
+check('/video-studio', at('/video-studio'), ['models', 'videoStudio']);
 
 /* ── 尾斜杠（export 模式开了 trailingSlash） ───────────────────── */
 
@@ -207,6 +212,7 @@ check(
   null,
 );
 check('/keys/red-packets 不该认（平级路径，没有嵌套）', at('/keys/red-packets'), null);
+check('/models/image-studio 不该认（两个台是平级路径）', at('/models/image-studio'), null);
 check('/accounts/tasks 不该认（平级路径，没有嵌套）', at('/accounts/tasks'), null);
 
 /* ── 往返：每一项的 href 都能认出自己 ─────────────────────────── */
@@ -217,7 +223,7 @@ check(
     const found = sectionNavFromPath(i.href, '');
     return found ? found.item.href === i.href && found.section === s : false;
   })),
-  [true, true, true, true, true, true],
+  [true, true, true, true, true, true, true, true],
 );
 
 check(
@@ -226,7 +232,7 @@ check(
     const found = sectionNavFromPath(`${PREFIX}${i.href}`, PREFIX);
     return found ? found.item.href === i.href && found.section === s : false;
   })),
-  [true, true, true, true, true, true],
+  [true, true, true, true, true, true, true, true],
 );
 
 if (failed > 0) {

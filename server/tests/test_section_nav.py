@@ -143,11 +143,12 @@ class SectionNavInvariantTest(unittest.TestCase):
             f'从 section-nav.ts 里解析出的节不对：{sorted(self.nav)} —— '
             '`SECTION_NAV` 的写法变了？解析失效会让这个类里的断言全部空转。',
         )
+        expected = {'accounts': 2, 'keys': 2, 'models': 4}
         for section, items in self.nav.items():
             self.assertEqual(
-                len(items), 2,
-                f'「{section}」这一节解析出 {len(items)} 项，应当是 2 项。'
-                '只有一项就不该叫「二级导航」；解析失效也会走到这里。',
+                len(items), expected[section],
+                f'「{section}」这一节解析出 {len(items)} 项，应当是 {expected[section]} 项'
+                '（模型节含生图台 / 生视频台）。解析失效也会走到这里。',
             )
 
     def test_module_stays_runnable_without_node_modules(self) -> None:

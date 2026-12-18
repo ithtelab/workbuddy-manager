@@ -365,6 +365,47 @@ export interface ModelListResponse {
 /** 模型目录里的一条：比 /v1/models 多显示名与推理档位 */
 export interface CatalogModel {
   id: string;
+  /** 生成类型：空串=聊天，image=生图，video=视频生成 */
+  generation_kind?: '' | 'image' | 'video';
+  image_generation?: boolean;
+  video_generation?: boolean;
+  /** 上游声明的输入 / 输出模态；聊天模型可能没有 */
+  modalities?: {
+    input?: string[];
+    output?: string[];
+  } | null;
+  /**
+   * 视频模型能力（官方 `models[].videoGeneration`，来自 /v3/config）。
+   *
+   * 官方客户端的生视频参数不是硬编码：能力齐全时严格按这里校验，不齐全才降级到
+   * 硬编码兜底（720P/1080P、16:9/9:16/1:1、5 秒）。`complete` 是后端按官方
+   * `hasCompleteVideoGeneration` 算的「能力是否齐全」标记。缺失字段一律不补 ——
+   * 「上游没说」与「false」必须分开。
+   */
+  video_capability?: {
+    resolutions?: string[];
+    defaultResolution?: string;
+    supportedSeconds?: number[];
+    minSeconds?: number;
+    maxSeconds?: number;
+    defaultSeconds?: number;
+    aspectRatios?: string[];
+    defaultAspectRatio?: string;
+    maxPromptLength?: number;
+    maxReferenceVideos?: number;
+    maxReferenceImages?: number;
+    maxReferenceAudios?: number;
+    maxReferenceMaterials?: number;
+    allowMixedReferenceMaterials?: boolean;
+    audioMode?: 'switchable' | 'always-on' | 'unsupported';
+    defaultEnableAudio?: boolean;
+    supportsFirstFrame?: boolean;
+    supportsFirstLastFrame?: boolean;
+    lastFrameRequiresFirstFrame?: boolean;
+    framesExclusiveWithReferenceMaterials?: boolean;
+    referenceAudioRequiresVisualMaterial?: boolean;
+    complete?: boolean;
+  } | null;
   /** 显示名，来自腾讯模型接口；上游回退数据为空串 */
   name: string;
   /** 上下文窗口（token，0 = 未知） */
@@ -386,6 +427,8 @@ export interface CatalogModel {
   tags?: string[];
   /** 是否默认模型 */
   is_default?: boolean;
+  /** 官方客户端的默认视频模型（/v3/config 的 defaultVideoModel）；只有视频模型可能为 true */
+  is_default_video?: boolean;
   supports_reasoning?: boolean;
   supports_tool_call?: boolean;
   /** 纯推理模型（不产出正文，只出思维链） */
@@ -407,6 +450,10 @@ export interface CatalogModel {
 
 export interface CatalogSummary {
   total: number;
+  /** 聊天 / 生图 / 视频生成模型数 */
+  chat: number;
+  image: number;
+  video: number;
   /** 带推理档位的模型数 */
   reasoning: number;
   /** 上下文 ≥128K 的模型数 */
@@ -1560,6 +1607,53 @@ export interface PlaygroundModels {
   models: PlaygroundModel[];
   source: CatalogSourceKind;
   source_label: string;
+}
+
+/* ── 生图台 / 生视频台 ─────────────────────────────────── */
+
+/** 提示词优化的回执：改写后的文本由界面回填进输入框，用户可以再手改。 */
+export interface StudioOptimizeResult {
+  prompt: string;
+  model: string;
+  kind: 'image' | 'video';
+  /** 本次优化消耗的积分（上游没给就是 null） */
+  credit: number | null;
+  usage?: Record<string, unknown>;
+}
+
+/** 生图 / 图生图的回执（上游 OpenAI 形状）。 */
+export interface StudioImageResult {
+  data?: {url?: string; b64_json?: string}[];
+  usage?: {
+    credit?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+    output_image_counts?: number;
+  };
+  error?: {message?: string; code?: string} | string;
+}
+
+/** 视频任务的回执：提交、查询都长这样。 */
+export interface StudioVideoTask {
+  id?: string;
+  task_id?: string;
+  object?: string;
+  /** queued / in_progress / completed / failed */
+  status?: string;
+  progress?: number;
+  created_at?: number;
+  completed_at?: number;
+  seconds?: string | number;
+  size?: string;
+  data?: {url?: string}[];
+  videos?: {url?: string}[];
+  usage?: {
+    credit?: number;
+    output_video_tokens?: number;
+    output_video_duration?: number;
+  };
+  error?: {code?: string; message?: string} | null;
+  hint?: string;
 }
 
 /* ── 管理端审计日志 ─────────────────────────────────── */

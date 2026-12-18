@@ -118,6 +118,9 @@ CREATE TABLE IF NOT EXISTS api_keys (
   -- （如 0.05 表示一次调用的倍率扣费）。
   quota_credit  REAL    NOT NULL DEFAULT 0,
   used_credit   REAL    NOT NULL DEFAULT 0,
+  -- 未结算视频任务占用的 token 预留下限（每槽 1 token）。只参与 validate，
+  -- 不计入 used_tokens；任务终态时释放，避免重置用量后出现负数。
+  reserved_video_tokens INTEGER NOT NULL DEFAULT 0,
   -- 每日 token 限额：0 = 不限。与总额度 quota 各自独立，任一超限即拒绝。
   -- daily_used_tokens 只记 daily_used_day 那一天（本地日期，与 usage_daily 同口径）；
   -- 日期一变即视为 0，不需要定时任务去清零。
@@ -192,9 +195,44 @@ CREATE TABLE IF NOT EXISTS request_logs (
   realm             TEXT,
   -- 客户端渠道（issue #233）：由 User-Agent 归类（codex / vscode / cli / web …）。
   -- 用来回答「哪类客户端在把账号打进 429」，网关行为本身不因它改变。
-  channel           TEXT
+  channel           TEXT,
+  -- 数据面协议：chat / responses / anthropic / image / video。
+  -- 老记录为 NULL，读取时按 chat 兼容；媒体端点不能混进对话统计里。
+  protocol          TEXT NOT NULL DEFAULT 'chat',
+  -- 异步视频任务号：同把密钥下唯一，用于把提交、轮询与下载合成一条逻辑记录。
+  task_id           TEXT,
+  -- 视频任务最近状态（queued / in_progress / completed / failed）。
+  task_status       TEXT,
+  -- 视频任务是否已终态处理：0=已提交但未出片，1=已补记/终态。
+  -- 非视频记录恒为 1；用量回填只统计已结算视频，避免轮询把请求数反复放大。
+  settled           INTEGER NOT NULL DEFAULT 1,
+  -- 提交时原子创建的占槽凭据，以及当时绑定的上游快照。后台对账必须回到
+  -- 原上游，不能因为管理员后来改绑密钥而查询另一个账号池。
+  reservation_id    TEXT,
+  video_upstream_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON request_logs(ts);
+
+-- 视频提交占槽：task_id 要等上游回执才知道，因此先在事务里占一个槽。
+-- 未结算请求日志与未结算占槽一起计数，BEGIN IMMEDIATE 防并发绕过。
+CREATE TABLE IF NOT EXISTS video_task_reservations (
+  id            TEXT PRIMARY KEY,
+  key_id        INTEGER NOT NULL,
+  ts            INTEGER NOT NULL,
+  ip            TEXT,
+  model         TEXT,
+  mapped_model  TEXT,
+  ua            TEXT,
+  upstream_id   INTEGER,
+  task_id       TEXT,
+  task_status   TEXT,
+  error         TEXT,
+  settled       INTEGER NOT NULL DEFAULT 0,
+  submit_deadline INTEGER,
+  token_released INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_video_reservations_pending
+ON video_task_reservations(key_id, settled, ts);
 
 -- 一条上游日志只能回填一个请求；消费记录独立于日志行保留，手动清空请求日志
 -- 或重启采集器后也不能把同一事件重新分配给邻近请求。
@@ -901,6 +939,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('request_logs', 'cache_write_tokens', 'INTEGER'),
     ('api_keys', 'quota_credit', 'REAL NOT NULL DEFAULT 0'),
     ('api_keys', 'used_credit', 'REAL NOT NULL DEFAULT 0'),
+    ('api_keys', 'reserved_video_tokens', 'INTEGER NOT NULL DEFAULT 0'),
     # 每日 token 限额。存量密钥为 0 = **不限**，行为不变。
     # 已用量按本地日期记在 daily_used_day 名下，跨天自动归零（读时判断，写时重置）。
     ('api_keys', 'daily_quota', 'INTEGER NOT NULL DEFAULT 0'),
@@ -957,6 +996,14 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # 客户端渠道（issue #233）：UA 归类结果，用于排查「哪类客户端在打冷账号」。
     # 旧记录为 NULL（界面显示「—」），不推断。
     ('request_logs', 'channel', 'TEXT'),
+    # 媒体端点协议与异步视频任务台账。老记录默认 chat / 已结算，行为不变。
+    ('request_logs', 'protocol', "TEXT NOT NULL DEFAULT 'chat'"),
+    ('request_logs', 'task_id', 'TEXT'),
+    ('request_logs', 'task_status', 'TEXT'),
+    ('request_logs', 'settled', 'INTEGER NOT NULL DEFAULT 1'),
+    ('request_logs', 'reservation_id', 'TEXT'),
+    ('request_logs', 'video_upstream_id', 'INTEGER'),
+    ('video_task_reservations', 'submit_deadline', 'INTEGER'),
     # DeepSeek 官方价估算的费用（issue #380）。三张表都要加：
     #   · request_logs —— 日志页逐条显示；
     #   · usage_daily / usage_hourly —— 统计页按模型 / 按密钥 / 趋势图求和。
@@ -987,6 +1034,43 @@ def _migrate(conn: sqlite3.Connection) -> None:
             pass
     _rebuild_usage_daily_pk(conn)
     _ensure_keys_hash_unique(conn)
+    _ensure_video_task_log_unique(conn)
+
+
+def _ensure_video_task_log_unique(conn: sqlite3.Connection) -> None:
+    """同一把密钥的同一视频任务只保留一条逻辑请求记录。
+
+    提交先写 pending，轮询/下载到 completed 时原地补记用量；唯一索引让并发
+    查询与多进程部署也不能各写一条。历史库新增列后没有重复任务号，因此这里
+    不需要清数据；万一手工库已有重复，保留最早一条并由 settle 逻辑补记。
+    """
+    try:
+        conn.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_logs_video_task '
+            "ON request_logs(key_id, task_id) "
+            "WHERE COALESCE(protocol, 'chat') = 'video' "
+            "AND task_id IS NOT NULL AND task_id <> ''"
+        )
+        # 清空/保留期裁剪日志时也必须释放占槽，否则管理员清一次日志就会
+        # 永久泄漏 reserved_video_tokens。先按 token_released=0 判断再扣减，
+        # 与正常结算路径共用同一幂等标记。
+        conn.execute('''
+            CREATE TRIGGER IF NOT EXISTS trg_video_log_delete_release
+            AFTER DELETE ON request_logs
+            WHEN OLD.reservation_id IS NOT NULL AND OLD.reservation_id <> ''
+            BEGIN
+              UPDATE api_keys SET reserved_video_tokens =
+                MAX(0, COALESCE(reserved_video_tokens, 0) - 1)
+                WHERE id = OLD.key_id AND EXISTS (
+                  SELECT 1 FROM video_task_reservations
+                  WHERE id = OLD.reservation_id AND token_released = 0);
+              UPDATE video_task_reservations SET token_released = 1
+                WHERE id = OLD.reservation_id AND token_released = 0;
+            END
+        ''')
+        conn.commit()
+    except sqlite3.Error as exc:
+        logger.warning('未能建立视频任务日志唯一索引（%s）；重复查询可能产生重复记录', exc)
 
 
 def _ensure_keys_hash_unique(conn: sqlite3.Connection) -> None:
@@ -1249,8 +1333,12 @@ def bump_usage(
     cache_hit: int | None = None,
     cache_miss: int | None = None,
     ts: float | None = None,
+    count_request: bool = True,
 ) -> None:
     """累计当日用量。credit 为本次真实扣费，缺省不计入（不按 0 记）。
+
+    count_request=False 用于异步视频的“迟到用量补记”：请求数已在任务完成时
+    记过，后续查询才带回 usage 时只补 token/credit，不再把请求数加一次。
 
     realm（cn / global）由调用方按模型名前缀判定后传入；缺省归 cn
     （与 realm_of_model 的口径一致：无前缀即国内版）。
@@ -1265,12 +1353,13 @@ def bump_usage(
     cost = _estimate_cost(model, prompt_tokens, completion_tokens, cache_hit, cache_miss, ts)
     hit = int(cache_hit or 0)
     miss = int(cache_miss or 0)
+    request_delta = 1 if count_request else 0
     execute(
         'INSERT INTO usage_daily(day, key_id, model, requests, prompt_tokens, completion_tokens, '
         'credit, cache_hit_tokens, cache_miss_tokens, cost, realm) '
-        'VALUES(?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) '
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
         'ON CONFLICT(day, key_id, model, realm) DO UPDATE SET '
-        '  requests = requests + 1, '
+        '  requests = requests + excluded.requests, '
         '  prompt_tokens = prompt_tokens + excluded.prompt_tokens, '
         '  completion_tokens = completion_tokens + excluded.completion_tokens, '
         '  credit = credit + excluded.credit, '
@@ -1282,7 +1371,7 @@ def bump_usage(
         # 两边都没价时保持 NULL（「算不出」），不能变成 0（「免费」）
         '  cost = CASE WHEN cost IS NULL AND excluded.cost IS NULL THEN NULL '
         'ELSE COALESCE(cost, 0) + COALESCE(excluded.cost, 0) END',
-        (day, key_id, model, prompt_tokens, completion_tokens, float(credit or 0),
+        (day, key_id, model, request_delta, prompt_tokens, completion_tokens, float(credit or 0),
          hit, miss, cost, r),
     )
     # 同一份数据的**小时**维度，给「今日」趋势图用。两处必须一起写：只写一处
@@ -1290,9 +1379,9 @@ def bump_usage(
     execute(
         'INSERT INTO usage_hourly(day, hour, key_id, model, requests, prompt_tokens, '
         'completion_tokens, credit, cache_hit_tokens, cache_miss_tokens, cost, realm) '
-        'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) '
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
         'ON CONFLICT(day, hour, key_id, model, realm) DO UPDATE SET '
-        '  requests = requests + 1, '
+        '  requests = requests + excluded.requests, '
         '  prompt_tokens = prompt_tokens + excluded.prompt_tokens, '
         '  completion_tokens = completion_tokens + excluded.completion_tokens, '
         '  credit = credit + excluded.credit, '
@@ -1301,7 +1390,7 @@ def bump_usage(
         # 两边都没价时保持 NULL（「算不出」），不能变成 0（「免费」）
         '  cost = CASE WHEN cost IS NULL AND excluded.cost IS NULL THEN NULL '
         'ELSE COALESCE(cost, 0) + COALESCE(excluded.cost, 0) END',
-        (day, hour_of(ts), key_id, model, prompt_tokens, completion_tokens,
+        (day, hour_of(ts), key_id, model, request_delta, prompt_tokens, completion_tokens,
          float(credit or 0), hit, miss, cost, r),
     )
 
@@ -1619,6 +1708,7 @@ _request_log_writes = 0
 #     填磁盘的入口（请求日志有 90 天保留，审计反而没有）。
 _HOURLY_RETAIN_DAYS = 90
 _TASK_LOG_RETAIN_DAYS = 90
+_VIDEO_RESERVATION_RETAIN_DAYS = 90
 _AUDIT_LOG_MAX_ROWS = 20000
 
 
@@ -1632,9 +1722,14 @@ def _prune_side_tables() -> None:
     hourly_cutoff = time.strftime('%Y-%m-%d',
                                   time.localtime(now - _HOURLY_RETAIN_DAYS * 86400))
     task_cutoff = now - _TASK_LOG_RETAIN_DAYS * 86400
+    video_cutoff = now - _VIDEO_RESERVATION_RETAIN_DAYS * 86400
     targets = [
         ('DELETE FROM usage_hourly WHERE day < ?', (hourly_cutoff,)),
         ('DELETE FROM task_logs WHERE ts < ?', (task_cutoff,)),
+        # 占槽表只清理已终态且 token 已释放的旧记录；pending / TTL 内记录
+        # 仍承担配额与对账职责，绝不能按时间一刀切删掉。
+        ('DELETE FROM video_task_reservations WHERE ts < ? AND settled = 1 '
+         'AND token_released = 1', (video_cutoff,)),
         # 保留最新 N 行：删除 id <= 第 N+1 新那行的 id；不足 N 行时子查询为 NULL，
         # `id <= NULL` 不成立，什么都不会删。
         ('DELETE FROM audit_logs WHERE id <= (SELECT id FROM audit_logs '
@@ -1672,30 +1767,29 @@ def _prune_request_logs(retention_days: int | None = None) -> int:
     return removed
 
 
-def add_request_log(**fields: object) -> None:
-    """写一条请求日志，并按保留期做滚动清理。
+def _request_log_cost(fields: dict) -> float | None:
+    """请求日志费用统一在这里补算，普通写入与视频结算共用同一口径。"""
+    if 'cost' in fields:
+        return fields.get('cost')
+    return _estimate_cost(fields.get('mapped_model') or fields.get('model'),
+                          fields.get('prompt_tokens'), fields.get('completion_tokens'),
+                          fields.get('cache_hit_tokens'), fields.get('cache_miss_tokens'),
+                          fields.get('ts'))
 
-    参数用 kwargs（调用方能按名字传，列多时不易错位），但**传给 SQLite 时必须
-    展开成位置元组**：`execute()` 内部做 `tuple(args)`，直接塞 dict 会把它当成
-    单个参数，于是键名被当值写进库（实测：`credit` 列存进了字符串 `'credit'`，
-    `rebuild` 随即因 `NOT NULL constraint failed` 崩掉）。这里显式按列序展开。
-    """
-    global _request_log_writes
-    # 费用在这里补算（issue #380）：调用方不必逐个记得传，四条协议路径
-    # （chat / Responses / Anthropic / 测试台）共用这一个入口。已显式给了 cost
-    # 的（重建、测试桩）原样尊重，不覆盖。
-    cost = fields.get('cost')
-    if 'cost' not in fields:
-        cost = _estimate_cost(fields.get('mapped_model') or fields.get('model'),
-                              fields.get('prompt_tokens'), fields.get('completion_tokens'),
-                              fields.get('cache_hit_tokens'), fields.get('cache_miss_tokens'),
-                              fields.get('ts'))
-    execute(
+
+def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
+    """在给定连接上插入一条请求日志；调用方负责事务与提交。"""
+    protocol = str(fields.get('protocol') or 'chat')
+    settled = fields.get('settled')
+    if settled is None:
+        settled = 0 if protocol == 'video' and fields.get('task_id') else 1
+    conn.execute(
         'INSERT INTO request_logs(ts, key_id, ip, model, mapped_model, status, '
         'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, ua, error, '
         'stream, credit, realm, account, cache_hit_tokens, cache_miss_tokens, '
-        'cache_write_tokens, effort, channel, cost, account_expected) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'cache_write_tokens, effort, channel, cost, account_expected, protocol, task_id, '
+        'task_status, settled, reservation_id, video_upstream_id) '
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (fields.get('ts'), fields.get('key_id'), fields.get('ip'),
          fields.get('model'), fields.get('mapped_model'), fields.get('status'),
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
@@ -1704,12 +1798,461 @@ def add_request_log(**fields: object) -> None:
          fields.get('error'), fields.get('stream'), fields.get('credit'),
          fields.get('realm'), fields.get('account'), fields.get('cache_hit_tokens'),
          fields.get('cache_miss_tokens'), fields.get('cache_write_tokens'),
-         fields.get('effort'), fields.get('channel'), cost, fields.get('account_expected')),
+         fields.get('effort'), fields.get('channel'), _request_log_cost(fields),
+         fields.get('account_expected'), protocol, _clean(fields.get('task_id'), 256),
+         _clean(fields.get('task_status'), 32), int(bool(settled)),
+         _clean(fields.get('reservation_id'), 64) or None,
+         fields.get('video_upstream_id')),
     )
+
+
+def add_request_log(**fields: object) -> None:
+    """写一条请求日志，并按保留期做滚动清理。
+
+    参数用 kwargs（调用方能按名字传，列多时不易错位），但**传给 SQLite 时必须
+    展开成位置元组**：直接塞 dict 会把它当成单个参数，于是键名被当值写进库。
+    """
+    global _request_log_writes
+    with _lock:
+        conn = connect()
+        try:
+            _insert_request_log(conn, fields)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     _request_log_writes += 1
     if _request_log_writes >= _REQUEST_LOG_CHECK_EVERY:
         _request_log_writes = 0
         _prune_request_logs()
+
+
+def _release_video_token_locked(conn: sqlite3.Connection, key_id: int,
+                                reservation_id: str | None) -> None:
+    """释放占槽的 1 token；同一个 reservation 只允许释放一次。"""
+    rid = _clean(reservation_id, 64)
+    if not rid:
+        return
+    cur = conn.execute(
+        'UPDATE video_task_reservations SET token_released = 1 '
+        'WHERE id = ? AND key_id = ? AND token_released = 0', (rid, key_id))
+    if cur.rowcount:
+        conn.execute(
+            'UPDATE api_keys SET reserved_video_tokens = '
+            'MAX(0, COALESCE(reserved_video_tokens, 0) - 1) WHERE id = ?', (key_id,))
+
+
+def reserve_video_task(*, reservation_id: str, key_id: int, max_pending: int,
+                       ts: int, ip: str = '', model: str = '', mapped_model: str = '',
+                       ua: str | None = None, upstream_id: int | None = None,
+                       submit_deadline: int | None = None) -> str:
+    """原子占一个视频槽并预留 1 token；返回 ok / task_limit / 拒绝码。
+
+    上限同时统计「已拿到 task_id 的 pending 日志」与「还在等上游回执的占槽」，
+    因此并发提交、丢回执和重启都不会绕过每 Key 上限。token 配额也在同一
+    事务里复查，避免多个请求在 validate 后同时穿过最后一个余额槽位。
+    """
+    rid = _clean(reservation_id, 64)
+    try:
+        kid = int(key_id)
+    except (TypeError, ValueError):
+        return False
+    if not rid or kid <= 0:
+        return 'task_limit'
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            key_row = conn.execute(
+                'SELECT quota, used_tokens, daily_quota, daily_used_tokens, '
+                'daily_used_day, reserved_video_tokens FROM api_keys WHERE id = ?',
+                (kid,),
+            ).fetchone()
+            if key_row is None:
+                conn.commit()
+                return 'task_limit'
+            reserved_now = int(key_row['reserved_video_tokens'] or 0)
+            if key_row['quota'] and int(key_row['used_tokens'] or 0) + reserved_now >= int(key_row['quota']):
+                conn.commit()
+                return 'quota_exhausted'
+            daily_used = (int(key_row['daily_used_tokens'] or 0)
+                          if key_row['daily_used_day'] == day_of(ts) else 0)
+            if key_row['daily_quota'] and daily_used + reserved_now >= int(key_row['daily_quota']):
+                conn.commit()
+                return 'daily_quota_exhausted'
+            if max_pending > 0:
+                pending = conn.execute(
+                    "SELECT COUNT(*) FROM request_logs WHERE key_id = ? "
+                    "AND COALESCE(protocol, 'chat') = 'video' AND COALESCE(settled, 0) = 0",
+                    (kid,),
+                ).fetchone()[0]
+                reserved = conn.execute(
+                    'SELECT COUNT(*) FROM video_task_reservations '
+                    'WHERE key_id = ? AND settled = 0', (kid,),
+                ).fetchone()[0]
+                if int(pending) + int(reserved) >= max_pending:
+                    conn.commit()
+                    return 'task_limit'
+            conn.execute(
+                'INSERT INTO video_task_reservations '
+                '(id, key_id, ts, ip, model, mapped_model, ua, upstream_id, submit_deadline, task_status) '
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitting')",
+                (rid, kid, int(ts), _clean(ip, 64), _clean(model, 128),
+                 _clean(mapped_model, 128), _clean(ua, 512), upstream_id, submit_deadline),
+            )
+            conn.execute(
+                'UPDATE api_keys SET reserved_video_tokens = '
+                'COALESCE(reserved_video_tokens, 0) + 1 WHERE id = ?', (kid,))
+            conn.commit()
+            return 'ok'
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def attach_video_task(*, reservation_id: str, key_id: int, task_id: str,
+                      task_status: str, ts: int, status: int, latency: int,
+                      error: str | None = None, account: str | None = None) -> str:
+    """把占槽绑定到上游 task_id，返回 attached / duplicate / expired。
+
+    这里只创建 pending 逻辑记录；终态与用量仍由 settle_video_request_log 唯一
+    记账，避免提交回执同时到达时出现两条 usage。
+    """
+    rid = _clean(reservation_id, 64)
+    tid = _clean(task_id, 256)
+    if not rid or not tid:
+        return 'expired'
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            slot = conn.execute(
+                'SELECT * FROM video_task_reservations WHERE id = ? AND key_id = ? '
+                'AND settled = 0', (rid, int(key_id)),
+            ).fetchone()
+            if slot is None:
+                conn.commit()
+                return 'expired'
+            exists = conn.execute(
+                "SELECT id, settled FROM request_logs WHERE key_id = ? AND task_id = ? "
+                "AND COALESCE(protocol, 'chat') = 'video' LIMIT 1",
+                (int(key_id), tid),
+            ).fetchone()
+            conn.execute(
+                'UPDATE video_task_reservations SET task_id = ?, task_status = ?, '
+                'settled = 1, error = ? WHERE id = ?',
+                (tid, _clean(task_status, 32), _clean(error, 500) if error else None, rid))
+            if exists is not None:
+                # 上游极端情况下重复返回同一 task_id：保留旧账，不重开 pending。
+                _release_video_token_locked(conn, int(key_id), rid)
+                conn.commit()
+                return 'duplicate'
+            _insert_request_log(conn, {
+                'ts': int(ts), 'key_id': int(key_id), 'ip': slot['ip'],
+                'model': slot['model'], 'mapped_model': slot['mapped_model'],
+                'realm': realm_of_model(slot['mapped_model'] or slot['model']),
+                'status': int(status), 'latency_ms': int(latency),
+                'ua': slot['ua'], 'error': error, 'account': account,
+                'account_expected': 1, 'protocol': 'video', 'task_id': tid,
+                'task_status': task_status, 'settled': 0,
+                'reservation_id': rid, 'video_upstream_id': slot['upstream_id'],
+            })
+            conn.commit()
+            return 'attached'
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def release_video_reservation(reservation_id: str, key_id: int,
+                              *, error: str, ts: int | None = None) -> bool:
+    """提交失败 / 超时时终态化占槽并释放 token，可重复调用。"""
+    rid = _clean(reservation_id, 64)
+    if not rid:
+        return False
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            cur = conn.execute(
+                'UPDATE video_task_reservations SET settled = 1, error = ?, '
+                "task_status = 'submission_failed' WHERE id = ? AND key_id = ? AND settled = 0",
+                (_clean(error, 500), rid, int(key_id)))
+            changed = bool(cur.rowcount)
+            if changed:  # 对账读取后可能已收到回执，此时预留由任务结算释放。
+                _release_video_token_locked(conn, int(key_id), rid)
+            conn.commit()
+            return changed
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def due_video_tasks(*, now: int, ttl: int, limit: int = 25) -> list[dict]:
+    """取最老的未结算任务与占槽；后台每批有界，避免拖住事件循环。"""
+    logs = query(
+        "SELECT id, key_id, task_id, ts, model, mapped_model, ip, ua, "
+        'reservation_id, video_upstream_id FROM request_logs '
+        "WHERE COALESCE(protocol, 'chat') = 'video' AND COALESCE(settled, 0) = 0 "
+        'AND task_id IS NOT NULL AND task_id <> ? ORDER BY ts ASC, id ASC LIMIT ?',
+        ('', max(1, int(limit))),
+    )
+    slots = query(
+        'SELECT id, key_id, ts, ip, model, mapped_model, ua, upstream_id '
+        'FROM video_task_reservations WHERE settled = 0 AND (submit_deadline IS NULL OR submit_deadline <= ?) '
+        'ORDER BY ts ASC, id ASC LIMIT ?',
+        (now, max(1, int(limit))),
+    )
+    return ([dict(r) for r in logs]
+            + [dict(r, task_id='', video_upstream_id=r['upstream_id']) for r in slots])
+
+
+def settle_video_request_log(**fields: object) -> bool:
+    """原子地把视频任务从 pending 补记为终态，返回是否首次赢得结算权。
+
+    同把密钥的同一 task_id 只有一条逻辑记录（见唯一索引）。并发轮询/下载时，
+    `BEGIN IMMEDIATE` 让只有一个进程能把 settled 从 0 改成 1；后续调用直接
+    返回 False，调用方据此避免重复累计密钥额度与 usage_daily。
+    """
+    key_id = fields.get('key_id')
+    task_id = _clean(fields.get('task_id'), 256)
+    try:
+        key_id = int(key_id)
+    except (TypeError, ValueError):
+        return False
+    if key_id <= 0 or not task_id:
+        return False
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute(
+                "SELECT * FROM request_logs WHERE key_id = ? AND task_id = ? "
+                "AND COALESCE(protocol, 'chat') = 'video' LIMIT 1",
+                (key_id, task_id),
+            ).fetchone()
+            if row is not None and int(row['settled'] or 0):
+                conn.commit()
+                return False
+            if row is None:
+                payload = dict(fields)
+                payload.update(key_id=key_id, task_id=task_id, protocol='video', settled=1,
+                               realm=realm_of_model(fields.get('mapped_model') or fields.get('model')))
+                _insert_request_log(conn, payload)
+            else:
+                # 查询回执可能没有 model；空值不覆盖提交时已记录的名字。
+                updates = {
+                    'ts': fields.get('ts') or int(time.time()),
+                    'realm': row['realm'] or realm_of_model(row['mapped_model'] or fields.get('mapped_model')
+                                                            or row['model'] or fields.get('model')),
+                    'status': fields.get('status') if fields.get('status') is not None else row['status'],
+                    'latency_ms': fields.get('latency_ms') if fields.get('latency_ms') is not None else row['latency_ms'],
+                    'error': fields.get('error'),
+                    'prompt_tokens': fields.get('prompt_tokens') or 0,
+                    'completion_tokens': fields.get('completion_tokens') or 0,
+                    'credit': fields.get('credit'),
+                    'account': fields.get('account') or row['account'],
+                    'task_status': _clean(fields.get('task_status'), 32) or row['task_status'],
+                    'settled': 1,
+                }
+                if fields.get('model'):
+                    updates['model'] = _clean(fields.get('model'), 128)
+                if fields.get('mapped_model'):
+                    updates['mapped_model'] = _clean(fields.get('mapped_model'), 128)
+                assignments = ', '.join(f'{name} = ?' for name in updates)
+                conn.execute(f'UPDATE request_logs SET {assignments} WHERE id = ?',
+                             (*updates.values(), row['id']))
+                _release_video_token_locked(conn, key_id, row['reservation_id'])
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def enrich_video_request_log_usage(key_id: int, task_id: str, prompt_tokens: int,
+                                   completion_tokens: int, credit: float | None) -> bool:
+    """给已结算但当时缺 usage 的视频记录补 token/credit，返回是否有字段被补上。
+
+    下载口先到 completed 时可能只拿得到字节；稍后轮询才带回 usage。此时请求数
+    已经记过，这里只补缺失字段，调用方随后以 count_request=False 累计用量。
+    """
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute(
+                "SELECT * FROM request_logs WHERE key_id = ? AND task_id = ? "
+                "AND COALESCE(protocol, 'chat') = 'video' AND settled = 1 "
+                "AND task_status = 'completed' LIMIT 1",
+                (key_id, _clean(task_id, 256)),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return False
+            updates: dict[str, object] = {}
+            if prompt_tokens and int(row['prompt_tokens'] or 0) == 0:
+                updates['prompt_tokens'] = int(prompt_tokens)
+            if completion_tokens and int(row['completion_tokens'] or 0) == 0:
+                updates['completion_tokens'] = int(completion_tokens)
+            if credit and float(row['credit'] or 0) == 0:
+                updates['credit'] = float(credit)
+            if not updates:
+                conn.commit()
+                return False
+            assignments = ', '.join(f'{name} = ?' for name in updates)
+            conn.execute(f'UPDATE request_logs SET {assignments} WHERE id = ?',
+                         (*updates.values(), row['id']))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def update_video_task_status(key_id: int, task_id: str, task_status: str,
+                             *, error: str | None = None) -> int:
+    """更新未结算视频任务的状态快照；不产生第二条请求日志。"""
+    with _lock:
+        conn = connect()
+        try:
+            cur = conn.execute(
+                "UPDATE request_logs SET task_status = ?, error = ? "
+                "WHERE key_id = ? AND task_id = ? AND COALESCE(protocol, 'chat') = 'video' "
+                "AND COALESCE(settled, 0) = 0",
+                (_clean(task_status, 32), _clean(error, 500) if error else None, key_id,
+                 _clean(task_id, 256)),
+            )
+            conn.commit()
+            return int(cur.rowcount)
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def record_video_task_error(key_id: int, task_id: str, error: str | None) -> int:
+    """只更新视频逻辑记录的 error 字段，不改变任务状态与结算标记。
+
+    用于内容流已开始后才发生的下载错误（例如实际字节超限）：任务可能早已
+    completed，但仍需在请求日志里留下这次转发失败的事实。
+    """
+    with _lock:
+        conn = connect()
+        try:
+            cur = conn.execute(
+                "UPDATE request_logs SET error = ? WHERE key_id = ? AND task_id = ? "
+                "AND COALESCE(protocol, 'chat') = 'video'",
+                (_clean(error, 500) if error else None, key_id, _clean(task_id, 256)),
+            )
+            conn.commit()
+            return int(cur.rowcount)
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def video_task_settled(key_id: int, task_id: str) -> bool:
+    """视频任务是否已结算；查不到记录时按未结算处理，让下载口可自愈补记。"""
+    row = query_one(
+        "SELECT settled FROM request_logs WHERE key_id = ? AND task_id = ? "
+        "AND COALESCE(protocol, 'chat') = 'video' LIMIT 1",
+        (key_id, _clean(task_id, 256)),
+    )
+    return bool(row and int(row['settled'] or 0))
+
+
+# ── 测试台（无 API Key）的视频记录 ──────────────────────────────────────────
+#
+# 测试台用管理员登录态直连上游，没有 `key_id`。而 `idx_logs_video_task` 这个唯一
+# 索引按 `(key_id, task_id)` 去重，SQLite 把 NULL 视为互不相等 —— 也就是说**无密钥
+# 的视频记录不受那条索引约束**，同 task_id 可以有多条。所以下面这组函数不靠索引，
+# 一律用「取最新一条同 task_id 的无密钥记录」定位，结算仍然走 `BEGIN IMMEDIATE`
+# 保证并发轮询/下载只有一个进程赢得结算权（与带密钥那条路径同一套语义）。
+
+
+def _studio_video_row(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM request_logs WHERE key_id IS NULL AND task_id = ? "
+        "AND COALESCE(protocol, 'chat') = 'video' ORDER BY id DESC LIMIT 1",
+        (_clean(task_id, 256),),
+    ).fetchone()
+
+
+def studio_video_log_settled(task_id: str) -> bool:
+    """测试台视频任务是否已结算；查不到记录按未结算处理，让下载口可自愈补记。"""
+    row = query_one(
+        "SELECT settled FROM request_logs WHERE key_id IS NULL AND task_id = ? "
+        "AND COALESCE(protocol, 'chat') = 'video' ORDER BY id DESC LIMIT 1",
+        (_clean(task_id, 256),),
+    )
+    return bool(row and int(row['settled'] or 0))
+
+
+def settle_studio_video_log(**fields: object) -> bool:
+    """原子地把测试台视频任务补记为终态，返回是否**首次**赢得结算权。
+
+    与 `settle_video_request_log` 的差别只有归属（`key_id` 恒为 NULL）与定位方式，
+    语义一致：重复轮询 / 下载不会重复记账。测试台没有密钥额度与 `usage_daily` 可累计，
+    所以这里只维护 `request_logs` 这一条逻辑记录。
+    """
+    task_id = _clean(fields.get('task_id'), 256)
+    if not task_id:
+        return False
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            row = _studio_video_row(conn, task_id)
+            if row is not None and int(row['settled'] or 0):
+                conn.commit()
+                return False
+            if row is None:
+                payload = dict(fields)
+                payload.update(key_id=None, task_id=task_id, protocol='video', settled=1)
+                _insert_request_log(conn, payload)
+            else:
+                updates = {
+                    'ts': fields.get('ts') or int(time.time()),
+                    'status': fields.get('status') if fields.get('status') is not None else row['status'],
+                    'latency_ms': fields.get('latency_ms') if fields.get('latency_ms') is not None else row['latency_ms'],
+                    'error': fields.get('error'),
+                    'prompt_tokens': fields.get('prompt_tokens') or 0,
+                    'completion_tokens': fields.get('completion_tokens') or 0,
+                    'credit': fields.get('credit'),
+                    'account': fields.get('account') or row['account'],
+                    'task_status': _clean(fields.get('task_status'), 32) or row['task_status'],
+                    'settled': 1,
+                }
+                if fields.get('model'):
+                    updates['model'] = _clean(fields.get('model'), 128)
+                assignments = ', '.join(f'{name} = ?' for name in updates)
+                conn.execute(f'UPDATE request_logs SET {assignments} WHERE id = ?',
+                             (*updates.values(), row['id']))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def update_studio_video_status(task_id: str, task_status: str,
+                               *, error: str | None = None) -> int:
+    """更新测试台视频任务的状态快照；不产生第二条请求日志。"""
+    with _lock:
+        conn = connect()
+        try:
+            cur = conn.execute(
+                "UPDATE request_logs SET task_status = ?, error = ? "
+                "WHERE key_id IS NULL AND task_id = ? AND COALESCE(protocol, 'chat') = 'video' "
+                "AND COALESCE(settled, 0) = 0",
+                (_clean(task_status, 32), _clean(error, 500) if error else None,
+                 _clean(task_id, 256)),
+            )
+            conn.commit()
+            return int(cur.rowcount)
+        except Exception:
+            conn.rollback()
+            raise
 
 
 # 账号回填的匹配窗口（秒）。
@@ -2162,6 +2705,11 @@ def clear_task_logs() -> None:
 # 收成常量是为了让「按天」与「按小时」两条回填路径共用同一份规则 —— 分别写就会漂移。
 _USAGE_MODEL_EXPR = "COALESCE(NULLIF(model,''),'')"
 _USAGE_REALM_EXPR = "COALESCE(NULLIF(realm,''),'cn')"
+# pending 视频只有任务号、还没有真实用量：提交时先不计数，completed/failed
+# 结算后再进入统计。否则轮询会把请求数反复放大，完成时再记一次又会双算。
+_USAGE_SETTLED_FILTER = (
+    "AND (COALESCE(protocol, 'chat') <> 'video' OR COALESCE(settled, 1) = 1)"
+)
 
 
 def _usage_expected_rows(bucket_expr: str) -> list[dict]:
@@ -2180,6 +2728,7 @@ def _usage_expected_rows(bucket_expr: str) -> list[dict]:
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
         "COALESCE(SUM(cache_miss_tokens),0) AS cm "
         "FROM request_logs WHERE key_id IS NOT NULL "
+        f"{_USAGE_SETTLED_FILTER} "
         f"GROUP BY {bucket_expr}, key_id, {_USAGE_MODEL_EXPR}, {_USAGE_REALM_EXPR}"
     )
 
@@ -2206,6 +2755,7 @@ def backfill_usage_from_logs() -> dict:
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
         "COALESCE(SUM(cache_miss_tokens),0) AS cm "
         f"FROM request_logs WHERE key_id IS NOT NULL "
+        f"{_USAGE_SETTLED_FILTER} "
         f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}"
     )
     # 键含 realm：两个版本的同名模型是不同行，否则回填会把它们并成一条
@@ -2367,6 +2917,7 @@ def rebuild_usage_from_logs() -> dict:
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, "
         "COALESCE(SUM(cache_miss_tokens),0) AS cm "
         f"FROM request_logs WHERE key_id IS NOT NULL "
+        f"{_USAGE_SETTLED_FILTER} "
         f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}"
     )
     # 费用按**小时桶**重算（issue #380）：峰谷价按时段分档，按天聚合后

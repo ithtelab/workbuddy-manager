@@ -32,10 +32,25 @@ from __future__ import annotations
 from typing import Any
 
 from .. import db
-from .autoupdate import _as_bool
 
 # 设置项在 settings 表里的键名。单键存整个配置对象（与 tap / proxy_pool 同思路）。
 SETTING_KEY = 'gateway_cors'
+
+
+def _as_bool(value: object, default: bool) -> bool:
+    """只接受明确的布尔值；字符串 "false" 不能因为 truthy 而放行。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value) if value in (0, 1) else default
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ('1', 'true', 'on', 'yes'):
+            return True
+        if text in ('0', 'false', 'off', 'no', ''):
+            return False
+    return default
+
 
 # 受本模块管辖的路径前缀。`/v1` 与 `/v2` 是数据面（OpenAI / Anthropic 兼容层），
 # `/api/status`、`/api/usage/token/` 是给客户端读余额的、同样用 Bearer 鉴权，
@@ -139,7 +154,7 @@ def settings() -> dict[str, Any]:
         max_age = int(DEFAULT['max_age'])
     return {
         # 严格布尔：`bool('false')` 是 True —— 那会让「已经关掉了」的配置
-        # 实际仍在放行，方向上是**错误放行**，必须按字面值判断（同 autoupdate）。
+        # 实际仍在放行，方向上是**错误放行**，必须按字面值判断。
         'enabled': _as_bool(raw.get('enabled'), bool(DEFAULT['enabled'])) and bool(origins),
         'origins': origins,
         # 浏览器侧上限 7200；负值没有意义（等同于每次预检）

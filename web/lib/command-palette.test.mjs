@@ -40,6 +40,7 @@ function check(name, got, want) {
 const STUB = {
   'nav.dashboard': '总览', 'nav.accounts': '账号', 'nav.tasks': '任务', 'nav.keys': '密钥',
   'nav.redPackets': '红包', 'nav.models': '模型', 'nav.playground': '测试台',
+  'nav.imageStudio': '生图台', 'nav.videoStudio': '生视频台',
   'nav.stats': '统计', 'nav.logs': '日志', 'nav.traces': '轨迹',
   'nav.security': '安全', 'nav.settings': '设置',
   'nav.groupOverview': '总览', 'nav.groupOps': '运营', 'nav.groupGovernance': '治理',
@@ -102,15 +103,15 @@ check(
 );
 
 check(
-  '被吸收的三页紧跟在它们所属的那一节后面（扫一眼就能看出归属）',
-  NAV_COMMANDS.map((c) => c.href).filter((h) => ['/tasks', '/red-packets', '/playground'].includes(h)),
-  ['/tasks', '/red-packets', '/playground'],
+  '各节子页紧跟在它们所属的那一节后面（扫一眼就能看出归属）',
+  NAV_COMMANDS.map((c) => c.href).filter((h) => ['/tasks', '/red-packets', '/playground', '/image-studio', '/video-studio'].includes(h)),
+  ['/tasks', '/red-packets', '/playground', '/image-studio', '/video-studio'],
 );
 
 check(
   '被吸收的页面的 groupKey 是它所属的那一节（不是「运营」那种更粗的分组）',
-  ['/tasks', '/red-packets', '/playground'].map((h) => byHref.get(h).groupKey),
-  ['nav.accounts', 'nav.keys', 'nav.models'],
+  ['/tasks', '/red-packets', '/playground', '/image-studio', '/video-studio'].map((h) => byHref.get(h).groupKey),
+  ['nav.accounts', 'nav.keys', 'nav.models', 'nav.models', 'nav.models'],
 );
 
 /* ── navCommands：翻译 ────────────────────────────────────────── */
@@ -147,9 +148,9 @@ check('空查询返回的是**新数组**（不能把内部数组交出去）',
 const ids = (list) => list.map((c) => c.id);
 
 check('按中文名精确命中',
-      ids(matchCommands(nav, '模型')), ['/models', '/settings/models', '/playground']);
-check('归属提示也参与匹配（「测试台」的归属是「模型」，所以排在最后）',
-      ids(matchCommands(nav, '模型')).at(-1), '/playground');
+      ids(matchCommands(nav, '模型')), ['/models', '/settings/models', '/playground', '/image-studio', '/video-studio']);
+check('按图片编辑关键词搜索', ids(matchCommands(nav, '改图')), ['/image-studio']);
+check('按英文搜索视频生成', ids(matchCommands(nav, 'video generation')), ['/video-studio']);
 check('大小写不敏感', ids(matchCommands(nav, 'DASHBOARD')), ['/dashboard']);
 check('中英混排：中文名 + 英文关键词', ids(matchCommands(nav, '密钥 key')), ['/keys']);
 check('搜不到就是空', ids(matchCommands(nav, 'zzz')), []);
