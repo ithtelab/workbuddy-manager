@@ -1,0 +1,319 @@
+diff --git a/internal/upstream/sse.go b/internal/upstream/sse.go
+index d52387e..729b0e1 100644
+--- a/internal/upstream/sse.go
++++ b/internal/upstream/sse.go
+@@ -11,6 +11,8 @@ import (
+ 	"sort"
+ 	"strings"
+ 	"time"
++
++	"workbuddy2api/internal/session"
+ )
+ 
+ // errEmptyStream 上游返回 200 但没有有效 SSE 数据帧（空流/只有注释/[DONE]）。
+@@ -106,7 +108,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 			idx := -1
+ 			if v, ok := call["index"].(float64); ok {
+ 				idx = int(v)
+-			} else if cid, _ := call["id"].(string); cid != "" {
++			} else if cid := strings.TrimSpace(func() string { v, _ := call["id"].(string); return v }()); cid != "" {
+ 				if mid, seen := idIndex[cid]; seen {
+ 					idx = mid // 该 id 已归位过：延续既有调用（跨帧有效）
+ 				} else {
+@@ -123,11 +125,11 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 				toolCalls[idx] = merged
+ 				toolOrder = append(toolOrder, idx)
+ 			}
+-			if cid, _ := call["id"].(string); cid != "" {
++			if cid := strings.TrimSpace(func() string { v, _ := call["id"].(string); return v }()); cid != "" {
+ 				idIndex[cid] = idx
+ 			}
+-			if cid, _ := merged["id"].(string); cid != "" {
+-				idIndex[cid] = idx
++			if cid, _ := merged["id"].(string); strings.TrimSpace(cid) != "" {
++				idIndex[strings.TrimSpace(cid)] = idx
+ 			}
+ 			mergeToolCallDelta(merged, call)
+ 		}
+@@ -257,6 +259,15 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 		if finishReason == "length" || !sawDone {
+ 			calls = dropTruncatedToolCalls(calls)
+ 		}
++		// 收尾补齐仍为空的 id/type（上游整条流都没给 ID 的形态）。
++		for _, call := range calls {
++			if v, _ := call["id"].(string); strings.TrimSpace(v) == "" {
++				call["id"] = newToolCallID()
++			}
++			if v, _ := call["type"].(string); strings.TrimSpace(v) == "" {
++				call["type"] = "function"
++			}
++		}
+ 		if len(calls) > 0 {
+ 			message["tool_calls"] = calls
+ 		}
+@@ -324,11 +335,16 @@ func num64(v any) (float64, bool) {
+ // mergeToolCallDelta 把流式 tool_call 片段合并到累计对象：
+ // id/type/function.name 直覆盖（后续分片通常缺省），function.arguments 拼接。
+ func mergeToolCallDelta(merged, delta map[string]any) {
+-	if v, ok := delta["id"].(string); ok && v != "" {
+-		merged["id"] = v
++	// id 只认首个非空值：后续空串/不同 id 不覆盖（issue #547）。
++	if v, ok := delta["id"].(string); ok && strings.TrimSpace(v) != "" {
++		if cur, _ := merged["id"].(string); strings.TrimSpace(cur) == "" {
++			merged["id"] = strings.TrimSpace(v)
++		}
+ 	}
+-	if v, ok := delta["type"].(string); ok && v != "" {
+-		merged["type"] = v
++	if v, ok := delta["type"].(string); ok && strings.TrimSpace(v) != "" {
++		if cur, _ := merged["type"].(string); strings.TrimSpace(cur) == "" {
++			merged["type"] = strings.TrimSpace(v)
++		}
+ 	}
+ 	df, _ := delta["function"].(map[string]any)
+ 	if df == nil {
+@@ -339,8 +355,10 @@ func mergeToolCallDelta(merged, delta map[string]any) {
+ 		mf = map[string]any{}
+ 		merged["function"] = mf
+ 	}
+-	if v, ok := df["name"].(string); ok && v != "" {
+-		mf["name"] = v
++	if v, ok := df["name"].(string); ok && strings.TrimSpace(v) != "" {
++		if cur, _ := mf["name"].(string); strings.TrimSpace(cur) == "" {
++			mf["name"] = v
++		}
+ 	}
+ 	if v, ok := df["arguments"].(string); ok && v != "" {
+ 		if prev, _ := mf["arguments"].(string); prev != "" {
+@@ -401,6 +419,87 @@ func stripToolCallNames(obj map[string]any, seen map[int]bool) {
+ 	}
+ }
+ 
++// newToolCallID 为缺失/空白工具调用 ID 生成稳定的非空 ID（issue #547）。
++// 严格客户端（Codex app-server / T3 Code）要求 call_id 非空，否则中断 turn。
++func newToolCallID() string {
++	return "call_wb_" + session.NewMessageID()[:16]
++}
++
++type streamToolKey struct {
++	choice int
++	index  int
++}
++
++type streamToolState struct {
++	id       string
++	nameSent bool
++}
++
++// normalizeStreamToolCalls 在流式透传前统一 tool_calls 的身份字段（issue #547）：
++//   - 首片 id 缺失/空白 → 生成 call_wb_xxx；type 缺失/空白 → function；
++//   - 后续分片一律删除 id（上游偶尔带空串，覆盖会抹掉客户端已存的有效 call_id）；
++//   - function.name 只在首次出现非空值时保留；首片只有 id 没有 name 时，允许后续
++//     分片补上 name（旧实现按「首片即 seen」直接删掉后续 name，会丢工具名）。
++func normalizeStreamToolCalls(obj map[string]any, state map[streamToolKey]*streamToolState) {
++	choices, _ := obj["choices"].([]any)
++	for _, ci := range choices {
++		c, _ := ci.(map[string]any)
++		if c == nil {
++			continue
++		}
++		choiceIdx := 0
++		if v, ok := c["index"].(float64); ok {
++			choiceIdx = int(v)
++		}
++		delta, _ := c["delta"].(map[string]any)
++		if delta == nil {
++			continue
++		}
++		tcs, _ := delta["tool_calls"].([]any)
++		for _, tci := range tcs {
++			tc, _ := tci.(map[string]any)
++			if tc == nil {
++				continue
++			}
++			idx := 0
++			if v, ok := tc["index"].(float64); ok {
++				idx = int(v)
++			}
++			key := streamToolKey{choice: choiceIdx, index: idx}
++			st := state[key]
++			fn, _ := tc["function"].(map[string]any)
++			if st == nil {
++				id, _ := tc["id"].(string)
++				if strings.TrimSpace(id) == "" {
++					id = newToolCallID()
++				}
++				tc["id"] = id
++				typ, _ := tc["type"].(string)
++				if strings.TrimSpace(typ) == "" {
++					tc["type"] = "function"
++				}
++				st = &streamToolState{id: id}
++				state[key] = st
++				if fn != nil {
++					if name, _ := fn["name"].(string); strings.TrimSpace(name) != "" {
++						st.nameSent = true
++					}
++				}
++				continue
++			}
++			delete(tc, "id")
++			if fn != nil {
++				name, _ := fn["name"].(string)
++				if st.nameSent || strings.TrimSpace(name) == "" {
++					delete(fn, "name")
++				} else {
++					st.nameSent = true
++				}
++			}
++		}
++	}
++}
++
+ // normalizeFrame 以 OpenAI 流式规范白名单重建帧：仅保留标准字段，
+ // 剔除上游噪声（finish_reason:"" → null、空 content/refusal、空 tool_calls 列表、
+ // 空占位 function_call、顶层未知字段），空 delta 键一律省略，
+@@ -502,9 +601,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string)
+ 	h.Set("X-Accel-Buffering", "no")
+ 	fl, _ := w.(http.Flusher)
+ 
+-	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
+-	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
+-	toolCallSeen := map[int]bool{}
++	// toolCallState 跨帧记录 delta.tool_calls 的身份字段（按 choice + tool index），
++	// 供逐 chunk 透传时生成/收敛 id、type 与 name（issue #547）。
++	toolCallState := map[streamToolKey]*streamToolState{}
+ 
+ 	// reasoningBackfill 的整轮状态（issue #135）：是否出现过正文 / 工具调用，
+ 	// 以及思考通道累积的原文。收尾时若两者都没有而思考有内容，补发一帧正文。
+@@ -607,8 +706,8 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string)
+ 					}
+ 				}
+ 			}
+-			// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
+-			stripToolCallNames(obj, toolCallSeen)
++			// 统一 tool_calls 的 id/type/name（首片补全 ID、后续分片不覆盖，issue #547），再规范化透传。
++			normalizeStreamToolCalls(obj, toolCallState)
+ 			// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，
+ 			// 有自己 id 的帧保持原样（不同流分裂的帧允许各自 id）。
+ 			if firstID == "" {
+diff --git a/internal/upstream/sse_tool_id_test.go b/internal/upstream/sse_tool_id_test.go
+new file mode 100644
+index 0000000..58af964
+--- /dev/null
++++ b/internal/upstream/sse_tool_id_test.go
+@@ -0,0 +1,114 @@
++package upstream
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func streamedFrames(t *testing.T, raw string) []map[string]any {
++	t.Helper()
++	rec := httptest.NewRecorder()
++	if err := StreamHint(rec, strings.NewReader(raw), nil); err != nil {
++		t.Fatalf("StreamHint: %v", err)
++	}
++	var out []map[string]any
++	for _, line := range strings.Split(rec.Body.String(), "\n") {
++		if !strings.HasPrefix(line, "data: ") {
++			continue
++		}
++		payload := strings.TrimSpace(strings.TrimPrefix(line, "data: "))
++		if payload == "" || payload == "[DONE]" {
++			continue
++		}
++		var obj map[string]any
++		if err := json.Unmarshal([]byte(payload), &obj); err != nil {
++			continue
++		}
++		out = append(out, obj)
++	}
++	return out
++}
++
++func firstToolCall(t *testing.T, frame map[string]any) map[string]any {
++	t.Helper()
++	choices, _ := frame["choices"].([]any)
++	if len(choices) == 0 {
++		t.Fatalf("no choices: %#v", frame)
++	}
++	c, _ := choices[0].(map[string]any)
++	delta, _ := c["delta"].(map[string]any)
++	tcs, _ := delta["tool_calls"].([]any)
++	if len(tcs) == 0 {
++		t.Fatalf("no tool_calls: %#v", frame)
++	}
++	tc, _ := tcs[0].(map[string]any)
++	return tc
++}
++
++func TestStreamHintKeepsFirstToolCallID(t *testing.T) {
++	raw := "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_real\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n" +
++		"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
++		"data: [DONE]\n\n"
++	frames := streamedFrames(t, raw)
++	if len(frames) < 2 {
++		t.Fatalf("frames=%d want >=2", len(frames))
++	}
++	first := firstToolCall(t, frames[0])
++	if first["id"] != "call_real" {
++		t.Fatalf("first id=%v want call_real", first["id"])
++	}
++	if first["type"] != "function" {
++		t.Fatalf("first type=%v want function", first["type"])
++	}
++	second := firstToolCall(t, frames[1])
++	if _, ok := second["id"]; ok {
++		t.Fatalf("后续分片不应再带 id（会覆盖客户端已有 call_id）: %#v", second)
++	}
++}
++
++func TestStreamHintFillsBlankFirstToolCallIDAndLateName(t *testing.T) {
++	raw := "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"   \",\"function\":{\"arguments\":\"{\"}}]}}]}\n\n" +
++		"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" +
++		"data: [DONE]\n\n"
++	frames := streamedFrames(t, raw)
++	first := firstToolCall(t, frames[0])
++	id, _ := first["id"].(string)
++	if !strings.HasPrefix(id, "call_wb_") || len(id) <= len("call_wb_") {
++		t.Fatalf("空白首片 id 应补成 call_wb_xxx，got %q", id)
++	}
++	if first["type"] != "function" {
++		t.Fatalf("type=%v want function", first["type"])
++	}
++	second := firstToolCall(t, frames[1])
++	fn, _ := second["function"].(map[string]any)
++	if fn["name"] != "lookup" {
++		t.Fatalf("首片缺 name 时后续补上的 name 不应被删: %#v", second)
++	}
++}
++
++func TestAggregateFillsMissingToolCallID(t *testing.T) {
++	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]}}]}\n\n" +
++		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"arguments\":\"}\"}}]}}]}\n\n" +
++		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
++		"data: [DONE]\n\n"
++	resp, err := Aggregate(strings.NewReader(raw))
++	if err != nil {
++		t.Fatalf("Aggregate: %v", err)
++	}
++	choices, _ := resp["choices"].([]any)
++	c, _ := choices[0].(map[string]any)
++	msg, _ := c["message"].(map[string]any)
++	calls, _ := msg["tool_calls"].([]map[string]any)
++	if len(calls) != 1 {
++		t.Fatalf("calls=%d want 1", len(calls))
++	}
++	id, _ := calls[0]["id"].(string)
++	if !strings.HasPrefix(id, "call_wb_") {
++		t.Fatalf("Aggregate 应收尾补齐空 id，got %q", id)
++	}
++	if calls[0]["type"] != "function" {
++		t.Fatalf("type=%v want function", calls[0]["type"])
++	}
++}

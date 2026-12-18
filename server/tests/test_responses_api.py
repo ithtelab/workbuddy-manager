@@ -900,6 +900,19 @@ class StreamContractTest(unittest.TestCase):
         self.assertEqual(tools[0]['name'], 'get')
         self.assertEqual(tools[0]['arguments'], '{"a":1}', '参数分片没被拼回')
 
+    def test_later_empty_tool_id_does_not_overwrite_call_id(self) -> None:
+        """后续分片带空 id 不能把首片有效 call_id 覆盖成空串（issue #547）。"""
+        t = R._StreamTranslator('m', 'resp_test', custom_tool_names={'dummy'})
+        chunks: list[bytes] = []
+        chunks += t.feed(delta(tool={'index': 0, 'id': 'call_real',
+                                     'function': {'name': 'lookup', 'arguments': '{'}}))
+        chunks += t.feed(delta(tool={'index': 0, 'id': '',
+                                     'function': {'arguments': '}'}}))
+        chunks += t.feed(delta(finish='tool_calls'))
+        _text, tools, _terminal = parse_events(chunks)
+        self.assertEqual(tools[0]['call_id'], 'call_real')
+        self.assertEqual(tools[0]['arguments'], '{}')
+
     def test_namespaced_tool_call_restores_namespace_in_stream_output(self) -> None:
         bridge = R._ToolBridge([{
             'type': 'namespace',

@@ -1590,21 +1590,21 @@ class _StreamTranslator:
                     out += self._close_text()
                 if self.reason_index is not None:
                     out += self._close_reason()
-                out += self._open_tool(
-                    seq,
-                    str(call.get('id') or f'call_{uuid.uuid4().hex[:12]}'),
-                    str(name or ''),
-                )
+                raw_id = call.get('id')
+                cid = raw_id.strip() if isinstance(raw_id, str) else ''
+                if not cid:
+                    cid = f'call_{uuid.uuid4().hex[:12]}'
+                out += self._open_tool(seq, cid, str(name or ''))
             state = self.tools[seq]
             if self.buffer_tool_events:
                 # The first fragment is already stored by _open_tool. Later
                 # fragments may continue a split name; repeated full names
                 # are ignored so they do not become "BashBash".
+                # call_id 只在首片固定：后续分片常带空 id（issue #547），
+                # 覆盖会把已发出的有效 call_id 抹成空串，严格的客户端会中断。
                 if state.get('seen_fragment'):
                     if isinstance(name, str) and name != state['name']:
                         state['name'] += name
-                    if isinstance(call.get('id'), str):
-                        state['call_id'] = call['id']
                 state['seen_fragment'] = True
             # 分片参数原样透传，拼接交给客户端
             args = fn.get('arguments')
