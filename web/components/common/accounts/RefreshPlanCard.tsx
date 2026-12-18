@@ -730,7 +730,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
 
         <div className="mt-2.5 space-y-2.5">
           {/* 1. 统一每日签到（不重复渲染第二个签到项）。CN 与 global 个人账号都支持：
-              面板计划与上游调度器（0081 补丁）两边都已覆盖国际版。 */}
+              面板计划与上游调度器（0082 补丁）两边都已覆盖国际版。 */}
           <UnifiedTaskRow
             checked={checkinEnabled}
             onCheckedChange={toggleCheckin}
