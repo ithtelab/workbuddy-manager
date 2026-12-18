@@ -680,7 +680,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           <div className="text-[11px] text-muted-foreground">{t('tasks.dailyHint')}</div>
         </div>
 
-        {realm === 'cn' && sched && sched.conflicts.length > 0 && (
+        {sched && sched.conflicts.length > 0 && (
           <div className="mt-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] leading-5 text-amber-700 dark:text-amber-300">
             <div className="flex items-center gap-1.5 font-medium">
               <TriangleAlert className="h-3.5 w-3.5" />
@@ -729,34 +729,33 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
         )}
 
         <div className="mt-2.5 space-y-2.5">
-          {/* 1. 统一每日签到（不重复渲染第二个签到项；国际版无签到体系，只在 CN 视图显示） */}
-          {realm === 'cn' && (
-            <UnifiedTaskRow
-              checked={checkinEnabled}
-              onCheckedChange={toggleCheckin}
-              label={t('accounts.dailyCheckin')}
-              description={t('accounts.dailyCheckinNote')}
-              ranToday={(plan?.checkin.last_run || '').startsWith(today)}
-              controls={
-                checkinSide === 'upstream' && upReady ? (
-                  <HoursMultiSelect
-                    hours={upDraft.checkin_hours}
-                    onChange={(next) => patchUp('checkin_hours', next)}
-                    ariaLabel={t('accounts.dailyCheckin')}
-                  />
-                ) : (
-                  <HourSelect
-                    value={draft.checkin.hour}
-                    onChange={(h) => patchPanel('checkin', {hour: h})}
-                    ariaLabel={t('accounts.dailyCheckin')}
-                  />
-                )
-              }
-              runBusy={running === 'checkin'}
-              runDisabled={running !== null}
-              onRunNow={() => void runNow('checkin')}
-            />
-          )}
+          {/* 1. 统一每日签到（不重复渲染第二个签到项）。CN 与 global 个人账号都支持：
+              面板计划与上游调度器（0082 补丁）两边都已覆盖国际版。 */}
+          <UnifiedTaskRow
+            checked={checkinEnabled}
+            onCheckedChange={toggleCheckin}
+            label={t('accounts.dailyCheckin')}
+            description={t('accounts.dailyCheckinNote')}
+            ranToday={(plan?.checkin.last_run || '').startsWith(today)}
+            controls={
+              checkinSide === 'upstream' && upReady ? (
+                <HoursMultiSelect
+                  hours={upDraft.checkin_hours}
+                  onChange={(next) => patchUp('checkin_hours', next)}
+                  ariaLabel={t('accounts.dailyCheckin')}
+                />
+              ) : (
+                <HourSelect
+                  value={draft.checkin.hour}
+                  onChange={(h) => patchPanel('checkin', {hour: h})}
+                  ariaLabel={t('accounts.dailyCheckin')}
+                />
+              )
+            }
+            runBusy={running === 'checkin'}
+            runDisabled={running !== null}
+            onRunNow={() => void runNow('checkin')}
+          />
 
           {/* 2-4. 面板原生每日任务：领补偿 / 领奖 / 做任务（均只适用于国内版） */}
           {realm === 'cn' && DAILY_TASKS.filter((item) => item.key !== 'checkin').map(({key, labelKey, noteKey, warn}) => {

@@ -1,4 +1,4 @@
-import axios, {AxiosError} from 'axios';
+import axios, {AxiosError, type AxiosRequestConfig} from 'axios';
 import {BASE_PATH} from './base-path';
 import {t, tp} from './i18n';
 import type {Realm} from './realm-context';
@@ -167,8 +167,8 @@ http.interceptors.response.use(
 
 const get = async <T>(url: string, params?: Record<string, unknown>): Promise<T> =>
   (await http.get<T>(url, {params})).data;
-const post = async <T>(url: string, body?: unknown): Promise<T> =>
-  (await http.post<T>(url, body)).data;
+const post = async <T>(url: string, body?: unknown, config?: AxiosRequestConfig): Promise<T> =>
+  (await http.post<T>(url, body, config)).data;
 const patch = async <T>(url: string, body?: unknown): Promise<T> =>
   (await http.patch<T>(url, body)).data;
 const put = async <T>(url: string, body?: unknown): Promise<T> =>
@@ -413,15 +413,19 @@ export const accountApi = {
       succeeded: number;
       /** 今天已签到、本次被跳过的账号数（没打上游请求） */
       already: number;
-      /** 不适用的账号数（国际版没有签到体系）。它既不算成功也不算失败 */
+      /** 不适用/不支持签到的账号数（如企业账号）。它既不算成功也不算失败 */
       skipped: number;
       /** 已设置「不参与定时任务」而跳过的账号数（issue #437，单列） */
       skip_tasks: number;
+      /** 已禁用、登录态失效或令牌过期而跳过（不发请求）的账号数 */
+      inactive: number;
       results: {
         nickname: string; ok: boolean; message: string;
-        code?: number; skipped?: boolean; already?: boolean;
+        code?: number; skipped?: boolean; inactive?: boolean; already?: boolean;
       }[];
-    }>('/api/accounts/checkin-all' + groupQs(upstreamId)),
+    }>('/api/accounts/checkin-all' + groupQs(upstreamId), undefined,
+       // 批量已改为逐号随机错峰（默认 5–15 秒/号），几十上百个号会超过全局 60 秒。
+       {timeout: 30 * 60 * 1000}),
   /** 签到记录（分页）。days 用于时间范围筛选 */
   checkinLogs: (limit = 20, offset = 0, uid?: string, days?: number, realm?: Realm) =>
     get<CheckinLogPage>('/api/checkin-logs', {limit, offset, uid, days, realm}),

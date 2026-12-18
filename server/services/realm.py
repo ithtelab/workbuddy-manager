@@ -22,16 +22,19 @@
   | Origin/Ref  | www.codebuddy.cn          | www.workbuddy.ai          |
   | UA 品牌段   | WorkBuddy                 | WorkBuddy AI              |
   | chat 路径   | /v2/chat/completions      | /console/... 404 回落 /v2 |
-  | billing 路径| /v2/billing/meter/*       | /billing/meter/* 404 回落 |
+  | billing 余额| /v2/billing/meter/get-user-resource | /billing/meter/get-user-resource 404 回落 /v2 |
+  | 每日签到    | /v2/billing/meter/daily-checkin | /v2/billing/meter/daily-checkin（5.12.5 官方桌面端抓包） |
 
-注意 billing 的回落方向两边相反（CN 只有 /v2、Global 以无前缀优先），
-这不是笔误，照上游实现来。
+注意 billing 余额接口的回落方向两边相反（CN 只有 /v2、Global 以无前缀优先），
+这不是笔误，照上游实现来。每日签到不同：2026-12-16 国际版官方桌面端抓包确认
+两边都以 `/v2/billing/meter/daily-checkin` 为主路径，旧无前缀路径只留作兜底。
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import time
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -47,6 +50,13 @@ DEFAULT_GLOBAL_BASE = 'https://www.workbuddy.ai'
 # 国际版登录与普通接口的 Origin/Referer
 GLOBAL_ORIGIN = 'https://www.workbuddy.ai'
 CN_ORIGIN = 'https://www.codebuddy.cn'
+
+# 2026-12-16 抓包：官方 WorkBuddy AI 5.12.5 国际版桌面端签到请求的完整运行时画像。
+# 版本号、Chrome、Electron 必须成套使用：通用出站默认值是 5.11.3，若只取它拼
+# 5.12.5 抓包里的浏览器内核，会得到「旧版本号 + 新内核」的自相矛盾指纹。
+GLOBAL_CHECKIN_CLIENT_VERSION = '5.12.5'
+GLOBAL_CHECKIN_CHROME_VERSION = '138.0.7204.251'
+GLOBAL_CHECKIN_ELECTRON_VERSION = '37.10.3'
 
 # 读上游 config.json 的缓存：改动要在 10 秒内生效，又不必每请求读盘
 _CFG_TTL = 10
@@ -312,13 +322,16 @@ def chat_paths(realm: Realm) -> list[str]:
 def billing_paths(realm: Realm, kind: str) -> list[str]:
     """billing 相关路径候选。kind: 'user-resource' | 'daily-checkin'。
 
-    **注意两边顺序相反**（照上游 billingMeterPaths / checkingMeterPaths）：
-    国际版无 `/v2` 前缀是首选，国内版只有 `/v2` 形式。
+    余额查询（user-resource）沿用上游旧口径：国际版无 `/v2` 前缀优先，国内版只有 `/v2`。
+    每日签到（daily-checkin）以 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版抓包为准：
+    国际版与国内版都直接 POST `/v2/billing/meter/daily-checkin`（请求体 `{}`）。
     """
     suffix = {
         'user-resource': 'get-user-resource',
         'daily-checkin': 'daily-checkin',
     }[kind]
+    if kind == 'daily-checkin':
+        return [f'/v2/billing/meter/{suffix}']
     if realm == GLOBAL:
         return [f'/billing/meter/{suffix}', f'/v2/billing/meter/{suffix}']
     return [f'/v2/billing/meter/{suffix}']
@@ -477,15 +490,113 @@ def billing_headers(realm: Realm, auth: dict | None = None) -> dict:
     return h
 
 
+def checkin_ua(realm: Realm) -> str:
+    """签到接口的 User-Agent。
+
+    国内版沿用单段 `WorkBuddy/<ver>`（billing_ua）。
+    国际版按 2026-12-16 抓包使用官方桌面端完整 Electron UA（版本与内核成套固定）：
+
+        Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
+        (KHTML, like Gecko) WorkBuddyAI/<ver> workbuddy-ai/<ver>
+        Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36
+
+    与 billing_ua 一样，显式 client_name="SaaS" 时返回空串（不设置 UA）。
+    """
+    if attribution_client_name() == 'SaaS':
+        return ''
+    if realm != GLOBAL:
+        return billing_ua()
+    ver = GLOBAL_CHECKIN_CLIENT_VERSION
+    return (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) '
+        f'WorkBuddyAI/{ver} workbuddy-ai/{ver} '
+        f'Chrome/{GLOBAL_CHECKIN_CHROME_VERSION} '
+        f'Electron/{GLOBAL_CHECKIN_ELECTRON_VERSION} Safari/537.36'
+    )
+
+
+def checkin_headers(realm: Realm, auth: dict | str | None = None) -> dict:
+    """每日签到请求头：国内版沿用 billing_headers，国际版按官方桌面端抓包构造。
+
+    2026-12-16 官方 WorkBuddy AI 5.12.5 国际版 `POST /v2/billing/meter/daily-checkin`
+    的成功请求只带以下头（另有 HTTP 客户端自动生成的 Host/Content-Length/
+    Accept-Encoding/Connection）：
+
+      Accept / Content-Type: application/json
+      Authorization: Bearer <accessToken>
+      X-User-Id / X-Domain / X-Device-Token
+      User-Agent: 完整 Electron 桌面 UA
+      X-Request-ID: 每次独立的 32 位 hex（服务端原样回显为 requestId / X-Request-Id）
+      X-Client-Version / X-Client-Platform: windows / X-Client-Product: workbuddy-ai
+
+    因此国际版**不**复用通用 billing_headers 里的 Origin/Referer/
+    X-CodeBuddy-Request/X-Requested-With/Accept-Language 或单段 billing UA。
+
+    设备身份：真实 X-Device-Token 来自官方桌面端 SDK，不能伪造。若账号/配置里
+    没有真实凭据，就退回到与国内版、chat/billing 完全一致的稳定派生头
+    X-Machine-ID / X-Session-ID，避免同账号在签到与聊天链路上呈现不同设备。
+    """
+    if realm != GLOBAL:
+        if isinstance(auth, str):
+            auth = {'access_token': auth}
+        return billing_headers(realm, auth)
+    if isinstance(auth, str):
+        auth = {'access_token': auth}
+    auth = auth if isinstance(auth, dict) else {}
+    ver = GLOBAL_CHECKIN_CLIENT_VERSION
+    h: dict[str, str] = {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'X-Request-ID': uuid.uuid4().hex,
+        'X-Client-Version': ver,
+        'X-Client-Platform': 'windows',
+        'X-Client-Product': 'workbuddy-ai',
+    }
+    ua = checkin_ua(GLOBAL)
+    if ua:
+        h['User-Agent'] = ua
+    token = str(auth.get('access_token') or '')
+    if token:
+        h['Authorization'] = f'Bearer {token}'
+    uid = str(auth.get('uid') or '')
+    if uid:
+        h['X-User-Id'] = uid
+    ent = str(auth.get('enterprise_id') or '')
+    if ent:
+        h['X-Enterprise-Id'] = ent
+        h['X-Tenant-Id'] = ent
+    domain = str(auth.get('domain') or '')
+    if domain:
+        h['X-Domain'] = domain
+    dt = device_token_for(auth)
+    if dt:
+        h['X-Device-Token'] = dt
+    else:
+        # 没有真实设备凭据时不能空着：复用按 uid 稳定派生的虚拟设备指纹，
+        # 与 billing_headers / 上游 CommonHeaders 的 chat 路径保持同源。
+        h.update(device_fingerprint_headers(uid))
+    return h
+
+
 def supports_checkin(realm: Realm) -> bool:
     """该 realm 是否有签到体系。
 
-    国际版**没有**签到 / 旅行（上游调度器对 global 账号直接过滤、不发起任何请求，
-    理由是避免风控）。调用方据此跳过，而不是打过去吃 4xx。
+    2026-12-16 抓包确认国际版（workbuddy.ai）已有每日签到：
+    `POST /v2/billing/meter/daily-checkin` 返回 200 code=0（+25 积分），
+    因此 CN 与 global 都支持签到。企业账号没有个人成长体系，由调用方按
+    `enterpriseId` 单独排除（见 wb2api 的 checkin_supported）。
 
-    **活跃上报不在此列**（此前这句多写了它，让用户以为国际版刷不了活跃 —— 见
-    issue #134）：上游 `RunActivityNow` 对 CN 与 global 都上报（其 `gating_test.go`
-    的 `TestRunActivityNowReportsGlobalAccounts` 锁定了这条），面板文案也已同步。
-    令牌保活同样两边都支持。
+    注意：旅行 / 开学季 / 夜猫仍只支持国内版；活动补偿走 supports_compensation，
+    不能因为签到放开而顺带放开。
     """
-    return realm != GLOBAL
+    return realm in (CN, GLOBAL)
+
+
+def supports_compensation(realm: Realm) -> bool:
+    """该 realm 是否支持「活动补偿」领取。
+
+    补偿公告只面向国内版（workbuddy.cn）；国际版没有这个活动。此前补偿误用了
+    supports_checkin 做门控，签到对国际版放开后必须拆开，避免补偿也跟着打过去。
+    """
+    return realm == CN

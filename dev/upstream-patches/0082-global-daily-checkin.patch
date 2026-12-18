@@ -1,0 +1,413 @@
+diff --git a/internal/scheduler/gating_test.go b/internal/scheduler/gating_test.go
+index 6660dc7..aa6db0a 100644
+--- a/internal/scheduler/gating_test.go
++++ b/internal/scheduler/gating_test.go
+@@ -13,61 +13,89 @@ import (
+ 	"workbuddy2api/internal/upstream"
+ )
+ 
+-// TestGlobalAccountsSkipCheckinTravel gating（活动已放开，见下方两个 activity 用例）：
+-// 池内 global 账号在 checkin/travel 两类循环中**零上游调用**；activity 已不再跳过
+-// global（PR #45 实测 /v2/report 在 workbuddy.ai code=0 OK）。
+-//
+-// fake upstream 全路径统计调用数：global 账号若被误放行，会打到 fake server
+-// 的 /daily-checkin /buddy/info 等任意路径，调用数即 >0。
+-func TestGlobalAccountsSkipCheckinTravel(t *testing.T) {
++// TestGlobalAccountCheckinRefreshesCreditsWithoutTravel：
++// 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版桌面端抓包确认：
++// POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin → 200 code=0（+25 积分）。
++// 因此 global 账号与 CN 一样参与签到，并在签到后刷新余额；旅行仍只服务 CN。
++func TestGlobalAccountCheckinRefreshesCreditsWithoutTravel(t *testing.T) {
+ 	fastTravel(t)
+ 	fastActivity(t)
+ 
+-	var calls atomic.Int32
++	var calls, checkinCalls, resourceCalls atomic.Int32
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		calls.Add(1)
+ 		w.Header().Set("Content-Type", "application/json")
+-		// 只读余额查询要成功，避免 404 触发 /v2 → fallback 的第二次请求。
+-		_, _ = io.WriteString(w, `{"Response":{"Data":{"Accounts":[{"CapacityRemain":100}]}}}`)
++		switch r.URL.Path {
++		case "/v2/billing/meter/daily-checkin":
++			checkinCalls.Add(1)
++			if r.Method != http.MethodPost {
++				t.Errorf("global checkin method=%s want POST", r.Method)
++			}
++			_, _ = io.WriteString(w, `{"code":0,"msg":"OK","data":{}}`)
++		case "/billing/meter/get-user-resource":
++			resourceCalls.Add(1)
++			_, _ = io.WriteString(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":100,"CycleCapacityUsed":0}]}}}}`)
++		default:
++			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
++		}
+ 	}))
+ 	defer srv.Close()
+ 
+ 	p := pool.New("")
+-	// 显式 realm=global（下行 Domain 兜底场景在 auth 包单测覆盖，这里直接构造 global）。
+ 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
+ 		Domain: "www.workbuddy.ai"})
+ 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+ 	s := New(Config{Pool: p, Upstream: up})
+ 
+-	// 签到/旅行循环：global 账号不签到、不旅行，但会做**一次只读余额查询**
+-	// （issue #228：否则 pool credits 恒 0，权重里的余额因子失效）。
+-	s.CheckinAll()
+-	s.RunTravelNow()
++	out, err := s.CheckinAll()
++	if err != nil {
++		t.Fatalf("CheckinAll err=%v", err)
++	}
++	if len(out) != 1 || out[0].Status != CheckinOK {
++		t.Fatalf("out=%+v want one CheckinOK", out)
++	}
++	if out[0].Credits == nil || *out[0].Credits != 100 {
++		t.Errorf("credits=%v want 100 after checkin balance refresh", out[0].Credits)
++	}
++	if checkinCalls.Load() != 1 || resourceCalls.Load() != 1 || calls.Load() != 2 {
++		t.Errorf("calls checkin=%d resource=%d total=%d want 1/1/2", checkinCalls.Load(), resourceCalls.Load(), calls.Load())
++	}
+ 
+-	if n := calls.Load(); n != 1 {
+-		t.Errorf("global account checkin/travel upstream calls=%d want 1（仅只读余额查询）", n)
++	// 签到放开不等于旅行放开：global 仍在 RunTravelNow 中被跳过。
++	before := calls.Load()
++	s.RunTravelNow()
++	if calls.Load() != before {
++		t.Errorf("global travel issued %d unexpected upstream calls", calls.Load()-before)
+ 	}
+ }
+ 
+-// TestGlobalAccountSkippedListedWithStatus 门控跳过的 global 账号在 CheckinAll
+-// 回执里以 skipped(global) 呈现——手动触发时结果可读，不再是"未覆盖"的空白。
+-func TestGlobalAccountSkippedListedWithStatus(t *testing.T) {
++// TestGlobalAccountAlreadyCheckinOutcome：国际版重复签到返回英文 10001 时，
++// 仍按幂等成功记为 already，并继续刷新余额。
++func TestGlobalAccountAlreadyCheckinOutcome(t *testing.T) {
+ 	fastTravel(t)
+ 	fastActivity(t)
+ 
+-	var calls atomic.Int32
++	var calls, checkinCalls, resourceCalls atomic.Int32
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		calls.Add(1)
+ 		w.Header().Set("Content-Type", "application/json")
+-		// 只读余额查询要成功，避免 404 触发 /v2 → fallback 的第二次请求。
+-		_, _ = io.WriteString(w, `{"Response":{"Data":{"Accounts":[{"CapacityRemain":100}]}}}`)
++		switch r.URL.Path {
++		case "/v2/billing/meter/daily-checkin":
++			checkinCalls.Add(1)
++			_, _ = io.WriteString(w, `{"code":10001,"msg":"Already checked in today"}`)
++		case "/billing/meter/get-user-resource":
++			resourceCalls.Add(1)
++			_, _ = io.WriteString(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":100,"CycleCapacityUsed":0}]}}}}`)
++		default:
++			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
++		}
+ 	}))
+ 	defer srv.Close()
+ 
+ 	p := pool.New("")
+ 	p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999,
+ 		Domain: "www.workbuddy.ai"})
+-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL}
++	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+ 	s := New(Config{Pool: p, Upstream: up})
+ 
+ 	out, err := s.CheckinAll()
+@@ -77,14 +105,17 @@ func TestGlobalAccountSkippedListedWithStatus(t *testing.T) {
+ 	if len(out) != 1 || out[0].UID != "g1" {
+ 		t.Fatalf("out=%+v want 1 row for g1", out)
+ 	}
+-	if out[0].Status != CheckinSkipped {
+-		t.Errorf("status=%q want skipped（global 门控回执）", out[0].Status)
++	if out[0].Status != CheckinAlready {
++		t.Errorf("status=%q want already", out[0].Status)
++	}
++	if out[0].Detail != "" {
++		t.Errorf("already 不应回填 detail, got=%q", out[0].Detail)
+ 	}
+-	if out[0].Detail != "global" {
+-		t.Errorf("detail=%q want global", out[0].Detail)
++	if out[0].Credits == nil || *out[0].Credits != 100 {
++		t.Errorf("credits=%v want 100", out[0].Credits)
+ 	}
+-	if calls.Load() != 1 {
+-		t.Errorf("upstream calls=%d want 1（仅只读余额查询）", calls.Load())
++	if checkinCalls.Load() != 1 || resourceCalls.Load() != 1 || calls.Load() != 2 {
++		t.Errorf("calls checkin=%d resource=%d total=%d want 1/1/2", checkinCalls.Load(), resourceCalls.Load(), calls.Load())
+ 	}
+ }
+ 
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index eef4479..7d289eb 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -529,30 +529,9 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			out = append(out, oc)
+ 			continue
+ 		}
+-		// D4 门控：realm=global 账号无签到体系/任务中心，直接跳过（不发起任何上游调用，避免风控）。
+-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
+-		// 按 CN 处理——这是 D5 逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
+-		if a.IsGlobal() {
+-			oc.Status, oc.Detail = CheckinSkipped, "global"
+-			skipN++
+-			// 签到仍然跳过（global 没有签到体系），但**只读**余额必须刷新：
+-			// 否则 pool 里的 credits 恒 0，weightOf 的「余额 / 快过期」两个
+-			// 因子对 global 完全失效，选号退化成纯轮询（issue #228）。
+-			// UserResourceDetailed 只调 billing/meter 只读接口，不碰签到，
+-			// 风控语义与 D4 门控一致。
+-			if !pace() {
+-				return out, ctx.Err()
+-			}
+-			if remain, buckets, err := s.cfg.Upstream.UserResourceDetailed(a, s.cfg.ExpiringSoonWindow); err != nil {
+-				log.Printf("user-resource(global) %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+-			} else {
+-				s.cfg.Pool.ReenableIfCredits(st.UID, remain)
+-				s.cfg.Pool.SetCreditsDetailed(st.UID, remain, buckets.Expiring)
+-				oc.Credits = &remain
+-			}
+-			out = append(out, oc)
+-			continue
+-		}
++		// 签到对 CN 与 global 都执行：2026-12-16 官方 WorkBuddy AI 5.12.5 国际版抓包确认
++		// POST /v2/billing/meter/daily-checkin 返回 200 code=0（+25 积分）。旅行/开学季/夜猫
++		// 仍由各自循环按 realm 过滤，不在此处放行。
+ 		if !pace() {
+ 			return out, ctx.Err()
+ 		}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index e0a1248..bcb9085 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1098,10 +1098,10 @@ func (c *Client) billingBase(a *auth.Auth) string {
+ // billing 域端点路径（billingBase + path）。balance/checkin 与 report（report.go）同域，
+ // 统一走 billingJSON 发请求。
+ const (
+-	billingMeterPath   = "/billing/meter/get-user-resource"    // global 首选（R9：国际版无 /v2 前缀）
+-	dailyCheckinPath   = "/billing/meter/daily-checkin"        // global 首选
++	billingMeterPath   = "/billing/meter/get-user-resource"    // global 余额首选（R9：国际版无 /v2 前缀）
++	dailyCheckinPath   = "/billing/meter/daily-checkin"        // 旧候选，仅 global 兜底
+ 	billingMeterPathV2 = "/v2/billing/meter/get-user-resource" // CN 现状 / global fallback
+-	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"
++	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"     // CN 与 global 签到首选
+ )
+ 
+ // billingMeterPaths 按 realm 返回 billing/meter 域路径候选序列：
+@@ -1115,10 +1115,14 @@ func (c *Client) billingMeterPaths(a *auth.Auth) []string {
+ 	return []string{billingMeterPathV2}
+ }
+ 
+-// checkinMeterPaths 同上，针对 daily-checkin。
++// checkinMeterPaths 针对 daily-checkin。
++//
++// 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版桌面端抓包确认：签到实际调用
++// POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin（带 /v2），
++// 成功后业务码 code=0。因此 global 也以 /v2 为首选，旧无前缀路径只留作 404 兜底。
+ func (c *Client) checkinMeterPaths(a *auth.Auth) []string {
+ 	if c.globalOn(a) {
+-		return []string{dailyCheckinPath, dailyCheckinPathV2}
++		return []string{dailyCheckinPathV2, dailyCheckinPath}
+ 	}
+ 	return []string{dailyCheckinPathV2}
+ }
+@@ -2100,11 +2104,17 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+ }
+ 
+ // billingMeterJSON 按 realm 候选路径发 billing/meter 域请求，ErrNotFound 时换下一候选路径
+-// （global：/billing/meter/* → /v2/billing/meter/*；cn：单路径 /v2/billing/meter/* 现状）。
++// （余额：global /billing/meter/* → /v2/billing/meter/*；签到：global /v2 → 旧无前缀兜底；
++// cn：单路径 /v2/billing/meter/* 现状）。
+ func (c *Client) billingMeterJSON(a *auth.Auth, paths []string, method string, body any) (json.RawMessage, error) {
++	return c.billingMeterJSONWithHeaders(a, paths, method, body, c.BillingHeaders)
++}
++
++func (c *Client) billingMeterJSONWithHeaders(a *auth.Auth, paths []string, method string, body any,
++	setHeaders func(*http.Request, *auth.Auth)) (json.RawMessage, error) {
+ 	var lastErr error
+ 	for i, p := range paths {
+-		data, err := c.billingJSON(a, method, p, body)
++		data, err := c.billingJSONWithHeaders(a, method, p, body, setHeaders)
+ 		if err != nil {
+ 			lastErr = err
+ 			var ue *Error
+@@ -2335,8 +2345,10 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
+ }
+ 
+ // DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
++// 国际版与国内版都支持；国际版走 /v2 路径与官方桌面端签到头（CheckinHeaders）。
+ func (c *Client) DailyCheckin(a *auth.Auth) error {
+-	_, err := c.billingMeterJSON(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{})
++	_, err := c.billingMeterJSONWithHeaders(a, c.checkinMeterPaths(a), http.MethodPost,
++		map[string]any{}, c.CheckinHeaders)
+ 	return err
+ }
+ 
+diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
+index 1a7b2fc..e73035e 100644
+--- a/internal/upstream/client_test.go
++++ b/internal/upstream/client_test.go
+@@ -754,6 +754,72 @@ func TestDailyCheckinAlready(t *testing.T) {
+ 	}
+ }
+ 
++// TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders 锁定 2026-12-16 官方
++// WorkBuddy AI 5.12.5 国际版桌面端抓包形态：/v2 路径 + 完整桌面 UA + 客户端头 +
++// 每次独立的 X-Request-ID；不得先打旧的无 /v2 路径。
++func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
++	var calls int
++	var gotPath string
++	var got http.Header
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls++
++		gotPath = r.URL.Path
++		got = r.Header.Clone()
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
++	}))
++	defer srv.Close()
++
++	c := &Client{
++		HTTP:              srv.Client(),
++		BillingBaseCN:     "https://cn.invalid",
++		BillingBaseGlobal: srv.URL,
++		GlobalEnabled:     true,
++		ClientVersion:     "5.12.5",
++		DeviceToken:       "dt",
++	}
++	a := &auth.Auth{
++		UID: "g1", AccessToken: "at", RefreshToken: "rt",
++		Domain: "www.workbuddy.ai", DeviceToken: "dt",
++	}
++	if err := c.DailyCheckin(a); err != nil {
++		t.Fatalf("global DailyCheckin: %v", err)
++	}
++	if calls != 1 || gotPath != "/v2/billing/meter/daily-checkin" {
++		t.Fatalf("calls=%d path=%q want 1 /v2/billing/meter/daily-checkin", calls, gotPath)
++	}
++	wantUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
++		"WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
++	want := map[string]string{
++		"Authorization":     "Bearer at",
++		"X-User-Id":         "g1",
++		"X-Domain":          "www.workbuddy.ai",
++		"X-Device-Token":    "dt",
++		"X-Client-Version":  "5.12.5",
++		"X-Client-Platform": "windows",
++		"X-Client-Product":  "workbuddy-ai",
++		"User-Agent":        wantUA,
++	}
++	for k, v := range want {
++		if got.Get(k) != v {
++			t.Errorf("%s=%q want %q", k, got.Get(k), v)
++		}
++	}
++	rid := got.Get("X-Request-ID")
++	if len(rid) != 32 {
++		t.Fatalf("X-Request-ID=%q want 32 hex chars", rid)
++	}
++	for _, ch := range rid {
++		if !strings.ContainsRune("0123456789abcdef", ch) {
++			t.Errorf("X-Request-ID=%q contains non-hex char %q", rid, ch)
++		}
++	}
++	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" {
++		t.Errorf("global checkin should follow captured desktop header set, got Origin=%q X-CodeBuddy-Request=%q",
++			got.Get("Origin"), got.Get("X-CodeBuddy-Request"))
++	}
++}
++
+ // TestIsAlreadyCheckin "今天已签到"判定为幂等成功（中文/英文 markers 均命中）。
+ func TestIsAlreadyCheckin(t *testing.T) {
+ 	c := testClient(func(r *http.Request) (*http.Response, error) {
+diff --git a/internal/upstream/headers.go b/internal/upstream/headers.go
+index 115c468..b791301 100644
+--- a/internal/upstream/headers.go
++++ b/internal/upstream/headers.go
+@@ -33,6 +33,11 @@ const (
+ 
+ 	originRefererCN     = "https://www.codebuddy.cn"
+ 	originRefererGlobal = "https://www.workbuddy.ai"
++
++	// 官方 WorkBuddy AI 桌面端 5.12.5 国际版签到的浏览器运行时段（2026-12-16 抓包）。
++	// 客户端版本段随 ClientVersion 走；这两段只在 global 签到请求的完整 UA 中使用。
++	globalCheckinChromeVersion   = "138.0.7204.251"
++	globalCheckinElectronVersion = "37.10.3"
+ )
+ 
+ // originRefererFor 按账号 realm 返回 Origin/Referer 基础域：
+@@ -469,6 +474,45 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
+ 	c.injectDeviceToken(req, a)
+ }
+ 
++// CheckinHeaders 签到域请求头。
++//
++// 国内版沿用 BillingHeaders（现状零回归）；国际版按 2026-12-16 官方 WorkBuddy AI
++// 5.12.5 桌面端抓包构造：完整桌面 UA + X-Client-Version/Platform/Product +
++// 每次独立的 X-Request-ID（32 位 hex），不再附加通用请求里的 Origin/Referer/
++// X-CodeBuddy-Request 等头。2026-12-16 实测该形态 POST
++// https://www.workbuddy.ai/v2/billing/meter/daily-checkin 返回 200 code=0。
++func (c *Client) CheckinHeaders(req *http.Request, a *auth.Auth) {
++	if !c.globalOn(a) {
++		c.BillingHeaders(req, a)
++		return
++	}
++	req.Header.Set("Accept", "application/json")
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
++	if a.UID != "" {
++		req.Header.Set("X-User-Id", a.UID)
++	}
++	if a.EnterpriseID != "" {
++		req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
++		req.Header.Set("X-Tenant-Id", a.EnterpriseID)
++	}
++	if d := a.DomainValue(); d != "" {
++		req.Header.Set("X-Domain", d)
++	}
++	ver := c.clientVersion()
++	if c != nil && c.UserAgent != "" {
++		req.Header.Set("User-Agent", c.UserAgent)
++	} else if c.billingUA() != "" {
++		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/"+
++			ver+" workbuddy-ai/"+ver+" Chrome/"+globalCheckinChromeVersion+" Electron/"+globalCheckinElectronVersion+" Safari/537.36")
++	}
++	req.Header.Set("X-Request-ID", session.NewMessageID())
++	req.Header.Set("X-Client-Version", ver)
++	req.Header.Set("X-Client-Platform", "windows")
++	req.Header.Set("X-Client-Product", "workbuddy-ai")
++	c.injectDeviceToken(req, a)
++}
++
+ // RefreshHeaders refresh 端点专属头（X-Refresh-Token 只允许出现在这里）。
+ func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
+ 	c.CommonHeaders(req, a)
+diff --git a/internal/upstream/report.go b/internal/upstream/report.go
+index 2509bf6..5b9d826 100644
+--- a/internal/upstream/report.go
++++ b/internal/upstream/report.go
+@@ -24,6 +24,13 @@ const reportPath = "/v2/report"
+ // 与 travel.go 的 growthJSON 对称（growth 域走 chatBase + BillingHeaders；billing 域走 billingBase）。
+ // report/checkin 等 billing 端点共用：请求头统一 BillingHeaders，信封与错误语义同 doJSON。
+ func (c *Client) billingJSON(a *auth.Auth, method, path string, body any) (json.RawMessage, error) {
++	return c.billingJSONWithHeaders(a, method, path, body, c.BillingHeaders)
++}
++
++// billingJSONWithHeaders 同 billingJSON，但允许调用方指定请求头构造器。
++// 国际版签到用 CheckinHeaders（官方桌面端抓包形态），其余 billing 请求保持 BillingHeaders。
++func (c *Client) billingJSONWithHeaders(a *auth.Auth, method, path string, body any,
++	setHeaders func(*http.Request, *auth.Auth)) (json.RawMessage, error) {
+ 	var rdr io.Reader
+ 	if body != nil {
+ 		raw, err := json.Marshal(body)
+@@ -36,7 +43,7 @@ func (c *Client) billingJSON(a *auth.Auth, method, path string, body any) (json.
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	c.BillingHeaders(req, a)
++	setHeaders(req, a)
+ 	return c.doJSON(a, req)
+ }
+ 

@@ -441,18 +441,19 @@ export default function AccountsPage() {
       const r = await accountApi.checkinAll(groupId);
       const failed = r.total - r.succeeded;
       // 两类账号都不计入分母，各自补一句说明，否则用户会以为漏签了：
-      //   skipped — 国际版没有签到体系，点多少次都是「已跳过」
+      //   skipped — 账号不支持签到（如企业账号），点多少次都是「已跳过」
       //   already — 今天已经签过，本次没再打上游（这正是「不重复签到」的效果）
       const notes = [
         r.skipped > 0 ? t('accounts.checkinSkippedNote', {skipped: r.skipped}) : '',
+        r.inactive > 0 ? t('accounts.checkinInactiveNote', {inactive: r.inactive}) : '',
         r.skip_tasks > 0 ? t('accounts.checkinSkipTasksNote', {n: r.skip_tasks}) : '',
         r.already > 0 ? t('accounts.checkinAlreadyNote', {n: r.already}) : '',
       ].filter(Boolean).join(' ');
       const note = notes ? ' ' + notes : '';
       if (r.total === 0) {
         // 「今天都已签到」和「没有可签到的账号」是两回事：前者是正常且理想的状态
-        // （说明当天不用再操作），后者说明池子里没有国内版账号。混成一句「没有
-        // 可签到的账号」会让前者看起来像出了问题。
+        // （说明当天不用再操作），后者说明池子里没有可签到的个人账号。混成一句
+        // 「没有可签到的账号」会让前者看起来像出了问题。
         if (r.already > 0) {
           notify.ok(
             t('accounts.checkinNothingPending'),
@@ -735,15 +736,15 @@ export default function AccountsPage() {
   /**
    * 今天还没签到的账号数 —— 「全部签到」按钮据此显示与禁用。
    *
-   * 判据与签到按钮的**可见条件**保持一致（国内版、且未被面板停用）：面板停用的
-   * 账号已完全退出账号池、签到也跟着停了，把它算进「待签到」会让按钮牌子上
-   * 永远留着一个点不掉、也签不了的数字。
+   * 判据与签到按钮的**可见条件**保持一致（支持签到、且未被面板停用）。CN 与
+   * global 个人账号都支持签到；企业账号不支持。面板停用的账号已完全退出账号池、
+   * 签到也跟着停了，把它算进「待签到」会让按钮牌子上永远留着一个点不掉、也签不了的数字。
    */
   const pendingCheckin = useMemo(
     () =>
       visible.filter(
         (a) =>
-          (a.realm ?? 'cn') === 'cn' &&
+          a.checkin_supported !== false &&
           a.disabled_by_panel !== true &&
           a.checkin_today == null,
       ).length,
@@ -1275,9 +1276,10 @@ export default function AccountsPage() {
   /** 单账号操作按钮组 */
   function renderActions(a: Account) {
     const busy = busyFile === a.file;
-    // 国际版没有签到体系（上游对 global 账号直接过滤，不发请求）。
-    // 这一行的「签到」按钮对国际版账号只会返回「已跳过」，属误导，故不显示。
-    const canCheckin = (a.realm ?? 'cn') === 'cn';
+    // 个人账号（CN 与 global）都支持签到；企业账号的 checkin_supported=false。
+    const canCheckin = a.checkin_supported !== false;
+    // 活动任务仍是国内版专属；不能跟着签到一起对国际版放开。
+    const canRunTasks = (a.realm ?? 'cn') === 'cn';
     // 今天已经签过：按钮转为「已签到」并禁用。
     // 为什么要在界面上拦：腾讯对重复签到回 10001（幂等成功），所以点下去「看着
     // 也能成功」——但每次都真打一次 RPC，还会在签到记录里堆一串「今日已签到」，
@@ -1393,9 +1395,9 @@ export default function AccountsPage() {
         {/* 活动任务（单账号）：与「任务」页的一键执行是同一套（调用上游
             task_runner.py），区别是只对这一个账号跑 —— 池子里某个号想单独
             补一轮任务时，不必把全部账号再跑一遍。国际版不适用 CN 任务中心
-            （脚本自己会 skip），所以与签到按钮同一个可见条件。
+            （脚本自己会 skip），所以仍按国内版显示，不能跟着签到一起放开。
             分组账号同样可用（issue #274）：脚本通过 WB2A_AUTHS 读该分组的目录。 */}
-        {(!off || viaBit) && canCheckin && (
+        {(!off || viaBit) && canRunTasks && (
           <Button
             variant="ghost"
             size="icon"
@@ -1615,16 +1617,15 @@ export default function AccountsPage() {
                 <span className="sm:hidden">{t('accounts.probeShort')}</span>
               </Button>
             )}
-            {/* 「全部签到」仅国内版显示：国际版**没有签到体系**（上游调度器对
-                global 账号直接过滤，不发请求）。显示一个按下去只会得到「已跳过」
-                的按钮是误导，直接不给。 */}
+            {/* 「全部签到」对 CN 与 global 都显示：两边个人账号都支持每日签到；
+                企业账号由后端 checkin_supported 标记跳过，不进待签数。 */}
             {/* 「全部签到」反映当天状态：
                 · 还有待签的 → 文案回到「全部签到」，并带上待签数（不用点进去数）
                 · 今天都签过了 → 文案变「今日已签」并禁用。禁用比「点了提示已签到」
                   更好：重复点击本来就不该发生，让按钮自己说出原因，比点完再报错省一次往返。
                 判据 pendingCheckin 与每行签到按钮的可见条件一致，不会出现
                 「按钮说还有 1 个、列表里却找不到那个号」的矛盾。 */}
-            {isAdmin && realm === 'cn' && (
+            {isAdmin && (
               <Button
                 size="sm"
                 variant="outline"

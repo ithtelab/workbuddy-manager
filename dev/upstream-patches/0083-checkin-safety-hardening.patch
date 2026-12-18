@@ -1,0 +1,163 @@
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index 7d289eb..ec30caf 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -436,7 +436,10 @@ func (s *Scheduler) runCheckinNow(ctx context.Context) {
+ // 把一轮 12 个号摊到 30 秒以上，远低于上游限流窗口。
+ // 配置了 account-delay-min/max 的定时遍历会在此基础上再叠加随机抖动（accountGap）。
+ // 测试可置 0。
+-var checkinAccountDelay = 3 * time.Second
++// 2026-12-17 风控复盘：签到不再只图快。旧值 3s 在几十个号时仍会形成持续
++// 扫描；默认提高到 5s，配置了 account_delay_min/max 时 accountGap 还会在
++// 这个基线上叠加随机抖动。测试仍可按既有方式把本变量临时置 0。
++var checkinAccountDelay = 5 * time.Second
+ 
+ // checkinRetryDelays 签到遇到上游瞬时拒绝时的退避序列（issue #256）。
+ //
+@@ -445,9 +448,11 @@ var checkinAccountDelay = 3 * time.Second
+ // 记 fail_checkin。测试可置空。
+ var checkinRetryDelays = []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second}
+ 
+-// checkinRetryable 报告签到错误是否属于上游瞬时拒绝（值得退避重试）。
+-// 单号手动签到都能成功而批量偶发失败，说明 10001 在这里表达的是"稍后重试"，
+-// 而不是账号或参数问题——这类错误直接记 fail 只能等下一轮定时，白白错过当天。
++// checkinRetryable 报告签到错误是否属于明确的服务端故障（HTTP 5xx）。
++// 2026-12-17 风控复盘：业务码 10001 的「签到失败，请稍后重试」是歧义的软拒绝，
++// 也可能是风控在礼貌劝退；以前把 HTTP 400 + 10001 也自动重试 3 次（5/15/60s），
++// 会把一次可疑请求放大成四次。现在只对明确的 5xx 重试，10001 一律如实报失败，
++// 由用户稍后手动重试或等下一轮定时。HTTP 5xx 即使响应体夹带 10001 仍是服务端故障。
+ func checkinRetryable(err error) bool {
+ 	var ue *upstream.Error
+ 	if !errors.As(err, &ue) {
+@@ -456,11 +461,11 @@ func checkinRetryable(err error) bool {
+ 	if ue.Status >= 500 && ue.Status <= 599 {
+ 		return true
+ 	}
+-	return upstream.CodeOf(ue.Msg) == "10001"
++	return false
+ }
+ 
+-// dailyCheckinWithRetry 执行签到，遇到上游瞬时失败（HTTP 5xx / code 10001）
+-// 按 checkinRetryDelays 退避重试；ctx 取消立即返回最后一次错误。
++// dailyCheckinWithRetry 执行签到，仅遇到 HTTP 5xx 按 checkinRetryDelays 退避重试；
++// ctx 取消立即返回最后一次错误。业务码 10001 的软拒绝不追打。
+ func (s *Scheduler) dailyCheckinWithRetry(ctx context.Context, a *auth.Auth, label string) error {
+ 	err := s.cfg.Upstream.DailyCheckin(a)
+ 	for i, delay := range checkinRetryDelays {
+diff --git a/internal/scheduler/scheduler_test.go b/internal/scheduler/scheduler_test.go
+index 65f34a4..ba9e9bb 100644
+--- a/internal/scheduler/scheduler_test.go
++++ b/internal/scheduler/scheduler_test.go
+@@ -593,7 +593,8 @@ func TestCheckinNoRetryOnHardFailure(t *testing.T) {
+ 	}
+ }
+ 
+-// TestCheckinRetryableClassification 只有 HTTP 5xx 与业务码 10001 才值得重试。
++// TestCheckinRetryableClassification 只有 HTTP 5xx 才值得重试；10001 是歧义软拒绝，
++// 不再自动追打（风控复盘 2026-12-17）。
+ func TestCheckinRetryableClassification(t *testing.T) {
+ 	cases := []struct {
+ 		name string
+@@ -602,7 +603,7 @@ func TestCheckinRetryableClassification(t *testing.T) {
+ 	}{
+ 		{"http500", &upstream.Error{Kind: upstream.ErrServer, Status: 500, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, true},
+ 		{"http502-empty", &upstream.Error{Kind: upstream.ErrServer, Status: 502, Msg: ``}, true},
+-		{"code10001", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, true},
++		{"code10001", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, false},
+ 		{"code10000", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10000,"msg":"参数错误"}`}, false},
+ 		{"code12153", &upstream.Error{Kind: upstream.ErrSessionDead, Status: 401, Msg: `{"code":12153,"msg":"Offline user session not found"}`}, false},
+ 		{"plain", errors.New("dial tcp: timeout"), false},
+diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
+index e73035e..adc0324 100644
+--- a/internal/upstream/client_test.go
++++ b/internal/upstream/client_test.go
+@@ -820,6 +820,47 @@ func TestGlobalDailyCheckinUsesV2PathAndDesktopHeaders(t *testing.T) {
+ 	}
+ }
+ 
++// TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity：真实 X-Device-Token
++// 来自桌面 SDK，拿不到时不能既没有它、又没有稳定设备头；同时版本与内核必须
++// 成套固定为官方 5.12.5 抓包画像，不能拿通用默认 5.11.3 去拼 Chrome 138/Electron 37。
++func TestGlobalCheckinWithoutDeviceTokenUsesStableIdentity(t *testing.T) {
++	var got http.Header
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		got = r.Header.Clone()
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"credit":25}}`))
++	}))
++	defer srv.Close()
++	c := &Client{
++		HTTP:              srv.Client(),
++		BillingBaseCN:     "https://cn.invalid",
++		BillingBaseGlobal: srv.URL,
++		GlobalEnabled:     true,
++		ClientVersion:     "5.11.3", // 通用出站默认；签到必须使用完整抓包画像
++	}
++	a := &auth.Auth{UID: "g1", AccessToken: "at", Domain: "www.workbuddy.ai"}
++	if err := c.DailyCheckin(a); err != nil {
++		t.Fatalf("global DailyCheckin: %v", err)
++	}
++	if got.Get("X-Device-Token") != "" {
++		t.Errorf("没有真实 device token 时不应伪造 X-Device-Token: %q", got.Get("X-Device-Token"))
++	}
++	if got.Get("X-Client-Version") != globalCheckinClientVersion {
++		t.Errorf("X-Client-Version=%q want pinned %q", got.Get("X-Client-Version"), globalCheckinClientVersion)
++	}
++	if ua := got.Get("User-Agent"); strings.Contains(ua, "5.11.3") || !strings.Contains(ua, "WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5") {
++		t.Errorf("User-Agent=%q 应使用成套的 5.12.5 桌面画像", ua)
++	}
++	if got.Get("X-Machine-ID") != deriveAccountStableID("g1", "machine") ||
++		got.Get("X-Session-ID") != deriveAccountStableID("g1", "session") {
++		t.Errorf("缺少稳定派生设备头：Machine=%q Session=%q", got.Get("X-Machine-ID"), got.Get("X-Session-ID"))
++	}
++	if got.Get("Origin") != "" || got.Get("X-CodeBuddy-Request") != "" {
++		t.Errorf("回退稳定设备头不应带回通用 billing 头: Origin=%q X-CodeBuddy-Request=%q",
++			got.Get("Origin"), got.Get("X-CodeBuddy-Request"))
++	}
++}
++
+ // TestIsAlreadyCheckin "今天已签到"判定为幂等成功（中文/英文 markers 均命中）。
+ func TestIsAlreadyCheckin(t *testing.T) {
+ 	c := testClient(func(r *http.Request) (*http.Response, error) {
+diff --git a/internal/upstream/headers.go b/internal/upstream/headers.go
+index b791301..6e6c08c 100644
+--- a/internal/upstream/headers.go
++++ b/internal/upstream/headers.go
+@@ -34,8 +34,10 @@ const (
+ 	originRefererCN     = "https://www.codebuddy.cn"
+ 	originRefererGlobal = "https://www.workbuddy.ai"
+ 
+-	// 官方 WorkBuddy AI 桌面端 5.12.5 国际版签到的浏览器运行时段（2026-12-16 抓包）。
+-	// 客户端版本段随 ClientVersion 走；这两段只在 global 签到请求的完整 UA 中使用。
++	// 官方 WorkBuddy AI 桌面端 5.12.5 国际版签到抓包（2026-12-16）的完整画像。
++	// 版本号、Chrome、Electron 必须成套使用：通用默认是 5.11.3，只替换旧版本号
++	// 会拼出「5.11.3 + 5.12.5 的 Chromium/Electron」这种自相矛盾的客户端指纹。
++	globalCheckinClientVersion   = "5.12.5"
+ 	globalCheckinChromeVersion   = "138.0.7204.251"
+ 	globalCheckinElectronVersion = "37.10.3"
+ )
+@@ -499,7 +501,7 @@ func (c *Client) CheckinHeaders(req *http.Request, a *auth.Auth) {
+ 	if d := a.DomainValue(); d != "" {
+ 		req.Header.Set("X-Domain", d)
+ 	}
+-	ver := c.clientVersion()
++	ver := globalCheckinClientVersion
+ 	if c != nil && c.UserAgent != "" {
+ 		req.Header.Set("User-Agent", c.UserAgent)
+ 	} else if c.billingUA() != "" {
+@@ -510,7 +512,14 @@ func (c *Client) CheckinHeaders(req *http.Request, a *auth.Auth) {
+ 	req.Header.Set("X-Client-Version", ver)
+ 	req.Header.Set("X-Client-Platform", "windows")
+ 	req.Header.Set("X-Client-Product", "workbuddy-ai")
+-	c.injectDeviceToken(req, a)
++	// 真实 X-Device-Token 来自官方桌面端 SDK，无法伪造；有则优先使用。
++	// 没有时退回与 chat/BillingHeaders 同源的稳定虚拟设备头，避免同一个账号
++	// 在签到链路「无设备身份」、聊天链路却有稳定指纹，形成设备一致性异常。
++	if tok := c.resolveDeviceToken(a); tok != "" {
++		req.Header.Set("X-Device-Token", tok)
++	} else {
++		c.injectAccountStableHeaders(req, a)
++	}
+ }
+ 
+ // RefreshHeaders refresh 端点专属头（X-Refresh-Token 只允许出现在这里）。

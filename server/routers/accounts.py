@@ -20,7 +20,7 @@ from ..services import (
     accountcache, accountorder, credits as creditsvc, dailyplan, grouppool,
     modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
-from ..services.realm import realm_of, supports_checkin
+from ..services.realm import realm_of, supports_compensation
 from ..services import taskpacing
 
 logger = logging.getLogger('workbuddy.accounts')
@@ -1130,7 +1130,7 @@ async def auth_poll(
             if ok_t:
                 region_msg = f'{region_msg}；{trial_msg}'.strip('；')
 
-    # 自动签到（幂等，不阻断落盘）。国际版无签到体系，checkin 会直接跳过
+    # 自动签到（幂等，不阻断落盘）。CN 与 global 都支持，按账号 realm 选端点与请求头
     code, message = await tencent.checkin(auth_probe, realm_of_result)
     db.add_checkin_log(
         str(result.get('uid', '')), str(result.get('nickname', '')),
@@ -1545,6 +1545,17 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     uid = str(acct.get('uid', ''))
     nickname = str(acct.get('nickname', ''))
 
+    # 单号签到同样不向已禁用/失效账号发请求：它们需要的是重新登录或解除限制，
+    # 不是拿旧 Token 反复换一个 401。找不到状态元数据时保守放行，沿用旧行为。
+    try:
+        meta = next((a for a in wb2api.list_auth_accounts(base_dir)
+                     if a.get('file') == filename), {})
+    except Exception:  # noqa: BLE001
+        meta = {}
+    blocked = _checkin_block_reason(meta)
+    if blocked:
+        return {'code': -2, 'message': blocked, 'skipped': True, 'inactive': True}
+
     if not token:
         db.add_checkin_log(uid, nickname, 'manual', False, None, '该账号无有效 accessToken')
         return {'code': -1, 'message': '该账号无有效 accessToken'}
@@ -1576,7 +1587,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         'proxy': str(raw.get('proxy') or ''),
     }, realm_of(auth))
     # 0 = 签到成功；10001 = 今日已签到，同样视为成功；
-    # -2 = 该版本无签到体系（国际版），不是失败，也不该记成失败
+    # -2 = 该版本不支持签到（保留给未来未知 realm），不是失败
     ok = code in (0, 10001)
     db.add_checkin_log(uid, nickname, 'manual', ok, code, message)
 
@@ -1811,17 +1822,18 @@ async def refresh_all_credits(
 
 
 def _checkin_semaphore() -> asyncio.Semaphore:
-    """限制签到并发数：太高容易触发腾讯风控，太低又会拖到前端超时。"""
+    """保留并发硬上限（默认 1）；真正的错峰由 taskpacing 的最小间隔保证。"""
     return asyncio.Semaphore(config.CHECKIN_CONCURRENCY)
 
 
-# 批量签到的退避序列（issue #256）：上游偶发 `10001 签到失败，请稍后重试`，
-# 隔几秒单号重试即可成功。5s + 15s 总等待 20s，仍在面板 60s 超时内。
-_CHECKIN_RETRY_DELAYS = (5.0, 15.0)
+# 软拒绝不再自动重试：code -3 来自「10001 签到失败，请稍后重试」，也可能是
+# 风控软拒绝，无法仅凭业务码区分。自动 5s/15s 连打会把一次可疑请求放大成三次；
+# 改为如实报失败，由用户稍后手动重试（或等下一轮定时任务）。
+_CHECKIN_RETRY_DELAYS: tuple[float, ...] = ()
 
 
 async def _checkin_with_retry(payload: dict, realm) -> tuple[int, str]:
-    """执行签到；仅对 -3（上游瞬时拒绝）按 5s/15s 退避重试。"""
+    """执行一次签到；保留函数名给现有调用/tests，遇到软拒绝不自动追打。"""
     code, message = await tencent.checkin(payload, realm)
     for delay in _CHECKIN_RETRY_DELAYS:
         if code != -3:
@@ -1829,6 +1841,24 @@ async def _checkin_with_retry(payload: dict, realm) -> tuple[int, str]:
         await asyncio.sleep(delay)
         code, message = await tencent.checkin(payload, realm)
     return code, message
+
+
+def _checkin_block_reason(acc: dict) -> str:
+    """账号当前不可签到的本地原因；空串表示可以请求。
+
+    这些状态来自账号池/上游状态，不是本次签到产生的失败，因此批量里按
+    skipped 处理、不写入签到失败日志，更不能再拿失效 Token 去打上游。
+    处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
+    """
+    if acc.get('manual_disabled'):
+        return '账号已被手动停用，已跳过签到'
+    if acc.get('disabled'):
+        return '账号已被系统禁用或上游限制，已跳过签到'
+    if acc.get('needs_relogin') or acc.get('invalid_reason'):
+        return '账号登录态已失效，请重新登录后再签到'
+    if acc.get('is_expired'):
+        return '账号登录令牌已过期，已跳过签到'
+    return ''
 
 
 @router.post('/accounts/checkin-all')
@@ -1839,9 +1869,11 @@ async def checkin_all(upstream_id: int | None = Query(None),
     上游的自动签到只在失败时打日志、成功静默，且没有可触发的 HTTP 接口；
     这里用管理端自己的签到实现补齐「可手动触发 + 可追溯」。
 
-    并发执行（上限见 WB_CHECKIN_CONCURRENCY）：逐个 await 时，
-    几十个账号叠加腾讯 RPC 耗时会超过前端 60 秒超时——前端报失败、
-    后端却还在跑，用户容易重复点击。并发后总耗时约等于最慢的单个账号。
+    安全节奏优先：真实请求串行，相邻账号之间随机等待
+    WB_CHECKIN_DELAY_MIN_SECONDS..WB_CHECKIN_DELAY_MAX_SECONDS（默认 5..15 秒）。
+    官方桌面端是一台设备一个账号、由用户逐次触发；旧版一次扇出 5 个并发、
+    多号在 1~2 秒内集中签到，是显著的多账号行为聚类。前端批量请求已同步延长
+    超时，不再用「并发换 60 秒内返回」。
     """
     base_dir = _require_dir(_group(upstream_id))
     accounts = wb2api.list_auth_accounts(base_dir)
@@ -1858,6 +1890,12 @@ async def checkin_all(upstream_id: int | None = Query(None),
         if acc.get('skip_tasks'):
             return {'nickname': nickname, 'ok': False, 'skipped': True,
                     'skip_tasks': True, 'message': '已设置不参与定时任务，已跳过'}
+        # 禁用/失效账号不发请求：拿已作废 Token 打签到只会多出 401 与风控噪音。
+        # 这类账号与「不支持签到」一样是跳过，不计入 total、不写签到失败日志。
+        blocked = _checkin_block_reason(acc)
+        if blocked:
+            return {'nickname': nickname, 'ok': False, 'skipped': True,
+                    'inactive': True, 'code': -2, 'message': blocked}
         try:
             raw = wb2api.read_account_file(filename, base_dir)
             auth = raw.get('auth') or {}
@@ -1872,9 +1910,10 @@ async def checkin_all(upstream_id: int | None = Query(None),
             db.add_checkin_log(uid, nickname, 'manual-batch', False, None, msg)
             return {'nickname': nickname, 'ok': False, 'message': msg}
 
-        # 国际版没有签到体系：直接跳过（不记失败，也不打上游请求）
-        if not supports_checkin(realm_of(auth)):
-            msg = '国际版无签到体系，已跳过'
+        # 不支持签到的账号（如企业账号）直接跳过：不记失败，也不打上游请求。
+        # CN 与 global 的个人账号现在都支持签到（见 realm.supports_checkin）。
+        if acc.get('checkin_supported') is False:
+            msg = '该账号不支持签到，已跳过'
             db.add_checkin_log(uid, nickname, 'manual-batch', False, -2, msg)
             return {'nickname': nickname, 'ok': False, 'skipped': True,
                     'code': -2, 'message': msg}
@@ -1888,8 +1927,7 @@ async def checkin_all(upstream_id: int | None = Query(None),
 
         async with sem:
             # 传完整 auth dict：billing 域要带 X-User-Id 等身份头
-            # 瞬时 10001（上游短时限流）在 sem 内退避重试：放掉信号量再睡会让
-            # 其他账号涌入，重新制造并发峰值（issue #256）。
+            # 软拒绝 -3 只上报不自动追打（见 _CHECKIN_RETRY_DELAYS 注释）。
             code, message = await _checkin_with_retry({
                 '_risk_auth_dir': str(base_dir),
                 'access_token': token,
@@ -1909,11 +1947,12 @@ async def checkin_all(upstream_id: int | None = Query(None),
         needs_request=lambda a: (a.get('uid') not in done_today
                                  and a.get('checkin_supported') is not False
                                  and not a.get('skip_tasks')
-                                 and not a.get('invalid_reason')),
+                                 and not _checkin_block_reason(a)),
+        min_bounds=config.checkin_delay_bounds(),
     )
     # 两类账号都不进 `total` 分母，各自单独报数：
-    #   · skipped：国际版没有签到体系，既不会成功也不是失败。算进 total 会显示成
-    #     「5/6 成功」，用户以为漏签了一个号、反复去点——而它永远是「已跳过」。
+    #   · skipped：账号不支持签到（如企业账号），或当前已禁用/失效。既不会成功
+    #     也不是本次失败；算进 total 会显示成「5/6 成功」，诱导用户反复去点。
     #   · already：今日已签到，本次压根没打上游。算进 total 会把「无需重复」说成
     #     「刚签成功」，用户会以为这次点击真的又签了一次。
     # 于是 total 的含义收敛成「本次真正发起并需要结果的账号数」，
@@ -1925,14 +1964,16 @@ async def checkin_all(upstream_id: int | None = Query(None),
     if succeeded or already:
         # 有账号的「今日已签到」变化了：列表缓存作废（issue #444）。
         _invalidate_account_cache(_group(upstream_id))
-    # 「不参与定时任务」是用户显式设置，不是「国际版不适用」：单列一项，
-    # 否则界面那句「另有 N 个账号不适用：国际版无签到体系」会把它们算进去。
+    # 「不参与定时任务」是用户显式设置，不是「账号不支持签到」：单列一项，
+    # 否则界面那句「另有 N 个账号不支持签到」会把它们算进去。
     skip_tasks_n = sum(1 for r in results if r.get('skip_tasks'))
+    inactive_n = sum(1 for r in results if r.get('inactive'))
     return {
         'total': len(attempted),
         'succeeded': succeeded,
         'already': len(already),
-        'skipped': len(results) - len(applicable) - skip_tasks_n,
+        'skipped': len(results) - len(applicable) - skip_tasks_n - inactive_n,
+        'inactive': inactive_n,
         'skip_tasks': skip_tasks_n,
         'results': list(results),
     }
@@ -2790,6 +2831,10 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
             'proxy': str(raw.get('proxy') or ''),
         }
         realm = realm_of(auth)
+        # 活动补偿仅国内版有；国际版连状态查询都不发（签到放开后仍必须跳过）。
+        if not supports_compensation(realm):
+            return {'nickname': nickname, 'status': 'skipped', 'credit': 0,
+                    'message': '国际版无此活动，已跳过'}
         async with sem:
             ok, data, _msg = await tencent.compensation_status(self_auth, realm)
             if ok and tencent.compensation_already_claimed(data):
@@ -2800,7 +2845,7 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
 
     results = await taskpacing.run_accounts(
         'compensation', accounts, one,
-        needs_request=lambda a: (supports_checkin(realm_of(a))
+        needs_request=lambda a: (supports_compensation(realm_of(a))
                                  and not a.get('skip_tasks')
                                  and not a.get('invalid_reason')),
     )
@@ -2874,7 +2919,8 @@ def _set_upstream_overlap(enabled: bool) -> bool:
 
     **绝不能一起关 `activity_enabled`**（issue #513）：面板的 compensation 只领
     活动补偿，不包含活跃上报（`/v2/report`）与成长奖励（连登兑换 / 抽奖 / 礼包）。
-    国际版没有签到体系，活跃上报是它每天约 30 积分的唯一来源；关掉是净损失。
+    国际版同样支持签到与活跃上报，两者都会带来每日积分；关掉活跃上报会损失
+    这部分积分与成长奖励，是净损失。
 
     只在状态不一致时写文件 + 触发重载：点「只保留上游」时上游通常本来就开着，
     没必要为一次无变化的保存重启容器（会打断正在跑的请求）。
