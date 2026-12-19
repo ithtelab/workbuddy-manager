@@ -1,0 +1,43 @@
+# WorkBuddy 自动养号 · 独立实例示例（按实际环境修改卷路径/网络名）
+#
+# 目录布局（均在 ./data 下）：
+#   data/custom/run_manager.py, data/custom/wb_autofarm.py, data/custom/autofarm_ui.py
+#   data/manager/                                 （独立 manager.db / users.json / 初始密码）
+#   ./shared-auths/                               （workbuddy2api 的 auths 账号授权目录，需读写挂载）
+#   ./upstream-config.json                        （workbuddy2api 的 config.json，只读挂载）
+#
+# 依赖：能解析 workbuddy2api:7863 的 Docker 网络（示例默认 external 网络 workbuddy-manager_default）
+services:
+  workbuddy-manager-farm:
+    image: ghcr.io/ithtelab/workbuddy-manager:latest
+    container_name: workbuddy-manager-farm
+    command: ["python", "/opt/workbuddy-farm/custom/run_manager.py"]
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      WB_DATA_DIR: /opt/workbuddy-farm/manager
+      WB_AUTH_DIR: /opt/workbuddy-farm/shared-auths
+      WB_UPSTREAM_CONFIG: /opt/workbuddy-farm/upstream-config.json
+      WB2API_BASE: http://workbuddy2api:7863
+      WB_ENABLE_DOCS: "0"
+      PUID: "10001"
+      PGID: "10001"
+    volumes:
+      - ./data:/opt/workbuddy-farm
+      - ./shared-auths:/opt/workbuddy-farm/shared-auths
+      - ./upstream-config.json:/opt/workbuddy-farm/upstream-config.json:ro
+    ports:
+      - "7865:7864"
+    networks:
+      - wbm
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7864/api/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  wbm:
+    external: true
+    name: workbuddy-manager_default
