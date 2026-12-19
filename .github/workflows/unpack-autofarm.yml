@@ -1,0 +1,28 @@
+name: unpack-autofarm
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/autofarm-extension]
+    paths:
+      - 'contrib/autofarm/autofarm_big.tar.xz.b64.part*'
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/autofarm-extension
+      - name: Unpack source bundle
+        run: |
+          cd contrib/autofarm
+          cat autofarm_big.tar.xz.b64.part* | base64 -d > ../autofarm_big.tar.xz
+          echo "d64c1b561bea829977bd86a32559531d34d5981b65c2890787cef47d0fec526f  ../autofarm_big.tar.xz" | sha256sum -c -
+          tar -xJf ../autofarm_big.tar.xz
+          rm -f autofarm_big.tar.xz.b64.part* unpack.sh UNPACK.md ../autofarm_big.tar.xz
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(contrib/autofarm): unpack source files" || true
+          git push origin HEAD:feat/autofarm-extension
