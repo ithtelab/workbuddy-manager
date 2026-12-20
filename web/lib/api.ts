@@ -439,6 +439,17 @@ export const accountApi = {
   refresh: (file: string, upstreamId?: number | null) =>
     post<{ok: boolean; message: string}>(
       `/api/accounts/${encodeURIComponent(file)}/refresh${groupQs(upstreamId)}`),
+  /**
+   * 把该账号切换到 WorkBuddy 桌面端登录态。
+   * 这是高危操作：会顶掉桌面端当前登录的账号（需要会话管理员）。
+   * product 省略时按账号的 realm/domain 自动推断 cn / global。
+   */
+  switchDesktop: (file: string, upstreamId?: number | null,
+                  product?: 'cn' | 'global') =>
+    post<{ok: boolean; message: string; uid: string; product: string;
+          auth_file: string; reload_triggered: boolean}>(
+      `/api/accounts/${encodeURIComponent(file)}/switch-desktop${groupQs(upstreamId)}`,
+      product ? {product} : {}),
   /** 账号 × 模型主动探测（issue #270）：files 为账号文件名，models 为模型 id。 */
   probeModels: (files: string[], models: string[], upstreamId?: number | null) =>
     post<ProbeModelsResponse>(`/api/accounts/probe-models${groupQs(upstreamId)}`,

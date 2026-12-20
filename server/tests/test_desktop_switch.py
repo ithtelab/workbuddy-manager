@@ -1,0 +1,246 @@
+"""桌面端切换 service 的单元测试。
+
+所有路径都指向临时目录，绝不碰真实的桌面端登录态目录（macOS / Windows / Linux）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from server import config, security  # noqa: E402
+from server.routers import accounts  # noqa: E402
+from server.services import desktopswitch  # noqa: E402
+
+
+def _account(realm: str = 'cn') -> dict:
+    return {
+        'account': {'uid': 'uid-1', 'nickname': '测试号', 'enterpriseId': ''},
+        'auth': {
+            'accessToken': 'a.b.c',
+            'refreshToken': 'd.e.f',
+            'expiresAt': int(time.time()) + 3600,
+            'domain': 'www.codebuddy.cn' if realm == 'cn' else 'www.workbuddy.ai',
+            'realm': realm,
+        },
+    }
+
+
+class DesktopSwitchTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.env = {
+            'WB_DESKTOP_AUTH_DIR': str(self.root),
+            'WB_DESKTOP_CONFIG_DIR': str(self.root),
+            'WB_DESKTOP_CDP_PORT': '59999',
+        }
+        self._old = {k: os.environ.get(k) for k in self.env}
+        for k, v in self.env.items():
+            os.environ[k] = v
+
+    def tearDown(self) -> None:
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_cn_switch_writes_session(self) -> None:
+        result = desktopswitch.switch_account(_account(), do_reload=False)
+        self.assertEqual(result['product'], 'cn')
+        self.assertTrue(result['ok'] if 'ok' in result else True)
+        info = self.root / 'workbuddy-desktop.info'
+        self.assertTrue(info.exists())
+        data = json.loads(info.read_text(encoding='utf-8'))
+        self.assertEqual(data['account']['uid'], 'uid-1')
+        self.assertEqual(data['account']['uniqueUserId'], 'personal_uid-1')
+        self.assertGreater(data['auth']['expiresAt'], 10_000_000_000)  # 毫秒
+        self.assertEqual(data['auth']['tokenType'], 'Bearer')
+
+    def test_global_switch(self) -> None:
+        result = desktopswitch.switch_account(_account('global'), do_reload=False)
+        self.assertEqual(result['product'], 'global')
+        self.assertTrue((self.root / 'workbuddy-desktop-ai.info').exists())
+
+    def test_snapshot_written(self) -> None:
+        desktopswitch.switch_account(_account(), do_reload=False)
+        snap = self.root / '.workbuddy' / 'storage/skeleton/account-snapshot.json'
+        self.assertTrue(snap.exists())
+        data = json.loads(snap.read_text(encoding='utf-8'))
+        self.assertEqual(data['primary']['nickname'], '测试号')
+        self.assertEqual(data['primary']['uid'], 'uid-1')
+
+    def test_logout_marker_removed(self) -> None:
+        marker = self.root / 'workbuddy-desktop.info.logged-out'
+        marker.write_text('')
+        desktopswitch.switch_account(_account(), do_reload=False)
+        self.assertFalse(marker.exists())
+
+    def test_snake_case_fields(self) -> None:
+        acc = {
+            'account': {'uid': 'uid-s', 'nick_name': '蛇形'},
+            'auth': {'access_token': 't', 'refresh_token': 'r', 'expires_at': int(time.time()) + 60,
+                     'domain': 'www.codebuddy.cn', 'realm': 'cn'},
+        }
+        desktopswitch.switch_account(acc, do_reload=False)
+        data = json.loads((self.root / 'workbuddy-desktop.info').read_text(encoding='utf-8'))
+        self.assertEqual(data['account']['nickname'], '蛇形')
+        self.assertEqual(data['auth']['accessToken'], 't')
+
+    def test_missing_fields_rejected(self) -> None:
+        with self.assertRaises(desktopswitch.DesktopSwitchError):
+            desktopswitch.switch_account({'account': {'uid': 'x'}, 'auth': {}}, do_reload=False)
+
+    def test_auth_dir_missing(self) -> None:
+        with mock.patch.dict(os.environ, {'WB_DESKTOP_AUTH_DIR': str(self.root / 'nope')}):
+            with self.assertRaises(desktopswitch.DesktopSwitchError):
+                desktopswitch.switch_account(_account(), do_reload=False)
+
+    def test_check_writable(self) -> None:
+        ok, _ = desktopswitch.check_writable()
+        self.assertTrue(ok)
+
+
+class DesktopSwitchPlatformPathTest(unittest.TestCase):
+    """三平台默认登录态目录（来自 WorkBuddy resolveExtensionDataBasePath）。"""
+
+    def _reset_env(self) -> None:
+        for k in ('WB_DESKTOP_AUTH_DIR', 'WB_DESKTOP_CONFIG_DIR', 'WB_DESKTOP_CDP_PORT'):
+            os.environ.pop(k, None)
+
+    def test_macos_path(self) -> None:
+        self._reset_env()
+        fake_home = Path('/Users/tester')
+        with mock.patch.object(desktopswitch, 'HOME', fake_home), \
+             mock.patch.object(desktopswitch.platform, 'system', return_value='Darwin'):
+            self.assertEqual(
+                desktopswitch.auth_dir(),
+                fake_home / 'Library/Application Support/CodeBuddyExtension/Data/Public/auth')
+
+    def test_windows_path(self) -> None:
+        self._reset_env()
+        fake_home = Path('C:/Users/tester')
+        with mock.patch.object(desktopswitch, 'HOME', fake_home), \
+             mock.patch.object(desktopswitch.platform, 'system', return_value='Windows'):
+            self.assertEqual(
+                desktopswitch.auth_dir(),
+                fake_home / 'AppData/Local/CodeBuddyExtension/Data/Public/auth')
+
+    def test_linux_path(self) -> None:
+        self._reset_env()
+        fake_home = Path('/home/tester')
+        with mock.patch.object(desktopswitch, 'HOME', fake_home), \
+             mock.patch.object(desktopswitch.platform, 'system', return_value='Linux'):
+            self.assertEqual(
+                desktopswitch.auth_dir(),
+                fake_home / '.local/share/CodeBuddyExtension/Data/Public/auth')
+
+    def test_explicit_env_overrides_platform(self) -> None:
+        with mock.patch.dict(os.environ, {'WB_DESKTOP_AUTH_DIR': '/custom/auth'}):
+            self.assertEqual(desktopswitch.auth_dir(), Path('/custom/auth'))
+
+    def test_existing_candidate_wins(self) -> None:
+        """平台默认目录不存在、但另一平台残留目录存在时，探测到存在的那个。"""
+        self._reset_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_auth = root / 'AppData/Local/CodeBuddyExtension/Data/Public/auth'
+            win_auth.mkdir(parents=True)
+            with mock.patch.object(desktopswitch, 'HOME', root), \
+                 mock.patch.object(desktopswitch.platform, 'system', return_value='Darwin'):
+                self.assertEqual(desktopswitch.auth_dir(), win_auth)
+
+
+class DesktopSwitchApiTest(unittest.TestCase):
+    """POST /api/accounts/{filename}/switch-desktop 的路由级测试。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.auth_dir = self.root / 'pool'
+        self.auth_dir.mkdir()
+        self.desktop_dir = self.root / 'desktop'
+        self.desktop_dir.mkdir()
+        self.group = {'id': 1, 'name': '默认', 'is_default': True,
+                      'auth_dir': str(self.auth_dir)}
+
+        self.config_patch = mock.patch.object(config, 'AUTH_DIR', self.auth_dir)
+        self.config_patch.start()
+        self.addCleanup(self.config_patch.stop)
+        self.group_patch = mock.patch.object(accounts.upstreamsvc, 'default_upstream',
+                                             return_value=self.group)
+        self.group_patch.start()
+        self.addCleanup(self.group_patch.stop)
+        self.env = {
+            'WB_DESKTOP_AUTH_DIR': str(self.desktop_dir),
+            'WB_DESKTOP_CONFIG_DIR': str(self.root),
+            'WB_DESKTOP_CDP_PORT': '59999',
+        }
+        self._old = {k: os.environ.get(k) for k in self.env}
+        for k, v in self.env.items():
+            os.environ[k] = v
+        self.addCleanup(self._restore_env)
+
+        app = FastAPI()
+        app.include_router(accounts.router)
+        app.dependency_overrides[security.require_session_admin] = lambda: {
+            'username': 'test', 'role': 'admin'}
+        self.client = TestClient(app)
+
+    def _restore_env(self) -> None:
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def test_switch_ok(self) -> None:
+        raw = _account()
+        (self.auth_dir / 'workbuddy-uid-1.json').write_text(
+            json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        resp = self.client.post('/api/accounts/workbuddy-uid-1.json/switch-desktop', json={})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertTrue(body['ok'])
+        self.assertEqual(body['uid'], 'uid-1')
+        self.assertEqual(body['product'], 'cn')
+        self.assertTrue((self.desktop_dir / 'workbuddy-desktop.info').exists())
+
+    def test_switch_explicit_product(self) -> None:
+        raw = _account()
+        (self.auth_dir / 'workbuddy-uid-1.json').write_text(
+            json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        resp = self.client.post('/api/accounts/workbuddy-uid-1.json/switch-desktop',
+                                json={'product': 'global'})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()['product'], 'global')
+        self.assertTrue((self.desktop_dir / 'workbuddy-desktop-ai.info').exists())
+
+    def test_missing_file_404(self) -> None:
+        resp = self.client.post('/api/accounts/workbuddy-nope.json/switch-desktop', json={})
+        self.assertEqual(resp.status_code, 404)
+
+    def test_bad_product_400(self) -> None:
+        raw = _account()
+        (self.auth_dir / 'workbuddy-uid-1.json').write_text(
+            json.dumps(raw, ensure_ascii=False), encoding='utf-8')
+        resp = self.client.post('/api/accounts/workbuddy-uid-1.json/switch-desktop',
+                                json={'product': 'mars'})
+        self.assertEqual(resp.status_code, 400)
+
+
+if __name__ == '__main__':
+    unittest.main()
