@@ -115,7 +115,7 @@
 - `autofarm_ui.py` —— 管理页（单文件内联 HTML/CSS/JS）
 - `run_manager.py` —— 独立实例启动器
 - `docker-compose.example.yml` —— 独立实例编排示例
-- `test_wb_autofarm.py` —— 单测（47 条：纯函数 + 临时 SQLite + 本地 mock 外部 API）
+- `test_wb_autofarm.py` —— 单测（52 条：纯函数 + 临时 SQLite + 本地 mock 外部 API）
 
 ## 部署（示例）
 

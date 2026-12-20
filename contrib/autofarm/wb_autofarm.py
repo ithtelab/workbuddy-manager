@@ -2159,6 +2159,17 @@ def _resolve_model_for_account(model: str, acct_realm: str) -> tuple[str | None,
     return acct_realm, bare, ''
 
 
+# 上游网关认的推理档位（从低到高，见 workbuddy2api 的 effortRank）；非法值不往上游透传
+REASONING_EFFORT_LEVELS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def _normalise_reasoning_effort(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    v = value.strip().lower()
+    return v if v in REASONING_EFFORT_LEVELS else None
+
+
 async def send_account_chat(
     uid: str,
     messages: list[dict],
@@ -2209,8 +2220,9 @@ async def send_account_chat(
     log_model = _qualified_model_name(model, realm, bare or '')
 
     payload: dict = {'model': bare, 'messages': messages, 'stream': True}
-    if reasoning_effort:
-        payload['reasoning_effort'] = str(reasoning_effort)[:16]
+    effort = _normalise_reasoning_effort(reasoning_effort)
+    if effort:
+        payload['reasoning_effort'] = effort
     if temperature is not None:
         payload['temperature'] = temperature
     if max_tokens is not None:
@@ -2732,7 +2744,8 @@ def plan_day_windows(now: int, profile: dict, rng: random.Random | None = None,
             counts[i] += 1
         while sum(counts) < n:
             counts[rng.choice(idx)] += 1
-    occ = [int(x) for x in (occupied or [])]
+    # 局部副本：绝不改调用方传入的 occupied（返回前抛异常也不能留下半个候选时刻）
+    occ_pool = [int(x) for x in (occupied or [])]
     chosen: list[int] = []
     own_gap = 40 * 60   # 同一账号两窗至少隔 40 分钟
     edge = 120          # band 末端留 2 分钟余量
@@ -2751,13 +2764,13 @@ def plan_day_windows(now: int, profile: dict, rng: random.Random | None = None,
                 t = rng.randint(sa, hi)
                 if any(abs(t - x) < own_gap for x in chosen):
                     continue
-                d = min((abs(t - x) for x in occ + chosen), default=10 ** 9)
+                d = min((abs(t - x) for x in occ_pool + chosen), default=10 ** 9)
                 if best_t is None or d > best_d:
                     best_t, best_d = t, d
             if best_t is None:
                 best_t = rng.randint(sa, hi)
             chosen.append(int(best_t))
-            occ.append(int(best_t))
+            occ_pool.append(int(best_t))
     chosen.sort()
     tmin = _as_int(profile.get('turns_min'), 1, 10, 2)
     tmax = _as_int(profile.get('turns_max'), 1, 20, 5)
@@ -2869,10 +2882,17 @@ def _ensure_day_plan_locked(now: int | None = None, accounts: list[dict] | None 
         prof = profiles[uid]
         # 原子占位：先抢当天计划行（PRIMARY KEY(day, uid)）；把唯一 claim_token 写进 generated_at 再回查，
         # 抢不到 = 已经排过 / 别的调用在排（不依赖 changes()，避免跨调用被别的写语句干扰）
-        claim_token = now * 1_000_000 + random.randrange(1_000_000)
+        claim_token = (now << 24) | random.getrandbits(24)
         db.execute('INSERT OR IGNORE INTO autofarm_plans(day, uid, generated_at) VALUES (?,?,?)',
                    (day, uid, claim_token))
         got = db.query_one('SELECT generated_at FROM autofarm_plans WHERE day = ? AND uid = ?', (day, uid))
+        if got and int(got['generated_at'] or 0) == 0:
+            # 历史遗留的 generated_at=0 占位行（旧版本/外部工具写入）：视为未占位，条件抢占后再回查
+            db.execute(
+                'UPDATE autofarm_plans SET generated_at = ? WHERE day = ? AND uid = ? AND generated_at = 0',
+                (claim_token, day, uid),
+            )
+            got = db.query_one('SELECT generated_at FROM autofarm_plans WHERE day = ? AND uid = ?', (day, uid))
         if not got or int(got['generated_at'] or 0) != claim_token:
             continue
         inserted: list[int] = []
@@ -2895,10 +2915,6 @@ def _ensure_day_plan_locked(now: int | None = None, accounts: list[dict] | None 
                 if ranges:
                     raise RuntimeError('plan_day_windows 返回空计划')
                 continue
-            for item in plan:
-                t = int(item['planned_at'])
-                occupied.append(t)
-                added_times.append(t)
             model = prof.get('model') or cfg.get('default_model') or 'auto'
             for item in plan:
                 wid = _insert_window(
@@ -2915,6 +2931,10 @@ def _ensure_day_plan_locked(now: int | None = None, accounts: list[dict] | None 
                 )
                 inserted.append(wid)
                 created.append(wid)
+                # 只有窗口真的插入成功，才把该时刻计入后续账号的 occupied（失败回滚时精准剔除）
+                t = int(item['planned_at'])
+                occupied.append(t)
+                added_times.append(t)
         except Exception as exc:  # noqa: BLE001
             # 单账号失败不能中断其它账号排程；回滚该账号已插入的窗口与占位行，避免“有计划行、零窗口”的脏占位
             logger.warning('autofarm ensure_day_plan uid=%s failed, rollback: %s', uid[:8], exc)
@@ -2927,7 +2947,9 @@ def _ensure_day_plan_locked(now: int | None = None, accounts: list[dict] | None 
                 drop = set(inserted)
                 created[:] = [x for x in created if x not in drop]
             if added_times:
-                occupied[:] = [x for x in occupied if x not in set(added_times)]
+                # 本账号成功插入的窗口时刻是连续追加在 occupied 末尾的，按长度精确回退
+                # （不按值过滤，避免误删其它账号同一时刻的已占位记录）
+                del occupied[-len(added_times):]
             try:
                 db.execute('DELETE FROM autofarm_plans WHERE day = ? AND uid = ?', (day, uid))
             except Exception:  # noqa: BLE001
@@ -3895,12 +3917,12 @@ async def playground_chat_with_account(request: Request,
     temp = raw.get('temperature')
     max_tokens = raw.get('max_tokens')
     raw_effort = raw.get('reasoning_effort')
-    effort = raw_effort.strip()[:16] if isinstance(raw_effort, str) else ''
+    effort = _normalise_reasoning_effort(raw_effort)
     res = await send_account_chat(
         account_uid, messages, qualified, uuid.uuid4().hex,
         temperature=float(temp) if isinstance(temp, (int, float)) and not isinstance(temp, bool) else None,
         max_tokens=int(max_tokens) if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) else None,
-        reasoning_effort=effort or None,
+        reasoning_effort=effort,
     )
     if not res.get('ok'):
         raise HTTPException(status_code=502, detail=str(res.get('error') or '上游调用失败'))

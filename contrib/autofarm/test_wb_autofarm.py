@@ -545,6 +545,37 @@ class PureTests(unittest.TestCase):
         prof = af.normalise_profile('u1', {'persona': 'elderly'})
         self.assertEqual(af.plan_day_windows(now, prof, random.Random(1)), [])
 
+    def test_plan_day_windows_does_not_mutate_occupied(self):
+        now = _ts(2026, 12, 19, 9, 0)
+        prof = af.normalise_profile('u1', {
+            'persona': 'elderly', 'windows_per_day': 3,
+            'turns_min': 1, 'turns_max': 2, 'active_start': 8, 'active_end': 23,
+        })
+        occupied = [now + 1800]
+        before = list(occupied)
+        af.plan_day_windows(now, prof, random.Random(3), occupied=occupied)
+        self.assertEqual(occupied, before)
+
+        class _BoomRng(random.Random):
+            calls = 0
+
+            def randint(self, a, b):
+                self.calls += 1
+                if self.calls > 1:
+                    raise RuntimeError('boom')
+                return super().randint(a, b)
+
+        # 规划中途抛异常也不能把半截候选时刻写回调用方的 occupied
+        with self.assertRaises(RuntimeError):
+            af.plan_day_windows(now, prof, _BoomRng(4), occupied=occupied)
+        self.assertEqual(occupied, before)
+
+    def test_reasoning_effort_whitelist(self):
+        self.assertEqual(af._normalise_reasoning_effort(' High '), 'high')
+        self.assertEqual(af._normalise_reasoning_effort('max'), 'max')
+        for bad in ('', None, 123, 'ultra', 'high; drop', ['high'], 'x' * 100):
+            self.assertIsNone(af._normalise_reasoning_effort(bad), repr(bad))
+
     def test_plan_uses_custom_topics(self):
         now = _ts(2026, 12, 19, 8, 0)
         prof = af.normalise_profile('u1', {'persona': 'custom', 'topics': ['烘焙', '养花']})
@@ -763,6 +794,77 @@ class DbTests(unittest.TestCase):
         self.assertTrue(db.query("SELECT * FROM autofarm_windows WHERE uid='good' AND day='2026-12-21'"))
         # 失败账号下一轮可以重新排（占位已清）
         self.assertTrue(af.ensure_day_plan(_ts(2026, 12, 21, 0, 35)))
+        self.assertTrue(db.query("SELECT * FROM autofarm_windows WHERE uid='bad' AND day='2026-12-21'"))
+
+    def test_ensure_day_plan_takes_over_legacy_zero_claim_row(self):
+        af.save_config({'enabled': True})
+        af.save_profiles({
+            'u1': af.normalise_profile('u1', {'nickname': '老王', 'persona': 'elderly', 'enabled': True,
+                                               'windows_per_day': 1, 'turns_min': 1, 'turns_max': 1}),
+        })
+        now = _ts(2026, 12, 21, 9, 0)
+        # 旧版本/外部写入的遗留占位行 generated_at=0：不能把账号一整天卡死
+        db.execute("INSERT INTO autofarm_plans(day, uid, generated_at) VALUES ('2026-12-21', 'u1', 0)")
+        created = af.ensure_day_plan(now)
+        self.assertTrue(created)
+        row = db.query_one("SELECT generated_at FROM autofarm_plans WHERE day='2026-12-21' AND uid='u1'")
+        self.assertIsNotNone(row)
+        self.assertNotEqual(int(row['generated_at']), 0)
+        self.assertTrue(db.query("SELECT * FROM autofarm_windows WHERE uid='u1' AND day='2026-12-21'"))
+        # 正常占用（非 0 token）仍必须跳过，不能抢占正在排程的账号
+        db.execute("DELETE FROM autofarm_plans WHERE day='2026-12-22' AND uid='u1'")
+        db.execute("INSERT INTO autofarm_plans(day, uid, generated_at) VALUES ('2026-12-22', 'u1', 123456)")
+        self.assertEqual(af.ensure_day_plan(_ts(2026, 12, 22, 9, 0)), [])
+        self.assertEqual(db.query("SELECT * FROM autofarm_windows WHERE uid='u1' AND day='2026-12-22'"), [])
+
+    def test_ensure_day_plan_empty_plan_rolls_back_and_retries(self):
+        af.save_config({'enabled': True})
+        af.save_profiles({
+            'u1': af.normalise_profile('u1', {'nickname': '老王', 'persona': 'elderly', 'enabled': True,
+                                               'windows_per_day': 1, 'turns_min': 1, 'turns_max': 1}),
+        })
+        now = _ts(2026, 12, 21, 9, 0)
+        # 还有可用时段却返回空计划 → 视为异常，占位行必须回滚，下一轮可重排
+        with mock.patch.object(af, 'plan_day_windows', return_value=[]):
+            self.assertEqual(af.ensure_day_plan(now), [])
+        self.assertIsNone(db.query_one("SELECT 1 FROM autofarm_plans WHERE day='2026-12-21' AND uid='u1'"))
+        self.assertEqual(db.query("SELECT * FROM autofarm_windows WHERE uid='u1' AND day='2026-12-21'"), [])
+        self.assertTrue(af.ensure_day_plan(now))
+        self.assertTrue(db.query("SELECT * FROM autofarm_windows WHERE uid='u1' AND day='2026-12-21'"))
+
+    def test_ensure_day_plan_partial_insert_rolls_back(self):
+        af.save_config({'enabled': True})
+        af.save_profiles({
+            'bad': af.normalise_profile('bad', {'nickname': 'bad', 'persona': 'elderly', 'enabled': True,
+                                                'windows_per_day': 2, 'turns_min': 1, 'turns_max': 1}),
+            'good': af.normalise_profile('good', {'nickname': 'good', 'persona': 'elderly', 'enabled': True,
+                                                  'windows_per_day': 2, 'turns_min': 1, 'turns_max': 1}),
+        })
+        now = _ts(2026, 12, 21, 9, 0)
+        fixed_plan = [
+            {'planned_at': now + 3600, 'topic': '养生保健', 'turns': 1},
+            {'planned_at': now + 7200, 'topic': '锻炼身体', 'turns': 1},
+        ]
+        orig = af._insert_window
+        seen = []
+
+        def flaky(**kw):
+            if kw.get('uid') == 'bad':
+                seen.append(kw['planned_at'])
+                if len(seen) >= 2:
+                    raise RuntimeError('boom on second window')
+            return orig(**kw)
+
+        with mock.patch.object(af, 'plan_day_windows', return_value=fixed_plan), \
+                mock.patch.object(af, '_insert_window', side_effect=flaky):
+            created = af.ensure_day_plan(now)
+        self.assertEqual(len(created), 2)  # 只有 good 的两个窗口保留
+        self.assertIsNone(db.query_one("SELECT 1 FROM autofarm_plans WHERE day='2026-12-21' AND uid='bad'"))
+        self.assertEqual(db.query("SELECT * FROM autofarm_windows WHERE uid='bad' AND day='2026-12-21'"), [])
+        self.assertEqual(
+            len(db.query("SELECT * FROM autofarm_windows WHERE uid='good' AND day='2026-12-21'")), 2)
+        # 回滚干净后下一轮 bad 能重新排出来
+        self.assertTrue(af.ensure_day_plan(now + 300))
         self.assertTrue(db.query("SELECT * FROM autofarm_windows WHERE uid='bad' AND day='2026-12-21'"))
 
     def test_insert_window_and_detail(self):
