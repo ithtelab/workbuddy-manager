@@ -1,0 +1,36 @@
+name: apply-autofarm-nav
+
+on:
+  push:
+    paths:
+      - 'contrib/autofarm/autofarm-nav.patch.xz.b64'
+      - '.github/workflows/apply-autofarm-nav.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply autofarm nav-entry patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f contrib/autofarm/autofarm-nav.patch.xz.b64
+          base64 -d contrib/autofarm/autofarm-nav.patch.xz.b64 | xz -d > /tmp/autofarm-nav.patch
+          echo "25c6d2736c11d872008fa7f8feca9e81018aeae346cf3b90046643e3e3b5e0ae  /tmp/autofarm-nav.patch" | sha256sum -c -
+          git apply --check /tmp/autofarm-nav.patch
+          git apply /tmp/autofarm-nav.patch
+          echo "5c328dc8e0f58c230ef6fae20835be09a7afb6ddba8a8f5a7c6eed5e6acb9e90  contrib/autofarm/wb_autofarm.py" | sha256sum -c -
+          echo "140d91fee820fa8054473d41a3440251922d2ea151fe43a2f09a2c8e7eafd38c  contrib/autofarm/test_wb_autofarm.py" | sha256sum -c -
+          echo "53ebd67fbbe374eb6535f513d04984e0c4b6ace4d592459936517bc1af1d7b3f  contrib/autofarm/README.md" | sha256sum -c -
+          rm -f contrib/autofarm/autofarm-nav.patch.xz.b64 .github/workflows/apply-autofarm-nav.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --stat
+          git commit -m "feat(contrib/autofarm): add nav entry button on WBM pages"
+          git push
