@@ -93,6 +93,10 @@ services:
       #   Windows: ~/AppData/Local/CodeBuddyExtension/Data/Public/auth
       #   Linux:   ~/.local/share/CodeBuddyExtension/Data/Public/auth
       - ${WB_DESKTOP_AUTH_HOST:-/dev/null}:/host-workbuddy-auth
+      # WorkBuddy 5.13.1+ 的登录态目录（CN=~/.workbuddy/auth、global=~/.workbuddy-ai/auth）：
+      # 容器里挂到 service 默认写入位置（HOME=/app）；与上面旧路径一起挂 = 兼容新旧版本。
+      - ${WB_DESKTOP_NEW_AUTH_HOST:-/dev/null}:/app/.workbuddy/auth
+      - ${WB_DESKTOP_NEW_AUTH_GLOBAL_HOST:-/dev/null}:/app/.workbuddy-ai/auth
     ports:
       # 只监听本机：管理端持有全部账号凭据，必须藏在反向代理之后。
       - "127.0.0.1:7864:7864"

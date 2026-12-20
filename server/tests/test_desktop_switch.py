@@ -214,6 +214,31 @@ class DesktopSwitchPlatformPathTest(unittest.TestCase):
                 self.assertEqual(restored['auth']['accessToken'], 'token-A')
                 self.assertFalse(desktopswitch.desktop_status()['products']['cn']['can_restore'])
 
+    def test_writes_both_new_and_legacy_paths(self) -> None:
+        """5.13.1+ 读 ~/.workbuddy/auth，旧版读 CodeBuddyExtension/...；两个都要写。"""
+        self._reset_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / 'cfg'
+            legacy = root / 'legacy'
+            (cfg / '.workbuddy' / 'auth').mkdir(parents=True)
+            legacy.mkdir()
+            with mock.patch.dict(os.environ, {
+                'WB_DESKTOP_AUTH_DIR': str(legacy),
+                'WB_DESKTOP_CONFIG_DIR': str(cfg),
+                'WB_DESKTOP_CDP_PORT': '59999',
+            }):
+                acc = _account()
+                r = desktopswitch.switch_account(acc, do_reload=False)
+                new_info = cfg / '.workbuddy/auth/workbuddy-desktop.info'
+                old_info = legacy / 'workbuddy-desktop.info'
+                self.assertTrue(new_info.is_file(), '新路径未写入')
+                self.assertTrue(old_info.is_file(), '老路径未写入')
+                self.assertEqual(len(r.get('auth_files', [])), 2)
+                for p in (new_info, old_info):
+                    d = json.loads(p.read_text(encoding='utf-8'))
+                    self.assertEqual(d['account']['uid'], 'uid-1')
+
     def test_restore_without_backup_rejected(self) -> None:
         self._reset_env()
         with tempfile.TemporaryDirectory() as tmp:
@@ -229,6 +254,7 @@ class DesktopSwitchPlatformPathTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {
                 'WB_DESKTOP_AUTH_DIR': str(Path(tmp) / 'nope'),
+                'WB_DESKTOP_CONFIG_DIR': str(Path(tmp) / 'nope-config'),
             }):
                 st = desktopswitch.desktop_status()
                 self.assertFalse(st['mounted'])
