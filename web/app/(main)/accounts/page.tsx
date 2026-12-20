@@ -28,10 +28,11 @@ import {
   StickyNote,
   Scale,
   ListX,
-  FolderInput,
-  TriangleAlert,
-  ScanSearch,
-} from 'lucide-react';
+   FolderInput,
+   TriangleAlert,
+   ScanSearch,
+   MonitorSmartphone,
+ } from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
@@ -1506,8 +1507,33 @@ export default function AccountsPage() {
         >
           {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
         </Button>
+        {/* 切换到 WorkBuddy 桌面端登录态（fork 新增）：把本账号的 token 写进桌面端
+            .info 会话，顶掉桌面端当前登录的号。只改桌面登录态，不动本号池文件；
+            但会影响真人正在用的桌面端，所以用确认弹窗说清影响，且保持删除在最右。 */}
+        <ConfirmDialog
+          title={t('accounts.switchDesktopTitle')}
+          description={t('accounts.switchDesktopDesc', {name: a.nickname || a.uid})}
+          confirmText={t('accounts.switchDesktopConfirm')}
+          onConfirm={() => run(
+            a.file,
+            () => accountApi.switchDesktop(a.file, groupId,
+                                           (a.realm ?? 'cn') === 'cn' ? 'cn' : 'global'),
+            t('accounts.switchDesktopDone'),
+          )}
+          trigger={
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 rounded-md text-violet-600 hover:text-violet-700 dark:text-violet-400"
+              title={t('accounts.switchDesktop')}
+              disabled={busy}
+            >
+              <MonitorSmartphone className="h-3.5 w-3.5" />
+            </Button>
+          }
+        />
         {/* 账号名放说明里而不是标题：名称可能很长，18px 标题在 380px 弹窗里一折行就挤乱。
-            窄屏用 min() 保住两侧 1rem 留白，单写 380px 会在 <412px 的手机上贴满屏幕边缘。 */}
+             窄屏用 min() 保住两侧 1rem 留白，单写 380px 会在 <412px 的手机上贴满屏幕边缘。 */}
         <ConfirmDialog
           title={t('accounts.deleteTitle')}
           description={t('accounts.deleteDesc', {name: a.nickname || a.uid})}

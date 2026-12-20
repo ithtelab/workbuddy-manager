@@ -17,7 +17,7 @@ from fastapi.responses import StreamingResponse
 from .. import config, db, security, upstreamsvc
 from ..iputil import client_ip
 from ..services import (
-    accountcache, accountorder, credits as creditsvc, dailyplan, grouppool,
+    accountcache, accountorder, credits as creditsvc, dailyplan, desktopswitch, grouppool,
     modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.realm import realm_of, supports_compensation
@@ -546,6 +546,49 @@ async def account_set_weight(
     _invalidate_account_cache(group)
     scheduled = reload.request_restart(_reload_target(group))
     return {'ok': True, **result, 'reload_triggered': scheduled}
+
+
+@router.post('/accounts/{filename}/switch-desktop')
+async def account_switch_desktop(
+    filename: str,
+    request: Request,
+    body: dict = Body(default={}),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_session_admin),
+) -> dict:
+    """把该账号切换到 WorkBuddy 桌面端登录态（顶掉桌面端当前登录的账号）。
+
+    与账号池无关：改的是桌面端 ~/.workbuddy 的登录会话文件，让桌面 App 通过
+    fs.watch 自动重载到这个账号。账号文件一个字节都不改，所以不动本端缓存、
+    也不重载上游容器；桌面端的刷新走 CDP（端口 WB_DESKTOP_CDP_PORT，默认 9351）。
+
+    这是高危操作（会覆盖真人正在用的桌面登录态），因此要求会话管理员、
+    禁止 API Token 调用（安全理由同导出 / 导入）。
+    """
+    group = _group(upstream_id)
+    auth_dir = _require_dir(group)
+    try:
+        raw = wb2api.read_account_file_any(filename, auth_dir)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    product = str(body.get('product') or '').strip().lower() or None
+    if product not in (None, 'cn', 'global'):
+        raise HTTPException(status_code=400, detail='product 只能是 cn / global')
+    try:
+        result = desktopswitch.switch_account(
+            raw, product=product, do_reload=body.get('reload', True) is not False,
+        )
+    except desktopswitch.DesktopSwitchError as exc:
+        # 桌面端目录不存在 / 不可写（Docker、沙箱、非 macOS）都在这里给出明确提示。
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    ip = client_ip(request)
+    security.audit(user, 'switch_desktop_account', filename,
+                   f"product={result['product']} uid={result['uid']} 来源 {ip}", ip=ip)
+    return {'ok': True, **result}
 
 
 @router.post('/accounts/skip-tasks')
