@@ -208,8 +208,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 > （macOS `~/Library/Application Support/...`、Linux `~/.local/share/...`），写入
 > `.env` 的 `WB_DESKTOP_AUTH_DIR` 并放宽 systemd 权限：
 > `sudo bash deploy/install.sh --enable-desktop-switch`。
-> 默认不启用；Docker 部署请改用 compose 的 `WB_DESKTOP_AUTH_HOST` 挂载（见
-> [docs/fork-desktop-switch.md](docs/fork-desktop-switch.md)）。
+> 默认不启用；Docker 部署请改用 compose 的 `WB_DESKTOP_AUTH_HOST` 挂载。
 
 > 上游源码随发布包一起分发，装完即可用。反向代理与 HTTPS、端口收敛、Windows 原生
 > 部署（无需 Docker）、本地开发等细节见 [部署指南](deploy/README.md) 与

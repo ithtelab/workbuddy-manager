@@ -464,6 +464,10 @@ def desktop_status() -> dict:
                 break
         rp = _restore_path(auth_path)
         backup: dict = {}
+        # 备份可能写在任意一条路径旁（取决于切换时哪条存在），把所有路径的备份都找一遍；
+        # 只查 auth_path 那条会漏 —— 典型：global 备份在老路径、uid 从新路径读到。
+        rp = next((_restore_path(p) for p in auth_paths(key)
+                   if _restore_path(p).is_file()), rp)
         if rp.is_file():
             try:
                 b = json.loads(rp.read_text(encoding='utf-8'))
@@ -526,10 +530,15 @@ def switch_account(raw_account: dict, *, product: str | None = None,
             prev = json.loads(auth_path.read_text(encoding='utf-8'))
         except Exception:
             prev = None
-    # 切换前整份备份当前 .info（含原账号 token）：切回时必须连同凭据一起恢复，
-    # 否则 uid 与原 token 不匹配、桌面端登录态是坏的。
-    if prev is not None:
+    # 切换前整份备份当前 .info（含原账号 token）：切回时必须连同凭据一起恢复。
+    # 关键：备份只在"还没有备份"时写一次 —— 连续切换多个账号时不能覆盖，
+    # 否则备份变成"上一个账号"，点切回就回不到最初的那个账号了。
+    # 备份在 restore_account 成功后才删除，届时会重新建立新的"最初账号"备份。
+    restore_paths = [_restore_path(p) for p in paths]
+    has_backup = any(rp.is_file() for rp in restore_paths)
+    if not has_backup and prev is not None:
         try:
+            # 写到当前生效 .info 旁边的备份（auth_path 一定存在且可写）
             _atomic_write(_restore_path(auth_path), {
                 'session': prev,
                 'uid': (prev.get('account') or {}).get('uid') or '',

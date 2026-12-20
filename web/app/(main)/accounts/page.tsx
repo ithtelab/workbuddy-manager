@@ -1333,12 +1333,12 @@ export default function AccountsPage() {
       rateLimitedModels(a).length > 0 ||
       (a.manual_disabled === true &&
         Boolean(a.manual_reason && a.manual_reason.startsWith('手动冷却')));
-    // 手机卡片宽度只有 260–300px，必须换行（否则最右侧的停用/删除被裁掉）；
-    // 桌面表格改为固定列宽（table-fixed）后，操作列拿到 330px 定宽 —— 10 个图标
-    // 按钮按 h-7 + 2px 间距正好排成一行（9×28+8×2 是常见形态，留了余量），
-    // 所以 md 以上既不需要换行，也不会再把表格推宽（issue #151 的后续反馈）。
+    // 手机卡片宽度只有 260–300px，必须换行（否则最右侧的停用/删除被裁掉）。
+    // 桌面操作列 330px 定宽本按 10 个图标单行设计；新增「桌面端切换/切回」后
+    // 最多 11 个，单行放不下会挤压前面图标 —— 统一允许 flex-wrap：屏幕放不下
+    // 自动折到第二行（右对齐），不再强求 md 以上单行。
     return (
-      <div className="flex flex-wrap justify-end gap-1 md:flex-nowrap md:gap-0.5">
+      <div className="flex flex-wrap justify-end gap-1">
         {/* 备注（issue #67）：只动本端库里的一行文本，不碰上游、不重启容器，
             所以放在最前——它是最轻的动作。任何状态下的账号都能写备注：
             停用的号恰恰更容易忘了它是谁。 */}

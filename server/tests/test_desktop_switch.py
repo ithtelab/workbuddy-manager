@@ -206,7 +206,18 @@ class DesktopSwitchPlatformPathTest(unittest.TestCase):
                 self.assertTrue(st['products']['cn']['can_restore'])
                 self.assertEqual(st['products']['cn']['restore_uid'], 'uid-A')
 
-                # 切回：uid 与 token 都应恢复成 A
+                # 再切到账号 C：备份不能被覆盖，仍应是最初的 A（而非上一个 B）
+                acc_c = _account()
+                acc_c['account']['uid'] = 'uid-C'
+                acc_c['account']['nickname'] = '丙'
+                acc_c['auth']['accessToken'] = 'token-C'
+                desktopswitch.switch_account(acc_c, do_reload=False)
+                st2 = desktopswitch.desktop_status()
+                self.assertEqual(st2['products']['cn']['current_uid'], 'uid-C')
+                self.assertEqual(st2['products']['cn']['restore_uid'], 'uid-A',
+                                 '连续切换后备份应仍是最初账号')
+
+                # 切回：uid 与 token 都应恢复成最初的 A（不是 B/C）
                 r = desktopswitch.restore_account('cn', do_reload=False)
                 self.assertEqual(r['uid'], 'uid-A')
                 restored = json.loads(info.read_text(encoding='utf-8'))
@@ -238,6 +249,32 @@ class DesktopSwitchPlatformPathTest(unittest.TestCase):
                 for p in (new_info, old_info):
                     d = json.loads(p.read_text(encoding='utf-8'))
                     self.assertEqual(d['account']['uid'], 'uid-1')
+
+    def test_status_finds_backup_on_any_path(self) -> None:
+        """备份写在老路径、uid 从新路径读到时，can_restore 仍须为 True。"""
+        self._reset_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / 'cfg'
+            legacy = root / 'legacy'
+            new_auth = cfg / '.workbuddy' / 'auth'
+            new_auth.mkdir(parents=True)
+            legacy.mkdir()
+            # 新路径有 .info（uid=X），老路径没有 .info 但有备份（uid=orig）
+            (new_auth / 'workbuddy-desktop.info').write_text(
+                json.dumps({'account': {'uid': 'X', 'nickname': '当前'}, 'auth': {}}))
+            (legacy / 'workbuddy-desktop.info.wbmgr-restore.json').write_text(
+                json.dumps({'uid': 'orig', 'nickname': '最初', 'session': {'account': {'uid': 'orig'}}}))
+            with mock.patch.dict(os.environ, {
+                'WB_DESKTOP_AUTH_DIR': str(legacy),
+                'WB_DESKTOP_CONFIG_DIR': str(cfg),
+                'WB_DESKTOP_CDP_PORT': '59999',
+            }):
+                st = desktopswitch.desktop_status()
+                cn = st['products']['cn']
+                self.assertEqual(cn['current_uid'], 'X')
+                self.assertTrue(cn['can_restore'], '跨路径备份未被探测到')
+                self.assertEqual(cn['restore_uid'], 'orig')
 
     def test_restore_without_backup_rejected(self) -> None:
         self._reset_env()
