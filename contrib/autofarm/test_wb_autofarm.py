@@ -570,6 +570,15 @@ class PureTests(unittest.TestCase):
             af.plan_day_windows(now, prof, _BoomRng(4), occupied=occupied)
         self.assertEqual(occupied, before)
 
+    def test_nav_entry_injection(self):
+        html = '<!doctype html><html><body><h1>hi</h1></body></html>'
+        out = af._inject_nav_entry(html)
+        self.assertIn('autofarm-nav-entry', out)
+        self.assertIn('/autofarm', out)
+        self.assertTrue(out.endswith('</script></body></html>'))
+        self.assertEqual(af._inject_nav_entry(out), out)  # 幂等，不重复注入
+        self.assertIn('autofarm-nav-entry', af._inject_nav_entry('<p>no body tag</p>'))
+
     def test_reasoning_effort_whitelist(self):
         self.assertEqual(af._normalise_reasoning_effort(' High '), 'high')
         self.assertEqual(af._normalise_reasoning_effort('max'), 'max')

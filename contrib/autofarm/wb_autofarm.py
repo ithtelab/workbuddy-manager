@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import random
@@ -3966,6 +3967,126 @@ async def page_autofarm():
 # ──────────────────────────────────────────────────────────────────────────
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# WBM 页面导航入口（不改镜像文件：在静态 HTML 响应里注入右下角「自动养号」按钮）
+# ──────────────────────────────────────────────────────────────────────────
+
+_NAV_ENTRY_ID = 'autofarm-nav-entry'
+
+
+def _nav_entry_snippet() -> str:
+    base = str(getattr(config, 'BASE_PATH', '') or '').rstrip('/')
+    href = f'{base}/autofarm'
+    return (
+        '<script>(function(){var ID=' + json.dumps(_NAV_ENTRY_ID) + ';var HREF=' + json.dumps(href) + ';'
+        'function wanted(){var p=location.pathname;return !(/(^|\\/)login\\/?$/.test(p)||/(^|\\/)autofarm\\/?$/.test(p));}'
+        'function ensure(){var a=document.getElementById(ID);'
+        'if(!wanted()){if(a)a.style.display="none";return;}'
+        'if(!a){a=document.createElement("a");a.id=ID;a.href=HREF;a.textContent="自动养号";'
+        'a.title="WorkBuddy 自动养号";a.setAttribute("aria-label","WorkBuddy 自动养号");'
+        'a.style.cssText="display:inline-flex;align-items:center;gap:6px;padding:10px 14px;border-radius:999px;'
+        'background:#2563eb;color:#fff;font:600 13px/1 system-ui,-apple-system,Segoe UI,sans-serif;'
+        'box-shadow:0 6px 18px rgba(37,99,235,.35);text-decoration:none;position:fixed;right:18px;bottom:20px;z-index:9999;";'
+        'if(document.body)document.body.appendChild(a);}'
+        'if(a)a.style.display="inline-flex";}'
+        'function boot(){ensure();try{new MutationObserver(ensure).observe(document.body,{childList:true});}catch(e){}'
+        '["pushState","replaceState"].forEach(function(k){var orig=history[k];if(typeof orig==="function"){'
+        'history[k]=function(){var r=orig.apply(this,arguments);setTimeout(ensure,0);return r;};}});'
+        'window.addEventListener("popstate",ensure);}'
+        'if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",boot);else boot();'
+        '})();</script>'
+    )
+
+
+def _inject_nav_entry(html: str) -> str:
+    if _NAV_ENTRY_ID in html:
+        return html
+    snippet = _nav_entry_snippet()
+    idx = html.lower().rfind('</body>')
+    if idx < 0:
+        return html + snippet
+    return html[:idx] + snippet + html[idx:]
+
+
+class AutofarmNavEntryMiddleware:
+    """纯 ASGI 中间件：给 WBM 的页面 HTML（200, text/html）注入导航入口脚本。
+
+    只处理页面型 GET 请求，静态资源 / API 一律原样放行；去掉页面的条件缓存头，
+    保证能拿到完整 HTML 做注入（响应也去掉 ETag/Last-Modified，避免缓存旧页面）。
+    """
+
+    _SKIP_PREFIXES = ('/api/', '/_next/', '/favicon', '/v1/', '/v2/', '/autofarm')
+    _SKIP_SUFFIXES = ('.js', '.css', '.json', '.txt', '.map', '.png', '.jpg', '.jpeg', '.gif',
+                      '.svg', '.ico', '.webp', '.woff', '.woff2', '.ttf', '.webmanifest')
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') != 'http' or scope.get('method') not in ('GET', 'HEAD'):
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get('path') or '')
+        base = str(getattr(config, 'BASE_PATH', '') or '').rstrip('/')
+        check = path[len(base):] if base and path.startswith(base + '/') else path
+        if check.startswith(self._SKIP_PREFIXES) or check.lower().endswith(self._SKIP_SUFFIXES):
+            await self.app(scope, receive, send)
+            return
+
+        headers = [(k, v) for k, v in (scope.get('headers') or [])
+                   if k.lower() not in (b'if-none-match', b'if-modified-since')]
+        scope = dict(scope)
+        scope['headers'] = headers
+        start = None
+        chunks: list[bytes] = []
+
+        async def _finish():
+            msg_start = dict(start or {'type': 'http.response.start', 'status': 200, 'headers': []})
+            hdrs = list(msg_start.get('headers') or [])
+
+            def hget(name: bytes) -> str:
+                for k, v in hdrs:
+                    if k.lower() == name:
+                        return v.decode('latin-1')
+                return ''
+
+            status = int(msg_start.get('status') or 200)
+            ctype = hget(b'content-type').lower()
+            raw_body = b''.join(chunks)
+            if status == 200 and 'text/html' in ctype:
+                enc = hget(b'content-encoding').lower()
+                if enc in ('', 'identity', 'gzip'):
+                    try:
+                        body = gzip.decompress(raw_body) if enc == 'gzip' else raw_body
+                        new_body = _inject_nav_entry(body.decode('utf-8')).encode('utf-8')
+                        drop = {b'content-length', b'content-encoding', b'etag', b'last-modified', b'accept-ranges'}
+                        hdrs = [(k, v) for k, v in hdrs if k.lower() not in drop]
+                        hdrs.append((b'content-length', str(len(new_body)).encode('latin-1')))
+                        msg_start['headers'] = hdrs
+                        await send(msg_start)
+                        await send({'type': 'http.response.body', 'body': new_body, 'more_body': False})
+                        return
+                    except Exception:  # noqa: BLE001
+                        logger.exception('autofarm nav entry inject failed path=%s', path)
+            await send(msg_start)
+            await send({'type': 'http.response.body', 'body': raw_body, 'more_body': False})
+
+        async def _send(message):
+            nonlocal start
+            if message['type'] == 'http.response.start':
+                start = message
+                return
+            if message['type'] == 'http.response.body':
+                chunks.append(message.get('body') or b'')
+                if message.get('more_body'):
+                    return
+                await _finish()
+                return
+            await send(message)
+
+        await self.app(scope, receive, _send)
+
+
 def install_routes(app) -> None:
     """把路由挂到 app 上（在 server.main 已注册完全部 stock 路由之后调用）。
 
@@ -3981,4 +4102,11 @@ def install_routes(app) -> None:
         '/autofarm', page_autofarm, methods=['GET'], name='autofarm_page'))
     app.router.routes.insert(0, APIRoute(
         '/api/autofarm/ui', page_autofarm, methods=['GET'], name='autofarm_page_api'))
+    # 在 WBM 页面右下角加一个「自动养号」入口；只加一次，失败不影响路由
+    if not getattr(app.state, 'autofarm_nav_entry_mw', False):
+        try:
+            app.add_middleware(AutofarmNavEntryMiddleware)
+            app.state.autofarm_nav_entry_mw = True
+        except Exception:  # noqa: BLE001
+            logger.exception('autofarm nav entry middleware install failed')
     logger.info('autofarm routes installed')
