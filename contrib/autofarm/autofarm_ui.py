@@ -332,7 +332,8 @@ function renderPool() {
     if (rs.window_id) wcol = '#' + rs.window_id + ' 进行中 ' + (rs.done_turns || 0) + '/' + (rs.target_turns || 0) + ' 轮';
     else if (rs.last_window_id) wcol = '#' + rs.last_window_id + ' ' + (STATUS_LABEL[rs.last_status] || rs.last_status || '');
     html += '<tr>' +
-      '<td><b>' + esc(a.nickname || a.uid.slice(0, 8)) + '</b> <code>' + esc(a.uid.slice(0, 8)) + '</code></td>' +
+      '<td><b>' + esc(a.nickname || a.uid.slice(0, 8)) + '</b> <code>' + esc(a.uid.slice(0, 8)) + '</code>' +
+      (a.upstream_name ? ' <span class="badge credits">' + esc(a.upstream_name) + '</span>' : '') + '</td>' +
       '<td><span class="pst ' + esc(st) + '">' + esc(rs.label || st) + '</span></td>' +
       '<td>' + esc(rs.detail || '') + '</td>' +
       '<td>完成 ' + (rs.today_done || 0) + ' 窗 · 待执行 ' + (rs.today_planned || 0) + (rs.today_failed ? ' · 失败 ' + rs.today_failed : '') + ' · ' + (rs.today_turns || 0) + ' 轮</td>' +
@@ -521,8 +522,10 @@ function buildAccounts() {
       '<div class="acc-head">' +
         '<span class="acc-name">' + esc(acc.nickname || '(未命名)') + '</span>' +
         '<code>' + esc(acc.uid.slice(0, 8)) + '</code>' +
+        (acc.upstream_name ? '<span class="badge credits" title="账号所属分组">' + esc(acc.upstream_name) + '</span>' : '') +
         badge +
         '<span class="badge credits">积分 ' + esc(acc.credits == null ? '—' : acc.credits) + '</span>' +
+        (acc.manual_cooling ? '<span class="badge warn" title="' + esc(acc.manual_reason || '') + '">手动冷却保护中 · 仍照常养号</span>' : '') +
         '<span class="acc-state pst ' + esc(st0) + '" title="' + esc(rs0.detail || '') + '">' + esc(rs0.label || st0) + '</span>' +
         '<span class="muted small">' + (acc.realm === 'global' ? '国际版' : '国内版') + '</span>' +
       '</div>' +
@@ -759,7 +762,7 @@ function fillConfigForm() {
   let sel = '<option value="">自动（优先别的可用账号）</option>';
   for (const a of (OV.accounts || [])) {
     sel += '<option value="' + esc(a.uid) + '"' + ((c.sim_account_uid || '') === a.uid ? ' selected' : '') + '>' +
-      esc((a.nickname || a.uid.slice(0, 8)) + (a.usable ? '' : '（不可用）')) + '</option>';
+      esc((a.nickname || a.uid.slice(0, 8)) + (a.upstream_name ? ' · ' + a.upstream_name : '') + (a.usable ? '' : '（不可用）')) + '</option>';
   }
   $('#cfgSimAccount').innerHTML = sel;
   $('#cfgSimModel').innerHTML = '';

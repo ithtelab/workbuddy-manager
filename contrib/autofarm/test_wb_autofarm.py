@@ -504,6 +504,21 @@ class PureTests(unittest.TestCase):
         self.assertEqual(af.account_block_reason(ok), '')
         self.assertIn('停用', af.account_block_reason(dict(ok, manual_disabled=True, manual_reason='x')))
         self.assertIn('冷却', af.account_block_reason(dict(ok, cooling=True)))
+        # WBM 手动冷却：只是从转发流量摘除，养号继续，不阻断
+        mc = dict(ok, manual_disabled=True,
+                  manual_reason='手动冷却（到期 2026-12-22T11:04:04.038704+00:00）：手动设置冷却')
+        self.assertTrue(af.is_manual_cooling(mc))
+        self.assertEqual(af.account_block_reason(mc), '')
+        self.assertEqual(af.account_block_reason(dict(mc, cooling=True)), '')
+        permanent = dict(ok, manual_disabled=True,
+                         manual_reason='手动冷却（到期 2099-12-31T23:59:59+00:00）：手动永久冷却')
+        self.assertTrue(af.is_manual_cooling(permanent))
+        self.assertEqual(af.account_block_reason(permanent), '')
+        # 普通手动停用 / 自定义原因里带“冷却”不代表手动冷却，仍阻断
+        not_mc = dict(ok, manual_disabled=True, manual_reason='上游冷却中，先摘掉')
+        self.assertFalse(af.is_manual_cooling(not_mc))
+        self.assertIn('停用', af.account_block_reason(not_mc))
+        self.assertFalse(af.is_manual_cooling(dict(ok, manual_disabled=False, manual_reason=mc['manual_reason'])))
         self.assertIn('重登', af.account_block_reason(dict(ok, needs_relogin=True)))
         self.assertIn('不在', af.account_block_reason(dict(ok, in_pool=False)))
         self.assertIn('禁用', af.account_block_reason(dict(ok, disabled=True)))
@@ -1025,6 +1040,61 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(g['text'])          # 模板句兜底
         self.assertEqual(g['model'], 'ext:mock-model')
         self.assertIsNone(g['credit'])
+
+    async def test_list_accounts_safe_merges_groups(self):
+        groups = [
+            {'id': None, 'name': '默认上游', 'is_default': True, 'auth_dir': os.environ['WB_AUTH_DIR']},
+            {'id': 2, 'name': 'ZHY', 'is_default': False, 'auth_dir': '/tmp/zhy-auths'},
+            {'id': 9, 'name': '坏分组', 'is_default': False, 'auth_dir': '/tmp/bad'},
+        ]
+        async def fake_list(upstream_id=None, user=None):
+            if upstream_id is None:
+                return {'accounts': [{'uid': 'u1', 'nickname': '默认号'}]}
+            if upstream_id == 2:
+                return {'accounts': [{'uid': 'u2', 'nickname': 'ZHY号'},
+                                     {'uid': 'u1', 'nickname': '重复号'}]}
+            raise RuntimeError('group unreachable')
+        with mock.patch.object(af, '_upstream_groups', return_value=groups), \
+                mock.patch.object(af.accounts_mod, 'list_accounts', side_effect=fake_list):
+            accs = await af.list_accounts_safe()
+        self.assertEqual([a['uid'] for a in accs], ['u1', 'u2'])
+        self.assertEqual(accs[0]['upstream_id'], None)
+        self.assertEqual(accs[0]['upstream_name'], '默认上游')
+        self.assertTrue(accs[0]['upstream_is_default'])
+        self.assertEqual(accs[1]['upstream_id'], 2)
+        self.assertEqual(accs[1]['upstream_name'], 'ZHY')
+        self.assertFalse(accs[1]['upstream_is_default'])
+
+    async def test_find_group_account_and_pick_sim_group(self):
+        g2 = os.path.join(TMP, 'group2-auths')
+        os.makedirs(g2, exist_ok=True)
+        with open(os.path.join(g2, 'workbuddy-u2.json'), 'w', encoding='utf-8') as f:
+            json.dump({'account': {'uid': 'u2', 'nickname': 'ZHY号'},
+                       'auth': {'accessToken': 'tok', 'refreshToken': 'rt',
+                                'expiresAt': int(time.time()) + 3600}}, f)
+        groups = [
+            {'id': None, 'name': '默认上游', 'is_default': True, 'auth_dir': os.environ['WB_AUTH_DIR']},
+            {'id': 2, 'name': 'ZHY', 'is_default': False, 'auth_dir': g2},
+        ]
+        with mock.patch.object(af, '_upstream_groups', return_value=groups):
+            grp, acct = af._find_group_account('u2', 2)
+            self.assertEqual(grp['id'], 2)
+            self.assertEqual(acct['uid'], 'u2')
+            self.assertEqual(str(af._group_auth_dir(grp)), g2)
+            grp_auto, acct_auto = af._find_group_account('u2')
+            self.assertEqual(grp_auto['id'], 2)
+            self.assertEqual(acct_auto['uid'], 'u2')
+            self.assertEqual(af._find_group_account('u2', 3), (None, None))
+        accounts = [
+            {'uid': 'u1', 'nickname': '一号', 'realm': 'cn', 'upstream_id': None, 'credits': 10},
+            {'uid': 'u2', 'nickname': 'ZHY号', 'realm': 'cn', 'upstream_id': 2, 'credits': 20},
+        ]
+        uid, nick, gid = af._pick_sim_account('u1', accounts, 'u2', 'glm-5.3-flash')
+        self.assertEqual((uid, nick, gid), ('u2', 'ZHY号', 2))
+        uid, nick, gid = af._pick_sim_account('u2', accounts, '', 'glm-5.3-flash')
+        self.assertEqual((uid, gid), ('u1', None))
+        uid, nick, gid = af._pick_sim_account('u3', accounts, '', 'glm-5.3-flash')
+        self.assertEqual((uid, gid), ('u2', 2))
 
     async def test_workbuddy_provider_ignores_external(self):
         af.save_config({'sim_provider': 'workbuddy'})

@@ -2095,17 +2095,37 @@ def account_risk_flags(acct: dict | None, prof: dict | None = None) -> list[str]
     return flags
 
 
+_MANUAL_COOLING_RE = re.compile(r'^手动冷却（到期 [^）]+）：')
+
+
+def is_manual_cooling(a: dict | None) -> bool:
+    """是否是 WBM 账号页「强制设定冷却」写入的手动冷却。
+
+    这种状态表现为 manual_disabled=True 且 manual_reason 形如
+    「手动冷却（到期 ...）：原因」，目的是把账号从转发流量里摘除、避免风控；
+    养号是模拟正常用户对话帮助恢复状态，冷却期间仍应继续，因此不视为不可用。
+    用户手动「临时停用」的 manual_disabled（无该前缀）仍然阻断。
+    """
+    if not a or not a.get('manual_disabled'):
+        return False
+    return bool(_MANUAL_COOLING_RE.match(str(a.get('manual_reason') or '')))
+
+
 def account_block_reason(a: dict) -> str:
-    """账号当前是否不宜发起养号对话；可用返回空串，否则返回原因。"""
+    """账号当前是否不宜发起养号对话；可用返回空串，否则返回原因。
+
+    注意：手动冷却（is_manual_cooling）不算阻断，冷却保护期间仍照常养号。
+    """
     if a.get('needs_relogin'):
         return '登录态失效，需重登'
     if a.get('disabled'):
         reason = str(a.get('disabled_reason') or '').strip()
         return '上游已禁用该账号' + (f'：{reason}' if reason else '')
-    if a.get('manual_disabled'):
+    manual_cooling = is_manual_cooling(a)
+    if a.get('manual_disabled') and not manual_cooling:
         reason = str(a.get('manual_reason') or '').strip()
-        return '已停用/冷却中' + (f'：{reason}' if reason else '')
-    if a.get('cooling'):
+        return '已停用' + (f'：{reason}' if reason else '')
+    if a.get('cooling') and not manual_cooling:
         return '冷却中'
     if a.get('in_pool') is False:
         return '不在上游账号池中'
@@ -2114,14 +2134,67 @@ def account_block_reason(a: dict) -> str:
     return ''
 
 
-async def list_accounts_safe() -> list[dict]:
-    """拿账号列表（与面板账号页同一份数据：本地授权 + 上游 /status）。"""
+# 发送账号对话时未显式指定分组：按 uid 在所有分组里查找
+_GROUP_AUTO = object()
+
+
+def _upstream_groups() -> list[dict]:
     try:
-        payload = await accounts_mod.list_accounts(upstream_id=None, user={'role': 'admin'})
-        return list(payload.get('accounts') or [])
+        return list(upstreamsvc.list_upstreams(include_default=True))
     except Exception as exc:  # noqa: BLE001
-        logger.warning('autofarm list_accounts failed: %s', exc)
-        return []
+        logger.warning('autofarm list_upstreams failed: %s', exc)
+        return [upstreamsvc.default_upstream()]
+
+
+def _group_auth_dir(group: dict) -> Path:
+    raw = str(group.get('auth_dir') or '').strip()
+    return Path(raw) if raw else Path(config.AUTH_DIR)
+
+
+def _find_group_account(uid: str, upstream_id=_GROUP_AUTO) -> tuple[dict | None, dict | None]:
+    """按分组查找账号（返回 group, acct）；uid 在组内唯一。"""
+    groups = _upstream_groups()
+    if upstream_id is not _GROUP_AUTO:
+        groups = [g for g in groups if g.get('id') == upstream_id]
+    for g in groups:
+        try:
+            bucket = grouppool._load_group_accounts(_group_auth_dir(g))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('autofarm load group accounts failed group=%s: %s', g.get('id'), exc)
+            continue
+        for a in bucket:
+            if str(a.get('uid')) == str(uid):
+                return g, a
+    return None, None
+
+
+async def list_accounts_safe() -> list[dict]:
+    """拿所有分组的账号列表（与面板账号页同一份数据：本地授权 + 上游 /status）。
+
+    每个账号带 `upstream_id` / `upstream_name`；默认分组 id 为 None。
+    同一 uid 若出现在多个分组只保留先出现的一份，避免重复养同一账号。
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    groups = _upstream_groups()
+    for g in groups:
+        gid = g.get('id')
+        try:
+            payload = await accounts_mod.list_accounts(upstream_id=gid, user={'role': 'admin'})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('autofarm list_accounts group=%s failed: %s', gid, exc)
+            continue
+        for a in payload.get('accounts') or []:
+            uid = str(a.get('uid') or '')
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            item = dict(a)
+            item['upstream_id'] = gid
+            item['upstream_name'] = str(g.get('name') or '')
+            item['upstream_is_default'] = bool(g.get('is_default'))
+            out.append(item)
+    return out
 
 
 def _account_label(acct: dict) -> str:
@@ -2181,6 +2254,7 @@ async def send_account_chat(
     temperature: float | None = None,
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
+    upstream_id=_GROUP_AUTO,
 ) -> dict:
     """以指定账号身份发一次对话（非流式聚合）。
 
@@ -2188,14 +2262,10 @@ async def send_account_chat(
     'prompt_tokens', 'completion_tokens', 'latency_ms'}`；失败 `{'ok': False, 'error', ...}`。
     每次调用都会写入 WBM 的请求日志（key=None，与测试台同口径）与用量。
     """
-    up = upstreamsvc.default_upstream()
-    auth_dir = Path(str(up.get('auth_dir') or config.AUTH_DIR))
-    try:
-        bucket = grouppool._load_group_accounts(auth_dir)
-    except Exception as exc:  # noqa: BLE001
-        return {'ok': False, 'error': f'读取账号目录失败：{exc}'}
-    acct = next((a for a in bucket if str(a.get('uid')) == str(uid)), None)
+    group, acct = _find_group_account(uid, upstream_id)
     if acct is None:
+        if group is None and upstream_id is not _GROUP_AUTO:
+            return {'ok': False, 'error': '账号所在分组不存在'}
         return {'ok': False, 'error': '账号不存在或授权文件已被移除'}
     label = _account_label(acct)
 
@@ -2355,22 +2425,28 @@ def fallback_user_line(topic: str, turn: int) -> str:
     return pool[(max(1, turn) - 1) % len(pool)]
 
 
-def _pick_sim_account(uid: str, accounts: list[dict], sim_account: str, sim_model: str) -> tuple[str, str]:
-    """挑一个“用户模拟器”用的账号。默认：另一个可用账号（同版本优先），找不到用本号。"""
+def _pick_sim_account(uid: str, accounts: list[dict], sim_account: str, sim_model: str) -> tuple[str, str, object]:
+    """挑一个“用户模拟器”用的账号，返回 (uid, nickname, upstream_id)。
+
+    默认：另一个可用账号（同版本优先），找不到用本号。
+    """
     usable = [a for a in accounts if not account_block_reason(a)]
     if sim_account:
-        if any(str(a.get('uid')) == sim_account for a in usable):
-            return sim_account, ''
+        hit = next((a for a in usable if str(a.get('uid')) == sim_account), None)
+        if hit is not None:
+            return sim_account, str(hit.get('nickname') or ''), hit.get('upstream_id', _GROUP_AUTO)
         # 指定的账号不可用：退回本号
     req_realm, _bare = grouppool.split_model_realm(sim_model or 'glm-5.3-flash')
     others = [a for a in usable if str(a.get('uid')) != uid and str(a.get('realm') or 'cn') == req_realm]
     if others:
         # 优先积分多的，减少“一句没说完就没额度”的可能
         others.sort(key=lambda a: -(a.get('credits') or 0))
-        return str(others[0].get('uid')), str(others[0].get('nickname') or '')
-    if any(str(a.get('uid')) == uid for a in usable):
-        return uid, ''
-    return '', ''
+        pick = others[0]
+        return str(pick.get('uid')), str(pick.get('nickname') or ''), pick.get('upstream_id', _GROUP_AUTO)
+    own = next((a for a in usable if str(a.get('uid')) == uid), None)
+    if own is not None:
+        return uid, '', own.get('upstream_id', _GROUP_AUTO)
+    return '', '', _GROUP_AUTO
 
 
 def build_sim_messages(persona: str, persona_def: dict, persona_desc: str, topic: str,
@@ -2578,6 +2654,7 @@ async def generate_user_line(
     sim_account: str,
     sim_model: str,
     time_hint: str = '',
+    sim_upstream_id=_GROUP_AUTO,
 ) -> dict:
     """生成“用户”的下一句话。
 
@@ -2627,7 +2704,7 @@ async def generate_user_line(
     messages = build_sim_messages(persona, persona_def, persona_desc, topic, history, turn, total,
                                   background=bg, style=style, occupation=occ, time_hint=time_hint)
     res = await send_account_chat(sim_uid, messages, sim_model, uuid.uuid4().hex,
-                                  temperature=0.95, max_tokens=220)
+                                  temperature=0.95, max_tokens=220, upstream_id=sim_upstream_id)
     if res.get('ok'):
         text = clean_user_line(str(res.get('content') or ''))
         if text:
@@ -3111,6 +3188,7 @@ async def _execute_window_inner(wid: int) -> None:
         sim_provider = str(cfg.get('sim_provider') or 'external')
         sim_model = str(cfg.get('sim_model') or 'glm-5.3-flash')
         sim_account = ''
+        sim_upstream_id = _GROUP_AUTO
         script_lines: list[str] = []
         script_meta: dict = {}
         # ① 外部系统直接给的台词（run-now 的 user_lines）优先
@@ -3136,7 +3214,8 @@ async def _execute_window_inner(wid: int) -> None:
                 script_model = str(script.get('model') or f"ext:{cfg.get('ext_model') or ''}")
         # ③ WorkBuddy 账号引擎（provider=workbuddy，或 external 未配置时的回落）才选“编剧账号”
         if sim_provider == 'workbuddy' or (sim_provider == 'external' and not ext_configured(cfg)):
-            sim_account, _sim_nick = _pick_sim_account(uid, accounts, str(cfg.get('sim_account_uid') or ''), sim_model)
+            sim_account, _sim_nick, sim_upstream_id = _pick_sim_account(
+                uid, accounts, str(cfg.get('sim_account_uid') or ''), sim_model)
 
         history: list[dict] = []
         for turn in range(1, target_turns + 1):
@@ -3155,7 +3234,7 @@ async def _execute_window_inner(wid: int) -> None:
                     uid=uid, prof=prof, persona=persona, persona_def=persona_def,
                     persona_desc=persona_desc, topic=topic, history=history,
                     turn=turn, total=target_turns, sim_account=sim_account, sim_model=sim_model,
-                    time_hint=time_hint,
+                    time_hint=time_hint, sim_upstream_id=sim_upstream_id,
                 )
             user_text = str(gen.get('text') or '').strip() or fallback_user_line(topic, turn)
             seq += 1
@@ -3168,7 +3247,8 @@ async def _execute_window_inner(wid: int) -> None:
                 credits_total += float(gen_credit)
 
             # 2) 发给目标账号，拿回复
-            res = await send_account_chat(uid, history, model, conv_id)
+            res = await send_account_chat(uid, history, model, conv_id,
+                                          upstream_id=acct.get('upstream_id', _GROUP_AUTO))
             if not res.get('ok'):
                 err_text = str(res.get('error') or '模型调用失败')
                 seq += 1
@@ -3505,8 +3585,11 @@ async def api_overview(user: dict = Depends(security.current_user)) -> dict:
             'credits': a.get('credits'),
             'usable': not block,
             'block_reason': block,
+            'upstream_id': a.get('upstream_id'),
+            'upstream_name': str(a.get('upstream_name') or ''),
             'in_pool': bool(a.get('in_pool')),
             'manual_disabled': bool(a.get('manual_disabled')),
+            'manual_cooling': is_manual_cooling(a),
             'manual_reason': str(a.get('manual_reason') or ''),
             'cooling': bool(a.get('cooling')),
             'cool_remaining_sec': int(a.get('cool_remaining_sec') or 0),
@@ -3523,8 +3606,8 @@ async def api_overview(user: dict = Depends(security.current_user)) -> dict:
         accounts.append({
             'uid': uid, 'nickname': str(prof.get('nickname') or ''),
             'realm': 'cn', 'credits': None, 'usable': False,
-            'block_reason': '账号已不在授权目录中', 'in_pool': False,
-            'manual_disabled': False, 'manual_reason': '', 'cooling': False,
+            'block_reason': '账号已不在授权目录中', 'upstream_id': None, 'upstream_name': '', 'in_pool': False,
+            'manual_disabled': False, 'manual_cooling': False, 'manual_reason': '', 'cooling': False,
             'cool_remaining_sec': 0, 'needs_relogin': False, 'disabled': False,
             'disabled_reason': '', 'risk_flags': account_risk_flags(None, prof), 'profile': prof,
         })
@@ -3936,11 +4019,17 @@ async def playground_chat_with_account(request: Request,
     max_tokens = raw.get('max_tokens')
     raw_effort = raw.get('reasoning_effort')
     effort = _normalise_reasoning_effort(raw_effort)
+    pg_upstream = _GROUP_AUTO
+    if raw.get('upstream_id') is not None and raw.get('upstream_id') != '':
+        try:
+            pg_upstream = int(raw['upstream_id'])
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail='upstream_id 不合法')
     res = await send_account_chat(
         account_uid, messages, qualified, uuid.uuid4().hex,
         temperature=float(temp) if isinstance(temp, (int, float)) and not isinstance(temp, bool) else None,
         max_tokens=int(max_tokens) if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) else None,
-        reasoning_effort=effort,
+        reasoning_effort=effort, upstream_id=pg_upstream,
     )
     if not res.get('ok'):
         raise HTTPException(status_code=502, detail=str(res.get('error') or '上游调用失败'))
