@@ -509,6 +509,17 @@ class PureTests(unittest.TestCase):
         self.assertIn('禁用', af.account_block_reason(dict(ok, disabled=True)))
         self.assertIn('风控', af.account_block_reason(dict(ok, refresh_risk={'x': 1})))
 
+    def test_personas_public_bands(self):
+        pub = af._personas_public()
+        self.assertEqual(pub['elderly']['bands'], [[6.0, 21.0]])
+        self.assertEqual(len(pub['middle']['bands']), 3)
+        self.assertEqual(pub['middle']['bands_weekend'], [[8.0, 22.5]])
+        self.assertEqual(pub['teen']['bands'], [[17.0, 24.0]])
+        self.assertEqual(pub['teen']['bands_weekend'], [[9.0, 24.0]])
+        grad = pub['youth']['stages']['graduate']
+        self.assertEqual(grad['bands'], [[7.5, 8.5], [12.0, 13.5], [19.0, 24.0]])
+        self.assertEqual(grad['bands_weekend'], [[9.0, 24.0]])
+
     def test_plan_day_windows_shape(self):
         now = _ts(2026, 12, 19, 9, 0)
         prof = af.normalise_profile('u1', {

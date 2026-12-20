@@ -3462,6 +3462,28 @@ def _pool_summary(accounts: list[dict], cfg: dict, today_stats: dict,
     }
 
 
+def _bands_json(bands) -> list[list[float]]:
+    return [[float(a), float(b)] for a, b in (bands or [])]
+
+
+def _personas_public() -> dict:
+    """人设/子阶段给前端的公开信息（含默认活跃时段，供账号卡片即时预览）。"""
+    out: dict = {}
+    for code, P in PERSONAS.items():
+        out[code] = {
+            'name': P['name'], 'desc': P['desc'], 'topics': P['topics'],
+            'bands': _bands_json(PERSONA_BANDS.get(code)),
+            'bands_weekend': _bands_json(PERSONA_BANDS_WEEKEND.get(code)),
+            'stages': {
+                sc: {'name': S['name'], 'desc': S['desc'], 'scenes': S['scenes'],
+                     'bands': _bands_json(S.get('bands')),
+                     'bands_weekend': _bands_json(S.get('bands_weekend'))}
+                for sc, S in (PERSONA_STAGES.get(code) or {}).items()
+            },
+        }
+    return out
+
+
 @router.get('/overview')
 async def api_overview(user: dict = Depends(security.current_user)) -> dict:
     cfg = get_config()
@@ -3519,12 +3541,7 @@ async def api_overview(user: dict = Depends(security.current_user)) -> dict:
     return {
         'now': now,
         'config': public_config(cfg),
-        'personas': {
-            code: {'name': P['name'], 'desc': P['desc'], 'topics': P['topics'],
-                   'stages': {sc: {'name': S['name'], 'desc': S['desc'], 'scenes': S['scenes']}
-                              for sc, S in (PERSONA_STAGES.get(code) or {}).items()}}
-            for code, P in PERSONAS.items()
-        },
+        'personas': _personas_public(),
         'occupations': {
             code: {'name': O['name'], 'roles': O['roles'], 'scenes': O['scenes']}
             for code, O in OCCUPATIONS.items()

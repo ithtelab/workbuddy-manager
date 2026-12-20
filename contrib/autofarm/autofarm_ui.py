@@ -407,6 +407,67 @@ function fillStageOptions(card, personaCode, curStage) {
   wrap.style.display = Object.keys(stages).length ? '' : 'none';
 }
 
+function fmtHour(v) {
+  const n = Number(v);
+  if (!isFinite(n)) return '';
+  const h = Math.floor(n), m = Math.round((n - h) * 60);
+  return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+}
+function fmtBands(bands) {
+  return (bands || []).map(b => fmtHour(b[0]) + '–' + fmtHour(b[1])).join('、');
+}
+function personaBandSet(persona, stage) {
+  const p = (OV.personas || {})[persona] || {};
+  const sd = (p.stages || {})[stage] || null;
+  const wd = (sd && sd.bands && sd.bands.length) ? sd.bands : (p.bands || []);
+  const we = (sd && sd.bands_weekend && sd.bands_weekend.length) ? sd.bands_weekend
+    : ((p.bands_weekend && p.bands_weekend.length) ? p.bands_weekend : wd);
+  if (!wd.length) return null;  // custom / 未选人设：用档案 active_start–active_end
+  return {wd: wd, we: we};
+}
+function clipBands(bands, start, end) {
+  const out = [];
+  for (const [a, b] of bands) {
+    const ca = Math.max(a, start), cb = Math.min(b, end);
+    if (cb - ca >= 0.25) out.push([ca, cb]);
+  }
+  return out;
+}
+function renderBands(card) {
+  const el = $('.f-bands', card);
+  if (!el) return;
+  const persona = $('.f-persona', card).value;
+  const stageSel = $('.f-stage', card);
+  const stage = stageSel ? stageSel.value : '';
+  let start = Number($('.f-start', card).value), end = Number($('.f-end', card).value);
+  if (!isFinite(start)) start = 8;
+  if (!isFinite(end)) end = 23;
+  const def = personaBandSet(persona, stage);
+  let wd, we, note = '';
+  if (!def) {
+    wd = [[start, end]];
+    we = wd;
+    note = '（自定义/未选人设，按下方数值）';
+  } else {
+    wd = def.wd;
+    we = def.we;
+    if (!(start === 8 && end === 23)) {
+      const cw = clipBands(wd, start, end), ce = clipBands(we, start, end);
+      if (cw.length || ce.length) {
+        wd = cw.length ? cw : wd;
+        we = ce.length ? ce : we;
+        note = '（人设时段，经下方收窄）';
+      } else {
+        note = '（收窄时段与人设无交集，仍按人设默认）';
+      }
+    } else {
+      note = '（人设默认；下方 8~23 = 不额外收窄）';
+    }
+  }
+  const same = JSON.stringify(wd) === JSON.stringify(we);
+  el.textContent = (same ? fmtBands(wd) : '工作日 ' + fmtBands(wd) + '；周末 ' + fmtBands(we)) + note;
+}
+
 function rotationText(prof) {
   if (!prof || !prof.persona_auto) return '';
   const p = (OV.personas || {})[prof.persona] || {};
@@ -474,7 +535,8 @@ function buildAccounts() {
         '<label class="fld"><span>每天窗口数（随机 1~N）</span><select class="f-windows">' + winOpts + '</select></label>' +
         '<label class="fld"><span>加权（默认 1）</span><input type="number" class="f-weight" min="1" max="5" value="' + esc(prof.weight || 1) + '"></label>' +
         '<label class="fld"><span>每窗轮数</span><span><input type="number" class="f-tmin" min="1" max="10" value="' + esc(prof.turns_min || 2) + '"> ~ <input type="number" class="f-tmax" min="1" max="20" value="' + esc(prof.turns_max || 5) + '"></span></label>' +
-        '<label class="fld"><span>活跃时段（点；默认按人设，可收窄）</span><span><input type="number" class="f-start" min="0" max="23" value="' + esc(prof.active_start == null ? 8 : prof.active_start) + '"> ~ <input type="number" class="f-end" min="1" max="24" value="' + esc(prof.active_end == null ? 23 : prof.active_end) + '"></span></label>' +
+        '<label class="fld"><span>活跃时段（按人设/子阶段自动变化）</span><span class="f-bands muted small" style="max-width:420px">…</span></label>' +
+        '<label class="fld"><span>时段收窄（可选；默认 8~23 = 不额外收窄）</span><span><input type="number" class="f-start" min="0" max="23" value="' + esc(prof.active_start == null ? 8 : prof.active_start) + '"> ~ <input type="number" class="f-end" min="1" max="24" value="' + esc(prof.active_end == null ? 23 : prof.active_end) + '"></span></label>' +
         '<label class="chk"><input type="checkbox" class="f-enabled"' + (prof.enabled ? ' checked' : '') + '> 启用该账号</label>' +
         '<label class="chk" title="标记后会视为受限/风控账号：在它允许的时段内每天多排 1~2 次对话（限流/冷却不算）"><input type="checkbox" class="f-riskflag"' + (prof.risk_flag ? ' checked' : '') + '> 标记风控/受限（+1~2 次）</label>' +
       '</div>' +
@@ -515,9 +577,12 @@ function buildAccounts() {
     };
     syncCustom();
     syncStage();
-    $('.f-persona', card).addEventListener('change', () => { syncStage(); renderChips(card); syncCustom(); });
-    $('.f-stage', card).addEventListener('change', () => renderChips(card));
+    renderBands(card);
+    $('.f-persona', card).addEventListener('change', () => { syncStage(); renderChips(card); syncCustom(); renderBands(card); });
+    $('.f-stage', card).addEventListener('change', () => { renderChips(card); renderBands(card); });
     $('.f-occupation', card).addEventListener('change', () => renderChips(card));
+    $('.f-start', card).addEventListener('input', () => renderBands(card));
+    $('.f-end', card).addEventListener('input', () => renderBands(card));
     $('.f-save', card).addEventListener('click', () => saveProfile(card, false));
     $('.f-run', card).addEventListener('click', () => runNow(card));
   }
