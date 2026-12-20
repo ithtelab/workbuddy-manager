@@ -1,0 +1,25 @@
+name: apply-autofarm-fix3
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-autofarm-fix3.yml'
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/autofarm-extension
+      - name: apply patch and push
+        run: |
+          set -euo pipefail
+          base64 -d .github/autofarm-fix3.b64 | xz -d > /tmp/patch.diff
+          echo "0e38c9c9ffae82e7f69883a8467143bfdd03439b396f35109f643be08b069572  /tmp/patch.diff" | sha256sum -c -
+          git apply --check /tmp/patch.diff
+          git apply /tmp/patch.diff
+          git rm -q .github/autofarm-fix3.b64 .github/workflows/apply-autofarm-fix3.yml
+          git add contrib/autofarm
+          git -c user.name="Ebner321" -c user.email="Ebner321@users.noreply.github.com" commit -m "feat(autofarm): configurable toggle for farming during manual cooling"
+          git push origin HEAD:feat/autofarm-extension
