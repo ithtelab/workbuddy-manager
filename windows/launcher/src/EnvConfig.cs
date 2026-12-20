@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -94,6 +94,43 @@ namespace WorkBuddyLauncher
             if (!portSet) { lines.Add("WB_MANAGER_PORT=" + port); }
 
             File.WriteAllLines(envPath, lines.ToArray(), new UTF8Encoding(false));
+        }
+
+        /// 桌面端账号切换（可选）：幂等写 WB_DESKTOP_AUTH_DIR 到 .env。
+        /// 路径含空格（"Application Support"）但 .env 的解析按整行取值，无需加引号。
+        /// 取消启用时传 null/空，删掉该行（恢复默认关闭，不留下半截配置）。
+        private static readonly Regex DesktopAuthDirLine =
+            new Regex(@"^\s*WB_DESKTOP_AUTH_DIR\s*=\s*.*$");
+
+        public static void WriteDesktopAuthDir(string envPath, string authDir)
+        {
+            var lines = new List<string>();
+            if (File.Exists(envPath)) { lines.AddRange(File.ReadAllLines(envPath, Encoding.UTF8)); }
+
+            bool set = false;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                if (DesktopAuthDirLine.IsMatch(lines[i]))
+                {
+                    if (string.IsNullOrWhiteSpace(authDir)) { lines.RemoveAt(i); i--; }
+                    else { lines[i] = "WB_DESKTOP_AUTH_DIR=" + authDir; }
+                    set = true;
+                }
+            }
+            if (!set && !string.IsNullOrWhiteSpace(authDir))
+            {
+                lines.Add("# WorkBuddy 桌面端账号切换（安装向导勾选启用）");
+                lines.Add("WB_DESKTOP_AUTH_DIR=" + authDir);
+            }
+            File.WriteAllLines(envPath, lines.ToArray(), new UTF8Encoding(false));
+        }
+
+        /// Windows 桌面端 auth 目录（WorkBuddy app.asar 确认）：%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth
+        public static string DefaultDesktopAuthDir()
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(local)) { return null; }
+            return System.IO.Path.Combine(local, "CodeBuddyExtension", "Data", "Public", "auth");
         }
 
         /// 探测与打开浏览器用的主机：把监听地址归一化为**本机可连接**的地址。
