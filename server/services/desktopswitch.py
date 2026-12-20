@@ -126,6 +126,27 @@ def config_dir(product: str) -> Path:
     return base / ('.workbuddy' if product == 'cn' else '.workbuddy-ai')
 
 
+def auth_paths(product: str) -> list[Path]:
+    """某产品所有需要写入的 .info 路径。
+
+    WorkBuddy 5.13.1+ 把登录态从 CodeBuddyExtension/Data/Public/auth 迁移到了
+    产品配置目录下的 auth/（~/.workbuddy/auth、~/.workbuddy-ai/auth），并留下
+    `.migrated` 标记；旧版本仍读老路径。两个都写，兼容所有版本。
+
+    顺序：新路径优先（当前生效），老路径随后（兼容 5.9–5.13.0）。
+    """
+    auth_id = PRODUCTS[product]['auth_id']
+    out: list[Path] = []
+    # 新路径（5.13.1+）：配置目录/auth/<auth-id>.info
+    new = config_dir(product) / 'auth' / (auth_id + '.info')
+    out.append(new)
+    # 老路径（<=5.13.0）：容器挂载点或 CodeBuddyExtension/Data/Public/auth
+    old = auth_dir() / (auth_id + '.info')
+    if old != new and old not in out:
+        out.append(old)
+    return out
+
+
 def cdp_port() -> int:
     try:
         return int(os.environ.get('WB_DESKTOP_CDP_PORT', '') or DEFAULT_CDP_PORT)
@@ -359,27 +380,27 @@ def _cdp_reload(port: int) -> bool:
 def check_writable() -> tuple[bool, str]:
     """检查桌面登录态目录是否可写（供前端"诊断权限"用）。
 
+    检查所有产品（cn/global）的新旧路径，任一存在且可写即可。
     返回 (可写, 详情)。沙箱 / Docker 里通常不可写，给出清晰原因。
     """
-    d = auth_dir()
-    target = d / (PRODUCTS['cn']['auth_id'] + '.info')
-    if not d.is_dir():
-        return False, f'桌面登录态目录不存在：{d}（本机未安装 WorkBuddy 桌面端？）'
-    if target.exists():
+    dirs: list[Path] = []
+    for product in PRODUCTS:
+        for p in auth_paths(product):
+            if p.parent.is_dir() and p.parent not in dirs:
+                dirs.append(p.parent)
+    if not dirs:
+        return False, ('桌面登录态目录不存在（本机未安装 WorkBuddy 桌面端？'
+                       '或容器未挂载宿主 auth 目录？）')
+    first_err = ''
+    for d in dirs:
+        probe = d / '.wb-manager-write-test'
         try:
-            with open(target, 'r+b'):
-                pass
-            return True, f'可写：{target}'
+            probe.write_text('')
+            probe.unlink()
+            return True, f'可写：{d}'
         except Exception as e:
-            return False, f'不可写：{target}（{type(e).__name__}: {e}）'
-    # 文件不存在时检查目录权限
-    probe = d / '.wb-manager-write-test'
-    try:
-        probe.write_text('')
-        probe.unlink()
-        return True, f'目录可写：{d}'
-    except Exception as e:
-        return False, f'目录不可写：{d}（{type(e).__name__}: {e}）'
+            first_err = first_err or f'{d}（{type(e).__name__}: {e}）'
+    return False, f'目录不可写：{first_err}'
 
 
 def _session_identity(path: Path) -> dict:
@@ -416,7 +437,9 @@ def desktop_status() -> dict:
       products: cn/global 各自的当前 uid、是否可切回、备份里的原账号信息
     """
     d = auth_dir()
-    mounted = d.is_dir()
+    # 5.13.1+ 新路径 ~/.workbuddy/auth 也要算"已挂载/存在"
+    dirs = [p.parent for product in PRODUCTS for p in auth_paths(product) if p.parent.is_dir()]
+    mounted = bool(dirs)
     writable = False
     hint = ''
     if not mounted:
@@ -430,8 +453,15 @@ def desktop_status() -> dict:
 
     products: dict[str, dict] = {}
     for key, meta in PRODUCTS.items():
-        auth_path = d / (meta['auth_id'] + '.info')
-        current = _session_identity(auth_path)
+        # 从新路径优先读当前登录身份，读不到再退回老路径
+        current: dict = {}
+        auth_path = auth_paths(key)[0]
+        for p in auth_paths(key):
+            ident = _session_identity(p)
+            if ident.get('uid'):
+                current = ident
+                auth_path = p
+                break
         rp = _restore_path(auth_path)
         backup: dict = {}
         if rp.is_file():
@@ -469,16 +499,25 @@ def switch_account(raw_account: dict, *, product: str | None = None,
     if chosen not in PRODUCTS:
         raise DesktopSwitchError(f'不支持的产品：{chosen}')
 
-    auth_path = auth_dir() / (PRODUCTS[chosen]['auth_id'] + '.info')
-    if not auth_path.parent.is_dir():
+    paths = auth_paths(chosen)
+    writable_paths = [p for p in paths if p.parent.is_dir()]
+    if not writable_paths:
         raise DesktopSwitchError(
-            f'桌面登录态目录不存在：{auth_path.parent}。'
+            f'桌面登录态目录不存在：{[str(p.parent) for p in paths]}。'
             '切换功能需要在装有 WorkBuddy 桌面端的宿主机上运行；'
             'Docker 部署请设置 WB_DESKTOP_AUTH_DIR 指向宿主机的 auth 目录。')
-    # 只有可写才允许切换
+    # 只有至少一个目标目录可写才允许切换
     writable, detail = check_writable()
     if not writable:
         raise DesktopSwitchError(f'桌面登录态不可写，禁止切换：{detail}')
+
+    # 优先从新路径读旧会话（5.13.1+ 生效），读不到再退回老路径；
+    # 备份 / 继承字段都基于这个"真实生效"的会话。
+    auth_path = writable_paths[0]
+    for p in writable_paths:
+        if p.is_file():
+            auth_path = p
+            break
 
     uid = account['account']['uid']
     prev: dict | None = None
@@ -501,24 +540,39 @@ def switch_account(raw_account: dict, *, product: str | None = None,
             pass  # 备份失败不阻断切换
     session = build_session(account, prev)
 
+    # 双写：新路径（当前生效）+ 老路径（兼容旧版）。哪个目录存在写哪个，
+    # 目录不存在就跳过（容器里可能只挂了其中一个）。
+    written: list[str] = []
+    errors: list[str] = []
+    for p in writable_paths:
+        try:
+            _remove_logout_marker(p)
+            _atomic_write(p, session)
+            written.append(str(p))
+        except Exception as e:
+            errors.append(f'{p}: {e}')
+    if not written:
+        raise DesktopSwitchError(f'写入桌面登录态失败：{"; ".join(errors)}')
     try:
-        _remove_logout_marker(auth_path)
-        _atomic_write(auth_path, session)
         _update_snapshot(chosen, session)
-    except PermissionError as e:
-        raise DesktopSwitchError(
-            f'无法写入桌面登录态 {auth_path}：{e}。'
-            '如果 manager 运行在受限环境中，请在宿主机直接运行并设置 WB_DESKTOP_AUTH_DIR。') from e
-    except Exception as e:
-        raise DesktopSwitchError(f'写入桌面登录态失败：{e}') from e
+    except Exception:
+        pass
 
     reloaded = _cdp_reload(cdp_port()) if do_reload else False
+    name = account['account'].get('nickname') or uid
+    # WorkBuddy 5.13+ 已迁移到 ~/.workbuddy/auth，但它对外部文件变更的 fs.watch
+    # 在容器挂载卷上常常不触发，且默认没有开 CDP 端口。写文件是可靠的，但若没有
+    # CDP reload 成功，必须明确告诉用户重启桌面端才会真正切换 —— 不能让界面显示
+    # 「已切换」而用户桌面上还是旧账号（那是此前验收里最困惑的一点）。
+    suffix = '，桌面端已自动重载' if reloaded else '，请重启 WorkBuddy 桌面端后生效'
     return {
         'uid': uid,
         'product': chosen,
-        'auth_file': str(auth_path),
+        'auth_file': written[0],
+        'auth_files': written,
         'reload_triggered': reloaded,
-        'message': f"已切换到 {account['account'].get('nickname') or uid}（{chosen}）",
+        'message': f'已切换到 {name}（{chosen}）{suffix}',
+        'need_restart': not reloaded,
     }
 
 
@@ -526,9 +580,10 @@ def restore_account(product: str, *, do_reload: bool = True) -> dict:
     """从备份切回切换前的原账号。备份不存在 / 不可写时拒绝。"""
     if product not in PRODUCTS:
         raise DesktopSwitchError(f'不支持的产品：{product}')
-    auth_path = auth_dir() / (PRODUCTS[product]['auth_id'] + '.info')
-    rp = _restore_path(auth_path)
-    if not rp.is_file():
+    paths = auth_paths(product)
+    # 备份写在哪个路径就从哪个路径读（切换时对每个可写路径都做了备份）
+    rp = next((_restore_path(p) for p in paths if _restore_path(p).is_file()), None)
+    if rp is None:
         raise DesktopSwitchError('没有可切回的备份（本次会话之前未做过切换）')
     writable, detail = check_writable()
     if not writable:
@@ -542,12 +597,27 @@ def restore_account(product: str, *, do_reload: bool = True) -> dict:
     if not prev_uid or not isinstance(session, dict):
         raise DesktopSwitchError('备份缺少会话或 uid，无法切回')
     # 直接恢复整份原始 .info（含原账号 token）——uid 与凭据必须来自同一账号。
+    # 双写所有存在的路径，并清除所有备份。
+    written = 0
+    for p in paths:
+        if not p.parent.is_dir():
+            continue
+        try:
+            _atomic_write(p, session)
+            written += 1
+        except Exception:
+            pass
+    if not written:
+        raise DesktopSwitchError('切回失败：所有目标路径都不可写')
     try:
-        _atomic_write(auth_path, session)
         _update_snapshot(product, session)
-        rp.unlink()
-    except Exception as e:
-        raise DesktopSwitchError(f'切回失败：{e}') from e
+    except Exception:
+        pass
+    for p in paths:
+        try:
+            _restore_path(p).unlink()
+        except Exception:
+            pass
     reloaded = _cdp_reload(cdp_port()) if do_reload else False
     # nickname 可能是 WorkBuddy 的加密信封（{$wbEncrypted:1,...}），直接显示会很难看；
     # 只显示纯文本昵称，加密时用 uid 兜底。
@@ -558,5 +628,6 @@ def restore_account(product: str, *, do_reload: bool = True) -> dict:
         'uid': prev_uid,
         'product': product,
         'reload_triggered': reloaded,
-        'message': f'已切回 {nick}',
+        'message': f'已切回 {nick}' + ('，桌面端已自动重载' if reloaded else '，请重启 WorkBuddy 桌面端后生效'),
+        'need_restart': not reloaded,
     }

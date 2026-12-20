@@ -37,10 +37,13 @@ class AllEntrypointsDesktopSwitchTest(unittest.TestCase):
         self.assertIn('WB_DESKTOP_AUTH_DIR', src)
         self.assertIn('--disable', src)
         self.assertIn('--path', src)
-        # macOS / Windows / Linux 三条路径
+        # 老路径 + 新路径（5.13+ ~/.workbuddy/auth）
         self.assertIn('Library/Application Support/CodeBuddyExtension', src)
         self.assertIn('AppData/Local', src)
         self.assertIn('.local/share/CodeBuddyExtension', src)
+        self.assertIn('.workbuddy/auth', src)
+        self.assertIn('WB_DESKTOP_NEW_AUTH_HOST', src)
+        self.assertIn('WB_DESKTOP_NEW_AUTH_GLOBAL_HOST', src)
 
     def test_composes_are_valid_yaml(self) -> None:
         """挂载行缩进必须合法——曾出现 7 空格导致 compose 解析失败。"""
@@ -58,6 +61,10 @@ class AllEntrypointsDesktopSwitchTest(unittest.TestCase):
             src = _text(rel)
             self.assertIn('${WB_DESKTOP_AUTH_HOST:-/dev/null}', src, rel)
             self.assertIn('/host-workbuddy-auth', src, rel)
+            # 5.13+ 新路径也必须挂（新 CN + new global）
+            self.assertIn('${WB_DESKTOP_NEW_AUTH_HOST:-/dev/null}', src, rel)
+            self.assertIn('${WB_DESKTOP_NEW_AUTH_GLOBAL_HOST:-/dev/null}', src, rel)
+            self.assertIn('/app/.workbuddy/auth', src, rel)
             # 三条平台路径注释至少出现两条（Docker 单容器有完整三条）
             self.assertIn('CodeBuddyExtension', src, rel)
 

@@ -167,6 +167,12 @@ services:
       #   Linux:   ~/.local/share/CodeBuddyExtension/Data/Public/auth
       # 未设置时挂 /dev/null（is_dir=false），界面会提示引导；只有可写才允许切换。
       - ${WB_DESKTOP_AUTH_HOST:-/dev/null}:/host-workbuddy-auth
+      # WorkBuddy 5.13.1+ 把登录态迁到了产品配置目录的 auth/（见 .migrated 标记）：
+      #   CN=~/.workbuddy/auth、global=~/.workbuddy-ai/auth
+      # 容器里直接挂到 service 默认会写的位置（HOME=/app），无需额外环境变量。
+      # 旧版本仍读上面的 /host-workbuddy-auth，两个都挂 = 兼容新旧版本。
+      - ${WB_DESKTOP_NEW_AUTH_HOST:-/dev/null}:/app/.workbuddy/auth
+      - ${WB_DESKTOP_NEW_AUTH_GLOBAL_HOST:-/dev/null}:/app/.workbuddy-ai/auth
       # 上游**整个仓库目录**。一次挂载覆盖下面三件事（分开挂子路径会互相重叠，
       # 反而让权限语义变模糊）：
       #   · 读/写上游 config.json —— 管理端「设置」页保存的目标
