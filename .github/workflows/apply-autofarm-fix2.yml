@@ -1,0 +1,25 @@
+name: apply-autofarm-fix2
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-autofarm-fix2.yml'
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/autofarm-extension
+      - name: Apply patch and clean up
+        run: |
+          base64 -d .github/autofarm-fix2.b64 | xz -d > /tmp/autofarm-fix2.patch
+          echo "7ed4c463369e77596d183c2ef4a260827c86b289a847769dbccde6b9ff67e538  /tmp/autofarm-fix2.patch" | sha256sum -c -
+          git apply --whitespace=nowarn /tmp/autofarm-fix2.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/autofarm-fix2.b64 .github/workflows/apply-autofarm-fix2.yml
+          git add contrib/autofarm
+          git commit -m "fix(autofarm): keep farming cooled accounts and show all groups"
+          git push origin HEAD:feat/autofarm-extension
