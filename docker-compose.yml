@@ -151,7 +151,15 @@ services:
       # 不设该变量时，下面这行等价于原来的 `- ./data:/app/data`，老部署行为不变。
       # 切过去之后数据库不再落在宿主 ./data 里，取文件用：
       #   docker compose cp workbuddy-manager:/app/data/manager.db ./manager.db
-      - ${WB_DATA_VOLUME:-./data}:/app/data
+       - ${WB_DATA_VOLUME:-./data}:/app/data
+      # WorkBuddy 桌面端登录态目录（切换账号功能需要读写）。容器里的 ~ 是 Linux
+      # 路径，看不到宿主桌面目录，必须把宿主 auth 目录挂进来。在 .env 里设置
+      # WB_DESKTOP_AUTH_HOST 为对应平台的路径，再 docker compose up -d：
+      #   macOS:   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+      #   Windows: ~/AppData/Local/CodeBuddyExtension/Data/Public/auth
+      #   Linux:   ~/.local/share/CodeBuddyExtension/Data/Public/auth
+      # 未设置时挂 /dev/null（is_dir=false），界面会提示引导；只有可写才允许切换。
+      - ${WB_DESKTOP_AUTH_HOST:-/dev/null}:/host-workbuddy-auth
       # 上游**整个仓库目录**。一次挂载覆盖下面三件事（分开挂子路径会互相重叠，
       # 反而让权限语义变模糊）：
       #   · 读/写上游 config.json —— 管理端「设置」页保存的目标

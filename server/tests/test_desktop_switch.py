@@ -162,6 +162,79 @@ class DesktopSwitchPlatformPathTest(unittest.TestCase):
                  mock.patch.object(desktopswitch.platform, 'system', return_value='Darwin'):
                 self.assertEqual(desktopswitch.auth_dir(), win_auth)
 
+    def test_container_mount_preferred(self) -> None:
+        """容器挂载点存在且有 .info 时，优先用它（容器形态写宿主桌面态）。"""
+        self._reset_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / 'host-workbuddy-auth'
+            mount.mkdir()
+            (mount / 'workbuddy-desktop.info').write_text('{}')
+            with mock.patch.dict(os.environ, {'WB_DESKTOP_MOUNT_DIR': str(mount)}), \
+                 mock.patch.object(desktopswitch.platform, 'system', return_value='Linux'):
+                self.assertEqual(desktopswitch.auth_dir(), mount)
+
+    def test_switch_creates_backup_and_restore(self) -> None:
+        """切换前整份备份原账号，切回后 uid 与 token 都恢复。"""
+        self._reset_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, {
+                'WB_DESKTOP_AUTH_DIR': str(root),
+                'WB_DESKTOP_CONFIG_DIR': str(root),
+                'WB_DESKTOP_CDP_PORT': '59999',
+            }):
+                # 先切到账号 A
+                acc_a = _account()
+                acc_a['account']['uid'] = 'uid-A'
+                acc_a['account']['nickname'] = '甲'
+                acc_a['auth']['accessToken'] = 'token-A'
+                desktopswitch.switch_account(acc_a, do_reload=False)
+                info = root / 'workbuddy-desktop.info'
+                before = json.loads(info.read_text(encoding='utf-8'))
+                self.assertEqual(before['account']['uid'], 'uid-A')
+
+                # 再切到账号 B，应备份 A
+                acc_b = _account()
+                acc_b['account']['uid'] = 'uid-B'
+                acc_b['account']['nickname'] = '乙'
+                acc_b['auth']['accessToken'] = 'token-B'
+                desktopswitch.switch_account(acc_b, do_reload=False)
+                after = json.loads(info.read_text(encoding='utf-8'))
+                self.assertEqual(after['account']['uid'], 'uid-B')
+                st = desktopswitch.desktop_status()
+                self.assertEqual(st['products']['cn']['current_uid'], 'uid-B')
+                self.assertTrue(st['products']['cn']['can_restore'])
+                self.assertEqual(st['products']['cn']['restore_uid'], 'uid-A')
+
+                # 切回：uid 与 token 都应恢复成 A
+                r = desktopswitch.restore_account('cn', do_reload=False)
+                self.assertEqual(r['uid'], 'uid-A')
+                restored = json.loads(info.read_text(encoding='utf-8'))
+                self.assertEqual(restored['account']['uid'], 'uid-A')
+                self.assertEqual(restored['auth']['accessToken'], 'token-A')
+                self.assertFalse(desktopswitch.desktop_status()['products']['cn']['can_restore'])
+
+    def test_restore_without_backup_rejected(self) -> None:
+        self._reset_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {
+                'WB_DESKTOP_AUTH_DIR': tmp, 'WB_DESKTOP_CONFIG_DIR': tmp,
+                'WB_DESKTOP_CDP_PORT': '59999',
+            }):
+                with self.assertRaises(desktopswitch.DesktopSwitchError):
+                    desktopswitch.restore_account('cn', do_reload=False)
+
+    def test_status_not_mounted(self) -> None:
+        self._reset_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {
+                'WB_DESKTOP_AUTH_DIR': str(Path(tmp) / 'nope'),
+            }):
+                st = desktopswitch.desktop_status()
+                self.assertFalse(st['mounted'])
+                self.assertFalse(st['writable'])
+                self.assertTrue(st['hint'])
+
 
 class DesktopSwitchApiTest(unittest.TestCase):
     """POST /api/accounts/{filename}/switch-desktop 的路由级测试。"""
