@@ -486,6 +486,15 @@ def _reload_target(group: dict) -> dict | None:
     return None if group.get('is_default') else group
 
 
+@router.get('/desktop-status')
+def account_desktop_status(user: dict = Depends(security.require_session_admin)) -> dict:
+    """桌面端登录态状态：是否挂载、是否可写、当前登录 uid、是否可切回。
+
+    前端据此决定是否显示切换按钮 / 引导挂载 / 显示切回图标。只读，不改任何文件。
+    """
+    return {'ok': True, **desktopswitch.desktop_status()}
+
+
 @router.get('/proxies')
 def available_proxies(user: dict = Depends(security.current_user)) -> dict:
     return {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
@@ -588,6 +597,38 @@ async def account_switch_desktop(
     ip = client_ip(request)
     security.audit(user, 'switch_desktop_account', filename,
                    f"product={result['product']} uid={result['uid']} 来源 {ip}", ip=ip)
+    return {'ok': True, **result}
+
+
+@router.post('/accounts/{filename}/switch-desktop/restore')
+async def account_switch_desktop_restore(
+    filename: str,
+    request: Request,
+    body: dict = Body(default={}),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_session_admin),
+) -> dict:
+    """把 WorkBuddy 桌面端切回切换前的原账号（恢复整份备份 .info）。"""
+    group = _group(upstream_id)
+    auth_dir = _require_dir(group)
+    try:
+        raw = wb2api.read_account_file_any(filename, auth_dir)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    product = str(body.get('product') or '').strip().lower() or None
+    if product not in ('cn', 'global'):
+        raise HTTPException(status_code=400, detail='product 只能是 cn / global')
+    try:
+        result = desktopswitch.restore_account(
+            product, do_reload=body.get('reload', True) is not False,
+        )
+    except desktopswitch.DesktopSwitchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    ip = client_ip(request)
+    security.audit(user, 'restore_desktop_account', filename,
+                   f"product={product} uid={result['uid']} 来源 {ip}", ip=ip)
     return {'ok': True, **result}
 
 

@@ -32,6 +32,7 @@ import {
    TriangleAlert,
    ScanSearch,
    MonitorSmartphone,
+   Undo2,
  } from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -315,6 +316,29 @@ export default function AccountsPage() {
     const [a, b, c] = await Promise.all([reload(), poolStatus.reload(), groupList.reload()]);
     return a && b && c;
   }, [reload, poolStatus.reload, groupList.reload]);
+
+  // 桌面端登录态状态（切换功能）：是否挂载/可写、当前登录 uid、是否可切回。
+  // 只读接口，打开页面与每次切换/切回后刷新一次。
+  const [desktopStatus, setDesktopStatus] = useState<{
+    mounted: boolean;
+    writable: boolean;
+    auth_dir: string;
+    hint: string;
+    products: Record<'cn' | 'global', {
+      current_uid: string; current_nickname: string;
+      can_restore: boolean; restore_uid: string; restore_nickname: string;
+    }>;
+  } | null>(null);
+  const loadDesktopStatus = useCallback(async () => {
+    try {
+      const r = await accountApi.desktopStatus();
+      if (r.ok) setDesktopStatus(r);
+    } catch {
+      // 探测失败按"未就绪"处理，切换按钮会禁用并给引导，不阻塞页面其余功能。
+      setDesktopStatus(null);
+    }
+  }, []);
+  useEffect(() => { void loadDesktopStatus(); }, [loadDesktopStatus]);
 
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
@@ -818,6 +842,7 @@ export default function AccountsPage() {
       }
       (ok ? notify.ok : notify.err)(ok && preferOkMsg ? okMsg : (res.message || okMsg));
       await reloadAll();
+      void loadDesktopStatus();
       window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
     } catch (e) {
       notify.err(errText(e));
@@ -1508,30 +1533,88 @@ export default function AccountsPage() {
           {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
         </Button>
         {/* 切换到 WorkBuddy 桌面端登录态（fork 新增）：把本账号的 token 写进桌面端
-            .info 会话，顶掉桌面端当前登录的号。只改桌面登录态，不动本号池文件；
-            但会影响真人正在用的桌面端，所以用确认弹窗说清影响，且保持删除在最右。 */}
-        <ConfirmDialog
-          title={t('accounts.switchDesktopTitle')}
-          description={t('accounts.switchDesktopDesc', {name: a.nickname || a.uid})}
-          confirmText={t('accounts.switchDesktopConfirm')}
-          onConfirm={() => run(
-            a.file,
-            () => accountApi.switchDesktop(a.file, groupId,
-                                           (a.realm ?? 'cn') === 'cn' ? 'cn' : 'global'),
-            t('accounts.switchDesktopDone'),
-          )}
-          trigger={
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7 rounded-md text-violet-600 hover:text-violet-700 dark:text-violet-400"
-              title={t('accounts.switchDesktop')}
-              disabled={busy}
-            >
-              <MonitorSmartphone className="h-3.5 w-3.5" />
-            </Button>
+            .info 会话，顶掉桌面端当前登录的号。只改桌面登录态，不动本号池文件。
+            · 当前登录账号 + 有备份 → 青色 Undo2（切回）；其它账号 → 紫色 MonitorSmartphone（切换）
+            · 未挂载 / 不可写 → 图标置灰、不可点击，悬停用 Tooltip 显示原因与引导。
+              用 Tooltip 而非原生 title：disabled 按钮上原生 title 在部分浏览器不弹
+              （本页 renderStatus 已有同款结论），Radix Tooltip 悬停即显。 */}
+        {(() => {
+          const product: 'cn' | 'global' = (a.realm ?? 'cn') === 'cn' ? 'cn' : 'global';
+          const dsProduct = desktopStatus?.products?.[product];
+          const ready = Boolean(desktopStatus?.mounted && desktopStatus?.writable);
+          const isCurrent = Boolean(dsProduct?.current_uid && dsProduct.current_uid === a.uid);
+          const canRestore = isCurrent && Boolean(dsProduct?.can_restore);
+          const hint = !desktopStatus
+            ? t('accounts.desktopStatusChecking')
+            : !desktopStatus.mounted
+              ? t('accounts.desktopNotMounted')
+              : !desktopStatus.writable
+                ? t('accounts.desktopNotWritable')
+                : '';
+          const icon = canRestore
+            ? <Undo2 className="h-3.5 w-3.5" />
+            : <MonitorSmartphone className="h-3.5 w-3.5" />;
+          const actionTitle = canRestore
+            ? t('accounts.restoreDesktopTitle', {name: dsProduct?.restore_nickname || dsProduct?.restore_uid || ''})
+            : t('accounts.switchDesktop');
+
+          // 不可用：置灰 + Tooltip 引导，点击不发生。
+          if (!ready) {
+            return (
+              <Tooltip>
+                {/* disabled 按钮不派发 pointer 事件，用 span 包一层作 trigger，
+                    并给 tabIndex 让键盘用户也能聚焦看到引导。 */}
+                <TooltipTrigger asChild>
+                  <span className="inline-flex cursor-not-allowed" tabIndex={0} aria-label={hint}>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7 rounded-md text-muted-foreground opacity-50"
+                      disabled
+                    >
+                      {icon}
+                    </Button>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent className="max-w-[280px] py-2">
+                  <div className="space-y-1 text-left leading-4">
+                    <p className="font-semibold">{t('accounts.desktopNotReadyTitle')}</p>
+                    <p>{hint}</p>
+                  </div>
+                </TooltipContent>
+              </Tooltip>
+            );
           }
-        />
+
+          // 可用：确认弹窗照旧，原生 title 直接显示动作。
+          return (
+            <ConfirmDialog
+              title={canRestore ? actionTitle : t('accounts.switchDesktopTitle')}
+              description={canRestore
+                ? t('accounts.restoreDesktopDesc', {name: dsProduct?.restore_nickname || dsProduct?.restore_uid || ''})
+                : t('accounts.switchDesktopDesc', {name: a.nickname || a.uid})}
+              confirmText={canRestore ? t('accounts.restoreDesktopConfirm') : t('accounts.switchDesktopConfirm')}
+              onConfirm={() => canRestore
+                ? run(a.file, () => accountApi.restoreDesktop(a.file, product, groupId),
+                      t('accounts.restoreDesktopDone'))
+                : run(a.file, () => accountApi.switchDesktop(a.file, groupId, product),
+                      t('accounts.switchDesktopDone'))}
+              trigger={
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className={'h-7 w-7 rounded-md ' + (canRestore
+                    ? 'text-cyan-600 hover:text-cyan-700 dark:text-cyan-400'
+                    : 'text-violet-600 hover:text-violet-700 dark:text-violet-400')}
+                  title={actionTitle}
+                  disabled={busy}
+                >
+                  {icon}
+                </Button>
+              }
+            />
+          );
+        })()}
         {/* 账号名放说明里而不是标题：名称可能很长，18px 标题在 380px 弹窗里一折行就挤乱。
              窄屏用 min() 保住两侧 1rem 留白，单写 380px 会在 <412px 的手机上贴满屏幕边缘。 */}
         <ConfirmDialog
@@ -1722,6 +1805,15 @@ export default function AccountsPage() {
           本页没有早返回的整页守卫（取不到账号时只在下面给错误态）。 */}
       <PageSectionTabs />
       <AccountRiskWarnings upstreamId={groupId} activeOnly />
+
+      {/* 桌面端切换未就绪引导：只有挂载了宿主 auth 目录且可写才允许切换。
+          未挂载时给出可照做的挂载命令，避免用户面对一个灰掉的按钮不知所以。 */}
+      {desktopStatus && !(desktopStatus.mounted && desktopStatus.writable) && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="font-semibold">{t('accounts.desktopNotReadyTitle')}</div>
+          <div className="mt-1 whitespace-pre-line">{desktopStatus.hint}</div>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
           <Button

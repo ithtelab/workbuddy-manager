@@ -454,6 +454,20 @@ export const accountApi = {
           auth_file: string; reload_triggered: boolean}>(
       `/api/accounts/${encodeURIComponent(file)}/switch-desktop${groupQs(upstreamId)}`,
       product ? {product} : {}),
+  /** 桌面端登录态状态：是否挂载/可写、当前登录 uid、是否可切回。 */
+  desktopStatus: () =>
+    get<{ok: boolean; mounted: boolean; writable: boolean; auth_dir: string;
+         hint: string; products: Record<'cn' | 'global', {
+           current_uid: string; current_nickname: string;
+           can_restore: boolean; restore_uid: string; restore_nickname: string;
+         }>}>('/api/desktop-status'),
+  /** 把桌面端切回切换前的原账号。 */
+  restoreDesktop: (file: string, product: 'cn' | 'global',
+                   upstreamId?: number | null) =>
+    post<{ok: boolean; message: string; uid: string; product: string;
+          reload_triggered: boolean}>(
+      `/api/accounts/${encodeURIComponent(file)}/switch-desktop/restore${groupQs(upstreamId)}`,
+      {product}),
   /** 账号 × 模型主动探测（issue #270）：files 为账号文件名，models 为模型 id。 */
   probeModels: (files: string[], models: string[], upstreamId?: number | null) =>
     post<ProbeModelsResponse>(`/api/accounts/probe-models${groupQs(upstreamId)}`,

@@ -18,6 +18,10 @@ fs.watch 感知到文件被替换后会自动重载会话 —— 无需退出 Ap
   WB_DESKTOP_CONFIG_DIR   产品配置目录的根，默认 ~（其下 .workbuddy / .workbuddy-ai）
   WB_DESKTOP_CDP_PORT     桌面端 CDP 端口，默认 9351
 
+Docker 部署：容器里的 ~ 是 Linux 路径，看不到宿主的桌面登录态。解法是把宿主
+的 auth 目录挂进容器（见 docker-compose.yml 的 WB_DESKTOP_AUTH_DIR 挂载），
+service 会优先探测容器内挂载点 /host-workbuddy-auth（可用环境变量改）。
+
 CN 版与国际版：
   cn      auth-id=workbuddy-desktop     配置目录 ~/.workbuddy
   global  auth-id=workbuddy-desktop-ai  配置目录 ~/.workbuddy-ai
@@ -46,6 +50,8 @@ logger = logging.getLogger('workbuddy.desktopswitch')
 
 HOME = Path.home()
 DEFAULT_CDP_PORT = 9351
+# 容器内挂载点的默认位置：compose 把宿主桌面 auth 目录挂到这里。
+DEFAULT_CONTAINER_AUTH_DIR = Path('/host-workbuddy-auth')
 
 
 def _extension_base_candidates() -> list[Path]:
@@ -79,6 +85,12 @@ def _extension_base_candidates() -> list[Path]:
 
 def _default_auth_dir() -> Path:
     """探测登录态目录：优先返回真实存在的候选，否则返回当前平台的标准路径。"""
+    # 容器场景：宿主 auth 目录被挂进容器时，挂载点本身就是 auth 目录，
+    # 优先用它（内容就是 ~/.../Data/Public/auth 的文件）。
+    container_mount = Path(os.environ.get('WB_DESKTOP_MOUNT_DIR', '')
+                           or str(DEFAULT_CONTAINER_AUTH_DIR))
+    if container_mount.is_dir() and any(container_mount.glob('workbuddy-desktop*.info')):
+        return container_mount
     candidates = [base / 'Data/Public/auth' for base in _extension_base_candidates()]
     for d in candidates:
         if d.is_dir():
@@ -94,6 +106,9 @@ PRODUCTS = {
 SENSITIVE = {
     'accessToken', 'refreshToken', 'nickname', 'phoneNumber', 'departmentFullName',
 }
+
+# 切回备份：切换前把当前 .info 存成固定名备份，只保留一份（切换前的原账号）。
+_RESTORE_SUFFIX = '.wbmgr-restore.json'
 
 
 class DesktopSwitchError(RuntimeError):
@@ -367,6 +382,80 @@ def check_writable() -> tuple[bool, str]:
         return False, f'目录不可写：{d}（{type(e).__name__}: {e}）'
 
 
+def _session_identity(path: Path) -> dict:
+    """读 .info 的当前登录身份（uid / nickname），失败返回空。"""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        acct = data.get('account') or {}
+        return {'uid': acct.get('uid') or '', 'nickname': _plain_nick(acct.get('nickname'))}
+    except Exception:
+        return {}
+
+
+def _plain_nick(nick: Any) -> str:
+    """WorkBuddy .info 里 nickname 可能是加密信封；只回传纯文本昵称。"""
+    if not isinstance(nick, str) or not nick.strip() or nick.lstrip().startswith('{'):
+        return ''
+    return nick
+
+
+def _restore_path(auth_path: Path) -> Path:
+    return Path(str(auth_path) + _RESTORE_SUFFIX)
+
+
+def desktop_status() -> dict:
+    """桌面登录态状态：供前端判断是否可切换 / 是否需要引导挂载 / 是否可切回。
+
+    返回：
+      mounted: 是否探测到真实桌面 auth 目录（容器未挂载时为 False）
+      writable: 目录是否可写（只有可写才允许切换）
+      auth_dir: 当前使用的路径
+      hint: 未就绪时的引导文案
+      products: cn/global 各自的当前 uid、是否可切回、备份里的原账号信息
+    """
+    d = auth_dir()
+    mounted = d.is_dir()
+    writable = False
+    hint = ''
+    if not mounted:
+        hint = ('未检测到 WorkBuddy 桌面端登录态目录。若 manager 运行在容器中，'
+                '请把宿主 auth 目录挂载到 /host-workbuddy-auth '
+                '（见 docker-compose.yml 的 WB_DESKTOP_AUTH_HOST），然后重建容器。')
+    else:
+        writable, detail = check_writable()
+        if not writable:
+            hint = detail
+
+    products: dict[str, dict] = {}
+    for key, meta in PRODUCTS.items():
+        auth_path = d / (meta['auth_id'] + '.info')
+        current = _session_identity(auth_path)
+        rp = _restore_path(auth_path)
+        backup: dict = {}
+        if rp.is_file():
+            try:
+                b = json.loads(rp.read_text(encoding='utf-8'))
+                backup = {'uid': b.get('uid') or '', 'nickname': _plain_nick(b.get('nickname'))}
+            except Exception:
+                backup = {}
+        products[key] = {
+            'current_uid': current.get('uid', ''),
+            'current_nickname': current.get('nickname', ''),
+            'can_restore': bool(backup.get('uid')),
+            'restore_uid': backup.get('uid', ''),
+            'restore_nickname': backup.get('nickname', ''),
+        }
+    return {
+        'mounted': mounted,
+        'writable': writable,
+        'auth_dir': str(d),
+        'hint': hint,
+        'products': products,
+    }
+
+
 def switch_account(raw_account: dict, *, product: str | None = None,
                    do_reload: bool = True) -> dict:
     """把账号切到 WorkBuddy 桌面端。
@@ -386,6 +475,10 @@ def switch_account(raw_account: dict, *, product: str | None = None,
             f'桌面登录态目录不存在：{auth_path.parent}。'
             '切换功能需要在装有 WorkBuddy 桌面端的宿主机上运行；'
             'Docker 部署请设置 WB_DESKTOP_AUTH_DIR 指向宿主机的 auth 目录。')
+    # 只有可写才允许切换
+    writable, detail = check_writable()
+    if not writable:
+        raise DesktopSwitchError(f'桌面登录态不可写，禁止切换：{detail}')
 
     uid = account['account']['uid']
     prev: dict | None = None
@@ -394,6 +487,18 @@ def switch_account(raw_account: dict, *, product: str | None = None,
             prev = json.loads(auth_path.read_text(encoding='utf-8'))
         except Exception:
             prev = None
+    # 切换前整份备份当前 .info（含原账号 token）：切回时必须连同凭据一起恢复，
+    # 否则 uid 与原 token 不匹配、桌面端登录态是坏的。
+    if prev is not None:
+        try:
+            _atomic_write(_restore_path(auth_path), {
+                'session': prev,
+                'uid': (prev.get('account') or {}).get('uid') or '',
+                'nickname': (prev.get('account') or {}).get('nickname') or '',
+                'saved_at': int(time.time()),
+            })
+        except Exception:
+            pass  # 备份失败不阻断切换
     session = build_session(account, prev)
 
     try:
@@ -414,4 +519,44 @@ def switch_account(raw_account: dict, *, product: str | None = None,
         'auth_file': str(auth_path),
         'reload_triggered': reloaded,
         'message': f"已切换到 {account['account'].get('nickname') or uid}（{chosen}）",
+    }
+
+
+def restore_account(product: str, *, do_reload: bool = True) -> dict:
+    """从备份切回切换前的原账号。备份不存在 / 不可写时拒绝。"""
+    if product not in PRODUCTS:
+        raise DesktopSwitchError(f'不支持的产品：{product}')
+    auth_path = auth_dir() / (PRODUCTS[product]['auth_id'] + '.info')
+    rp = _restore_path(auth_path)
+    if not rp.is_file():
+        raise DesktopSwitchError('没有可切回的备份（本次会话之前未做过切换）')
+    writable, detail = check_writable()
+    if not writable:
+        raise DesktopSwitchError(f'桌面登录态不可写，禁止切回：{detail}')
+    try:
+        backup = json.loads(rp.read_text(encoding='utf-8'))
+    except Exception as e:
+        raise DesktopSwitchError(f'备份文件损坏：{e}') from e
+    prev_uid = str(backup.get('uid') or '')
+    session = backup.get('session')
+    if not prev_uid or not isinstance(session, dict):
+        raise DesktopSwitchError('备份缺少会话或 uid，无法切回')
+    # 直接恢复整份原始 .info（含原账号 token）——uid 与凭据必须来自同一账号。
+    try:
+        _atomic_write(auth_path, session)
+        _update_snapshot(product, session)
+        rp.unlink()
+    except Exception as e:
+        raise DesktopSwitchError(f'切回失败：{e}') from e
+    reloaded = _cdp_reload(cdp_port()) if do_reload else False
+    # nickname 可能是 WorkBuddy 的加密信封（{$wbEncrypted:1,...}），直接显示会很难看；
+    # 只显示纯文本昵称，加密时用 uid 兜底。
+    nick = backup.get('nickname') or ''
+    if not isinstance(nick, str) or nick.startswith('{') or not nick.strip():
+        nick = prev_uid
+    return {
+        'uid': prev_uid,
+        'product': product,
+        'reload_triggered': reloaded,
+        'message': f'已切回 {nick}',
     }
