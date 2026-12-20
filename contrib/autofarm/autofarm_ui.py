@@ -62,6 +62,11 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .chip.on{background:var(--chip-on);border-color:var(--accent);color:var(--fg);font-weight:600}
 .f-extra-topics{width:100%;max-width:520px}
 .acc-actions{display:flex;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap}
+.persona-draft{border:1px dashed var(--accent);border-radius:10px;padding:10px 12px;margin-top:10px;background:var(--chip)}
+.persona-draft.hidden{display:none}
+.persona-draft .pd-title{font-weight:600;margin-bottom:6px}
+.persona-draft .pd-row{margin-top:4px;font-size:13px;word-break:break-word}
+.persona-draft .pd-actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
 th{color:var(--muted);font-weight:500}
@@ -556,9 +561,11 @@ function buildAccounts() {
       '<div class="acc-actions">' +
         '<button type="button" class="btn primary f-save">保存</button>' +
         '<button type="button" class="btn f-run">立即试跑一个窗口</button>' +
+        '<button type="button" class="btn f-random-persona" title="从预置人设选项里随机抽一套（人设/子阶段/职业），再让大模型编一段生活背景；先预览，确认后才写入该账号">随机生成人设</button>' +
         '<span class="muted small f-msg"></span>' +
         '<span class="muted small f-rotate-hint"></span>' +
-      '</div>';
+      '</div>' +
+      '<div class="persona-draft hidden"></div>';
 
     wrap.appendChild(card);
     card.dataset.rotMonth = String(prof.rotation_month || '');
@@ -589,8 +596,100 @@ function buildAccounts() {
     $('.f-end', card).addEventListener('input', () => renderBands(card));
     $('.f-save', card).addEventListener('click', () => saveProfile(card, false));
     $('.f-run', card).addEventListener('click', () => runNow(card));
+    $('.f-random-persona', card).addEventListener('click', () => randomPersona(card));
   }
   accountsBuilt = true;
+}
+
+async function randomPersona(card, avoid) {
+  const uid = card.dataset.uid;
+  const msgEl = $('.f-msg', card);
+  const btn = $('.f-random-persona', card);
+  btn.disabled = true;
+  btn.textContent = '大模型生成中…';
+  msgEl.className = 'muted small f-msg';
+  msgEl.textContent = '';
+  const reqBody = {uid: uid};
+  if (avoid) {
+    reqBody.avoid_persona = avoid.persona || '';
+    reqBody.avoid_stage = avoid.stage || '';
+    reqBody.avoid_occupation = avoid.occupation || '';
+  }
+  try {
+    const r = await api('/api/autofarm/personas/generate', {method: 'POST', body: JSON.stringify(reqBody)});
+    card._personaDraft = r.draft;
+    renderPersonaDraft(card, r);
+  } catch (e) {
+    msgEl.textContent = '生成失败：' + e.message;
+    msgEl.className = 'err small f-msg';
+    toast('生成人设失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '随机生成人设';
+  }
+}
+
+function renderPersonaDraft(card, r) {
+  const d = r.draft || {};
+  const el = $('.persona-draft', card);
+  const stage = d.stage_name ? ' · ' + esc(d.stage_name) : '';
+  el.innerHTML =
+    '<div class="pd-title">随机生成的人设草稿（未生效，请确认）</div>' +
+    '<div class="pd-row"><b>预置人设：</b>' + esc(d.persona_name || d.persona || '') + stage + '</div>' +
+    '<div class="pd-row"><b>职业/身份：</b>' + esc(d.occupation_name || '') + (d.role ? '（' + esc(d.role) + '）' : '') + '</div>' +
+    '<div class="pd-row"><b>生活背景：</b>' + esc(d.background || '') + '</div>' +
+    ((d.hint_topics && d.hint_topics.length) ? '<div class="pd-row muted">随机话题方向：' + esc(d.hint_topics.join('；')) + '</div>' : '') +
+    '<div class="pd-row muted small">确认后会写入该账号档案并立即保存；情景恢复为该人设/职业的全部预置情景。' + (r.model ? ' 生成模型：' + esc(r.model) : '') + '</div>' +
+    '<div class="pd-actions">' +
+      '<button type="button" class="btn primary pd-apply">确认应用</button>' +
+      '<button type="button" class="btn pd-reroll">重新随机</button>' +
+      '<button type="button" class="btn pd-cancel">取消</button>' +
+    '</div>';
+  el.classList.remove('hidden');
+  $('.pd-apply', el).addEventListener('click', () => applyPersonaDraft(card));
+  $('.pd-reroll', el).addEventListener('click', () => randomPersona(card, card._personaDraft));
+  $('.pd-cancel', el).addEventListener('click', () => {
+    card._personaDraft = null;
+    el.classList.add('hidden');
+    el.innerHTML = '';
+  });
+}
+
+async function applyPersonaDraft(card) {
+  const d = card._personaDraft;
+  if (!d) return;
+  const el = $('.persona-draft', card);
+  const btn = $('.pd-apply', el);
+  if (btn) btn.disabled = true;
+  try {
+    const pSel = $('.f-persona', card);
+    pSel.value = d.persona;
+    $('.f-custom-wrap', card).style.display = (d.persona === 'custom' || d.persona === '') ? '' : 'none';
+    fillStageOptions(card, d.persona, d.stage || '');
+    const stSel = $('.f-stage', card);
+    if (stSel) stSel.value = d.stage || '';
+    $('.f-occupation', card).value = d.occupation || '';
+    $('.f-background', card).value = d.background || '';
+    $('.f-extra-topics', card).value = '';
+    $$('.chips .chip.on', card).forEach(b => b.classList.remove('on'));
+    renderChips(card);
+    renderBands(card);
+    const ok = await saveProfile(card, true);
+    if (!ok) {
+      if (btn) btn.disabled = false;
+      return;
+    }
+    card._personaDraft = null;
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    toast('已应用随机人设：' + (d.persona_name || '') + (d.occupation_name ? ' · ' + d.occupation_name : ''));
+    const msgEl = $('.f-msg', card);
+    msgEl.textContent = '已应用随机人设并保存 ' + new Date().toLocaleTimeString();
+    msgEl.className = 'muted small f-msg';
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast('应用失败：' + e.message);
+  }
 }
 
 function collectProfile(card) {

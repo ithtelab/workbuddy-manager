@@ -54,7 +54,9 @@ class _MockExtHandler(BaseHTTPRequestHandler):
             'path': self.path, 'auth': self.headers.get('Authorization'), 'body': body,
         })
         text = json.dumps(body, ensure_ascii=False)
-        if 'JSON 字符串数组' in text:
+        if '【账号人设生成】' in text:
+            content = json.dumps({'background': '陈阿姨今年 67 岁，住在北方一座小城的普通小区，退休前在粮站做会计。老伴身体硬朗，一儿一女都在外地工作，平时爱在楼下和老邻居聊家常、种几盆花。她说话实在又热心，最近正琢磨着把家里的旧账本整理出来，也在意换季时膝盖不舒服。'}, ensure_ascii=False)
+        elif 'JSON 字符串数组' in text:
             content = json.dumps(['最近血压有点高，吃点什么好？', '那芹菜木耳怎么吃比较好？', '老伴爱腌咸菜怎么办？'],
                                  ensure_ascii=False)
         else:
@@ -529,6 +531,54 @@ class PureTests(unittest.TestCase):
         self.assertIn('不在', af.account_block_reason(dict(ok, in_pool=False)))
         self.assertIn('禁用', af.account_block_reason(dict(ok, disabled=True)))
         self.assertIn('风控', af.account_block_reason(dict(ok, refresh_risk={'x': 1})))
+
+    def test_random_preset_persona_shape(self):
+        cur = {'persona': 'youth', 'stage': 'college', 'occupation': 'accountant'}
+        for seed in range(25):
+            skel = af.random_preset_persona(cur, random.Random(seed))
+            self.assertIn(skel['persona'], ('elderly', 'middle', 'youth', 'teen'))
+            self.assertNotEqual(skel['persona'], 'youth')
+            self.assertNotEqual(skel['occupation'], 'accountant')
+            self.assertIn(skel['occupation'], af.OCCUPATIONS)
+            self.assertTrue(skel['persona_name'])
+            self.assertTrue(skel['occupation_name'])
+            self.assertTrue(skel['role'])
+            self.assertTrue(skel['persona_desc'])
+            if skel['persona'] == 'youth':
+                self.assertIn(skel['stage'], af.PERSONA_STAGES['youth'])
+                self.assertTrue(skel['stage_name'])
+            else:
+                self.assertEqual(skel['stage'], '')
+                self.assertEqual(skel['stage_name'], '')
+            self.assertTrue(1 <= len(skel['hint_topics']) <= 3)
+        skel = af.random_preset_persona({'persona': 'custom'}, random.Random(3))
+        self.assertIn(skel['persona'], ('elderly', 'middle', 'youth', 'teen'))
+        # 重新随机：避开上一份草稿的人设/职业/子阶段
+        for seed in range(15):
+            avoid = {'persona': 'youth', 'stage': 'college', 'occupation': 'accountant'}
+            skel2 = af.random_preset_persona({'persona': 'elderly'}, random.Random(seed), avoid=avoid)
+            self.assertNotEqual(skel2['persona'], 'youth')
+            self.assertNotEqual(skel2['occupation'], 'accountant')
+        # 避免的人设是青年时，若又随机到青年则子阶段也不同
+        skel3 = af.random_preset_persona({}, random.Random(11),
+                                         avoid={'persona': 'youth', 'stage': 'college'})
+        if skel3['persona'] == 'youth':
+            self.assertNotEqual(skel3['stage'], 'college')
+
+    def test_build_persona_prompt_and_parse_background(self):
+        skel = af.random_preset_persona({}, random.Random(5))
+        msgs = af.build_persona_prompt(skel)
+        self.assertEqual([m['role'] for m in msgs], ['system', 'user'])
+        self.assertIn('【账号人设生成】', msgs[1]['content'])
+        self.assertIn(skel['persona_name'], msgs[1]['content'])
+        self.assertIn(skel['occupation_name'], msgs[1]['content'])
+        self.assertIn('JSON', msgs[1]['content'])
+        self.assertEqual(af.parse_persona_background(json.dumps({'background': '  你好\n世界  '}, ensure_ascii=False)), '你好 世界')
+        self.assertEqual(af.parse_persona_background('```json\n{"background":"代码块人设"}\n```'), '代码块人设')
+        self.assertEqual(af.parse_persona_background('background: 直接文本'), '直接文本')
+        self.assertEqual(af.parse_persona_background('纯文本人设'), '纯文本人设')
+        self.assertEqual(af.parse_persona_background(''), '')
+        self.assertEqual(len(af.parse_persona_background('长' * 600)), 500)
 
     def test_personas_public_bands(self):
         pub = af._personas_public()
@@ -1046,6 +1096,45 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(g['text'])          # 模板句兜底
         self.assertEqual(g['model'], 'ext:mock-model')
         self.assertIsNone(g['credit'])
+
+    async def test_generate_persona_draft_and_confirm(self):
+        admin = {'role': 'admin', 'username': 'admin'}
+        af.save_profiles({'u1': af.normalise_profile('u1', {
+            'persona': 'elderly', 'occupation': 'accountant', 'background': '旧背景', 'topics': ['旧话题']})})
+        async def fake_list():
+            return [{'uid': 'u1', 'nickname': '测试号', 'usable': True}]
+        try:
+            with mock.patch.object(af, 'list_accounts_safe', side_effect=fake_list):
+                r = await af.api_generate_persona({'uid': 'u1'}, user=admin)
+                self.assertTrue(r['ok'])
+                draft = r['draft']
+                self.assertIn(draft['persona'], ('elderly', 'middle', 'youth', 'teen'))
+                self.assertIn(draft['occupation'], af.OCCUPATIONS)
+                self.assertTrue(draft['persona_name'] and draft['occupation_name'] and draft['role'])
+                self.assertIn('陈阿姨', draft['background'])
+                self.assertEqual(draft['topics'], [])
+                self.assertEqual(r['model'], 'ext:mock-model')
+                req = _MockExtHandler.requests[-1]['body']
+                self.assertIn('【账号人设生成】', json.dumps(req, ensure_ascii=False))
+                # 生成草稿不会改动档案，必须等确认保存
+                before = af.get_profiles()['u1']
+                self.assertEqual(before['persona'], 'elderly')
+                self.assertEqual(before['topics'], ['旧话题'])
+                # 确认应用：把草稿字段写入对应账号
+                saved = await af.api_save_profile('u1', {
+                    'persona': draft['persona'], 'stage': draft['stage'],
+                    'occupation': draft['occupation'], 'background': draft['background'],
+                    'topics': draft['topics'],
+                }, user=admin)
+                prof = saved['profile']
+                self.assertEqual(prof['persona'], draft['persona'])
+                self.assertEqual(prof['stage'], draft['stage'])
+                self.assertEqual(prof['occupation'], draft['occupation'])
+                self.assertEqual(prof['background'], draft['background'])
+                self.assertEqual(prof['topics'], [])
+                self.assertFalse(prof['persona_auto'])
+        finally:
+            af.save_profiles({})
 
     async def test_config_farm_manual_cooling_toggle(self):
         admin = {'role': 'admin', 'username': 'admin'}

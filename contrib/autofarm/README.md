@@ -67,6 +67,14 @@
      只摘除转发流量；是否在冷却期间继续养号由全局开关 `farm_manual_cooling` 控制（默认 `True`，页面「手动冷却保护期间仍养号」）：
      开启时自动排程照常排、试跑照常跑，页面标识「手动冷却保护中 · 仍照常养号」；关闭后手动冷却账号显示不可用
      （自动排程跳过、试跑拒绝，且不被风控标记绕过）。普通手动停用、自动冷却（cooling）始终按不可用处理。
+
+2b. **随机生成账号人设（先预览、确认后生效）**
+    - 账号卡片上有「随机生成人设」按钮：先从预置人设库随机抽一套方向（人设 + 青年子阶段 + 职业，尽量避开该账号当前组合），
+      再把方向交给外部大模型（`ext_*` 配置）编一段 100~260 字的生活背景；
+    - 弹窗/卡片内先展示草稿（预置人设、子阶段、职业/身份、生活背景、随机话题方向），**不会直接改档案**；
+    - 点「确认应用」才把草稿写入该账号档案并立即保存（情景清空为新人设/职业的全部预置情景，`persona_auto` 变为 False 停止月度轮换）；
+      也可「重新随机」（会避开上一份草稿的人设/职业/子阶段）或「取消」。接口：`POST /api/autofarm/personas/generate`（body `{"uid": ...}`，重新随机时另带 `avoid_persona`/`avoid_stage`/`avoid_occupation`）。
+
    - 情景当天不重复、优先避开该账号近 14 天用过的（都轮过一遍才回到全量）；轮数 `turns_min..turns_max` 随机。
 3. **到点执行**（调度器每 15 秒巡检，全局串行一次一个窗口）：
    - **用户模拟器（引擎由 `sim_provider` 决定）**：
@@ -110,6 +118,7 @@
 | PUT | `/api/autofarm/config` | 保存全局配置（管理员；`ext_api_key_clear:true` 清除已存 key） |
 | PUT | `/api/autofarm/profiles/{uid}` | 保存某账号的人设/子阶段/职业/生活背景/情景/模型/权重/风控标记/窗口/时段（管理员） |
 | POST | `/api/autofarm/ext-test` | 用已保存的外部 API 配置发一条最小请求验证连通性 |
+| POST | `/api/autofarm/personas/generate` | 按预置人设选项随机 + 外部大模型编账号人设草稿（body `{"uid": ...}`；不落库，等用户确认后由 `PUT /profiles/{uid}` 生效） |
 | POST | `/api/autofarm/run-now` | 立即手动跑一个窗口（`?wait=1` 同步等完；body 可带 `user_lines` 外部台词脚本、`background` 临时背景、`occupation` 临时职业） |
 | GET | `/api/autofarm/windows[/{id}]` | 窗口列表 / 详情（含消息） |
 | POST | `/api/autofarm/windows/{id}/cancel` | 取消一个待执行窗口 |
@@ -123,7 +132,7 @@
 - `autofarm_ui.py` —— 管理页（单文件内联 HTML/CSS/JS）
 - `run_manager.py` —— 独立实例启动器
 - `docker-compose.example.yml` —— 独立实例编排示例
-- `test_wb_autofarm.py` —— 单测（57 条：纯函数 + 临时 SQLite + 本地 mock 外部 API）
+- `test_wb_autofarm.py` —— 单测（60 条：纯函数 + 临时 SQLite + 本地 mock 外部 API）
 
 ## 部署（示例）
 

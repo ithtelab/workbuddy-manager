@@ -1971,6 +1971,123 @@ def _pick_auto_scene(persona: str, prof: dict, rng: random.Random | None = None)
     return {'stage': stage, 'occupation': occupation}
 
 
+def random_preset_persona(current: dict | None = None, rng: random.Random | None = None,
+                          avoid: dict | None = None) -> dict:
+    """从预置人设库里随机抽一套账号设定（人设 + 青年子阶段 + 职业）。
+
+    尽量避开该账号当前正在用的人设/职业；`avoid` 用来指定上一份草稿（「重新随机」时避开它），
+    保证「随机」有变化；不抽 custom。返回：persona / stage / occupation / role / persona_desc / hint_topics。
+    """
+    rng = rng or random
+    cur = current or {}
+    av = avoid or {}
+    ex_p = str(av.get('persona') or '').strip() or str(cur.get('persona') or '')
+    ex_occ = str(av.get('occupation') or '').strip() or str(cur.get('occupation') or '')
+    codes = [c for c in PERSONAS if c != 'custom']
+    pool = [c for c in codes if c != ex_p] or codes
+    persona = rng.choice(pool)
+    stage = ''
+    stages = PERSONA_STAGES.get(persona) or {}
+    if stages:
+        stage_codes = list(stages.keys())
+        if av.get('stage') and str(av.get('persona') or '') == persona:
+            ex_st = str(av.get('stage') or '')
+        elif cur.get('persona') == persona:
+            ex_st = str(cur.get('stage') or '')
+        else:
+            ex_st = ''
+        stage_pool = [s for s in stage_codes if s != ex_st] or stage_codes
+        stage = rng.choice(stage_pool)
+    occ_codes = list(OCCUPATIONS.keys())
+    occ_pool = [c for c in occ_codes if c != ex_occ] or occ_codes
+    occupation = rng.choice(occ_pool)
+    occ = OCCUPATIONS[occupation]
+    roles = occ.get('roles') or {}
+    role = str(roles.get(persona) or roles.get('middle') or occ.get('name') or '')
+    if stage and persona in PERSONA_STAGES and stage in PERSONA_STAGES[persona]:
+        persona_desc = str(PERSONA_STAGES[persona][stage].get('desc') or PERSONAS[persona].get('desc') or '')
+    else:
+        persona_desc = str(PERSONAS[persona].get('desc') or '')
+    # 给大模型的参考方向：从该人设 + 该职业阶段情景里随机挑 3 条
+    hints: list[str] = []
+    cand: list[str] = []
+    cand.extend(PERSONAS[persona].get('topics') or [])
+    occ_scenes = (occ.get('scenes') or {})
+    if stage and stage in occ_scenes:
+        cand.extend(occ_scenes.get(stage) or [])
+    elif persona in occ_scenes:
+        cand.extend(occ_scenes.get(persona) or [])
+    if persona in PERSONA_STAGES and stage in PERSONA_STAGES[persona]:
+        cand.extend(PERSONA_STAGES[persona][stage].get('scenes') or [])
+    if cand:
+        hints = rng.sample(cand, min(3, len(cand)))
+    return {
+        'persona': persona,
+        'persona_name': str(PERSONAS[persona].get('name') or persona),
+        'stage': stage,
+        'stage_name': str((PERSONA_STAGES.get(persona, {}).get(stage) or {}).get('name') or ''),
+        'occupation': occupation,
+        'occupation_name': str(occ.get('name') or occupation),
+        'role': role,
+        'persona_desc': persona_desc,
+        'hint_topics': hints,
+    }
+
+
+def build_persona_prompt(skel: dict) -> list[dict]:
+    """给外部大模型的「编一个账号人设」提示词。"""
+    lines = [
+        '【账号人设生成】',
+        '你是账号人设策划。请根据下面随机抽到的预置人设选项，编一个具体、可信、生活化的中国普通网友账号人设。',
+        f"预置人设：{skel.get('persona_name')}（{skel.get('persona_desc')}）",
+    ]
+    if skel.get('stage_name'):
+        lines.append(f"子阶段：{skel.get('stage_name')}")
+    lines.append(f"职业/身份：{skel.get('occupation_name')}（{skel.get('role')}）")
+    if skel.get('hint_topics'):
+        lines.append('可参考的话题方向：' + '；'.join(skel['hint_topics']))
+    lines.extend([
+        '请只输出一个 JSON 对象，格式：{"background": "……"}，不要输出 markdown 代码块或其它内容。',
+        'background 要求：',
+        '1) 100~260 字中文，第一人称或第三人称连贯叙述均可，读起来像真人的账号资料；',
+        '2) 写清年龄、常住城市类型（如北方小县城/二线城市，不要真实姓名和具体地址）、家庭成员、工作/退休/上学状态、性格脾气、日常爱好，以及最近在意的一两件小事；',
+        '3) 必须与上面的预置人设、子阶段和职业一致（例如老人不能写成刚毕业，少年不能写成退休）；称呼、性别、年龄要前后一致，不要出现“自称老张又叫奶奶”这类矛盾；',
+        '4) 内容是普通日常生活，不涉及政治敏感、医疗诊断、投资诱导或违法内容；不要提及 AI、助手、机器人。',
+    ])
+    return [
+        {'role': 'system', 'content': '你是一个账号人设策划，只输出符合要求的 JSON 对象。'},
+        {'role': 'user', 'content': '\n'.join(lines)},
+    ]
+
+
+def parse_persona_background(content: str) -> str:
+    """解析大模型返回的人设生活背景：支持 JSON 对象 / 代码块 / 纯文本兜底。"""
+    text = (content or '').strip()
+    if not text:
+        return ''
+    # 去掉 markdown 代码围栏
+    text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.I)
+    text = re.sub(r'\s*```$', '', text)
+    bg = ''
+    m = re.search(r'\{[\s\S]*\}', text)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                bg = str(obj.get('background') or '').strip()
+        except Exception:  # noqa: BLE001
+            bg = ''
+    if not bg:
+        # 容忍模型输出 `background: xxx` 或直接一段纯文本
+        mm = re.search(r'["\']?background["\']?\s*[:：]\s*(.+)$', text, flags=re.I | re.S)
+        if mm:
+            bg = mm.group(1).strip().strip('"“”').strip()
+        else:
+            bg = text.strip().strip('"“”').strip()
+    bg = re.sub(r'\s+', ' ', bg).strip()
+    return bg[:500]
+
+
 def rotate_profile_month(prof: dict, now: int, rng: random.Random | None = None) -> dict | None:
     """自动人设账号的「月度同层轮换」：到了新月份就在同年龄层内换子阶段/职业。
 
@@ -3751,6 +3868,63 @@ async def api_ext_test(body: dict = Body(default={}), user: dict = Depends(secur
     return {'ok': True, 'content': res.get('content') or '',
             'latency_ms': res.get('latency_ms') or 0,
             'model': f"ext:{cfg.get('ext_model')}"}
+
+
+@router.post('/personas/generate')
+async def api_generate_persona(body: dict = Body(...),
+                               user: dict = Depends(security.require_admin)) -> dict:
+    """按预置人设选项随机一套方向，再用外部大模型编一个账号人设草稿（不落库，等用户确认）。"""
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='body 必须是对象')
+    uid = str(body.get('uid') or '').strip()
+    if not uid:
+        raise HTTPException(status_code=400, detail='uid 必填')
+    cfg = get_config()
+    if not ext_configured(cfg):
+        raise HTTPException(status_code=400,
+                            detail='未配置外部 API：请先在「模拟对话引擎」里填好 Base 与模型并保存')
+    accounts = await list_accounts_safe()
+    acct = next((a for a in accounts if str(a.get('uid')) == uid), None)
+    if acct is None:
+        raise HTTPException(status_code=404, detail='账号不存在')
+    profiles = get_profiles()
+    cur = profiles.get(uid) or normalise_profile(uid, {}, str(acct.get('nickname') or ''))
+    avoid = {}
+    for k in ('persona', 'stage', 'occupation'):
+        v = body.get('avoid_' + k)
+        if isinstance(v, str) and v.strip():
+            avoid[k] = v.strip()
+    skel = random_preset_persona(cur, avoid=avoid)
+    res = await call_external_chat(
+        build_persona_prompt(skel),
+        temperature=0.9,
+        max_tokens=500,
+    )
+    if not res.get('ok'):
+        raise HTTPException(status_code=502, detail='外部模型生成失败：' + str(res.get('error') or '未知错误'))
+    background = parse_persona_background(str(res.get('content') or ''))
+    if not background:
+        raise HTTPException(status_code=502, detail='外部模型返回的人设内容为空，请重试')
+    return {
+        'ok': True,
+        'uid': uid,
+        'nickname': str(acct.get('nickname') or ''),
+        'draft': {
+            'persona': skel['persona'],
+            'persona_name': skel['persona_name'],
+            'stage': skel['stage'],
+            'stage_name': skel['stage_name'],
+            'occupation': skel['occupation'],
+            'occupation_name': skel['occupation_name'],
+            'role': skel['role'],
+            'background': background,
+            # 确认后清空手动勾选情景 → 自动使用新人设/职业的全部预置情景
+            'topics': [],
+            'hint_topics': skel.get('hint_topics') or [],
+        },
+        'model': res.get('model') or '',
+        'latency_ms': res.get('latency_ms') or 0,
+    }
 
 
 @router.put('/profiles/{uid}')
