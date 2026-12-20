@@ -1656,6 +1656,8 @@ OCCUPATIONS: dict[str, dict] = {
 DEFAULT_CONFIG: dict = {
     # 自动排程总开关；关闭时不会自动开窗口（手动试跑仍可用）
     'enabled': False,
+    # 手动冷却保护期间是否继续养号（True=照常排程/试跑；False=冷却账号按不可用处理）
+    'farm_manual_cooling': True,
     # 模拟对话引擎：external = 外部 API（OpenAI 兼容，外部模型主导）；workbuddy = 另一个可用账号的模型
     'sim_provider': 'external',
     # —— 外部 API 引擎（OpenAI 兼容 /chat/completions）——
@@ -1751,6 +1753,8 @@ def normalise_config(raw: object) -> dict:
         return cfg
     if isinstance(raw.get('enabled'), bool):
         cfg['enabled'] = raw['enabled']
+    if isinstance(raw.get('farm_manual_cooling'), bool):
+        cfg['farm_manual_cooling'] = raw['farm_manual_cooling']
     if raw.get('sim_provider') in ('external', 'workbuddy'):
         cfg['sim_provider'] = raw['sim_provider']
     if raw.get('ext_mode') in ('script', 'turn'):
@@ -2111,10 +2115,11 @@ def is_manual_cooling(a: dict | None) -> bool:
     return bool(_MANUAL_COOLING_RE.match(str(a.get('manual_reason') or '')))
 
 
-def account_block_reason(a: dict) -> str:
+def account_block_reason(a: dict, farm_manual_cooling: bool = True) -> str:
     """账号当前是否不宜发起养号对话；可用返回空串，否则返回原因。
 
-    注意：手动冷却（is_manual_cooling）不算阻断，冷却保护期间仍照常养号。
+    `farm_manual_cooling` 是全局开关（默认开）：开着手动冷却保护期间仍照常养号；
+    关掉后手动冷却账号按不可用处理（自动排程跳过、试跑拒绝）。
     """
     if a.get('needs_relogin'):
         return '登录态失效，需重登'
@@ -2122,9 +2127,13 @@ def account_block_reason(a: dict) -> str:
         reason = str(a.get('disabled_reason') or '').strip()
         return '上游已禁用该账号' + (f'：{reason}' if reason else '')
     manual_cooling = is_manual_cooling(a)
-    if a.get('manual_disabled') and not manual_cooling:
-        reason = str(a.get('manual_reason') or '').strip()
-        return '已停用' + (f'：{reason}' if reason else '')
+    if a.get('manual_disabled'):
+        if manual_cooling:
+            if not farm_manual_cooling:
+                return '手动冷却中（已关闭冷却期间养号）'
+        else:
+            reason = str(a.get('manual_reason') or '').strip()
+            return '已停用' + (f'：{reason}' if reason else '')
     if a.get('cooling') and not manual_cooling:
         return '冷却中'
     if a.get('in_pool') is False:
@@ -2425,12 +2434,13 @@ def fallback_user_line(topic: str, turn: int) -> str:
     return pool[(max(1, turn) - 1) % len(pool)]
 
 
-def _pick_sim_account(uid: str, accounts: list[dict], sim_account: str, sim_model: str) -> tuple[str, str, object]:
+def _pick_sim_account(uid: str, accounts: list[dict], sim_account: str, sim_model: str,
+                      farm_manual_cooling: bool = True) -> tuple[str, str, object]:
     """挑一个“用户模拟器”用的账号，返回 (uid, nickname, upstream_id)。
 
     默认：另一个可用账号（同版本优先），找不到用本号。
     """
-    usable = [a for a in accounts if not account_block_reason(a)]
+    usable = [a for a in accounts if not account_block_reason(a, farm_manual_cooling)]
     if sim_account:
         hit = next((a for a in usable if str(a.get('uid')) == sim_account), None)
         if hit is not None:
@@ -3170,10 +3180,13 @@ async def _execute_window_inner(wid: int) -> None:
         if acct is None:
             _finish_window(wid, 'failed', '账号不存在或授权文件已被移除')
             return
-        block = account_block_reason(acct)
-        if block and not account_risk_flags(acct, prof):
-            # 受限期/风控账号（需重登/刷新风控/禁用/手动标记）不在这里跳过：加排的对话要真跑，
-            # 能不能发出去由 send_account_chat 里的令牌/保护性暂停检查决定
+        farm_manual_cooling = bool(cfg.get('farm_manual_cooling', True))
+        block = account_block_reason(acct, farm_manual_cooling)
+        manual_cooling_paused = is_manual_cooling(acct) and not farm_manual_cooling
+        if manual_cooling_paused or (block and not account_risk_flags(acct, prof)):
+            # 关闭「冷却期间养号」时手动冷却账号严格不可用（不被风控标记绕过）；
+            # 其它受限期/风控账号（需重登/刷新风控/禁用/手动标记）不在这里跳过：
+            # 加排的对话要真跑，能不能发出由 send_account_chat 的令牌/保护性暂停检查决定
             _finish_window(wid, 'skipped' if source == 'auto' else 'failed', '账号不可用：' + block)
             return
         if not nickname:
@@ -3215,7 +3228,8 @@ async def _execute_window_inner(wid: int) -> None:
         # ③ WorkBuddy 账号引擎（provider=workbuddy，或 external 未配置时的回落）才选“编剧账号”
         if sim_provider == 'workbuddy' or (sim_provider == 'external' and not ext_configured(cfg)):
             sim_account, _sim_nick, sim_upstream_id = _pick_sim_account(
-                uid, accounts, str(cfg.get('sim_account_uid') or ''), sim_model)
+                uid, accounts, str(cfg.get('sim_account_uid') or ''), sim_model,
+                farm_manual_cooling=farm_manual_cooling)
 
         history: list[dict] = []
         for turn in range(1, target_turns + 1):
@@ -3577,7 +3591,7 @@ async def api_overview(user: dict = Depends(security.current_user)) -> dict:
             continue
         seen.add(uid)
         prof = profiles.get(uid) or normalise_profile(uid, {}, str(a.get('nickname') or ''))
-        block = account_block_reason(a)
+        block = account_block_reason(a, bool(cfg.get('farm_manual_cooling', True)))
         accounts.append({
             'uid': uid,
             'nickname': str(a.get('nickname') or ''),
@@ -3656,13 +3670,15 @@ async def api_models(user: dict = Depends(security.current_user)) -> dict:
 async def api_save_config(body: dict = Body(...), user: dict = Depends(security.require_admin)) -> dict:
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail='body 必须是对象')
-    allowed = ('enabled', 'sim_provider', 'sim_model', 'sim_account_uid', 'default_model',
+    allowed = ('enabled', 'farm_manual_cooling', 'sim_provider', 'sim_model', 'sim_account_uid', 'default_model',
                'ext_api_base', 'ext_model', 'ext_timeout', 'ext_proxy', 'ext_mode',
                'ext_temperature', 'daily_credit_cap', 'turn_pause_min', 'turn_pause_max')
     patch = {k: body[k] for k in allowed if k in body}
     # 类型/范围校验（非法值直接拒绝，避免静默写坏配置）
     if 'enabled' in patch and not isinstance(patch['enabled'], bool):
         raise HTTPException(status_code=400, detail='enabled 必须是布尔值')
+    if 'farm_manual_cooling' in patch and not isinstance(patch['farm_manual_cooling'], bool):
+        raise HTTPException(status_code=400, detail='farm_manual_cooling 必须是布尔值')
     if 'sim_provider' in patch and patch['sim_provider'] not in ('external', 'workbuddy'):
         raise HTTPException(status_code=400, detail='sim_provider 必须是 external / workbuddy')
     if 'ext_mode' in patch and patch['ext_mode'] not in ('script', 'turn'):
@@ -3854,12 +3870,15 @@ async def api_run_now(body: dict = Body(...), wait: bool = Query(False),
         raise HTTPException(status_code=404, detail='账号不存在')
     profiles = get_profiles()
     prof = profiles.get(uid) or normalise_profile(uid, {}, str(acct.get('nickname') or ''))
-    block = account_block_reason(acct)
-    if block and not account_risk_flags(acct, prof):
-        # 受限/风控账号（需重登/刷新风控/手动标记等）与调度路径一致：不在这里拒绝，
+    cfg = get_config()
+    farm_manual_cooling = bool(cfg.get('farm_manual_cooling', True))
+    block = account_block_reason(acct, farm_manual_cooling)
+    manual_cooling_paused = is_manual_cooling(acct) and not farm_manual_cooling
+    if manual_cooling_paused or (block and not account_risk_flags(acct, prof)):
+        # 关闭「冷却期间养号」时手动冷却账号严格不可用（不被风控标记绕过）；
+        # 其它受限/风控账号（需重登/刷新风控/手动标记等）与调度路径一致：不在这里拒绝，
         # 能否发出由 send_account_chat 里的令牌/保护性暂停检查决定
         raise HTTPException(status_code=400, detail=f'账号当前不可用：{block}')
-    cfg = get_config()
     persona = str(body.get('persona') or prof.get('persona') or 'custom').strip()
     if persona not in PERSONAS:
         persona = 'custom'

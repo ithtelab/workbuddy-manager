@@ -64,8 +64,9 @@
      这类账号执行时不再因 block 被提前跳过，能发就发（`send_account_chat` 的令牌/保护性暂停检查照旧）。
      冷却/限流（cooling、rate_limited_models、manual_disabled 等）不算风控加权。
      WBM 账号页设置的**手动冷却**（`manual_disabled` 且 `manual_reason` 以「手动冷却（到期 …）：」开头）
-     只摘除转发流量，**不阻断养号**：自动排程照常排、试跑照常跑，页面标识「手动冷却保护中 · 仍照常养号」；
-     普通手动停用、自动冷却（cooling）仍按不可用处理。
+     只摘除转发流量；是否在冷却期间继续养号由全局开关 `farm_manual_cooling` 控制（默认 `True`，页面「手动冷却保护期间仍养号」）：
+     开启时自动排程照常排、试跑照常跑，页面标识「手动冷却保护中 · 仍照常养号」；关闭后手动冷却账号显示不可用
+     （自动排程跳过、试跑拒绝，且不被风控标记绕过）。普通手动停用、自动冷却（cooling）始终按不可用处理。
    - 情景当天不重复、优先避开该账号近 14 天用过的（都轮过一遍才回到全量）；轮数 `turns_min..turns_max` 随机。
 3. **到点执行**（调度器每 15 秒巡检，全局串行一次一个窗口）：
    - **用户模拟器（引擎由 `sim_provider` 决定）**：
@@ -122,7 +123,7 @@
 - `autofarm_ui.py` —— 管理页（单文件内联 HTML/CSS/JS）
 - `run_manager.py` —— 独立实例启动器
 - `docker-compose.example.yml` —— 独立实例编排示例
-- `test_wb_autofarm.py` —— 单测（56 条：纯函数 + 临时 SQLite + 本地 mock 外部 API）
+- `test_wb_autofarm.py` —— 单测（57 条：纯函数 + 临时 SQLite + 本地 mock 外部 API）
 
 ## 部署（示例）
 

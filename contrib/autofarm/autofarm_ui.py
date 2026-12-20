@@ -109,12 +109,13 @@ tr.win:hover{background:var(--chip)}
     <h2>全局设置</h2>
     <div class="row">
       <label class="chk"><input type="checkbox" id="cfgEnabled"> 启用自动排程（总开关）</label>
+      <label class="chk" title="开启：WBM 手动冷却保护中的账号仍照常自动排程/试跑；关闭：手动冷却账号按不可用处理（跳过自动窗口、拒绝试跑）"><input type="checkbox" id="cfgFarmCooling"> 手动冷却保护期间仍养号</label>
       <label class="fld"><span>每日积分上限（0=不限）</span><input type="number" id="cfgCap" min="0" step="10" style="width:110px"></label>
       <label class="fld"><span>轮间停顿（秒）</span><span><input type="number" id="cfgPmin" min="0" max="600"> ~ <input type="number" id="cfgPmax" min="0" max="600"></span></label>
       <label class="fld"><span>默认对话模型</span><select id="cfgDefaultModel"></select></label>
       <button class="btn primary" id="btnSaveCfg">保存全局设置</button>
     </div>
-    <div class="note">总开关打开后，已启用的账号每天会自动排 1~N 个窗口（活跃时段内随机时刻），到点自动执行。关闭总开关只停自动排程，手动试跑仍可用。</div>
+    <div class="note">总开关打开后，已启用的账号每天会自动排 1~N 个窗口（活跃时段内随机时刻），到点自动执行。关闭总开关只停自动排程，手动试跑仍可用。「手动冷却保护期间仍养号」默认开启；关掉后手动冷却账号会显示不可用，自动排程跳过、试跑拒绝。</div>
   </section>
 
   <section class="card" id="simCard">
@@ -514,18 +515,18 @@ function buildAccounts() {
       occOpts += '<option value="' + esc(code) + '"' + (prof.occupation === code ? ' selected' : '') + '>' + esc(o.name) + '</option>';
     }
     const badge = acc.usable
-      ? '<span class="badge ok">可用</span>'
-      : '<span class="badge bad" title="' + esc(acc.block_reason) + '">' + esc(acc.block_reason || '不可用') + '</span>';
+      ? '<span class="badge ok" data-role="usable">可用</span>'
+      : '<span class="badge bad" data-role="usable" title="' + esc(acc.block_reason) + '">' + esc(acc.block_reason || '不可用') + '</span>';
     const rs0 = acc.run_state || {};
     const st0 = rs0.state || 'idle';
     card.innerHTML =
       '<div class="acc-head">' +
         '<span class="acc-name">' + esc(acc.nickname || '(未命名)') + '</span>' +
         '<code>' + esc(acc.uid.slice(0, 8)) + '</code>' +
-        (acc.upstream_name ? '<span class="badge credits" title="账号所属分组">' + esc(acc.upstream_name) + '</span>' : '') +
+        (acc.upstream_name ? '<span class="badge credits" data-role="group" title="账号所属分组">' + esc(acc.upstream_name) + '</span>' : '') +
         badge +
-        '<span class="badge credits">积分 ' + esc(acc.credits == null ? '—' : acc.credits) + '</span>' +
-        (acc.manual_cooling ? '<span class="badge warn" title="' + esc(acc.manual_reason || '') + '">手动冷却保护中 · 仍照常养号</span>' : '') +
+        '<span class="badge credits" data-role="credits">积分 ' + esc(acc.credits == null ? '—' : acc.credits) + '</span>' +
+        (acc.manual_cooling ? '<span class="badge ' + (acc.usable ? 'warn' : 'bad') + '" data-role="manualcool" title="' + esc(acc.manual_reason || '') + '">' + (acc.usable ? '手动冷却保护中 · 仍照常养号' : '手动冷却中 · 已暂停养号') + '</span>' : '') +
         '<span class="acc-state pst ' + esc(st0) + '" title="' + esc(rs0.detail || '') + '">' + esc(rs0.label || st0) + '</span>' +
         '<span class="muted small">' + (acc.realm === 'global' ? '国际版' : '国内版') + '</span>' +
       '</div>' +
@@ -746,6 +747,7 @@ function syncSimProviderUI() {
 function fillConfigForm() {
   const c = OV.config || {};
   $('#cfgEnabled').checked = !!c.enabled;
+  $('#cfgFarmCooling').checked = c.farm_manual_cooling !== false;
   $('#cfgCap').value = c.daily_credit_cap == null ? 0 : c.daily_credit_cap;
   $('#cfgPmin').value = c.turn_pause_min == null ? 4 : c.turn_pause_min;
   $('#cfgPmax').value = c.turn_pause_max == null ? 18 : c.turn_pause_max;
@@ -792,6 +794,7 @@ function fillConfigForm() {
 async function saveConfig(silent) {
   const body = {
     enabled: $('#cfgEnabled').checked,
+    farm_manual_cooling: $('#cfgFarmCooling').checked,
     daily_credit_cap: Number($('#cfgCap').value) || 0,
     turn_pause_min: Number($('#cfgPmin').value) || 0,
     turn_pause_max: Number($('#cfgPmax').value) || 0,
@@ -838,8 +841,27 @@ async function refreshToday() {
       for (const a of ov.accounts) {
         const card = document.querySelector('.acc[data-uid="' + CSS.escape(a.uid) + '"]');
         if (!card) continue;
-        const badge = $('.badge.credits', card);
+        const badge = $('.badge[data-role="credits"]', card);
         if (badge) badge.textContent = '积分 ' + (a.credits == null ? '—' : a.credits);
+        const ub = $('.badge[data-role="usable"]', card);
+        if (ub) {
+          if (a.usable) { ub.className = 'badge ok'; ub.textContent = '可用'; ub.title = ''; }
+          else { ub.className = 'badge bad'; ub.textContent = a.block_reason || '不可用'; ub.title = a.block_reason || ''; }
+        }
+        let mc = $('.badge[data-role="manualcool"]', card);
+        if (a.manual_cooling) {
+          if (!mc) {
+            mc = document.createElement('span');
+            mc.dataset.role = 'manualcool';
+            if (badge) badge.insertAdjacentElement('afterend', mc);
+            else card.querySelector('.acc-head').appendChild(mc);
+          }
+          mc.className = 'badge ' + (a.usable ? 'warn' : 'bad');
+          mc.textContent = a.usable ? '手动冷却保护中 · 仍照常养号' : '手动冷却中 · 已暂停养号';
+          mc.title = a.manual_reason || '';
+        } else if (mc) {
+          mc.remove();
+        }
         paintAccState(card, a);
         const prof2 = a.profile || {};
         const selP = $('.f-persona', card);

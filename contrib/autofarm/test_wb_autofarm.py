@@ -510,6 +510,12 @@ class PureTests(unittest.TestCase):
         self.assertTrue(af.is_manual_cooling(mc))
         self.assertEqual(af.account_block_reason(mc), '')
         self.assertEqual(af.account_block_reason(dict(mc, cooling=True)), '')
+        # 全局开关关闭时，手动冷却账号按不可用处理
+        self.assertTrue(af.DEFAULT_CONFIG['farm_manual_cooling'])
+        self.assertTrue(af.normalise_config({})['farm_manual_cooling'])
+        self.assertFalse(af.normalise_config({'farm_manual_cooling': False})['farm_manual_cooling'])
+        self.assertIn('关闭冷却期间养号', af.account_block_reason(mc, False))
+        self.assertIn('关闭冷却期间养号', af.account_block_reason(dict(mc, cooling=True), False))
         permanent = dict(ok, manual_disabled=True,
                          manual_reason='手动冷却（到期 2099-12-31T23:59:59+00:00）：手动永久冷却')
         self.assertTrue(af.is_manual_cooling(permanent))
@@ -1040,6 +1046,19 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(g['text'])          # 模板句兜底
         self.assertEqual(g['model'], 'ext:mock-model')
         self.assertIsNone(g['credit'])
+
+    async def test_config_farm_manual_cooling_toggle(self):
+        admin = {'role': 'admin', 'username': 'admin'}
+        old = af.get_config().get('farm_manual_cooling', True)
+        try:
+            r = await af.api_save_config({'farm_manual_cooling': False}, user=admin)
+            self.assertFalse(r['config']['farm_manual_cooling'])
+            self.assertFalse(af.get_config()['farm_manual_cooling'])
+            r2 = await af.api_save_config({'farm_manual_cooling': True}, user=admin)
+            self.assertTrue(r2['config']['farm_manual_cooling'])
+            self.assertTrue(af.get_config()['farm_manual_cooling'])
+        finally:
+            af.save_config({'farm_manual_cooling': old})
 
     async def test_list_accounts_safe_merges_groups(self):
         groups = [
