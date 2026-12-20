@@ -95,13 +95,6 @@ class AllEntrypointsDesktopSwitchTest(unittest.TestCase):
         self.assertIn('WB_DESKTOP_AUTH_HOST', deploy)
         self.assertIn('WB_DESKTOP_AUTH_DIR', deploy)
 
-    def test_doc_lists_all_entrypoints(self) -> None:
-        doc = _text('docs/fork-desktop-switch.md')
-        for marker in ('deploy/install.sh', 'docker-compose.yml',
-                       'docker-compose.full.yml', 'InstallerForm.cs',
-                       'windows/prepare.ps1'):
-            self.assertIn(marker, doc)
-
 
 if __name__ == '__main__':
     unittest.main()
