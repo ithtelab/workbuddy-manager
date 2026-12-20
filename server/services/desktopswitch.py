@@ -19,7 +19,7 @@ fs.watch 感知到文件被替换后会自动重载会话 —— 无需退出 Ap
   WB_DESKTOP_CDP_PORT     桌面端 CDP 端口，默认 9351
 
 Docker 部署：容器里的 ~ 是 Linux 路径，看不到宿主的桌面登录态。解法是把宿主
-的 auth 目录挂进容器（见 docker-compose.yml 的 WB_DESKTOP_AUTH_DIR 挂载），
+的 auth 目录挂进容器（见 compose 的 WB_DESKTOP_AUTH_HOST 挂载），
 service 会优先探测容器内挂载点 /host-workbuddy-auth（可用环境变量改）。
 
 CN 版与国际版：

@@ -8,6 +8,8 @@
 # 用法：
 #   sudo bash deploy/install.sh                # 完整安装（含上游）
 #   sudo bash deploy/install.sh --skip-upstream  # 已自备 workbuddy2api
+#   sudo bash deploy/install.sh --enable-desktop-switch   # 启用 WorkBuddy 桌面端账号切换
+#   sudo bash deploy/install.sh --skip-desktop-switch    # 不启用桌面端账号切换（默认）
 #   sudo bash APP_DIR=/opt/custom bash deploy/install.sh
 #
 # 上游源码从哪来（按优先级）：
@@ -17,6 +19,11 @@
 #
 # 说明：workbuddy2api 的账号登录（扫码）是交互式的，无法自动化；
 #       安装完成后通过本管理端的「添加账号」扫码即可。
+#
+# 桌面端账号切换（可选）：把账号池里的账号一键切到 WorkBuddy 桌面端登录态。
+#   --enable-desktop-switch 时，脚本自动检测当前系统、算出桌面 auth 目录并写入
+#   APP_DIR/.env 的 WB_DESKTOP_AUTH_DIR，同时放宽 systemd 的 ProtectHome 以便
+#   服务能读写该目录。默认不启用；也可用 WBM_DESKTOP_SWITCH=1/0 环境变量指定。
 # ============================================================
 set -euo pipefail
 
@@ -28,10 +35,14 @@ UPSTREAM_PORT="${UPSTREAM_PORT:-7863}"
 MANAGER_PORT="${MANAGER_PORT:-7864}"
 PY="${PY:-/usr/bin/python3}"
 SKIP_UPSTREAM=0
+# 桌面端账号切换：默认关闭；--enable/--skip 参数优先，其次环境变量 WBM_DESKTOP_SWITCH。
+DESKTOP_SWITCH="${WBM_DESKTOP_SWITCH:-0}"
 
 for arg in "$@"; do
   case "$arg" in
     --skip-upstream) SKIP_UPSTREAM=1 ;;
+    --enable-desktop-switch) DESKTOP_SWITCH=1 ;;
+    --skip-desktop-switch) DESKTOP_SWITCH=0 ;;
     -h|--help)
       sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -327,6 +338,79 @@ sed -e "s#/opt/workbuddy-manager#${APP_DIR}#g" \
     -e "s#WB_AUTH_DIR=/opt/workbuddy2api/auths#WB_AUTH_DIR=${UPSTREAM_DIR}/auths#g" \
     -e "s#WB_UPSTREAM_CONFIG=/opt/workbuddy2api/config.json#WB_UPSTREAM_CONFIG=${UPSTREAM_DIR}/config.json#g" \
     "${APP_DIR}/deploy/workbuddy-web.service" > /etc/systemd/system/workbuddy-web.service
+
+# ── 桌面端账号切换（可选）─────────────────────────────────
+# 把账号池里的账号一键切到 WorkBuddy 桌面端登录态。原生（systemd）部署时
+# 服务直接跑在宿主，service 的 platform.system() 会自动探测各平台路径；
+# 这里做两件事：检测系统算出明确的 auth 路径写进 .env（便于覆盖/排查），
+# 并放宽 systemd 的 ProtectHome 让服务能读写用户 home 下的 auth 目录。
+if [ "$DESKTOP_SWITCH" = "1" ]; then
+  step "附加：启用 WorkBuddy 桌面端账号切换"
+  _UNAME="$(uname -s 2>/dev/null || echo unknown)"
+  # 桌面 WorkBuddy 属于执行 sudo 的登录用户，不是 root。用 SUDO_USER 的 home；
+  # 没有 sudo（直接 root 跑）时退回 $HOME。
+  _DESKTOP_USER="${SUDO_USER:-$(id -un)}"
+  case "$_UNAME" in
+    Darwin)
+      # macOS 没有 getent；桌面用户 home 固定是 /Users/<name>
+      _DESKTOP_HOME="/Users/${_DESKTOP_USER}" ;;
+    *)
+      _DESKTOP_HOME="$(getent passwd "$_DESKTOP_USER" 2>/dev/null | cut -d: -f6)"
+      [ -n "$_DESKTOP_HOME" ] || _DESKTOP_HOME="/home/${_DESKTOP_USER}" ;;
+  esac
+  case "$_UNAME" in
+    Darwin)
+      DESKTOP_AUTH_DIR="${_DESKTOP_HOME}/Library/Application Support/CodeBuddyExtension/Data/Public/auth" ;;
+    Linux)
+      DESKTOP_AUTH_DIR="${_DESKTOP_HOME}/.local/share/CodeBuddyExtension/Data/Public/auth" ;;
+    MINGW*|MSYS*|CYGWIN*)
+      DESKTOP_AUTH_DIR="${LOCALAPPDATA:-${_DESKTOP_HOME}/AppData/Local}/CodeBuddyExtension/Data/Public/auth" ;;
+    *)
+      DESKTOP_AUTH_DIR="" ;;
+  esac
+
+  if [ -n "$DESKTOP_AUTH_DIR" ] && [ -d "$DESKTOP_AUTH_DIR" ]; then
+    ok "检测到桌面登录态目录：${DESKTOP_AUTH_DIR}"
+    # .env 可能不存在（原地安装时不会复制 .env.example），先确保有文件
+    [ -f "${APP_DIR}/.env" ] || touch "${APP_DIR}/.env"
+    # 幂等写入 .env：已有则替换，没有则追加
+    if grep -q '^WB_DESKTOP_AUTH_DIR=' "${APP_DIR}/.env" 2>/dev/null; then
+      sed -i "s#^WB_DESKTOP_AUTH_DIR=.*#WB_DESKTOP_AUTH_DIR=${DESKTOP_AUTH_DIR}#" "${APP_DIR}/.env"
+    else
+      printf '\n# WorkBuddy 桌面端登录态目录（切换账号功能）\nWB_DESKTOP_AUTH_DIR=%s\n' \
+        "$DESKTOP_AUTH_DIR" >> "${APP_DIR}/.env"
+    fi
+    ok "已写入 ${APP_DIR}/.env 的 WB_DESKTOP_AUTH_DIR"
+
+    # systemd 默认 ProtectHome=true 会让 /home 完全不可达；改成 read-only
+    # 再用 ReadWritePaths 精确放行 auth 目录，既可用又不放开整个 home。
+    if grep -q '^ProtectHome=true' /etc/systemd/system/workbuddy-web.service; then
+      sed -i 's#^ProtectHome=true#ProtectHome=read-only#' /etc/systemd/system/workbuddy-web.service
+    fi
+    if ! grep -q '^ReadWritePaths=' /etc/systemd/system/workbuddy-web.service; then
+      sed -i "/^PrivateTmp=true/a ReadWritePaths=${DESKTOP_AUTH_DIR}" \
+        /etc/systemd/system/workbuddy-web.service
+    fi
+    ok "已放宽 systemd 对该目录的写权限（ProtectHome=read-only + ReadWritePaths）"
+
+    # 服务以 workbuddy(uid 10001) 运行，而桌面 auth 目录属主是登录用户；
+    # 用 ACL 精确给该用户读写权限（不改动原属主、不影响桌面端自己访问）。
+    if [ -n "$RUN_USER" ] && command -v setfacl >/dev/null 2>&1; then
+      setfacl -R -m "u:${RUN_USER}:rwx" "$DESKTOP_AUTH_DIR" 2>/dev/null && \
+        ok "已给 ${RUN_USER} 授予该目录的 ACL 读写权限" || \
+        warn "ACL 授权失败，切换时可能提示不可写；可手动：setfacl -R -m u:${RUN_USER}:rwx '${DESKTOP_AUTH_DIR}'"
+    elif [ -n "$RUN_USER" ]; then
+      warn "宿主没有 setfacl，无法给 ${RUN_USER} 授权该目录；"
+      warn "切换功能可能提示不可写。可安装 acl 包后重跑，或手动 chown/chmod（注意别破坏桌面端访问）。"
+    fi
+  else
+    warn "未找到桌面登录态目录（${DESKTOP_AUTH_DIR:-当前系统未识别}）。"
+    warn "已按用户 ${_DESKTOP_USER} 的 home（${_DESKTOP_HOME}）探测；若桌面端属于别的账号，"
+    warn "请手动把 WB_DESKTOP_AUTH_DIR 写进 ${APP_DIR}/.env。装好桌面端后重跑本脚本即可。"
+  fi
+else
+  info "未启用桌面端账号切换（需要时加 --enable-desktop-switch 重跑）"
+fi
 
 # 若 venv 可用，改写 ExecStart 指向 venv（监听地址维持模板里的 127.0.0.1：
 # 公网访问一律经反向代理，直接暴露管理面是被打穿的常见入口）
