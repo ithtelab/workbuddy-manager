@@ -2139,6 +2139,9 @@ def _time_hint(ts: int) -> str:
 # 数据表
 # ──────────────────────────────────────────────────────────────────────────
 
+# 运行日志（窗口 + 消息）默认保留天数；超过后在启动/每日巡检时自动清理。
+LOG_RETENTION_DAYS = 7
+
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS autofarm_windows (
         id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2189,6 +2192,42 @@ _SCHEMA = (
 def init_schema() -> None:
     for stmt in _SCHEMA:
         db.execute(stmt)
+
+
+def _log_cutoff_day(now: int, keep_days: int = LOG_RETENTION_DAYS) -> str:
+    """运行日志保留的起始日期（含当天，共 keep_days 个自然日）。"""
+    keep_days = max(1, int(keep_days))
+    return _day_str(now - (keep_days - 1) * 86400)
+
+
+def prune_old_logs(now: int | None = None, keep_days: int = LOG_RETENTION_DAYS) -> dict:
+    """清理超过保留期的养号运行日志（窗口、消息、当天排程标记）。
+
+    · 只删 day < cutoff_day 的记录；进行中的窗口（status='running'）即使跨天也不删，
+      避免清理正在跑的任务；
+    · 返回清理统计，供启动日志/测试使用。
+    """
+    ts = int(time.time()) if now is None else int(now)
+    cutoff_day = _log_cutoff_day(ts, keep_days)
+    win_where = "day < ? AND status != 'running'"
+    old_windows = db.query_one(
+        f'SELECT COUNT(*) AS n FROM autofarm_windows WHERE {win_where}', (cutoff_day,))
+    old_msgs = db.query_one(
+        f'SELECT COUNT(*) AS n FROM autofarm_messages WHERE window_id IN '
+        f'(SELECT id FROM autofarm_windows WHERE {win_where})', (cutoff_day,))
+    old_plans = db.query_one(
+        'SELECT COUNT(*) AS n FROM autofarm_plans WHERE day < ?', (cutoff_day,))
+    n_win = int(old_windows['n'] or 0) if old_windows else 0
+    n_msg = int(old_msgs['n'] or 0) if old_msgs else 0
+    n_plan = int(old_plans['n'] or 0) if old_plans else 0
+    if n_win or n_msg:
+        db.execute(
+            f'DELETE FROM autofarm_messages WHERE window_id IN '
+            f'(SELECT id FROM autofarm_windows WHERE {win_where})', (cutoff_day,))
+        db.execute(f'DELETE FROM autofarm_windows WHERE {win_where}', (cutoff_day,))
+    if n_plan:
+        db.execute('DELETE FROM autofarm_plans WHERE day < ?', (cutoff_day,))
+    return {'cutoff_day': cutoff_day, 'windows': n_win, 'messages': n_msg, 'plans': n_plan}
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -3424,13 +3463,24 @@ async def _execute_window_inner(wid: int) -> None:
 # ──────────────────────────────────────────────────────────────────────────
 
 
+_last_log_prune_day = ''
+
+
 async def tick(now: int | None = None) -> None:
     """巡检一次：补当天计划 + 执行到点的窗口。"""
-    global _last_tick_at
+    global _last_tick_at, _last_log_prune_day
     async with _tick_lock:
         ts = int(time.time()) if now is None else int(now)
         _last_tick_at = ts
         day = _day_str(ts)
+        if _last_log_prune_day != day:
+            try:
+                pruned = prune_old_logs(ts)
+                _last_log_prune_day = day
+                if pruned.get('windows') or pruned.get('messages'):
+                    logger.info('autofarm logs pruned: %s', pruned)
+            except Exception:  # noqa: BLE001
+                logger.exception('autofarm prune_old_logs failed')
         cfg = get_config()
         if cfg.get('enabled'):
             try:
@@ -3468,6 +3518,12 @@ async def scheduler_loop() -> None:
 
 async def on_startup(_app=None) -> None:
     init_schema()
+    try:
+        pruned = prune_old_logs()
+        if pruned.get('windows') or pruned.get('messages'):
+            logger.info('autofarm logs pruned at startup: %s', pruned)
+    except Exception:  # noqa: BLE001
+        logger.exception('autofarm startup prune_old_logs failed')
     global _scheduler_task
     if _scheduler_task is None or _scheduler_task.done():
         _scheduler_task = asyncio.create_task(scheduler_loop())
@@ -4127,6 +4183,53 @@ async def api_windows(day: str | None = Query(None), uid: str | None = Query(Non
     args.append(limit)
     rows = [dict(r) for r in db.query(sql, args)]
     return {'windows': rows}
+
+
+@router.get('/logs')
+async def api_logs(uid: str | None = Query(None),
+                   days: int = Query(LOG_RETENTION_DAYS, ge=1, le=LOG_RETENTION_DAYS),
+                   status: str | None = Query(None),
+                   limit: int = Query(200, ge=1, le=500),
+                   user: dict = Depends(security.current_user)) -> dict:
+    """运行日志：最近 N 天（最多保留 7 天）的窗口总览，可按账号/状态筛选，点开看消息详情。"""
+    now = int(time.time())
+    since_day = _log_cutoff_day(now, days)
+    where = ['day >= ?']
+    args: list = [since_day]
+    if uid:
+        where.append('uid = ?')
+        args.append(uid)
+    if status:
+        if status not in ('planned', 'running', 'done', 'partial', 'failed', 'skipped', 'cancelled'):
+            raise HTTPException(status_code=400, detail='status 不合法')
+        where.append('status = ?')
+        args.append(status)
+    where_sql = ' AND '.join(where)
+    total_row = db.query_one(f'SELECT COUNT(*) AS n FROM autofarm_windows WHERE {where_sql}', args)
+    rows = [dict(r) for r in db.query(
+        f'SELECT * FROM autofarm_windows WHERE {where_sql} '
+        'ORDER BY COALESCE(finished_at, planned_at) DESC, id DESC LIMIT ?',
+        args + [limit],
+    )]
+    stats = {'total': int(total_row['n'] or 0) if total_row else len(rows),
+             'planned': 0, 'running': 0, 'done': 0, 'partial': 0, 'failed': 0,
+             'skipped': 0, 'cancelled': 0, 'turns': 0, 'credits': 0.0}
+    for r in db.query(f'SELECT status, done_turns, credits FROM autofarm_windows WHERE {where_sql}', args):
+        st = str(r['status'] or '')
+        if st in stats:
+            stats[st] += 1
+        stats['turns'] += int(r['done_turns'] or 0)
+        stats['credits'] += float(r['credits'] or 0)
+    return {
+        'retention_days': LOG_RETENTION_DAYS,
+        'days': days,
+        'since_day': since_day,
+        'today': _day_str(now),
+        'now': now,
+        'total': stats['total'],
+        'stats': stats,
+        'windows': rows,
+    }
 
 
 @router.get('/windows/{wid}')

@@ -165,6 +165,33 @@ tr.win:hover{background:var(--chip)}
     </h2>
     <div id="todayWrap"><div class="muted">加载中…</div></div>
   </section>
+
+  <section class="card" id="logCard">
+    <h2>运行日志 <span class="right" id="logMeta"></span>
+      <button class="btn" id="btnLogsRefresh" style="font-weight:400">刷新</button>
+    </h2>
+    <div class="row">
+      <label class="fld"><span>时间范围</span><select id="logDays">
+        <option value="1">今天</option>
+        <option value="3">近 3 天</option>
+        <option value="7" selected>近 7 天</option>
+      </select></label>
+      <label class="fld"><span>账号</span><select id="logAccount"><option value="">全部账号</option></select></label>
+      <label class="fld"><span>状态</span><select id="logStatus">
+        <option value="">全部状态</option>
+        <option value="done">完成</option>
+        <option value="partial">部分完成</option>
+        <option value="failed">失败</option>
+        <option value="skipped">跳过</option>
+        <option value="cancelled">已取消</option>
+        <option value="planned">待执行</option>
+        <option value="running">进行中</option>
+      </select></label>
+    </div>
+    <div id="logSummary" class="muted small" style="margin-top:8px"></div>
+    <div id="logWrap" style="margin-top:8px"><div class="muted">加载中…</div></div>
+    <div class="note">点击任意一行可查看完整对话记录（模型、tokens、积分、耗时、错误）。运行日志默认保留最近 7 天（超过自动清理）；「今日窗口」始终只显示当天计划。</div>
+  </section>
 </div>
 
 <div class="modal hidden" id="modal">
@@ -189,18 +216,24 @@ let OV = null;
 let MODELS = {cn: [], global: []};
 let accountsBuilt = false;
 let refreshQueued = false;
+let logsSeq = 0;
+let logsRefreshTimer = null;
 function scheduleRefresh() {
   if (refreshQueued) return;
   refreshQueued = true;
   setTimeout(() => { refreshQueued = false; refreshToday(); }, 400);
 }
+function scheduleLogsRefresh() {
+  if (logsRefreshTimer) return;
+  logsRefreshTimer = setTimeout(() => { logsRefreshTimer = null; loadLogs(); }, 1200);
+}
 function connectEvents() {
-  if (!window.EventSource) { setInterval(refreshToday, 60000); return; }  // 老浏览器兜底
+  if (!window.EventSource) { setInterval(() => { refreshToday(); loadLogs(); }, 60000); return; }  // 老浏览器兜底
   try {
     const es = new EventSource('/api/autofarm/events');
-    es.addEventListener('change', () => scheduleRefresh());
-    es.onopen = () => scheduleRefresh();  // 首次连接/断线重连后补拉一次
-  } catch (e) { setInterval(refreshToday, 60000); }
+    es.addEventListener('change', () => { scheduleRefresh(); scheduleLogsRefresh(); });
+    es.onopen = () => { scheduleRefresh(); scheduleLogsRefresh(); };  // 首次连接/断线重连后补拉一次
+  } catch (e) { setInterval(() => { refreshToday(); loadLogs(); }, 60000); }
 }
 
 function esc(s) {
@@ -835,6 +868,77 @@ async function openWindow(id) {
   }
 }
 
+function fillLogAccountFilter() {
+  const sel = $('#logAccount');
+  if (!sel) return;
+  const cur = sel.value;
+  const seen = new Set();
+  let html = '<option value="">全部账号</option>';
+  for (const a of ((OV && OV.accounts) || [])) {
+    if (!a.uid || seen.has(a.uid)) continue;
+    seen.add(a.uid);
+    html += '<option value="' + esc(a.uid) + '">' +
+      esc((a.nickname || a.uid.slice(0, 8)) + (a.upstream_name ? ' · ' + a.upstream_name : '')) + '</option>';
+  }
+  sel.innerHTML = html;
+  if (cur && $$('#logAccount option').some(o => o.value === cur)) sel.value = cur;
+}
+
+async function loadLogs() {
+  const wrap = $('#logWrap');
+  if (!wrap) return;
+  const seq = ++logsSeq;
+  const qs = new URLSearchParams();
+  qs.set('days', $('#logDays') ? $('#logDays').value : '7');
+  qs.set('limit', '200');
+  const uid = $('#logAccount') ? $('#logAccount').value : '';
+  const status = $('#logStatus') ? $('#logStatus').value : '';
+  if (uid) qs.set('uid', uid);
+  if (status) qs.set('status', status);
+  try {
+    const d = await api('/api/autofarm/logs?' + qs.toString());
+    if (seq !== logsSeq) return;
+    const st = d.stats || {};
+    const meta = $('#logMeta');
+    if (meta) meta.textContent = '保留 ' + d.retention_days + ' 天 · 当前 ' + d.since_day + ' ~ ' + d.today;
+    const bits = [
+      '共 ' + (d.total || 0) + ' 个窗口',
+      '完成 ' + (st.done || 0),
+      '失败/部分 ' + ((st.failed || 0) + (st.partial || 0)),
+      '跳过/取消 ' + ((st.skipped || 0) + (st.cancelled || 0)),
+      '进行中 ' + (st.running || 0),
+      '待执行 ' + (st.planned || 0),
+      '对话 ' + (st.turns || 0) + ' 轮',
+      '积分 ' + fmtCredit(st.credits)
+    ];
+    const sum = $('#logSummary');
+    if (sum) sum.textContent = bits.join(' · ') + ((d.total || 0) > (d.windows || []).length ? '（仅显示最近 ' + (d.windows || []).length + ' 条）' : '');
+    const rows = d.windows || [];
+    if (!rows.length) { wrap.innerHTML = '<div class="muted">这个范围内没有运行记录。</div>'; return; }
+    let html = '<div style="overflow-x:auto"><table><thead><tr><th>时间</th><th>账号</th><th>话题</th><th>状态</th><th>进度</th><th>积分</th><th>备注</th></tr></thead><tbody>';
+    for (const w of rows) {
+      const stc = w.status || 'planned';
+      const when = w.finished_at ? fmtTime(w.finished_at) : fmtTime(w.planned_at);
+      html += '<tr class="win log-row" data-wid="' + w.id + '">' +
+        '<td>' + esc(when) + (w.finished_at ? '' : '<span class="muted"> 计划</span>') + '</td>' +
+        '<td>' + esc(w.nickname || String(w.uid || '').slice(0, 8)) + '</td>' +
+        '<td>' + esc(w.topic || '') + '</td>' +
+        '<td><span class="st ' + esc(stc) + '">' + esc(STATUS_LABEL[stc] || stc) + '</span></td>' +
+        '<td>' + (w.done_turns || 0) + '/' + (w.target_turns || 0) + '</td>' +
+        '<td>' + fmtCredit(w.credits) + '</td>' +
+        '<td>' + (w.error ? '<span class="err" title="' + esc(w.error) + '">' + esc(String(w.error).slice(0, 60)) + '</span>' : '<span class="muted">' + esc((w.source === 'manual' ? '手动' : '自动') + (w.model ? ' · ' + w.model : '')) + '</span>') + '</td>' +
+        '</tr>';
+    }
+    html += '</tbody></table></div>';
+    wrap.innerHTML = html;
+    $$('tr.log-row', wrap).forEach(tr => {
+      tr.addEventListener('click', () => openWindow(Number(tr.dataset.wid)));
+    });
+  } catch (e) {
+    if (seq === logsSeq) wrap.innerHTML = '<div class="err">加载运行日志失败：' + esc(e.message) + '</div>';
+  }
+}
+
 function syncSimProviderUI() {
   const ext = $('#cfgSimProvider').value === 'external';
   const ef = $('#extFields');
@@ -1004,6 +1108,8 @@ async function boot() {
     fillConfigForm();
     renderToday(OV.today);
     renderPool();
+    fillLogAccountFilter();
+    loadLogs();
   } catch (e) {
     $('#accounts').innerHTML = '<div class="err">加载失败：' + esc(e.message) + '</div>';
   }
@@ -1037,6 +1143,10 @@ async function boot() {
       refreshToday();
     } catch (e) { toast('重排失败：' + e.message); }
   });
+  $('#btnLogsRefresh').addEventListener('click', loadLogs);
+  $('#logDays').addEventListener('change', loadLogs);
+  $('#logAccount').addEventListener('change', loadLogs);
+  $('#logStatus').addEventListener('change', loadLogs);
   $('#modalClose').addEventListener('click', () => $('#modal').classList.add('hidden'));
   $('#modal').addEventListener('click', (ev) => { if (ev.target === $('#modal')) $('#modal').classList.add('hidden'); });
   connectEvents();  // 不轮询：窗口开始/每条消息/结束/配置保存/排程变化时由服务端 SSE 推一次，页面兜底拉一次 overview

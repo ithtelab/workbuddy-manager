@@ -75,6 +75,13 @@
     - 点「确认应用」才把草稿写入该账号档案并立即保存（情景清空为新人设/职业的全部预置情景，`persona_auto` 变为 False 停止月度轮换）；
       也可「重新随机」（会避开上一份草稿的人设/职业/子阶段）或「取消」。接口：`POST /api/autofarm/personas/generate`（body `{"uid": ...}`，重新随机时另带 `avoid_persona`/`avoid_stage`/`avoid_occupation`）。
 
+2c. **运行日志（默认保留最近 7 天）**
+    - `/autofarm` 页面新增「运行日志」卡片：可按时间范围（今天 / 近 3 天 / 近 7 天）、账号、状态筛选最近窗口，
+      汇总完成/失败/跳过/积分等统计，点击任意一行查看完整对话（模型、tokens、积分、耗时、错误）；
+    - 接口：`GET /api/autofarm/logs?days=7&uid=&status=&limit=200`（`days` 最大 7）；
+    - 保留策略：窗口/消息/排程标记默认保留 7 个自然日（`LOG_RETENTION_DAYS = 7`），启动时及每日巡检自动清理
+      `day < 今天-6天` 的已结束窗口与消息（`status='running'` 的窗口不清理）。
+
    - 情景当天不重复、优先避开该账号近 14 天用过的（都轮过一遍才回到全量）；轮数 `turns_min..turns_max` 随机。
 3. **到点执行**（调度器每 15 秒巡检，全局串行一次一个窗口）：
    - **用户模拟器（引擎由 `sim_provider` 决定）**：
@@ -119,6 +126,7 @@
 | PUT | `/api/autofarm/profiles/{uid}` | 保存某账号的人设/子阶段/职业/生活背景/情景/模型/权重/风控标记/窗口/时段（管理员） |
 | POST | `/api/autofarm/ext-test` | 用已保存的外部 API 配置发一条最小请求验证连通性 |
 | POST | `/api/autofarm/personas/generate` | 按预置人设选项随机 + 外部大模型编账号人设草稿（body `{"uid": ...}`；不落库，等用户确认后由 `PUT /profiles/{uid}` 生效） |
+| GET | `/api/autofarm/logs` | 运行日志总览（最近 1~7 天，可按 `uid`/`status` 筛选；`limit` 1~500） |
 | POST | `/api/autofarm/run-now` | 立即手动跑一个窗口（`?wait=1` 同步等完；body 可带 `user_lines` 外部台词脚本、`background` 临时背景、`occupation` 临时职业） |
 | GET | `/api/autofarm/windows[/{id}]` | 窗口列表 / 详情（含消息） |
 | POST | `/api/autofarm/windows/{id}/cancel` | 取消一个待执行窗口 |
@@ -132,7 +140,7 @@
 - `autofarm_ui.py` —— 管理页（单文件内联 HTML/CSS/JS）
 - `run_manager.py` —— 独立实例启动器
 - `docker-compose.example.yml` —— 独立实例编排示例
-- `test_wb_autofarm.py` —— 单测（60 条：纯函数 + 临时 SQLite + 本地 mock 外部 API）
+- `test_wb_autofarm.py` —— 单测（62 条：纯函数 + 临时 SQLite + 本地 mock 外部 API）
 
 ## 部署（示例）
 

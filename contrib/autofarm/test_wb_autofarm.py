@@ -742,6 +742,41 @@ class DbTests(unittest.TestCase):
         self.assertTrue(got['u1']['enabled'])
         self.assertEqual(got['u1']['nickname'], '老王')
 
+    def test_prune_old_logs_keeps_7_days_and_running(self):
+        now = _ts(2026, 12, 22, 12, 0)
+        self.assertEqual(af.LOG_RETENTION_DAYS, 7)
+        self.assertEqual(af._log_cutoff_day(now), '2026-12-16')
+        old_id = af._insert_window(
+            uid='old', nickname='old', persona='elderly', topic='旧窗口', model='m',
+            planned_at=now - 10 * 86400, target_turns=1, source='auto',
+            day='2026-12-15', status='done', now=now - 10 * 86400)
+        af._insert_message(old_id, 1, 'user', '旧消息', 'm', {}, 0, 10)
+        new_id = af._insert_window(
+            uid='new', nickname='new', persona='elderly', topic='边界窗口', model='m',
+            planned_at=now - 6 * 86400, target_turns=1, source='auto',
+            day='2026-12-16', status='done', now=now - 6 * 86400)
+        af._insert_message(new_id, 1, 'user', '边界消息', 'm', {}, 0, 10)
+        run_id = af._insert_window(
+            uid='run', nickname='run', persona='elderly', topic='跨天进行中', model='m',
+            planned_at=now - 20 * 86400, target_turns=1, source='auto',
+            day='2026-12-01', status='running', now=now - 20 * 86400)
+        af._insert_message(run_id, 1, 'user', '运行中消息', 'm', {}, 0, 10)
+        db.execute('INSERT INTO autofarm_plans(day, uid, generated_at) VALUES (?,?,?)',
+                   ('2026-12-15', 'old', now))
+        db.execute('INSERT INTO autofarm_plans(day, uid, generated_at) VALUES (?,?,?)',
+                   ('2026-12-16', 'new', now))
+        res = af.prune_old_logs(now)
+        self.assertEqual(res, {'cutoff_day': '2026-12-16', 'windows': 1, 'messages': 1, 'plans': 1})
+        ids = {int(r['id']) for r in db.query('SELECT id FROM autofarm_windows')}
+        self.assertNotIn(old_id, ids)
+        self.assertIn(new_id, ids)
+        self.assertIn(run_id, ids)  # 进行中的窗口不清理
+        self.assertIsNone(db.query_one('SELECT 1 FROM autofarm_messages WHERE window_id = ?', (old_id,)))
+        self.assertIsNotNone(db.query_one('SELECT 1 FROM autofarm_messages WHERE window_id = ?', (new_id,)))
+        self.assertIsNotNone(db.query_one('SELECT 1 FROM autofarm_messages WHERE window_id = ?', (run_id,)))
+        self.assertIsNone(db.query_one("SELECT 1 FROM autofarm_plans WHERE day='2026-12-15'"))
+        self.assertIsNotNone(db.query_one("SELECT 1 FROM autofarm_plans WHERE day='2026-12-16'"))
+
     def test_ensure_day_plan_idempotent(self):
         af.save_config({'enabled': True})
         af.save_profiles({
@@ -1203,6 +1238,46 @@ class ExternalApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((uid, gid), ('u1', None))
         uid, nick, gid = af._pick_sim_account('u3', accounts, '', 'glm-5.3-flash')
         self.assertEqual((uid, gid), ('u2', 2))
+
+    async def test_api_logs_filters_stats_and_retention(self):
+        admin = {'role': 'admin', 'username': 'admin'}
+        today = af._day_str()
+        old_day = af._day_str(int(time.time()) - 10 * 86400)
+        ids = []
+        try:
+            old_id = af._insert_window(uid='log_u1', nickname='日志号', persona='elderly',
+                                       topic='旧', model='m', planned_at=1700000000,
+                                       target_turns=1, source='auto', day=old_day, status='done')
+            ids.append(old_id)
+            ok_id = af._insert_window(uid='log_u1', nickname='日志号', persona='elderly',
+                                      topic='新完成', model='m', planned_at=int(time.time()),
+                                      target_turns=2, source='auto', day=today, status='done')
+            ids.append(ok_id)
+            db.execute('UPDATE autofarm_windows SET done_turns=2, credits=1.5 WHERE id=?', (ok_id,))
+            fail_id = af._insert_window(uid='log_u1', nickname='日志号', persona='elderly',
+                                        topic='新失败', model='m', planned_at=int(time.time()),
+                                        target_turns=2, source='manual', day=today, status='failed')
+            ids.append(fail_id)
+            db.execute("UPDATE autofarm_windows SET error='上游失败' WHERE id=?", (fail_id,))
+            af._insert_message(ok_id, 1, 'user', '你好', 'm', {}, 0, 10)
+            r = await af.api_logs(uid='log_u1', days=7, status=None, limit=200, user=admin)
+            self.assertEqual(r['retention_days'], 7)
+            self.assertEqual(r['days'], 7)
+            self.assertEqual(r['since_day'], af._log_cutoff_day(int(time.time()), 7))
+            self.assertEqual(r['total'], 2)  # 10 天前的旧窗口不返回
+            self.assertEqual(r['stats']['done'], 1)
+            self.assertEqual(r['stats']['failed'], 1)
+            self.assertEqual(r['stats']['turns'], 2)
+            self.assertEqual(r['stats']['credits'], 1.5)
+            self.assertEqual({int(w['id']) for w in r['windows']}, {ok_id, fail_id})
+            r2 = await af.api_logs(uid='log_u1', days=7, status='failed', limit=200, user=admin)
+            self.assertEqual([int(w['id']) for w in r2['windows']], [fail_id])
+            self.assertEqual(r2['stats']['failed'], 1)
+            r3 = await af.api_logs(uid='log_u1', days=1, status=None, limit=200, user=admin)
+            self.assertIn(ok_id, {int(w['id']) for w in r3['windows']})
+        finally:
+            db.execute("DELETE FROM autofarm_messages WHERE window_id IN (SELECT id FROM autofarm_windows WHERE uid='log_u1')")
+            db.execute("DELETE FROM autofarm_windows WHERE uid='log_u1'")
 
     async def test_workbuddy_provider_ignores_external(self):
         af.save_config({'sim_provider': 'workbuddy'})
