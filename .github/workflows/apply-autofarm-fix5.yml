@@ -1,0 +1,25 @@
+name: apply-autofarm-fix5
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-autofarm-fix5.yml'
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/autofarm-extension
+      - name: apply patch and push
+        run: |
+          set -euo pipefail
+          base64 -d .github/autofarm-fix5.b64 | xz -d > /tmp/patch.diff
+          echo "af61a291354f682590accc739c1e572aa0d507b098f549c10d75d6166b1fa148  /tmp/patch.diff" | sha256sum -c -
+          git apply --check /tmp/patch.diff
+          git apply /tmp/patch.diff
+          git rm -q .github/autofarm-fix5.b64 .github/workflows/apply-autofarm-fix5.yml
+          git add contrib/autofarm
+          git -c user.name="Ebner321" -c user.email="Ebner321@users.noreply.github.com" commit -m "feat(autofarm): add run logs view with 7-day retention"
+          git push origin HEAD:feat/autofarm-extension
