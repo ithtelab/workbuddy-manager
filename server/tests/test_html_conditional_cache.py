@@ -1,6 +1,7 @@
 """HTML revalidation saves transfers while preserving updates and dynamic data."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import sys
@@ -70,27 +71,29 @@ class HtmlConditionalCacheTest(unittest.TestCase):
                 self.assertEqual(response.status_code, 304)
                 self.assertEqual(response.content, b'')
 
-    def test_last_modified_revalidates(self) -> None:
-        first = self.client.get('/accounts')
-        response = self.client.get('/accounts', headers={'If-Modified-Since': first.headers['last-modified']})
-        self.assertEqual(response.status_code, 304)
-        self.assertEqual(response.content, b'')
+    def test_html_has_content_etag_and_no_last_modified(self) -> None:
+        response = self.client.get('/accounts')
+        expected = '"' + hashlib.md5(
+            (self.static / 'accounts' / 'index.html').read_bytes(), usedforsecurity=False).hexdigest() + '"'
+        self.assertEqual(response.headers['etag'], expected)
+        # 发布包把 mtime 归一化成 1970，Last-Modified 不能当校验器用，故不下发。
+        self.assertNotIn('last-modified', response.headers)
 
-    def test_mismatched_etag_takes_precedence_over_date(self) -> None:
-        first = self.client.get('/login')
-        response = self.client.get('/login', headers={
-            'If-None-Match': '"old-version"',
-            'If-Modified-Since': first.headers['last-modified'],
-        })
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, first.content)
-
-    def test_invalid_or_old_date_returns_html(self) -> None:
-        for value in ('invalid-date', 'Thu, 01 Jan 1970 00:00:00 GMT'):
+    def test_if_modified_since_alone_never_returns_304(self) -> None:
+        for value in ('invalid-date', 'Thu, 01 Jan 1970 00:00:00 GMT', 'Mon, 21 Dec 2026 00:00:00 GMT'):
             with self.subTest(value=value):
                 response = self.client.get('/login', headers={'If-Modified-Since': value})
                 self.assertEqual(response.status_code, 200)
                 self.assertIn('<html>login</html>', response.text)
+
+    def test_mismatched_etag_returns_full_html(self) -> None:
+        first = self.client.get('/login')
+        response = self.client.get('/login', headers={
+            'If-None-Match': '"old-version"',
+            'If-Modified-Since': 'Thu, 01 Jan 1970 00:00:00 GMT',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, first.content)
 
     def test_updated_page_returns_new_html(self) -> None:
         first = self.client.get('/login')
@@ -98,13 +101,33 @@ class HtmlConditionalCacheTest(unittest.TestCase):
         old = page.stat()
         page.write_text('<html>updated login version</html>', encoding='utf-8')
         os.utime(page, (old.st_atime, old.st_mtime + 5))
-        for headers in ({'If-None-Match': first.headers['etag']},
-                        {'If-Modified-Since': first.headers['last-modified']}):
-            with self.subTest(headers=headers):
-                response = self.client.get('/login', headers=headers)
-                self.assertEqual(response.status_code, 200)
-                self.assertIn('updated login version', response.text)
-                self.assertNotEqual(response.headers['etag'], first.headers['etag'])
+        response = self.client.get('/login', headers={'If-None-Match': first.headers['etag']})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('updated login version', response.text)
+        self.assertNotEqual(response.headers['etag'], first.headers['etag'])
+
+    def test_same_size_same_mtime_update_is_not_304(self) -> None:
+        """复现发布包升级场景：mtime 都是 1970，HTML 只换了等长的 chunk 哈希。"""
+        page = self.static / 'accounts' / 'index.html'
+        page.write_text('<html>chunk-aaaa.js</html>', encoding='utf-8')
+        os.utime(page, (0, 0))
+        first = self.client.get('/accounts')
+        self.assertEqual(first.status_code, 200)
+        # 新版本覆盖文件：内容变了，但字节数相同、mtime 仍是 1970。
+        page.write_text('<html>chunk-bbbb.js</html>', encoding='utf-8')
+        os.utime(page, (0, 0))
+        self.assertEqual(page.stat().st_size, len('<html>chunk-aaaa.js</html>'))
+        response = self.client.get('/accounts', headers={
+            'If-None-Match': first.headers['etag'],
+            'If-Modified-Since': 'Thu, 01 Jan 1970 00:00:00 GMT',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('chunk-bbbb.js', response.text)
+        self.assertNotEqual(response.headers['etag'], first.headers['etag'])
+        # 内容没变时仍然返回 304（保留 PR #520 的优化）。
+        again = self.client.get('/accounts', headers={'If-None-Match': response.headers['etag']})
+        self.assertEqual(again.status_code, 304)
+        self.assertEqual(again.content, b'')
 
     def test_304_retains_security_headers(self) -> None:
         first = self.client.get('/login')
