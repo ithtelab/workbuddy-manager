@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -1181,7 +1182,7 @@ async def messages(request: Request):
         try:
             async for chunk in resp.aiter_bytes():
                 if await request.is_disconnected():
-                    error_text = 'client disconnected'
+                    error_text = gateway.CLIENT_DISCONNECTED
                     abort = True
                     break
                 piece = chunk.decode('utf-8', errors='ignore')
@@ -1295,25 +1296,36 @@ async def messages(request: Request):
             for event in translator.finish(None, force=True):
                 client_stream.feed(event.decode('utf-8', 'ignore'))
                 yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
+            # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
+            if error_text is None:
+                error_text = gateway.CLIENT_DISCONNECTED
+            raise
         finally:
-            await resp.aclose()
-            await client.aclose()
-            latency = int((time.time() - started) * 1000)
-            gateway._record(
-                key, ip, model, mapped or '', status_code,
-                _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
-                latency, ua, error_text, True,
-                usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                effort=effort, account=picked_account,
-            )
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/messages', protocol='anthropic', status=status_code,
-                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                text=raw_stream.text(), usage=usage, error=error_text,
-                upstream_body=payload, upstream_headers=up_headers,
-                trace_id=trace_id, client_response=client_stream.text() or None,
-            )
+            with gateway._shielded_cleanup():
+                await resp.aclose()
+                await client.aclose()
+                latency = int((time.time() - started) * 1000)
+                if error_text == gateway.CLIENT_DISCONNECTED:
+                    logger.warning(
+                        '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                        model, latency)
+                gateway._record(
+                    key, ip, model, mapped or '', status_code,
+                    _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
+                    latency, ua, error_text, True,
+                    usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
+                    effort=effort, account=picked_account,
+                )
+                tap_svc.capture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/messages', protocol='anthropic', status=status_code,
+                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                    text=raw_stream.text(), usage=usage, error=error_text,
+                    upstream_body=payload, upstream_headers=up_headers,
+                    trace_id=trace_id, client_response=client_stream.text() or None,
+                )
 
     return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
 

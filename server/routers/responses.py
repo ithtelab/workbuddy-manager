@@ -33,6 +33,7 @@ Harness 的 `openai-responses` 协议、部分 OpenAI 官方 SDK 用法）只发
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -1950,7 +1951,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         try:
             async for chunk in resp.aiter_bytes():
                 if await request.is_disconnected():
-                    error_text = 'client disconnected'
+                    error_text = gateway.CLIENT_DISCONNECTED
                     break
                 piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
@@ -2034,33 +2035,44 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 for event in translator.finish(None, force=True):
                     client_stream.feed(event.decode('utf-8', 'ignore'))
                     yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
+            # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
+            if error_text is None:
+                error_text = gateway.CLIENT_DISCONNECTED
+            raise
         finally:
-            await resp.aclose()
-            await client.aclose()
-            latency = int((time.time() - started) * 1000)
-            # token 用量必须从 translator 攒下的 usage 取（上游在末帧给）。
-            #
-            # 此前这里 pt/ct 写死 0 —— 后果是走 /v1/responses 的流式请求在
-            # 「请求日志」与「用量统计」里 token 恒为 0（issue #41：客户端
-            # Hermes 的消耗完全看不见）。当时 credit 却已经从同一个 usage 取了，
-            # 属于「值拿到了却没用上」——与本文件其它几处修过的同类问题一样。
-            usage = translator.usage if isinstance(translator.usage, dict) else {}
-            gateway._record(
-                key, ip, model, mapped or '', 200,
-                _as_int(usage.get('prompt_tokens')),
-                _as_int(usage.get('completion_tokens')),
-                latency, ua, error_text, True,
-                usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                effort=effort, account=picked_account,
-            )
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path='/v1/responses', protocol='responses', status=200,
-                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                text=raw_stream.text(), usage=usage, error=error_text,
-                upstream_body=payload, upstream_headers=up_headers,
-                trace_id=trace_id, client_response=client_stream.text() or None,
-            )
+            with gateway._shielded_cleanup():
+                await resp.aclose()
+                await client.aclose()
+                latency = int((time.time() - started) * 1000)
+                if error_text == gateway.CLIENT_DISCONNECTED:
+                    logger.warning(
+                        '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                        model, latency)
+                # token 用量必须从 translator 攒下的 usage 取（上游在末帧给）。
+                #
+                # 此前这里 pt/ct 写死 0 —— 后果是走 /v1/responses 的流式请求在
+                # 「请求日志」与「用量统计」里 token 恒为 0（issue #41：客户端
+                # Hermes 的消耗完全看不见）。当时 credit 却已经从同一个 usage 取了，
+                # 属于「值拿到了却没用上」——与本文件其它几处修过的同类问题一样。
+                usage = translator.usage if isinstance(translator.usage, dict) else {}
+                gateway._record(
+                    key, ip, model, mapped or '', 200,
+                    _as_int(usage.get('prompt_tokens')),
+                    _as_int(usage.get('completion_tokens')),
+                    latency, ua, error_text, True,
+                    usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
+                    effort=effort, account=picked_account,
+                )
+                tap_svc.capture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path='/v1/responses', protocol='responses', status=200,
+                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                    text=raw_stream.text(), usage=usage, error=error_text,
+                    upstream_body=payload, upstream_headers=up_headers,
+                    trace_id=trace_id, client_response=client_stream.text() or None,
+                )
 
     return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
 

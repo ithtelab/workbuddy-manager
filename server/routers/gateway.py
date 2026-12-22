@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 
+import anyio
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -23,6 +24,23 @@ from ..routers.security import get_config as get_security_config
 logger = logging.getLogger('workbuddy.gateway')
 
 router = APIRouter(tags=['gateway'])
+
+# 客户端在流式响应中途断开时写进 request_logs.error 的原因（三条流式路径共用）。
+CLIENT_DISCONNECTED = 'client disconnected'
+
+
+def _shielded_cleanup() -> anyio.CancelScope:
+    """返回一个屏蔽取消的作用域，保证流式收尾（关上游 + 记账）一定跑完。
+
+    issue #481：客户端在流式中途断开时，Starlette 的 StreamingResponse 会取消
+    整个响应任务（ASGI spec < 2.4 的 `listen_for_disconnect`）。anyio 取消作用域
+    在任务退出前会在**每个 await 点重新投递** CancelledError：生成器 finally 里
+    第一句 `await resp.aclose()` 就会再次抛出，后面的 `_record()` 与抓包永远走
+    不到。结果是面板请求日志里**一条记录都没有**，上游却留下 Go 的
+    `context canceled` —— 用户完全看不出是谁先断的。shield 让清理与记账跑完，
+    CancelledError 本身仍照常向上传播。
+    """
+    return anyio.CancelScope(shield=True)
 
 
 # 上游 6004 的重置文案：「将在 2026-10-29 16:21:07 UTC+8 重置」。时区后缀必须
@@ -1571,7 +1589,7 @@ async def _chat(request: Request, upstream_path: str):
                 # 客户端已经走了就没必要继续占着上游连接与并发名额：断开上游、
                 # 结束生成器。`is_disconnected` 是非阻塞的，每块查一次成本可忽略。
                 if await request.is_disconnected():
-                    error_text = 'client disconnected'
+                    error_text = CLIENT_DISCONNECTED
                     break
                 piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
@@ -1619,25 +1637,39 @@ async def _chat(request: Request, upstream_path: str):
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+        except (asyncio.CancelledError, GeneratorExit):
+            # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
+            # aclose（GeneratorExit）。两者都不是上游故障，而是客户端先走了
+            # （issue #481：上游 Go 侧此时只会记一行 `context canceled`）。
+            if error_text is None:
+                error_text = CLIENT_DISCONNECTED
+            raise
         finally:
-            await resp.aclose()
-            await client.aclose()
-            latency = int((time.time() - started) * 1000)
-            pt = int(usage.get('prompt_tokens') or 0)
-            ct = int(usage.get('completion_tokens') or 0)
-            _record(
-                key, ip, requested_model or '', mapped or '', status_code, pt, ct,
-                latency, ua, error_text, True, usage=usage,
-                first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
-                account=picked_account,
-            )
-            tap_svc.capture(
-                body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                path=upstream_path, protocol='chat', status=status_code,
-                latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                text=raw_stream.text(), usage=usage, error=error_text,
-                upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
-            )
+            with _shielded_cleanup():
+                await resp.aclose()
+                await client.aclose()
+                latency = int((time.time() - started) * 1000)
+                if error_text == CLIENT_DISCONNECTED:
+                    # 写进服务端日志，让 `docker logs` 也能直接区分是谁断的；
+                    # 不是服务端崩溃，别让它看起来像上游故障。
+                    logger.warning(
+                        '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
+                        requested_model or mapped or '', latency)
+                pt = int(usage.get('prompt_tokens') or 0)
+                ct = int(usage.get('completion_tokens') or 0)
+                _record(
+                    key, ip, requested_model or '', mapped or '', status_code, pt, ct,
+                    latency, ua, error_text, True, usage=usage,
+                    first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
+                    account=picked_account,
+                )
+                tap_svc.capture(
+                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                    path=upstream_path, protocol='chat', status=status_code,
+                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                    text=raw_stream.text(), usage=usage, error=error_text,
+                    upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
+                )
 
     return StreamingResponse(generator(), status_code=status_code, media_type=content_type)
 
