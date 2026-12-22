@@ -131,6 +131,29 @@ export ANTHROPIC_MODEL=glm-5.2
 模型名与 OpenAI 侧**同一套**（含 `global:` 前缀的版本规则与密钥版本隔离），
 `/v1/messages/count_tokens` 亦可用。
 
+> **Claude Code 提示「context assumed to be 200k tokens」（#484）**
+>
+> Claude Code 只认自己内置的模型名清单。给它一个清单之外的名字（`glm-5.2`、
+> `cn:deepseek-v4.1-flash` 这类上游名），它会提示
+> `Model "…" isn't recognized · context assumed to be 200k tokens · update Claude Code`，
+> 并**按 200k 规划上下文**。这不是上游或网关把窗口砍到了 200k，而是客户端不敢往里
+> 塞更多 —— 是客户端行为，网关无法改写。（`/v1/models` 里确实带 `context_length`，
+> 取自上游模型目录，但那是 OpenAI 协议，走 `/v1/messages` 的 Claude Code 不读它。）
+>
+> 绕过办法：在「设置 → 模型映射」里**反向**加一条，让下游看到的是 Claude 认识的
+> 名字，网关再换成真实模型：
+>
+> ```
+> claude-sonnet-4-5-20250929  →  glm-5.2
+> ```
+>
+> 然后把 Claude Code 的模型设成 `claude-sonnet-4-5-20250929`。这样客户端按内置清单里
+> 该模型的窗口来规划，网关按映射表把请求换成 `glm-5.2` 发给账号池；请求日志的
+> 「映射后模型」记的仍是真实模型，排查不受影响。
+>
+> 若映射后仍提示 200k，说明这个名字不在你装的 Claude Code 那版清单里 —— 换一个更
+> 通用的名字（例如 `claude-sonnet-4-5`）或升级 Claude Code。
+
 </details>
 
 <details>
