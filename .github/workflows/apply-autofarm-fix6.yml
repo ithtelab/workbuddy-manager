@@ -1,0 +1,25 @@
+name: apply-autofarm-fix6
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-autofarm-fix6.yml'
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/autofarm-extension
+      - name: apply patch and push
+        run: |
+          set -euo pipefail
+          base64 -d .github/autofarm-fix6.b64 | xz -d > /tmp/patch.diff
+          echo "649917b10047cb71a711a4328d9631e1d9f56cf55d1ffa7dbdb0e52b64fd323e  /tmp/patch.diff" | sha256sum -c -
+          git apply --check /tmp/patch.diff
+          git apply /tmp/patch.diff
+          git rm -q .github/autofarm-fix6.b64 .github/workflows/apply-autofarm-fix6.yml
+          git add contrib/autofarm
+          git -c user.name="Ebner321" -c user.email="Ebner321@users.noreply.github.com" commit -m "feat(autofarm): collapsible account cards"
+          git push origin HEAD:feat/autofarm-extension
