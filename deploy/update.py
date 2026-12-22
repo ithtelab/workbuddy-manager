@@ -705,6 +705,11 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
         仍保留 `config.json` / `auths/` / `data/` 和用户自定义的 compose；
       · 顶层 `config.json` / `auths/` / `data/` 一律不动（api_key、账号凭据、运行数据）；
       · 只增改、不删除：包里没有的文件保留原地（宁可留旧文件，也不误删用户的）。
+
+    第四个例外：顶层的 `.upstream-id` **不在这里写**（issue #526）。它是面板
+    判断「运行中的上游是哪一版」的唯一依据，必须等容器真的重建成功之后才能
+    落盘（见 `_write_upstream_marker`）——先写标记、构建却失败时，界面会显示
+    「已同步」，而跑着的仍是旧容器，这种半更新状态用户很难发现。
     """
     incoming = src / 'docker-compose.yml'
     if not incoming.is_file():
@@ -738,7 +743,9 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
         if not f.is_file():
             continue
         rel = f.relative_to(src)
-        if rel.parts[0] in skip_top or '.git' in rel.parts or '__pycache__' in rel.parts:
+        # `.upstream-id` 单独处理（重建成功后才写，见 docstring / #526）
+        if rel.parts[0] in skip_top or rel.parts == ('.upstream-id',) \
+                or '.git' in rel.parts or '__pycache__' in rel.parts:
             continue
         dst = UPSTREAM_DIR / rel
         try:
@@ -765,31 +772,53 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
 
     if keep_compose is not None:
         local_compose.write_text(keep_compose, encoding='utf-8')
-    # 标记文件是面板判断「本机上游是否已同步」的唯一依据。它没写进去时，
-    # 上面所有文件都可能已经同步成功，但界面仍会一直提示不一致（issue #240
-    # 的现场就是这类：目录不是持久化挂载，或写权限不足）。这里把它单独验一遍。
-    src_id = src / '.upstream-id'
-    if src_id.is_file():
-        try:
-            want = src_id.read_text(encoding='utf-8').strip()
-            got = (UPSTREAM_DIR / '.upstream-id').read_text(encoding='utf-8').strip() \
-                if (UPSTREAM_DIR / '.upstream-id').is_file() else ''
-            if want and got != want:
-                rep.log(
-                    f'上游标识未能更新：{UPSTREAM_DIR}/.upstream-id '
-                    f'仍是 {got[:8] or "缺失"}，应为 {want[:8]}。'
-                    '请确认该目录已从宿主机挂载且容器用户可写；'
-                    '否则面板会一直提示「随包上游与本机不一致」。',
-                    'error')
-            else:
-                rep.log(f'上游标识已同步：{want[:8]}')
-        except OSError as exc:
-            rep.log(f'核对上游标识失败：{exc}', 'warn')
     if changed or added:
         rep.log(f'上游源码已随包更新：改写 {changed} 个、新增 {added} 个文件')
     else:
         rep.log('上游源码与包内一致，无需改动')
     return changed + added
+
+
+def _upstream_marker(root: Path) -> str:
+    """读某个上游目录的 `.upstream-id`（空串 = 没有/未知）。"""
+    try:
+        path = root / '.upstream-id'
+        return path.read_text(encoding='utf-8').strip() if path.is_file() else ''
+    except OSError:
+        return ''
+
+
+def _write_upstream_marker(src: Path, rep: Reporter) -> bool:
+    """把包内的 `.upstream-id` 落盘（issue #526）。
+
+    调用时机**只在容器重建成功之后**：标记是面板判断「运行中的上游是哪一版」
+    的唯一依据，提前写就成了「源码已是新版、容器还是旧版、界面却说已更新」的
+    半更新状态（issue #526 现场：构建把整机 IO 打满被强制重启，`.upstream-id`
+    已换成新 hash，容器 `CreatedAt` 却仍是几天前）。
+
+    写不进去要单独报出来：issue #240 就是目录不是持久化挂载 / 写权限不足，
+    界面会一直提示不一致却找不到原因。
+    """
+    want = _upstream_marker(src)
+    if not want:
+        return True
+    marker = UPSTREAM_DIR / '.upstream-id'
+    try:
+        marker.write_text(want + '\n', encoding='utf-8')
+    except OSError as exc:
+        rep.log(f'上游标识写入失败：{exc}', 'error')
+        return False
+    got = _upstream_marker(UPSTREAM_DIR)
+    if got != want:
+        rep.log(
+            f'上游标识未能更新：{UPSTREAM_DIR}/.upstream-id '
+            f'仍是 {got[:8] or "缺失"}，应为 {want[:8]}。'
+            '请确认该目录已从宿主机挂载且容器用户可写；'
+            '否则面板会一直提示「随包上游与本机不一致」。',
+            'error')
+        return False
+    rep.log(f'上游标识已同步：{want[:8]}')
+    return True
 
 
 def update_upstream(rep: Reporter) -> None:
@@ -802,16 +831,84 @@ def update_upstream(rep: Reporter) -> None:
     rep.step('同步随包上游')
 
     new_root, _info = _release_root(rep)
-    changed = _sync_bundled_upstream(new_root / 'upstream', rep)
-    if changed:
+    src = new_root / 'upstream'
+    changed = _sync_bundled_upstream(src, rep)
+    # 源码没变、包内标识却和本机不一致：只有一种解释——上次「源码已同步、
+    # 重建失败」（本次修复把标识留在了旧值），或者老部署还没有这个文件。
+    # 两种情况下跑着的容器都未必是这份源码编的，所以同样要重建，不能只补写
+    # 一个标记了事（issue #526）。
+    want = _upstream_marker(src)
+    pending = bool(want) and want != _upstream_marker(UPSTREAM_DIR)
+    if changed or pending:
         # 包内那份 compose 是**上游原样**（`7863:7863`，公网可达），同步会盖掉
         # 端口收敛，所以这里必须**重新施加**安全基线，否则上游会重新暴露到 0.0.0.0。
         enforce_local_bind(rep)
-        rep.log('上游源码有变化，重建容器使其生效…')
-        rebuild_upstream(rep)
+        if changed:
+            rep.log('上游源码有变化，重建容器使其生效…')
+        else:
+            rep.log('上游源码已是包内版本，但容器还没用它重建过（上次重建未完成？），'
+                    '重建容器使其生效…', 'warn')
+        try:
+            rebuilt = rebuild_upstream(rep)
+        except Exception:
+            rep.log('上游源码已同步，但容器仍是旧版本。上游标识保持旧值，'
+                    '面板会继续提示「随包上游与本机不一致」；'
+                    '按上面的原因处理完再重试更新即可。', 'error')
+            raise
+        if rebuilt:
+            _write_upstream_marker(src, rep)
+        else:
+            rep.log('上游容器未重建，上游标识保持旧值（面板会继续提示'
+                    '「随包上游与本机不一致」）；修好后重试更新即可。', 'warn')
     else:
         rep.log('上游源码与包内一致，无需重建')
     _clear_version_cache(rep)
+
+
+def _mem_available_kb() -> int:
+    """读 /proc/meminfo 的 MemAvailable（KiB）；读不到返回 0。"""
+    try:
+        for line in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
+            if line.startswith('MemAvailable:'):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _cpu_times() -> tuple[int, int] | None:
+    """读 /proc/stat 首行，返回 (累计时间, iowait) 的 jiffies；读不到返回 None。"""
+    try:
+        for line in Path('/proc/stat').read_text(encoding='utf-8').splitlines():
+            if line.startswith('cpu '):
+                parts = [int(x) for x in line.split()[1:]]
+                if not parts:
+                    return None
+                return sum(parts), parts[4] if len(parts) > 4 else 0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _iowait_percent(sample: float = 0.3) -> float | None:
+    """采样一小段，返回期间 iowait 占全部 CPU 时间的比例；读不到返回 None。
+
+    为什么不看「开机以来的平均」：issue #526 的机器平时 iowait 只有 0.01%，
+    构建一开打才飙到 75~88%。历史均值恰好会把「现在正被 IO 拖死」抹平、
+    给出一个看起来正常的数字。0.3 秒的采样对构建耗时无感，却能看出当前状态。
+    """
+    first = _cpu_times()
+    if first is None:
+        return None
+    time.sleep(sample)
+    second = _cpu_times()
+    if second is None:
+        return None
+    d_total = second[0] - first[0]
+    d_wait = second[1] - first[1]
+    if d_total <= 0 or d_wait < 0:
+        return None
+    return d_wait * 100.0 / d_total
 
 
 def _warn_build_resources(rep: Reporter) -> None:
@@ -819,40 +916,45 @@ def _warn_build_resources(rep: Reporter) -> None:
 
     `docker compose build` 在低配机上是磁盘 IO 密集型操作，业务繁忙时可能把
     整机 IO 打满（1.7 GiB / 普通云盘实测 95% util、await 250ms，SSH 都进不去）。
-    这里读 MemAvailable 与目标目录磁盘余量，低于经验阈值时明确建议低峰执行或
-    改用镜像模式；不自动中止——用户可能就是想现在更新。
+    这里看三样：MemAvailable、目标目录磁盘余量、当前 iowait 占比。前两项是
+    「这台机器撑不撑得住」，第三项是「现在这个时间点合不合适」——实测被拖死
+    的那台机器内存只到 73%、swap 全程为 0，真正的信号就是 iowait 80%+。
+    不自动中止：用户可能就是想现在更新。
     """
+    mem_kb = _mem_available_kb()
     try:
-        mem_kb = 0
-        for line in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
-            if line.startswith('MemAvailable:'):
-                mem_kb = int(line.split()[1])
-                break
         free = shutil.disk_usage(str(UPSTREAM_DIR)).free
-    except (OSError, ValueError, IndexError):
-        return
+    except OSError:
+        free = None
+    iowait = _iowait_percent()
     low_mem = bool(mem_kb) and mem_kb < 512 * 1024
-    low_disk = free < 3 * 1024 ** 3
-    if not (low_mem or low_disk):
+    low_disk = free is not None and free < 3 * 1024 ** 3
+    busy_io = iowait is not None and iowait >= 20.0
+    if not (low_mem or low_disk or busy_io):
         return
     parts = []
     if low_mem:
         parts.append(f'可用内存 {mem_kb / 1024:.0f} MB')
     if low_disk:
         parts.append(f'磁盘余量 {free / 1024 ** 3:.1f} GB')
-    rep.log(
-        '警告：' + '、'.join(parts) + ' 偏低。上游构建是磁盘 IO 密集型操作，'
-        '在低配机/普通云盘上可能把整机 IO 打满并拖慢面板与 SSH（#526）；'
-        '建议低峰执行，或改用镜像模式更新（只 pull 镜像，不在本机编译）。',
-        'warn')
+    if busy_io:
+        parts.append(f'磁盘 IO 等待 {iowait:.0f}%')
+    tail = ('上游构建是磁盘 IO 密集型操作，在低配机/普通云盘上可能把整机 IO 打满并'
+            '拖慢面板与 SSH（#526）；建议改到低峰期执行，'
+            '或改用镜像模式更新（只 pull 镜像，不在本机编译）。')
+    rep.log('警告：' + '、'.join(parts) + '。' + tail, 'warn')
 
 
-def rebuild_upstream(rep: Reporter) -> None:
+def rebuild_upstream(rep: Reporter) -> bool:
     """预检 Dockerfile → 重建上游容器 → 等待就绪。
 
     抽出来是因为它有**两个调用点**：
       · 常规的上游更新（上面那段 git 流程之后）；
       · 面板更新时同步了包内自带的上游源码之后（源码变了必须重建才生效）。
+
+    返回 True 表示容器确实换成了这次构建的产物；跳过（docker 用不了、auths 没
+    持久化）或没能换掉旧容器时返回 False —— 调用方据此决定要不要把
+    `.upstream-id` 落盘（issue #526：没换成就不该告诉界面「已更新」）。
     """
     # 先确认真的能操作 docker，再谈重建。失败时**跳过上游而不是抛错**：
     # 上游的问题不该把管理端也拖死 —— `--target both` 里管理端是用户唯一能操作的面板，
@@ -860,7 +962,7 @@ def rebuild_upstream(rep: Reporter) -> None:
     unusable = _docker_unusable_hint()
     if unusable:
         rep.log(f'跳过上游重建：{unusable}', 'error')
-        return
+        return False
 
     missing = _missing_copy_sources()
     if missing:
@@ -893,7 +995,7 @@ def rebuild_upstream(rep: Reporter) -> None:
                 '已跳过本次上游重建。请先在 docker-compose.yml 的上游服务里挂载 '
                 './auths:/app/auths（或把整个上游目录挂到 /opt/workbuddy2api），'
                 '再重新执行更新。当前容器与账号保持不变。', 'error')
-        return
+        return False
     # `--force-recreate` 不是可选项（issue #334）：只改源码时 compose 判定
     # 「配置没变」，可能直接打出 `Container workbuddy2api  Running` 而**不换容器**。
     # 于是构建出来的新镜像躺在一边，跑着的还是旧代码：界面继续提示「随包上游与
@@ -922,12 +1024,15 @@ def rebuild_upstream(rep: Reporter) -> None:
     # 核对容器确实换了（issue #334）：compose 返回 0 却沿用旧容器时，后面的每一步
     # 都会「成功」，唯一的症状就是界面上那句「随包上游与本机不一致」消不掉。
     after_container = _container_id(UPSTREAM_CONTAINER)
-    if before_container and after_container and before_container == after_container:
+    recreated = not (before_container and after_container
+                     and before_container == after_container)
+    if not recreated:
         rep.log(f'警告：容器 {UPSTREAM_CONTAINER} 的 ID 未变化（{after_container[:12]}），'
                 '可能仍在跑旧代码。请手动执行 '
                 'docker compose up -d --build --force-recreate。', 'warn')
     # 6) 等待就绪（地址按部署形态取：容器里不是回环，见 upstream_health_url）
     wait_upstream_ready(rep)
+    return recreated
 
 
 def _clear_version_cache(rep: Reporter) -> None:
