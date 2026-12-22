@@ -423,9 +423,23 @@ def status() -> dict:
     else:
         info['exists'] = updater.can_control_docker()
         if not info['exists']:
-            info['hint'] = ('当前是 docker 模式但读不到 docker（面板进程没有 docker.sock 权限）。'
-                            '账号回填依赖 `docker logs`：挂载 socket 与 DOCKER_GID，'
-                            '或改用 WB2API_MODE=native / systemd。')
+            if updater.in_container():
+                info['hint'] = (
+                    '当前是 docker 模式但面板容器连不上 docker（未挂载 '
+                    '/var/run/docker.sock，或 socket 权限不足）。账号回填依赖 '
+                    '`docker logs`：在 compose 文件里取消 docker.sock 挂载那一行的'
+                    '注释（docker-compose.yml 与 docker-compose.full.yml 都有模板），'
+                    '再执行 `docker compose up -d workbuddy-manager` 重建容器；'
+                    '默认启动方式下入口脚本会自动把 socket 的属组授予业务进程。'
+                    '不挂 socket 时账号列会保持空白，其余功能不受影响。'
+                )
+            else:
+                info['hint'] = (
+                    '当前是 docker 模式但读不到 docker（本机 docker 不可用，或当前'
+                    '用户无权访问 /var/run/docker.sock）。账号回填依赖 `docker logs`：'
+                    '确认已安装 docker 且面板进程用户能访问 docker（加入 docker 组），'
+                    '或改用 WB2API_MODE=native / systemd。'
+                )
             return info
     if not snap['checked_at']:
         info['hint'] = '采集还没跑过第一轮（启动后最多 15 秒）。稍等再看。'

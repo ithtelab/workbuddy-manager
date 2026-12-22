@@ -20,6 +20,14 @@
 
 ---
 
+## [未发布]
+
+### 修复
+
+- **Docker 编排下请求日志的账号列一直为空（#548）**：`docker-compose.full.yml` 默认不挂 `docker.sock`，账号回填读不到上游日志，诊断提示还建议改 `WB2API_MODE=native` / `systemd`（容器部署里做不到）。现在 `docker-compose.full.yml` 与 `docker-compose.yml` 都带有按需开启 socket 的注释模板，取消注释并重建管理端容器即可恢复账号回填、自动重载上游与界面一键更新；同时修复了容器降权后丢失 socket 组权限的问题（此前即使挂上 socket 并配了 `group_add` 仍会报权限不足），诊断提示也会按容器 / 宿主机给出对应的处理步骤。
+
+---
+
 ## [2.12.8] - 2026-12-18
 
 ### 修复
