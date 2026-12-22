@@ -1513,6 +1513,22 @@ class EntrypointPermissionsTest(unittest.TestCase):
         self.assertRegex(s, r'PUID" = "0"',
                          '探测到 root 时必须回落 10001，不能把业务进程变成 root')
 
+    def test_docker_socket_group_survives_privilege_drop(self) -> None:
+        """挂载 docker.sock 时，降权后的业务进程必须保留 socket 组权限。
+
+        回归：su-exec 用 `uid:gid` 会清空 compose `group_add` 带来的附加组，
+        容器内 docker CLI 访问 /var/run/docker.sock 报 permission denied，
+        账号回填 / 重载上游 / 一键更新全失败。入口脚本应把 socket 的真实 GID
+        加入 /etc/group、把 app 加进该组，并以用户名降权。
+        """
+        s = self._script()
+        self.assertIn('stat -c %g /var/run/docker.sock', s)
+        self.assertIn('addgroup app "$DGNAME"', s)
+        self.assertRegex(s, r'(?m)^\s*exec su-exec app "\$@"\s*$',
+                         '必须用用户名调用 su-exec，才能带上 Docker socket 组')
+        self.assertNotIn('exec su-exec "$PUID:$PGID"', s,
+                         '数字 uid:gid 降权会清空附加组，Docker socket 权限丢失')
+
     def test_covers_both_mount_layouts(self) -> None:
         """默认布局是 /app/data + /opt/workbuddy2api，也有人把两者收进一个根。"""
         s = self._script()
@@ -1592,6 +1608,7 @@ class EntrypointPermissionsTest(unittest.TestCase):
             # busybox/基础镜像自带
             'stat', 'awk', 'dirname', 'readlink', 'cat', 'rm', 'mkdir', 'chown',
             'chmod', 'id', 'kill', 'sed', 'cp', 'mv', 'ln', 'ls', 'grep', 'tr',
+            'addgroup',
         }
         # 本脚本内定义的函数（不是外部命令）。
         defined = set(re.findall(r'(?m)^([A-Za-z_][\w]*)\s*\(\)\s*\{', entry))
@@ -1746,3 +1763,12 @@ class BundledUpstreamAssetsTest(unittest.TestCase):
         for vol in mgr['volumes']:
             self.assertNotIn('docker.sock', str(vol),
                              '本文件的卖点是不交出宿主 root，不能挂 socket')
+        text = (_ROOT / 'docker-compose.full.yml').read_text(encoding='utf-8')
+        self.assertIn('# - /var/run/docker.sock:/var/run/docker.sock', text,
+                      '缺少 docker.sock 的显式开启模板：full compose 用户遇到账号回填'
+                      '读不到 docker 时无处下手')
+        self.assertIn('# group_add:', text, '缺少 group_add 的注释模板')
+        self.assertIn('${DOCKER_GID:-999}', text,
+                      'group_add 模板要用 DOCKER_GID 变量，不能写死 999')
+        self.assertIn('账号回填', text,
+                      '注释里要说明挂 socket 能恢复账号回填')

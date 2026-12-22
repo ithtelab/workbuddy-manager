@@ -56,6 +56,28 @@ class AccountBackfillStatusTest(unittest.TestCase):
         self.assertFalse(info['exists'])
         self.assertIn('docker.sock', info['hint'])
 
+    def test_docker_container_hint_points_to_socket_mount(self) -> None:
+        """容器里读不到 docker：给出挂 socket 的步骤，不再建议改 native/systemd。
+
+        容器部署（尤其是 docker-compose.full.yml）里上游也在容器中，
+        WB2API_MODE 改成 native/systemd 不可行 —— 旧提示会把人带偏。
+        """
+        with mock.patch.object(accountlog.config, 'WB2API_MODE', 'docker'), \
+                mock.patch.object(accountlog.updater, 'can_control_docker', return_value=False), \
+                mock.patch.object(accountlog.updater, 'in_container', return_value=True):
+            hint = accountlog.status()['hint']
+        self.assertIn('docker.sock', hint)
+        self.assertIn('docker-compose.full.yml', hint)
+        self.assertNotIn('WB2API_MODE=native', hint)
+
+    def test_docker_host_hint_still_suggests_native_or_systemd(self) -> None:
+        with mock.patch.object(accountlog.config, 'WB2API_MODE', 'docker'), \
+                mock.patch.object(accountlog.updater, 'can_control_docker', return_value=False), \
+                mock.patch.object(accountlog.updater, 'in_container', return_value=False):
+            hint = accountlog.status()['hint']
+        self.assertIn('docker.sock', hint)
+        self.assertIn('WB2API_MODE=native', hint)
+
     def test_lines_but_nothing_parsed_means_format_change(self) -> None:
         path = Path(self.temp.name) / 'server.err.log'
         path.write_text('some log\n', encoding='utf-8')

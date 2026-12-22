@@ -164,7 +164,31 @@ if [ "${WB_FIX_OWNERSHIP:-1}" = "1" ] && [ "$(id -u)" = "0" ]; then
 
     # 降权后 HOME 仍是 /root，会让部分工具往不可写的位置落盘，指回 app 的 home。
     export HOME=/app
-    exec su-exec "$PUID:$PGID" "$@"
+
+    # 挂载了 docker.sock 时，把 socket 的属组授予业务进程后再降权。
+    #
+    # compose 的 group_add 只作用于容器 init 进程；`su-exec uid:gid` 会调用
+    # setgroups(1) 清空附加组，于是即便挂上 socket 并配了 group_add，业务进程
+    # 仍然 EACCES（账号回填读日志 / 重载上游 / 一键更新全部失败）。这里在 root
+    # 阶段读取 socket 的真实 GID，在 /etc/group 里建组（或复用同 GID 的已有组）
+    # 并把 app 加进去，最后按**用户名**降权，让 su-exec 带上这个附加组。
+    # 这样用户只需挂载 socket，不必再猜宿主 docker 组的 GID。
+    if [ -S /var/run/docker.sock ]; then
+        DGID="$(stat -c %g /var/run/docker.sock 2>/dev/null || true)"
+        if [ -n "$DGID" ] && [ "$DGID" != "0" ] && [ "$DGID" != "$PGID" ]; then
+            DGNAME="$(awk -F: -v g="$DGID" '$3 == g { print $1; exit }' /etc/group 2>/dev/null || true)"
+            if [ -z "$DGNAME" ]; then
+                DGNAME="wbdocker"
+                echo "$DGNAME:x:$DGID:" >> /etc/group
+            fi
+            if ! id -nG app 2>/dev/null | tr ' ' '\n' | grep -qx "$DGNAME"; then
+                addgroup app "$DGNAME" >/dev/null 2>&1 || true
+                echo "[entrypoint] 已将 app 加入 Docker socket 组 $DGNAME($DGID)" >&2
+            fi
+        fi
+    fi
+
+    exec su-exec app "$@"
 fi
 
 # 走到这里的两种情况：

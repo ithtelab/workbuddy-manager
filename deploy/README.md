@@ -126,7 +126,7 @@ docker compose -f docker-compose.full.yml up -d
 └── workbuddy2api/   上游 config.json、auths/、data/
 ```
 
-三点注意：
+四点注意：
 
 - **数据根必须是宿主目录**，不能用命名卷 —— 上游服务挂的是
   `<数据根>/workbuddy2api` 这个子路径，命名卷不支持子路径。
@@ -134,6 +134,12 @@ docker compose -f docker-compose.full.yml up -d
   `127.0.0.1:7864`（同样要放在反向代理之后）。
 - 用这个文件后，上游升级 = 改 `WB_UPSTREAM_IMAGE` 的版本号再 `up -d`；
   面板「一键更新」里的上游源码同步那一步对镜像部署无效，这是预期行为。
+- 默认**不挂 `docker.sock`**：请求日志的「账号回填」依赖 `docker logs`，自动重载
+  上游与界面一键更新也需要它。需要这些功能时，取消 `docker-compose.full.yml` 里
+  `docker.sock` 挂载那一行的注释并重建管理端容器
+  （`docker compose -f docker-compose.full.yml up -d workbuddy-manager`）；
+  入口脚本会自动把 socket 的属组授予业务进程，不必手工填 `DOCKER_GID`。
+  不挂时这些功能会如实降级 —— 账号列保持空白，其余功能不受影响。
 
 ### 许可
 
@@ -530,23 +536,32 @@ docker compose up -d --build workbuddy-manager
 所以这一步既能救砖、也能把镜像升到最新。`./data` 与 `../workbuddy2api` 都是挂载卷，
 不会被覆盖。
 
-#### 容器内操作 docker（更新上游 / 重载配置）
+#### 容器内操作 docker（账号回填 / 更新上游 / 重载配置）
 
 **默认不挂 docker.sock**：挂上它等于把宿主 root 权限交给管理端容器（`docker run -v /:/host`
-即可拿到宿主文件系统），这不该是默认状态。需要「保存设置后自动重载上游容器 / 一键更新上游」
-这些界面功能时，再按下面两步显式开启：
+即可拿到宿主文件系统），这不该是默认状态。需要「请求日志的账号回填（读上游日志）/
+保存设置后自动重载上游容器 / 一键更新上游」这些界面功能时，再显式开启：
 
-1. 把 `docker-compose.yml` 里 `docker.sock` 挂载与 `group_add` 两段的注释解开；
-2. 把宿主 socket 的真实 GID 填进 `.env`（容器以 uid 10001 运行，宿主的
-   `/var/run/docker.sock` 通常归 `root:docker`，不在那个组里就是 `permission denied`）：
+1. 在所用 compose 文件（`docker-compose.yml` 或 `docker-compose.full.yml`）里，
+   取消 `docker.sock` 挂载那一行的注释；
+2. 重建管理端容器：
+
+```bash
+docker compose up -d workbuddy-manager
+# 用全套部署时：
+docker compose -f docker-compose.full.yml up -d workbuddy-manager
+```
+
+容器入口脚本在降权前会自动读取 `/var/run/docker.sock` 的属组并授予业务进程，
+**不必手工填 `DOCKER_GID`**。如果你想显式使用 `group_add`，取消 compose 里对应
+注释并把宿主 socket 的真实 GID 写进 `.env`：
 
 ```bash
 echo "DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)" >> .env
-docker compose up -d workbuddy-manager
 ```
 
-不配也不会静默失败：更新上游时会提示你去取真实 GID。不挂 socket 时，相关功能
-会如实降级为「请到宿主机执行 docker compose ...」。
+不挂 socket 时相关功能会如实降级：更新上游会提示到宿主机执行
+`docker compose ...`，账号回填的诊断会给出上述开启步骤，不会静默失败。
 
 ---
 
