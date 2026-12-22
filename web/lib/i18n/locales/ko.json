@@ -648,7 +648,7 @@
     "reloginQueueWaitingCount": "목록(총 {count}개)",
     "reloginQueueListHint": "행 클릭으로 전환 · 재로그인은 바로 시작",
     "badgeNeedsRelogin": "● 재로그인",
-    "badgeNeedsReloginTitle": "로그인 상태가 업스트림에서 무효화되었습니다(청구 조회가 401을 계속 반환). '재로그인'으로 다시 스캔하세요. 성공하면 자동으로 해제됩니다."
+    "badgeNeedsReloginTitle": "이 계정의 로그인 세션이 업스트림에서 거부되었습니다(청구 조회가 401을 계속 반환). 패널 로그인이 만료된 것이 아닙니다. 먼저 이 계정에서 'Token 갱신'을 시도하세요. refreshToken이 유효하면 바로 복구되고 이 표시는 자동으로 사라집니다. 갱신이 실패하면(예: 12153 revoked) '재로그인'으로 다시 스캔하세요."
   },
   "whatsNew": {
     "title": "이번 업데이트: v{version}",

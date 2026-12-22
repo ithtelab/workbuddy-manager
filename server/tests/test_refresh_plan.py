@@ -181,14 +181,17 @@ class RefreshAllForceTest(unittest.TestCase):
             return True, '刷新成功', {
                 'access_token': 'new', 'expires_at': int(time.time()) + 100}
 
+        self.clear_mock = mock.MagicMock()
         with mock.patch.object(renew.tencent, 'refresh_token', fake_refresh), \
              mock.patch.object(renew.tencent, 'update_auth_tokens'), \
-             mock.patch.object(renew, '_record'):
+             mock.patch.object(renew, '_record'), \
+             mock.patch.object(renew.creditsvc, 'clear_session_dead', self.clear_mock):
             return asyncio.run(renew.refresh_all(force=force))
 
     def test_default_skips_fresh_accounts(self) -> None:
         self._write('fresh001', expires_in=50 * 86400)
         self.assertEqual(self._run(force=False)['checked'], 0)
+        self.clear_mock.assert_not_called()
 
     def test_force_refreshes_fresh_accounts(self) -> None:
         """计划任务的核心：剩 50 天也照刷（与「快过期才刷」判据不同）。"""
@@ -196,6 +199,7 @@ class RefreshAllForceTest(unittest.TestCase):
         stats = self._run(force=True)
         self.assertEqual(stats['checked'], 1)
         self.assertEqual(stats['renewed'], 1)
+        self.clear_mock.assert_called_once_with('fresh001')
 
     def test_force_still_skips_panel_disabled(self) -> None:
         self._write('paused01', expires_in=50 * 86400, disabled=True)

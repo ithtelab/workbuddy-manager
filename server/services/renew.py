@@ -53,6 +53,7 @@ import time
 from pathlib import Path
 
 from .. import config, db, upstreamsvc
+from . import credits as creditsvc
 from . import taskpacing
 from . import tencent, wb2api
 from .errtext import err_text
@@ -176,6 +177,12 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
             _note_failure(label, f'刷新成功但写入失败: {err_text(exc)}', acct)
             stats['failed'] += 1
             continue
+        # 刷新成功证明 refreshToken 仍有效、会话已恢复：清掉「登录态失效（需重登）」
+        # 标记（issue #546），否则刚被续期救回来的账号列表里还挂着旧徽章。
+        try:
+            creditsvc.clear_session_dead(str(acct.get('uid') or ''))
+        except Exception:  # noqa: BLE001
+            pass
         stats['renewed'] += 1
         _last_fail_log.pop(label, None)
         logger.info('token 已续期: %s（%s）', label, message)

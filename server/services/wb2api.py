@@ -292,6 +292,15 @@ def _session_dead_cached() -> set[str]:
     return _SESSION_DEAD_CACHE['set']  # type: ignore[return-value]
 
 
+def invalidate_session_dead_cache() -> None:
+    """让「登录态失效」短缓存立刻失效。
+
+    置位 / 清除标记后调用：否则列表页在 30 秒内仍会拿旧集合，用户刚重登或
+    刷新 Token 成功却还看到「需重登」（issue #546）。
+    """
+    _SESSION_DEAD_CACHE.update({'at': 0.0, 'set': set()})
+
+
 def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     """读取 auths/ 目录下的本地账号（与 /status 的运行时状态互补）。
 
