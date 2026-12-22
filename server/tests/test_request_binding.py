@@ -179,6 +179,9 @@ class PostParamLocationAuditTest(unittest.TestCase):
         '/api/accounts/{filename}/checkin': {'upstream_id'},
         '/api/accounts/{filename}/test': {'upstream_id'},
         '/api/accounts/{filename}/refresh': {'upstream_id'},
+        # 国际版账号自动初始化（单号 / 批量）：分组按 `?upstream_id=` 传，其余参数走 JSON body。
+        '/api/accounts/{filename}/init': {'upstream_id'},
+        '/api/accounts/auto-init': {'upstream_id'},
         '/api/accounts/{filename}/clear-cooling': {'upstream_id'},
         '/api/accounts/{filename}/force-cooling': {'upstream_id'},
         '/api/accounts/{filename}/note': {'upstream_id'},

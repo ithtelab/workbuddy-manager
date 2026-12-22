@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse
 from .. import config, db, security, upstreamsvc
 from ..iputil import client_ip
 from ..services import (
-    accountcache, accountorder, credits as creditsvc, dailyplan, grouppool,
+    accountcache, accountorder, credits as creditsvc, dailyplan, globalinit, grouppool,
     modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.realm import realm_of, supports_checkin
@@ -233,8 +233,32 @@ async def upload_accounts(
                     tencent._atomic_write_json(path, saved)
                     if not existed:
                         db.record_account_added(account['uid'], auth_dir)
+                    # 国际版账号导入后自动完成地区注册激活 + 领取 trial（非阻断：失败不回滚导入）。
+                    init_summary: dict | None = None
+                    if config.GLOBAL_AUTO_INIT and realm_of(saved.get('auth') or {}) == 'global':
+                        try:
+                            init_auth = globalinit.auth_dict_from_raw(
+                                saved, auth_dir, is_default_group=bool(group.get('is_default')))
+                            init_summary = await tencent.init_global_account(
+                                init_auth, auto_detect=True)
+                            if init_summary.get('ok'):
+                                creditsvc.invalidate(account['uid'])
+                        except Exception:  # noqa: BLE001
+                            logger.warning('导入国际版账号自动初始化异常 uid=%s',
+                                           account['uid'][:8], exc_info=True)
+                            init_summary = {
+                                'ok': False,
+                                'registered': False,
+                                'trial_claimed': False,
+                                'region': '',
+                                'region_source': '',
+                                'activated': False,
+                                'message': '自动初始化失败',
+                            }
                     reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
-                    item = {'file': filename, 'uid': account['uid'], 'updated': existed}
+                    item: dict = {'file': filename, 'uid': account['uid'], 'updated': existed}
+                    if init_summary is not None:
+                        item['init'] = init_summary
                     uploaded.append(item)
                     (overwritten if existed else added).append(item)
                 except tencent.AccountExistsError as exc:
@@ -1116,20 +1140,17 @@ async def auth_poll(
         'proxy': result.get('proxy', ''),
     }
 
-    # 国际版：先做地区注册（未注册会导致后续聊天报 14017）
+    # 国际版：地区检测/提交 → overseas/user/register 激活 → 领取一次性 trial。
+    # 此前提交地区后漏掉了二次 overseas/user/register 激活，且未选地区时不尝试自动检测，
+    # 导致新号仍报 14017；这里统一走 init_global_account，失败不阻断落盘。
     region_msg = ''
     if realm_of_result == 'global':
-        if region:
-            ok_r, region_msg = await tencent.submit_region(auth_probe, region)
-        else:
-            done, why = await tencent.registration_status(auth_probe)
-            if not done:
-                region_msg = '尚未完成地区注册，请在弹窗中选择地区后重试（否则聊天会报 14017）'
-        # 注册完成后再领一次性 trial（失败不阻断，已领过按幂等）
-        if region_msg == '' or region_msg.startswith('地区已提交'):
-            ok_t, trial_msg = await tencent.claim_trial(auth_probe)
-            if ok_t:
-                region_msg = f'{region_msg}；{trial_msg}'.strip('；')
+        init_res = await tencent.init_global_account(
+            auth_probe,
+            region=region,
+            auto_detect=config.GLOBAL_AUTO_INIT,
+        )
+        region_msg = str(init_res.get('message') or '')
 
     # 自动签到（幂等，不阻断落盘）。国际版无签到体系，checkin 会直接跳过
     code, message = await tencent.checkin(auth_probe, realm_of_result)
@@ -2993,6 +3014,106 @@ async def run_daily_task_now(body: dict = Body(...),
     # 任务可能覆盖多个分组（签到 / 领取 / 点亮），整体清缓存最稳（issue #444）。
     accountcache.clear()
     return {'ok': ok, 'message': message, 'task': task, 'plan': plan}
+
+
+def _parse_bool_opt(body: dict | None, key: str, default: bool) -> bool:
+    if not isinstance(body, dict) or key not in body or body[key] is None:
+        return default
+    raw = body[key]
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _validate_optional_region(body: dict | None) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    raw = str(body.get('region') or '').strip().upper()
+    if not raw:
+        return None
+    valid = {c for c, _ in tencent.INTERNATIONAL_REGIONS}
+    if raw not in valid:
+        raise HTTPException(
+            status_code=400,
+            detail=f'不支持的地区代码 {raw!r}（可选：{"、".join(sorted(valid))}）',
+        )
+    return raw
+
+
+@router.post('/accounts/auto-init')
+async def accounts_auto_init(
+    upstream_id: int | None = Query(None),
+    body: dict | None = Body(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """批量初始化国际版账号（地区检测/提交 → 注册激活 → 领取 trial → 合并清 14017 冷却）。
+
+    可选 body：`{"region": "SG", "only_14017": false, "auto_detect": true, "clear_cooling": true}`。
+    不传 `region` 且 `auto_detect=true` 时按每个账号实测归属地区自动初始化（仅放行白名单）。
+    """
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    region = _validate_optional_region(body)
+    only_14017 = _parse_bool_opt(body, 'only_14017', False)
+    if only_14017 and not group.get('is_default'):
+        raise HTTPException(
+            status_code=409,
+            detail='该分组暂不支持按 14017 冷却筛选（缺少该实例的 state.json 路径）',
+        )
+    auto_detect = _parse_bool_opt(body, 'auto_detect', True)
+    clear_cooling = _parse_bool_opt(body, 'clear_cooling', True)
+    result = await globalinit.init_accounts(
+        base_dir,
+        region=region,
+        auto_detect=auto_detect,
+        only_14017=only_14017,
+        is_default_group=bool(group.get('is_default')),
+        clear_14017_cooling=clear_cooling,
+    )
+    security.audit(
+        user, 'accounts.auto_init', group['name'],
+        f"total={result['total']} ok={result['succeeded']} "
+        f"activated={result['activated']} cooling_cleared={result['cooling_cleared']}",
+    )
+    if result['succeeded'] > 0 or result['cooling_cleared'] > 0:
+        _invalidate_account_cache(group)
+    return result
+
+
+@router.post('/accounts/{filename}/init')
+async def account_init(
+    filename: str,
+    upstream_id: int | None = Query(None),
+    body: dict | None = Body(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """初始化单个国际版账号（地区检测/提交 → 注册激活 → 领取 trial → 清理 14017 冷却）。
+
+    可选 body：`{"region": "SG", "auto_detect": true, "clear_cooling": true}`。
+    """
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    raw = _load(filename, base_dir)
+    region = _validate_optional_region(body)
+    auto_detect = _parse_bool_opt(body, 'auto_detect', True)
+    clear_cooling = _parse_bool_opt(body, 'clear_cooling', True)
+    auth = globalinit.auth_dict_from_raw(
+        raw, base_dir, is_default_group=bool(group.get('is_default')))
+    result = await globalinit.init_account(
+        auth,
+        region=region,
+        auto_detect=auto_detect,
+        clear_14017_cooling=clear_cooling,
+        is_default_group=bool(group.get('is_default')),
+    )
+    security.audit(
+        user, 'accounts.init', filename,
+        f"ok={result['ok']} region={result.get('region') or '-'} "
+        f"activated={result.get('activated')} cooling_cleared={result.get('cooling_cleared')}",
+    )
+    if result.get('ok') and (result.get('activated') or result.get('cooling_cleared')):
+        _invalidate_account_cache(group)
+    return {'file': filename, **result}
 
 
 @router.post('/accounts/{filename}/clear-cooling')

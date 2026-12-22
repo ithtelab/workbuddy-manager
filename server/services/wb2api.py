@@ -1409,6 +1409,83 @@ async def clear_expired_manual_cooling() -> int:
     return cleared
 
 
+_COOLING_14017_RE = re.compile(r'\b14017\b')
+
+
+def cooling_14017_uids(
+    now: datetime.datetime | None = None,
+) -> list[str]:
+    """列出当前因 14017（国际版试用未激活）处于冷却的 uid。
+
+    只看「未过期冷却 + reason 含 14017 + 未被系统禁用/手动停用」的条目：
+      · 跳过 `disabled`（封禁 / 会话失效需走重登或 revive，不能混为一谈）；
+      · 跳过 `manual_disabled`（尊重运维主动停用或手动冷却意图）；
+      · 跳过 `until` 已过期的历史残留，避免对已恢复账号反复启停上游。
+    读不到或解析失败时返回空列表。
+    """
+    try:
+        path = upstream_state_file()
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except Exception:  # noqa: BLE001
+        return []
+    accounts = state.get('accounts') if isinstance(state, dict) else None
+    if not isinstance(accounts, dict):
+        return []
+    current = now or datetime.datetime.now(datetime.timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=datetime.timezone.utc)
+    matched: list[str] = []
+    for uid, account in accounts.items():
+        if not isinstance(account, dict):
+            continue
+        if account.get('disabled') or account.get('manual_disabled'):
+            continue
+        until = _cooling_until(account.get('until'))
+        if until is None or until <= current:
+            continue
+        reason = str(account.get('reason') or '')
+        if _COOLING_14017_RE.search(reason):
+            matched.append(str(uid))
+    return sorted(matched)
+
+
+async def clear_14017_cooling(uids: list[str] | None = None) -> int:
+    """批量清除已完成初始化的 14017 账号冷却（单次停启上游），返回实际清除数。
+
+    与 `clear_expired_manual_cooling` 同口径：只在确实存在待清理的目标 uid 时才
+    停一次上游，批量修改 state.json 后立即启动，避免逐号重启打断在途流量。
+    """
+    active = set(cooling_14017_uids())
+    if not active:
+        return 0
+    if uids is None:
+        targets = sorted(active)
+    else:
+        wanted = {str(u or '').strip() for u in uids if str(u or '').strip()}
+        targets = sorted(wanted & active)
+    if not targets:
+        return 0
+    stopped, stop_message = await _set_upstream_running(False)
+    if not stopped:
+        logger.warning('14017 冷却清理：停止上游失败（%s），下轮重试', stop_message)
+        return 0
+    cleared = 0
+    try:
+        for uid in targets:
+            try:
+                clear_account_cooling_state(uid)
+                cleared += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('14017 冷却清理失败 uid=%s: %s', uid, exc)
+    finally:
+        started, start_message = await _set_upstream_running(True)
+        if not started:
+            logger.warning('14017 冷却清理后启动上游失败：%s', start_message)
+    if cleared:
+        logger.info('已批量清除 %d 个国际版 14017 冷却账号', cleared)
+    return cleared
+
+
 def admin_enabled_in_config() -> tuple[bool | None, str]:
     """本面板读到的上游配置里 `admin.enabled` 是否为真。返回 `(值, 说明)`。
 
