@@ -1349,7 +1349,9 @@
     "accountMismatch": "You scanned “{got}”, not “{want}”. Nothing was written — please scan again with the target account.",
     "reviveStillDisabled": "Credentials updated, but the upstream still marks this account as disabled: {reason}",
     "revivePending": "Credentials updated. The upstream has not confirmed the account is back in the pool yet; clearing the disabled flag continues in the background and the list refreshes shortly.",
-    "realmMismatch": "This QR code belongs to the other edition (CN / Global). Please request a new one"
+    "realmMismatch": "This QR code belongs to the other edition (CN / Global). Please request a new one",
+    "sessionReuseHint": "The authorization page reuses the session your browser already has: to authorize a different provider (X / GitHub / Google / WeChat / QQ) or another account, open this link in a private window or clear the auth site data first. Do not click \"Switch account\" on a page that already says authorized — that usually ends in a login timeout",
+    "sessionReuseNotice": "The account that just came back is one you already have — the authorization page reused the previous login session in your browser. To authorize a different account, click “Get a new code” for a fresh link and open it in a private (InPrivate) window"
   },
   "region": {
     "HK": "Hong Kong SAR China",

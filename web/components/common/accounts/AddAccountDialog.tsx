@@ -133,6 +133,19 @@ export function AddAccountDialog({
   const [routeError, setRouteError] = useState('');
   const [authUrl, setAuthUrl] = useState('');
   const [message, setMessage] = useState('');
+  /**
+   * 本次「添加账号」授权回来的**是账号池里已有的那个号**（后端 `updated`）。
+   *
+   * 这是 issue #480 的唯一可观测信号：腾讯那张托管授权页会沿用浏览器里既有
+   * 的登录态，重新打开链接就直接是上次那个账号成功页；用户点页面里的「切换
+   * 账号」后拿旧 state/cookie 去换渠道（X → GitHub）又会提示登录超时，返回
+   * 面板一看「导入的还是原来那个 X 账号」。面板既碰不到那边的 Cookie、也
+   * 无权决定授权页认可哪个会话 —— 唯一能做的是**认出来并说清缘由**：这里
+   * 一旦发现回来的号本就在池子里，就停掉自动关闭，把那句可执行的做法（换新
+   * 链接 + 无痕窗口）摆在弹窗里。重登（target）走的是同一份 `updated`，但
+   * 那本来就该是同一个号，所以不计入。
+   */
+  const [reuseNotice, setReuseNotice] = useState(false);
   const stateRef = useRef('');
   const timerRef = useRef<number | null>(null);
   /** 上一次 poll 是否还在飞：单次超过 2 秒时避免请求叠加 */
@@ -191,6 +204,7 @@ export function AddAccountDialog({
     setPhase('loading');
     setMessage(t('addAccount.requesting'));
     setAuthUrl('');
+    setReuseNotice(false);
     try {
       // region 一起发：服务端要替这张码盯着（前端被节流也不影响），而地区
       // 登记必须在落盘前完成，它那条路径读不到弹窗里的 state，只能在这里给。
@@ -235,6 +249,10 @@ export function AddAccountDialog({
             }
             setPhase('success');
             const accountName = res.nickname || res.uid || '';
+            // 「添加账号」却拿回了池子里已有的号 → 几乎只可能是授权页复用了
+            // 浏览器里的登录态（issue #480）。重登本来就该是同一个号，不算。
+            const reused = !!res.updated && !target?.uid;
+            setReuseNotice(reused);
             setMessage(
               res.updated
                 ? t('addAccount.successUpdated', {name: accountName})
@@ -250,7 +268,9 @@ export function AddAccountDialog({
             );
             window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
             onSuccess?.();
-            window.setTimeout(() => onOpenChange(false), 1600);
+            // 复用了旧登录态时不自动关窗：那句「请换新链接 + 无痕窗口」只显示
+            // 1.6 秒等于没写，用户下次照样看到「导入的还是原来那个号」。
+            if (!reused) window.setTimeout(() => onOpenChange(false), 1600);
           } else if (res.status === 'expired') {
             // 真过了有效期（5 分钟）：重新取一张码才是对的
             stopPoll();
@@ -418,8 +438,11 @@ export function AddAccountDialog({
             )}
           </div>
 
-          {/* reviveFailed = 这张码已经用掉了（凭证写入成功），再点开它没有意义 */}
-          {authUrl && phase !== 'reviveFailed' && (
+          {/* reviveFailed = 这张码已经用掉了（凭证写入成功），再点开它没有意义；
+              reuseNotice 同理：这次链接已经把账号写进池子（state 也已被服务端
+              丢弃），再点回去只会又落在那张「授权成功」页上 —— 那正是 issue #480
+              的现场。这时该做的是「重新获取」一张新链接。 */}
+          {authUrl && phase !== 'reviveFailed' && !reuseNotice && (
             <div className="w-full space-y-2">
               {/* 链接本身可点开；旁边给复制与分享，便于把授权链接发给朋友 */}
               <div className="flex w-full items-center gap-1.5 rounded-full bg-muted px-3 py-1.5">
@@ -452,6 +475,24 @@ export function AddAccountDialog({
             </div>
           )}
 
+          {/* 授权页是腾讯托管的（面板只拿到一张链接、再轮询结果），它会沿用
+              浏览器里既有的登录态 —— 这是 issue #480，面板侧改不了那边的 Cookie，
+              能做的是在「等待授权」时就把做法说清，而不是让用户对着「登录超时」
+              和「导入的还是原来那个号」自己猜。 */}
+          {phase === 'waiting' && (
+            <p className="w-full rounded-xl border border-border/60 bg-muted/50 px-3 py-2 text-[11px] leading-4 text-muted-foreground">
+              {t('addAccount.sessionReuseHint')}
+            </p>
+          )}
+          {reuseNotice && (
+            <p
+              role="status"
+              className="w-full rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] leading-4 text-amber-600 dark:text-amber-400"
+            >
+              {t('addAccount.sessionReuseNotice')}
+            </p>
+          )}
+
           <div
             className={
               'flex items-center gap-2 px-2 text-xs ' +
@@ -471,7 +512,7 @@ export function AddAccountDialog({
             <Button variant="outline" className="flex-1 rounded-full" onClick={() => onOpenChange(false)}>
               {t('common.cancel')}
             </Button>
-            {phase === 'error' && (
+            {(phase === 'error' || reuseNotice) && (
               <Button className="flex-1 rounded-full" onClick={start}>
                 {t('addAccount.retry')}
               </Button>
