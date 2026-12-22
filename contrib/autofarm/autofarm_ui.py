@@ -38,7 +38,11 @@ button.btn:disabled{opacity:.5;cursor:default}
 .small{font-size:12px}
 .acc{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-top:10px;background:var(--card)}
 .acc:first-child{margin-top:0}
-.acc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.acc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;cursor:pointer;user-select:none}
+.acc-toggle{background:none;border:none;color:var(--muted);cursor:pointer;font-size:12px;line-height:1;padding:0 2px;width:16px;text-align:center;flex:0 0 auto}
+.acc.collapsed .acc-body{display:none}
+.acc.collapsed .acc-head > :not(.acc-toggle):not(.acc-name):not(.acc-state){display:none}
+.acc.collapsed .acc-head{padding:2px 0}
 .acc-name{font-weight:600;font-size:15px}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;background:var(--chip);border-radius:5px;padding:1px 5px;color:var(--muted)}
 .badge{font-size:11px;border-radius:99px;padding:1px 8px;border:1px solid transparent}
@@ -154,7 +158,11 @@ tr.win:hover{background:var(--chip)}
   </section>
 
   <section class="card">
-    <h2>账号人设 <span class="right">人设、话题、模型、每日窗口都在这里手动配置</span></h2>
+    <h2>账号人设
+      <button class="btn" id="btnExpandAll" style="font-weight:400">全部展开</button>
+      <button class="btn" id="btnCollapseAll" style="font-weight:400">全部折叠</button>
+      <span class="right">人设、话题、模型、每日窗口都在这里手动配置</span>
+    </h2>
     <div id="accounts"><div class="muted">加载中…</div></div>
     <div class="note">排程时段按人设：<b>老人</b> 6–21 点（宽松）；<b>中年人</b> 工作日只有早/中/晚（7–8:30、12–13:30、19–22:30），周末白天；<b>青年</b> 10–24 点（可熬夜）；<b>少年</b> 工作日下午 17 点–24 点、周末白天起；自定义人设用「活跃时段」。不同账号的窗口会错开、每个账号每天重新随机，不会固定同一时刻；没选人设的启用账号会从没人用的人设里随机分配一个（分完固定在同年龄层，不会跨年龄段乱跳；之后每月在同层内轮换一次子阶段/职业）；青年可再选子阶段（高中生 / 大学生 / 刚毕业，各自时段与情景不同）；标了「风控/受限」的账号在允许时段内多排 1~2 次（限流不算）。状态变化由服务端实时推送，无需轮询。</div>
   </section>
@@ -535,7 +543,7 @@ function buildAccounts() {
   for (const acc of OV.accounts) {
     const prof = acc.profile || {};
     const card = document.createElement('div');
-    card.className = 'acc';
+    card.className = 'acc collapsed';
     card.dataset.uid = acc.uid;
     let personaOpts = PERSONA_EMPTY;
     for (const [code, p] of Object.entries(OV.personas || {})) {
@@ -558,7 +566,8 @@ function buildAccounts() {
     const rs0 = acc.run_state || {};
     const st0 = rs0.state || 'idle';
     card.innerHTML =
-      '<div class="acc-head">' +
+      '<div class="acc-head" title="点击展开/收起账号配置">' +
+        '<button type="button" class="acc-toggle" aria-expanded="false" title="展开/收起账号配置">▸</button>' +
         '<span class="acc-name">' + esc(acc.nickname || '(未命名)') + '</span>' +
         '<code>' + esc(acc.uid.slice(0, 8)) + '</code>' +
         (acc.upstream_name ? '<span class="badge credits" data-role="group" title="账号所属分组">' + esc(acc.upstream_name) + '</span>' : '') +
@@ -568,6 +577,7 @@ function buildAccounts() {
         '<span class="acc-state pst ' + esc(st0) + '" title="' + esc(rs0.detail || '') + '">' + esc(rs0.label || st0) + '</span>' +
         '<span class="muted small">' + (acc.realm === 'global' ? '国际版' : '国内版') + '</span>' +
       '</div>' +
+      '<div class="acc-body">' +
       '<div class="grid">' +
         '<label class="fld"><span>人设' + (prof.persona_auto ? '（自动分配·每月同层轮换）' : '') + '</span><select class="f-persona">' + personaOpts + '</select></label>' +
         '<label class="fld f-stage-wrap"><span>子阶段（可选）</span><select class="f-stage">' + stageOpts + '</select></label>' +
@@ -598,7 +608,8 @@ function buildAccounts() {
         '<span class="muted small f-msg"></span>' +
         '<span class="muted small f-rotate-hint"></span>' +
       '</div>' +
-      '<div class="persona-draft hidden"></div>';
+      '<div class="persona-draft hidden"></div>' +
+      '</div>';
 
     wrap.appendChild(card);
     card.dataset.rotMonth = String(prof.rotation_month || '');
@@ -627,11 +638,27 @@ function buildAccounts() {
     $('.f-occupation', card).addEventListener('change', () => renderChips(card));
     $('.f-start', card).addEventListener('input', () => renderBands(card));
     $('.f-end', card).addEventListener('input', () => renderBands(card));
+    $('.acc-head', card).addEventListener('click', () => toggleCard(card));
     $('.f-save', card).addEventListener('click', () => saveProfile(card, false));
     $('.f-run', card).addEventListener('click', () => runNow(card));
     $('.f-random-persona', card).addEventListener('click', () => randomPersona(card));
   }
   accountsBuilt = true;
+}
+
+function setCardExpanded(card, expanded) {
+  card.classList.toggle('collapsed', !expanded);
+  const btn = $('.acc-toggle', card);
+  if (btn) {
+    btn.textContent = expanded ? '▾' : '▸';
+    btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  }
+}
+function toggleCard(card) {
+  setCardExpanded(card, card.classList.contains('collapsed'));
+}
+function setAllCardsExpanded(expanded) {
+  $$('.acc').forEach(c => setCardExpanded(c, expanded));
 }
 
 async function randomPersona(card, avoid) {
@@ -1113,6 +1140,8 @@ async function boot() {
   } catch (e) {
     $('#accounts').innerHTML = '<div class="err">加载失败：' + esc(e.message) + '</div>';
   }
+  $('#btnExpandAll').addEventListener('click', () => setAllCardsExpanded(true));
+  $('#btnCollapseAll').addEventListener('click', () => setAllCardsExpanded(false));
   $('#btnSaveCfg').addEventListener('click', () => saveConfig(false));
   $('#btnSaveCfg2').addEventListener('click', () => saveConfig(false));
   $('#cfgSimProvider').addEventListener('change', syncSimProviderUI);
