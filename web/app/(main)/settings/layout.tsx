@@ -1876,8 +1876,13 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
           <PricingPanel />
           <div className="rounded-[20px] bg-muted p-4">
             <div className="mb-1 text-sm font-medium">{t('settings.mapNewAlias')}</div>
-            <div className="mb-3 text-[11px] text-muted-foreground">
+            <div className="mb-1 text-[11px] text-muted-foreground">
               <RichText text={t('settings.mapNewAliasDesc')} />
+            </div>
+            {/* issue #484：Claude Code 只认自己内置的模型名清单，遇到别的名字就按 200k 上下文
+                规划并提示升级客户端 —— 那是客户端行为，网关改不了，只能教用户把映射反过来写。 */}
+            <div className="mb-3 text-[11px] text-muted-foreground">
+              <RichText text={t('settings.mapClaudeCodeHint')} />
             </div>
             <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-4">
               <div className="space-y-1.5">

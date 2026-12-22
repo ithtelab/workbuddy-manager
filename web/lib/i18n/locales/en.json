@@ -1807,6 +1807,7 @@
     "cfgNotLoaded": "Upstream configuration not loaded; editing is disabled",
     "mapNewAlias": "Add model alias",
     "mapNewAliasDesc": "Let downstream call a model by a name you already know. For example point `gpt-4o-mini` at `glm-5.2`. Using `*` as the alias sets a **fallback model**: any name that matches no mapping goes there — note that it also catches **typoed model names**, so those requests no longer fail with a clear \"model unavailable\".",
+    "mapClaudeCodeHint": "**For Claude Code**: Claude Code only recognizes the model names built into itself. If you pass an upstream name like `glm-5.2`, it warns \"context assumed to be 200k tokens\" and plans for a 200k context (that is client behaviour, not a gateway limit). Write the mapping the other way round — downstream name = a name Claude knows (e.g. `claude-sonnet-4-5-20250929`), model actually called = the upstream model — then set Claude Code's model to that name.",
     "mapFallbackRow": "Fallback model",
     "mapAlias": "Name used downstream",
     "mapTarget": "Model actually called",

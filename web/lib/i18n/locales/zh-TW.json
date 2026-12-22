@@ -1780,6 +1780,7 @@
     "cfgNotLoaded": "未讀取到上游設定，無法編輯",
     "mapNewAlias": "新增模型別名",
     "mapNewAliasDesc": "讓下游用一個自己熟悉的名稱呼叫某個模型。例如把 `gpt-4o-mini` 指向 `glm-5.2`。別名填 `*` 就是**兜底模型**：沒命中任何映射的模型名稱一律交給它 —— 注意它會把**拼錯的模型名稱也一起接住**，那種請求不會再明確回報模型無法使用。",
+    "mapClaudeCodeHint": "**給 Claude Code 用**：Claude Code 只認自己內建的模型名稱，直接填 `glm-5.2` 這類上游名稱，它會提示「context assumed to be 200k tokens」並按 200k 規劃上下文（這是用戶端行為，不是閘道限制）。把映射反過來寫 —— 下游名稱填 Claude 認識的名稱（如 `claude-sonnet-4-5-20250929`），實際呼叫填上游模型 —— 再把 Claude Code 的模型設成那個名稱即可。",
     "mapFallbackRow": "兜底模型",
     "mapAlias": "下游使用的名稱",
     "mapTarget": "實際呼叫模型",
