@@ -370,6 +370,44 @@ export const accountApi = {
     post<{ok: boolean; file: string; disabled: boolean; changed: boolean;
           reload_triggered: boolean; message: string}>(
       `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
+  /**
+   * 批量临时停用 / 启用账号（issue #553）。
+   *
+   * 逐账号复用单账号路径（优先上游状态位，不行回退改名）；单个失败不中断整批，
+   * 结果逐条返回。改名回退所需的上游重载由后端在整批结束后统一触发一次。
+   */
+  batchSetDisabled: (files: string[], disabled: boolean, upstreamId?: number | null,
+                     reason?: string) =>
+    post<{
+      ok: boolean;
+      total: number;
+      succeeded: number;
+      failed: number;
+      disabled: boolean;
+      results: {
+        ok: boolean;
+        file: string;
+        changed?: boolean;
+        disabled?: boolean;
+        via?: string;
+        bit_code?: string;
+        reload_triggered?: boolean;
+        message?: string;
+      }[];
+      reload_triggered: boolean;
+    }>('/api/accounts/batch-disabled', {
+      files, disabled, reason, upstream_id: upstreamId ?? undefined,
+    }),
+  /** 批量删除账号（issue #553）：不可逆，删除凭证文件；单条失败不中断整批。 */
+  batchRemove: (files: string[], upstreamId?: number | null) =>
+    post<{
+      ok: boolean;
+      total: number;
+      succeeded: number;
+      failed: number;
+      results: {ok: boolean; file: string; uid?: string; message?: string}[];
+      reload_triggered: boolean;
+    }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
   checkin: (file: string, upstreamId?: number | null) =>
     post<{
       code: number;

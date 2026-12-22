@@ -267,6 +267,8 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
     # 服务级 / 不可逆 / 能提权或抹痕迹的动作，只对**会话**开放。
     SESSION_ONLY = {
         'DELETE /api/accounts/{filename}',
+        # 批量删除账号（issue #553）：与单账号删除同级（不可逆、删凭证），只对会话开放。
+        'POST /api/accounts/batch-delete',
         'DELETE /api/system/update-status',   # 清除更新结果与日志：属于「抹掉痕迹」类
         'DELETE /api/security/rules/{rule_id}',
         'DELETE /api/tokens/{token_id}',

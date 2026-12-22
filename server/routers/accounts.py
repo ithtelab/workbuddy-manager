@@ -9,6 +9,7 @@ import logging
 import shutil
 import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
@@ -3288,39 +3289,19 @@ def _fallback_why(bit_code: str, disabled: bool, group: dict | None = None) -> s
     return '（该上游未启用管理接口，' + tail + next_step + '）'
 
 
-@router.post('/accounts/{filename}/disabled')
-async def account_set_disabled(
+async def _apply_account_disabled(
     filename: str,
-    body: dict = Body(...),
-    upstream_id: int | None = Query(None),
-    user: dict = Depends(security.require_admin),
+    body: dict,
+    group: dict,
+    base_dir: Path,
+    request_reload: Callable[[], bool],
 ) -> dict:
-    """临时停用 / 启用一个账号（issue #21、#45）。
-
-    两种机制，**优先用上游状态位**：
-
-      · `manual_disabled`（上游 2026-09-19 起的新接口）——语义是「对话流量摘除」
-        而非「账号冻结」：不被选中转发，但**签到 / token 保活 / 猫猫旅行照常执行**，
-        凭证与积分都是活的。这才是「先停一会儿」想要的语义。
-      · **改文件名**（加 `.disabled` 后缀，本面板旧实现）——账号完全退出账号池，
-        连排程任务都不再跑。副作用过大：积分不再增长、token 不再续期，回来时
-        可能已经过期。仅作为回退。
-
-    为什么必须保留回退：上游那组接口**默认不注册**（`admin.enabled` 默认 false，
-    关闭时一律 404——其注释写明是「不向外暴露管理面」的有意设计），旧版本更是
-    根本没有。没有回退的话，这些部署上「停用」按钮会直接失效。
-
-    body: {disabled: bool, reload: bool, reason: str}。
-    `reload` 默认 true，**只对回退的改名路径有意义**（旧上游不监听文件变化，
-    不重载就不生效；新上游有 5 秒热加载，重载只是为了不等那 5 秒）。
-    状态位路径不需要重载——它走的是上游自己的接口。要批量操作时可先传 false。
-    """
+    """单账号「临时停用 / 启用」的核心逻辑（单账号路由与批量路由共用，issue #553）。"""
     if not isinstance(body.get('disabled'), bool):
         raise HTTPException(status_code=400, detail='disabled 必须是布尔值')
     disabled = bool(body['disabled'])
     reason = str(body.get('reason') or '').strip() or '面板手动停用'
-    group = _group(upstream_id)
-    base_dir = _require_dir(group)
+    reload_allowed = body.get('reload', True) is not False
 
     # uid 用于调上游的状态位接口。用 any 版本读：用户手里的文件名可能与磁盘
     # 形态不一致（刚停用/刚启用时界面仍持旧名），只按一个名字读会解析不出 uid，
@@ -3358,8 +3339,8 @@ async def account_set_disabled(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         # 改名属文件动作（`disabled_by_panel` 会出现在列表里），直接失效缓存。
         _invalidate_account_cache(group)
-        if result['changed'] and body.get('reload', True) is not False:
-            reloaded = reload.request_restart(upstream=_reload_target(group))
+        if result['changed'] and reload_allowed:
+            reloaded = request_reload()
     else:
         # 启用：两条路都要清。先解掉改名标记（本地、幂等），再清状态位——
         # 两种机制理论上不会同时命中同一个账号，但手工改过文件、或跨版本
@@ -3372,8 +3353,8 @@ async def account_set_disabled(
         # 改名回退路径改了 `disabled_by_panel`；状态位路径改了 `manual_disabled`。
         # 两条都让列表缓存作废，后面所有返回分支共用这一处（issue #444）。
         _invalidate_account_cache(group)
-        if renamed_back and body.get('reload', True) is not False:
-            reloaded = reload.request_restart(upstream=_reload_target(group))
+        if renamed_back and reload_allowed:
+            reloaded = request_reload()
         if uid:
             base_url = group['base_url']
             api_key = upstreamsvc.forward_api_key(group)
@@ -3460,4 +3441,197 @@ async def account_set_disabled(
             + ('，正在重载上游使其生效' if reloaded
                else ('；请手动重启上游以生效' if result.get('changed') else ''))
         ),
+    }
+
+
+@router.post('/accounts/{filename}/disabled')
+async def account_set_disabled(
+    filename: str,
+    body: dict = Body(...),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """临时停用 / 启用一个账号（issue #21、#45）。
+
+    两种机制，**优先用上游状态位**：
+
+      · `manual_disabled`（上游 2026-09-19 起的新接口）——语义是「对话流量摘除」
+        而非「账号冻结」：不被选中转发，但**签到 / token 保活 / 猫猫旅行照常执行**，
+        凭证与积分都是活的。这才是「先停一会儿」想要的语义。
+      · **改文件名**（加 `.disabled` 后缀，本面板旧实现）——账号完全退出账号池，
+        连排程任务都不再跑。副作用过大：积分不再增长、token 不再续期，回来时
+        可能已经过期。仅作为回退。
+
+    为什么必须保留回退：上游那组接口**默认不注册**（`admin.enabled` 默认 false，
+    关闭时一律 404——其注释写明是「不向外暴露管理面」的有意设计），旧版本更是
+    根本没有。没有回退的话，这些部署上「停用」按钮会直接失效。
+
+    body: {disabled: bool, reload: bool, reason: str}。
+    `reload` 默认 true，**只对回退的改名路径有意义**（旧上游不监听文件变化，
+    不重载就不生效；新上游有 5 秒热加载，重载只是为了不等那 5 秒）。
+    状态位路径不需要重载——它走的是上游自己的接口。要批量操作时可先传 false。
+    """
+    if not isinstance(body.get('disabled'), bool):
+        raise HTTPException(status_code=400, detail='disabled 必须是布尔值')
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    return await _apply_account_disabled(
+        filename, body, group, base_dir,
+        lambda: reload.request_restart(upstream=_reload_target(group)))
+
+
+def _batch_account_files(body: dict) -> list[str]:
+    """批量端点的文件清单校验：非空字符串数组，去重保留原顺序。"""
+    raw = body.get('files')
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(status_code=400, detail='files 必须是非空的账号文件名列表')
+    files: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise HTTPException(status_code=400, detail='files 中每一项都必须是账号文件名')
+        name = item.strip()
+        if name not in seen:
+            seen.add(name)
+            files.append(name)
+    return files
+
+
+def _batch_upstream_id(body: dict) -> int | None:
+    """批量端点的 upstream_id：与 skip-tasks 一致走 JSON body，缺省/0 = 默认分组。"""
+    raw = body.get('upstream_id')
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail='upstream_id 不合法')
+    if raw in (None, '', 0, '0'):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail='upstream_id 不合法') from None
+
+
+@router.post('/accounts/batch-disabled')
+async def accounts_batch_set_disabled(
+    body: dict = Body(...),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """批量临时停用 / 启用账号（issue #553）。
+
+    对选中的每个账号逐个复用单账号路径（优先上游 `manual_disabled` 状态位，
+    不可用时回退改名）。单条失败不中断整批，结果里逐条给出成功/失败与原因。
+
+    与单账号端点最关键的区别：改名回退所需的内部重载在**整批结束后只触发一次**
+    （与一键刷新令牌同一约定）——逐条重载会把上游重启 N 遍，既慢又打断在途请求。
+
+    body: `{files: string[], disabled: bool, upstream_id?: int, reason?: str, reload?: bool}`。
+    权限与单账号「停用 / 启用」一致：管理员（`require_admin`）。
+    """
+    if not isinstance(body.get('disabled'), bool):
+        raise HTTPException(status_code=400, detail='disabled 必须是布尔值')
+    files = _batch_account_files(body)
+    group = _group(_batch_upstream_id(body))
+    base_dir = _require_dir(group)
+    reload_allowed = body.get('reload', True) is not False
+    reload_needed = False
+
+    def request_reload() -> bool:
+        nonlocal reload_needed
+        reload_needed = True
+        # 先按「会重载」回话（逐条文案用），真正的重载在整批结束后统一触发一次。
+        return True
+
+    results: list[dict] = []
+    for filename in files:
+        try:
+            res = await _apply_account_disabled(filename, body, group, base_dir, request_reload)
+        except HTTPException as exc:
+            results.append({'ok': False, 'file': filename, 'changed': False,
+                            'message': str(exc.detail)})
+        except Exception as exc:  # noqa: BLE001 —— 单个账号的意外错误不拖垮整批
+            logger.exception('批量停用/启用账号失败: %s', filename)
+            results.append({'ok': False, 'file': filename, 'changed': False,
+                            'message': f'操作失败：{exc}'})
+        else:
+            results.append(res)
+
+    reload_triggered = False
+    if reload_needed and reload_allowed:
+        reload_triggered = reload.request_restart(upstream=_reload_target(group))
+    if reload_needed and not reload_triggered:
+        # 重载没能调度（例如分组未登记容器名、或上游会热加载）：逐条回执别再说
+        # 「正在重载」，以免界面显示与实际不符。
+        for res in results:
+            if res.get('reload_triggered'):
+                res['reload_triggered'] = False
+                res['message'] = (str(res.get('message') or '')
+                                  .replace('，正在重载上游使其生效', '')
+                                  + '；未能自动重载上游，请手动重启上游以生效')
+    succeeded = sum(1 for r in results if r.get('ok') is not False)
+    return {
+        'ok': succeeded == len(results),
+        'total': len(results),
+        'succeeded': succeeded,
+        'failed': len(results) - succeeded,
+        'disabled': bool(body['disabled']),
+        'results': results,
+        'reload_triggered': reload_triggered,
+    }
+
+
+@router.post('/accounts/batch-delete')
+async def accounts_batch_delete(
+    body: dict = Body(...),
+    user: dict = Depends(security.require_session_admin),
+) -> dict:
+    """批量删除账号（issue #553）。
+
+    删除的是账号文件本身（凭证），不可逆——与单账号删除走同一套清理：
+    忘掉该 uid 的积分缓存、作废账号列表缓存，整批结束后只触发一次上游重载。
+
+    单个文件不存在 / 非法 / 删除失败只记为该条失败，不中断其余账号。
+    权限与单账号删除一致：**会话管理员**（`require_session_admin`，拒绝 API Token）。
+
+    body: `{files: string[], upstream_id?: int}`（upstream_id 走 body，缺省 = 默认分组）。
+    """
+    files = _batch_account_files(body)
+    group = _group(_batch_upstream_id(body))
+    base_dir = _require_dir(group)
+    results: list[dict] = []
+    removed_any = False
+    for filename in files:
+        uid = ''
+        try:
+            raw = _load(filename, base_dir)
+            uid = str((raw.get('account') or {}).get('uid') or '')
+        except HTTPException:
+            uid = ''
+        try:
+            removed = wb2api.delete_auth_account(filename, base_dir)
+        except ValueError as exc:
+            results.append({'file': filename, 'uid': uid, 'ok': False, 'message': str(exc)})
+            continue
+        except OSError as exc:
+            results.append({'file': filename, 'uid': uid, 'ok': False,
+                            'message': f'删除失败：{exc}'})
+            continue
+        if not removed:
+            results.append({'file': filename, 'uid': uid, 'ok': False,
+                            'message': '账号文件不存在'})
+            continue
+        if uid:
+            creditsvc.forget(uid)
+        removed_any = True
+        results.append({'file': filename, 'uid': uid, 'ok': True, 'message': '已删除'})
+    reload_triggered = False
+    if removed_any:
+        _invalidate_account_cache(group)
+        reload_triggered = reload.request_restart(upstream=_reload_target(group))
+    succeeded = sum(1 for r in results if r.get('ok') is True)
+    return {
+        'ok': succeeded == len(results),
+        'total': len(results),
+        'succeeded': succeeded,
+        'failed': len(results) - succeeded,
+        'results': results,
+        'reload_triggered': reload_triggered,
     }
