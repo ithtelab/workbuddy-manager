@@ -110,43 +110,63 @@ class RefreshOneTokenTest(unittest.TestCase):
     """单账号刷新助手：错误文案与写回口径（批量与单账号共用这一份）。"""
 
     def _refresh(self, raw: dict, refresh_result: tuple,
-                 write_side_effect=None) -> tuple[dict, mock.MagicMock]:
+                 write_side_effect=None) -> tuple[dict, mock.MagicMock, mock.MagicMock]:
         async def fake_refresh(auth):
             return refresh_result
 
+        clear = mock.MagicMock()
         with mock.patch.object(accounts, '_load', lambda filename, base_dir=None: raw), \
              mock.patch.object(accounts.tencent, 'refresh_token', fake_refresh), \
              mock.patch.object(accounts.tencent, 'update_auth_tokens',
-                               side_effect=write_side_effect) as write:
+                               side_effect=write_side_effect) as write, \
+             mock.patch.object(accounts.creditsvc, 'clear_session_dead', clear):
             # base_dir 只被两个已 mock 的调用用到，占位即可，不碰真实文件系统
             out = asyncio.run(accounts._refresh_one_token('x.json', Path('.')))
-        return out, write
+        return out, write, clear
 
     def test_missing_refresh_token_says_rescan(self) -> None:
         """没有 refreshToken：明确说「只能重新扫码」，且不打上游。"""
         raw = {'auth': {'accessToken': 'at'}, 'account': {'uid': 'u1'}}
-        out, write = self._refresh(raw, (True, '不应被调用', {}))
+        out, write, clear = self._refresh(raw, (True, '不应被调用', {}))
         self.assertFalse(out['ok'])
         self.assertIn('扫码', out['message'])
         write.assert_not_called()
+        clear.assert_not_called()
 
     def test_success_writes_back(self) -> None:
         """成功：调写回，返回 ok + 到期时间。"""
         raw = {'auth': {'accessToken': 'at', 'refreshToken': 'rt'},
                'account': {'uid': 'u1', 'nickname': 'n1'}, 'device_token': 'dt'}
-        out, write = self._refresh(raw, (True, '刷新成功', {'access_token': 'new', 'expires_at': 999}))
+        out, write, _clear = self._refresh(
+            raw, (True, '刷新成功', {'access_token': 'new', 'expires_at': 999}))
         self.assertTrue(out['ok'])
         self.assertEqual(out['expires_at'], 999)
         write.assert_called_once()
+
+    def test_success_clears_relogin_mark(self) -> None:
+        """刷新成功说明会话恢复：必须清掉「需重登」标记（issue #546）。"""
+        raw = {'auth': {'accessToken': 'at', 'refreshToken': 'rt'},
+               'account': {'uid': 'u1'}}
+        out, _write, clear = self._refresh(raw, (True, '刷新成功', {'access_token': 'new'}))
+        self.assertTrue(out['ok'])
+        clear.assert_called_once_with('u1')
+
+    def test_refresh_failure_keeps_relogin_mark(self) -> None:
+        raw = {'auth': {'accessToken': 'at', 'refreshToken': 'rt'},
+               'account': {'uid': 'u1'}}
+        out, _write, clear = self._refresh(raw, (False, '12153 revoked', {}))
+        self.assertFalse(out['ok'])
+        clear.assert_not_called()
 
     def test_write_failure_is_not_reported_as_success(self) -> None:
         """刷新成功但写盘失败：必须报失败，否则重启后又变回过期、更难查。"""
         raw = {'auth': {'accessToken': 'at', 'refreshToken': 'rt'},
                'account': {'uid': 'u1'}}
-        out, _ = self._refresh(raw, (True, '刷新成功', {'access_token': 'new'}),
-                               write_side_effect=OSError('disk full'))
+        out, _write, clear = self._refresh(raw, (True, '刷新成功', {'access_token': 'new'}),
+                                           write_side_effect=OSError('disk full'))
         self.assertFalse(out['ok'])
         self.assertIn('写入账号文件失败', out['message'])
+        clear.assert_not_called()
 
 
 class RefreshAllTokensPermissionTest(unittest.TestCase):

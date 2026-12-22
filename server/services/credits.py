@@ -221,7 +221,9 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
 #   · 连续 `_SESSION_DEAD_MIN_FAILS` 次才置位。上游自己的分类里，纯 401 可能
 #     是网关抖动或 token 轮换竞态（`internal/upstream/client.go` 的
 #     `ErrAuthRejected` 注释），一次就判死太重；
-#   · 置位后 7 天有效；期间任一次查询成功（或重登成功）立即清除。
+#   · 本地 `expiresAt` 已过的账号不计数：那时的 401 是「令牌还没续期」的预期
+#     结果，不能把只需刷新的账号说成被上游作废（issue #546）；
+#   · 置位后 7 天有效；期间任一次查询 / 测活 / 刷新成功（或重登成功）立即清除。
 _SESSION_DEAD_KEY = 'credits_session_dead'
 _SESSION_DEAD_TTL = 7 * 86400
 _SESSION_DEAD_MIN_FAILS = 2
@@ -288,9 +290,36 @@ def session_dead_uids() -> set[str]:
     return out
 
 
+def _locally_expired(auth: dict) -> bool:
+    """本地记录的令牌是否已过期（`expires_at` 已过）。
+
+    积分查询只带账号文件里的 accessToken，不会先刷新。令牌已过期时返回 401
+    是预期结果（网关或续期巡检还没来得及续期），不能据此认定「登录态被上游
+    作废」并让用户重新扫码 —— 列表本来就会把这种账号标成「已过期」。
+    字段缺失或解不出时返回 False（保守：仍按原口径计数）。
+    """
+    try:
+        exp = int(auth.get('expires_at') or 0)
+    except (TypeError, ValueError):
+        return False
+    return exp > 0 and time.time() >= exp
+
+
 def _save_session_dead(marks: dict) -> None:
     try:
         db.set_setting(_SESSION_DEAD_KEY, json.dumps(marks, ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
+    # 标记一变，两个缓存都得立刻失效：列表侧 30 秒的 uid 集合缓存，以及
+    # 账号列表本身 4 秒的响应缓存 —— 否则用户刚恢复/刚置位看到的是旧状态。
+    try:
+        from .wb2api import invalidate_session_dead_cache
+        invalidate_session_dead_cache()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from . import accountcache
+        accountcache.clear()
     except Exception:  # noqa: BLE001
         pass
 
@@ -313,7 +342,7 @@ def note_session_failure(uid: str) -> None:
 
 
 def clear_session_dead(uid: str) -> None:
-    """清除标记（查询成功 / 重登成功 / 账号删除）。"""
+    """清除标记（查询 / 测活 / 刷新 / 重登成功，账号删除）。"""
     if not uid:
         return
     uid = str(uid)
@@ -352,7 +381,9 @@ async def get_credits(
         if ok:
             clear_session_dead(uid)
         elif _is_upstream_401(message):
-            note_session_failure(uid)
+            # 本地令牌已过期时，401 是「还没刷新」的预期结果，不记「被上游作废」。
+            if not _locally_expired(auth):
+                note_session_failure(uid)
         # 仅缓存成功结果：失败往往是临时网络问题，不该被缓存住
         if ok:
             _cache[uid] = (time.time(), ok, credits, message, expiries)

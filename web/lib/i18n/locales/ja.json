@@ -648,7 +648,7 @@
     "reloginQueueWaitingCount": "一覧（全 {count} 件）",
     "reloginQueueListHint": "行をクリックで切替 · 再ログインは直接開始",
     "badgeNeedsRelogin": "● 再ログイン",
-    "badgeNeedsReloginTitle": "ログイン状態が上流で無効化されました（請求照会が 401 を返し続けています）。「再ログイン」から再スキャンしてください。成功すると自動で解除されます。"
+    "badgeNeedsReloginTitle": "このアカウントのログインセッションが上流で拒否されました（請求照会が 401 を返し続けています）。パネルのログイン期限切れではありません。先にこのアカウントの「Token 更新」を試してください。refreshToken が有効なら復旧し、この表示は自動で消えます。更新に失敗した場合（12153 revoked など）は「再ログイン」から再スキャンしてください。"
   },
   "whatsNew": {
     "title": "今回の更新：v{version}",

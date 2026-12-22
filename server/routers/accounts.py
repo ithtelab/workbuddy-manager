@@ -1510,6 +1510,10 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
     """
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
+    try:
+        expires_at = int(auth.get('expiresAt') or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
     return {
         '_risk_auth_dir': str(directory or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
@@ -1521,6 +1525,9 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
         'proxy_session': str(raw.get('proxy_session') or ''),
+        # 本地过期时刻：积分查询据此区分「令牌过期后的预期 401」与「被上游作废」
+        # （issue #546）。与列表的 is_expired 同口径。
+        'expires_at': expires_at,
     }
 
 
@@ -2368,7 +2375,8 @@ def upstream_logs(limit: int = 200, user: dict = Depends(security.current_user))
 @router.post('/accounts/{filename}/test')
 async def account_test(filename: str, upstream_id: int | None = Query(None),
                        user: dict = Depends(security.require_admin)) -> dict:
-    base_dir = _require_dir(_group(upstream_id))
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
     raw = _load(filename, base_dir)
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
@@ -2384,6 +2392,14 @@ async def account_test(filename: str, upstream_id: int | None = Query(None),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
     })
+    if ok:
+        # 测活成功 = 这个令牌能正常打到上游，「登录态被作废」不成立：清掉
+        # 需重登标记，重登队列里点「ping 测试」后账号能立即离开队列（#546）。
+        try:
+            creditsvc.clear_session_dead(str(acct.get('uid') or ''))
+        except Exception:  # noqa: BLE001
+            pass
+        _invalidate_account_cache(group)
     return {'ok': ok, 'message': message}
 
 
@@ -2580,6 +2596,12 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
         return {'ok': False,
                 'message': f'{message}，但写入账号文件失败：{exc}（有效期未保存）',
                 'nickname': nickname, 'uid': uid, 'expires_at': None}
+    # 刷新成功证明 refreshToken 仍有效、会话已恢复：清掉「登录态失效（需重登）」
+    # 标记（issue #546），否则账号已经能用、列表却还挂着旧徽章。
+    try:
+        creditsvc.clear_session_dead(uid)
+    except Exception:  # noqa: BLE001
+        pass
     return {'ok': True, 'message': message, 'nickname': nickname,
             'uid': uid, 'expires_at': fields.get('expires_at')}
 

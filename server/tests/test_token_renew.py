@@ -298,30 +298,33 @@ class RenewOnceTest(unittest.TestCase):
         }), encoding='utf-8')
         return name
 
-    def _run(self, resp: _Resp) -> tuple[dict, list]:
+    def _run(self, resp: _Resp) -> tuple[dict, list, mock.MagicMock]:
         calls: list = []
+        clear = mock.MagicMock()
 
         def fake(*a: object, **kw: object) -> _Client:
             return _Client(resp, calls)
 
         with mock.patch.object(config, 'http_client', fake), \
-             mock.patch.object(renew, '_record'):
+             mock.patch.object(renew, '_record'), \
+             mock.patch.object(renew.creditsvc, 'clear_session_dead', clear):
             out = asyncio.run(renew.renew_once())
-        return out, calls
+        return out, calls, clear
 
     def test_renews_only_near_expiry(self) -> None:
         """只刷快到期的：刚签发的账号不该被白刷一次（那只是无效请求）。"""
         self._write('soon0001', expires_in=2 * 86400)
         self._write('fresh001', expires_in=50 * 86400)
-        stats, calls = self._run(_Resp(200, {'accessToken': 'new-at'}))
+        stats, calls, _clear = self._run(_Resp(200, {'accessToken': 'new-at'}))
         self.assertEqual(stats['checked'], 1, '把不该刷的账号也刷了')
         self.assertEqual(len(calls), 1)
         self.assertEqual(stats['renewed'], 1)
+        _clear.assert_called_once_with('soon0001')
 
     def test_disabled_by_panel_skipped(self) -> None:
         """改名停用的账号已退出账号池，用户明确不用它 —— 不刷。"""
         self._write('paused01', expires_in=3600, disabled=True)
-        stats, calls = self._run(_Resp(200, {'accessToken': 'new-at'}))
+        stats, calls, _clear = self._run(_Resp(200, {'accessToken': 'new-at'}))
         self.assertEqual(stats['checked'], 0)
         self.assertEqual(stats['skipped'], 1)
         self.assertEqual(calls, [])
@@ -329,13 +332,13 @@ class RenewOnceTest(unittest.TestCase):
     def test_expired_account_is_attempted(self) -> None:
         """已过期的也试一次：refreshToken 常比 accessToken 活得久，能救回来。"""
         self._write('expired1', expires_in=-86400)
-        stats, _ = self._run(_Resp(200, {'accessToken': 'new-at'}))
+        stats, _, _clear = self._run(_Resp(200, {'accessToken': 'new-at'}))
         self.assertEqual(stats['renewed'], 1)
 
     def test_missing_refresh_token_counted_as_failure(self) -> None:
         """没有 refreshToken 要如实记失败，用户才知道这个号只能重新扫码。"""
         self._write('norefresh', expires_in=3600, refresh='')
-        stats, calls = self._run(_Resp(200, {'accessToken': 'new-at'}))
+        stats, calls, _clear = self._run(_Resp(200, {'accessToken': 'new-at'}))
         self.assertEqual(stats['failed'], 1)
         self.assertEqual(calls, [], '没有 refreshToken 却还是发了请求')
 
@@ -345,17 +348,19 @@ class RenewOnceTest(unittest.TestCase):
         续期是尽力而为的辅助动作，失败可能只是网络抖动；可用性判断仍归上游。
         """
         self._write('flaky001', expires_in=3600)
-        stats, _ = self._run(_Resp(500, {'error': 'boom'}))
+        stats, _, _clear = self._run(_Resp(500, {'error': 'boom'}))
         self.assertEqual(stats['failed'], 1)
         self.assertEqual(stats['renewed'], 0)
+        _clear.assert_not_called()
         # 账号文件原样（没被写坏）
         raw = json.loads((self.dir / 'workbuddy-flaky001.json').read_text(encoding='utf-8'))
         self.assertEqual(raw['auth']['accessToken'], 'at')
 
     def test_successful_renewal_persists(self) -> None:
         self._write('good0001', expires_in=3600)
-        self._run(_Resp(200, {'accessToken': 'new-at', 'refreshToken': 'rt-2',
-                              'expiresIn': 5184000}))
+        _stats, _calls, clear = self._run(_Resp(200, {
+            'accessToken': 'new-at', 'refreshToken': 'rt-2', 'expiresIn': 5184000}))
+        clear.assert_called_once_with('good0001')
         raw = json.loads((self.dir / 'workbuddy-good0001.json').read_text(encoding='utf-8'))
         self.assertEqual(raw['auth']['accessToken'], 'new-at')
         self.assertEqual(raw['auth']['refreshToken'], 'rt-2')
