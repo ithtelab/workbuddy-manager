@@ -232,8 +232,8 @@ class BundledUpstreamSyncTest(unittest.TestCase):
         这正是我评审时栽过的那类假绿（测了函数、没测调用点与顺序）。
         """
         src = pathlib.Path(worker.__file__).read_text(encoding='utf-8')
-        i = src.index('_sync_bundled_upstream(new_root')
-        tail = src[i:i + 800]
+        i = src.index('_sync_bundled_upstream(src, rep)')
+        tail = src[i:i + 1600]
         self.assertIn('enforce_local_bind(rep)', tail,
                       '同步了包内源码却没重新施加端口收敛 —— 上游会暴露到公网')
         self.assertLess(tail.index('enforce_local_bind(rep)'),

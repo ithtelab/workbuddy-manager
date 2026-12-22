@@ -1,0 +1,309 @@
+"""低配机上的更新路径（issue #526）。
+
+现场：阿里云 2 vCPU / 1.7 GiB / 普通云盘，面板点「全部更新」后整机失去响应约
+30 分钟，只能控制台强制重启。sysstat 实测：内存只到 73%、swap 全程 0，
+**磁盘 util 95% / await 250ms / iowait 88%** —— 拖死整机的是构建 IO，不是内存。
+重启后 `upstream/.upstream-id` 已经是新 hash、源码也是新的，容器 `CreatedAt`
+却停在几天前：界面认为「已更新」，实际跑的还是旧代码（半更新状态）。
+
+这里钉三件事：
+  1. `.upstream-id` 只在容器真的换成新镜像之后才落盘；重建失败或被跳过时
+     必须保持旧值，界面才会继续提示「随包上游与本机不一致」（而不是谎报已更新）；
+  2. 源码没变、标识还是旧的（上次重建没完成）→ 重试时必须重建，不能只补写
+     一个标记了事；
+  3. 构建前预检除内存/磁盘余量外，还要看**当前 iowait** —— 现场那台机器内存
+     和磁盘都不算紧张，真正的信号是 iowait 80%+。
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_ROOT = Path(__file__).resolve().parents[2]
+_UPDATE = _ROOT / 'deploy' / 'update.py'
+
+OLD_ID = 'a' * 64
+NEW_ID = 'b' * 64
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location('wb_update_526', _UPDATE)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+class _Rep:
+    def __init__(self) -> None:
+        self.lines: list[tuple[str, str]] = []
+
+    def log(self, text: str, level: str = 'info') -> None:
+        self.lines.append((level, text))
+
+    def step(self, text: str) -> None:
+        self.lines.append(('step', text))
+
+    def text(self) -> str:
+        return '\n'.join(t for _l, t in self.lines)
+
+    def levels(self, level: str) -> str:
+        return '\n'.join(t for lv, t in self.lines if lv == level)
+
+
+class MarkerCommitTest(unittest.TestCase):
+    """`.upstream-id` = 「运行中的上游是哪一版」，只能在容器真换了之后写。"""
+
+    def setUp(self) -> None:
+        self.mod = _load()
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.up = root / 'upstream'
+        self.pkg = root / 'pkg'          # 解压后的发布包根目录
+        self.bundle = self.pkg / 'upstream'
+        self.up.mkdir(parents=True)
+        self.bundle.mkdir(parents=True)
+        # 一律按字节写：Windows 上 write_text 会把 \n 翻成 \r\n，而同步逻辑会
+        # 把 CRLF 判成「需要就地修好」（issue #202），那样「已同步」的场景就测不成。
+        for d, version, uid in ((self.up, 'old', OLD_ID), (self.bundle, 'new', NEW_ID)):
+            (d / 'docker-compose.yml').write_bytes(b'services: {}\n')
+            (d / 'VERSION.txt').write_bytes(version.encode() + b'\n')
+            (d / '.upstream-id').write_bytes(uid.encode() + b'\n')
+        self.mod.UPSTREAM_DIR = self.up
+        self.rep = _Rep()
+        self.rebuild_calls: list[int] = []
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _wire(self, rebuild):
+        """把下载/重建/清缓存换成桩，只留下「同步 + 落标记」的真实逻辑。"""
+        patches = [
+            mock.patch.object(self.mod, '_release_root',
+                              return_value=(self.pkg, {})),
+            mock.patch.object(self.mod, 'enforce_local_bind'),
+            mock.patch.object(self.mod, '_clear_version_cache'),
+            mock.patch.object(self.mod, 'rebuild_upstream', rebuild),
+            mock.patch.object(self.mod.shutil, 'disk_usage',
+                              side_effect=lambda _p: mock.Mock(free=10 * 1024 ** 3)),
+            mock.patch.object(self.mod, '_warn_build_resources'),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _marker(self) -> str:
+        return (self.up / '.upstream-id').read_text(encoding='utf-8').strip()
+
+    def test_sync_does_not_write_marker(self) -> None:
+        """源码同步阶段绝不能碰 `.upstream-id` —— 这是半更新状态的根源。"""
+        n = self.mod._sync_bundled_upstream(self.bundle, self.rep)
+        self.assertGreater(n, 0, '源码应该有改动')
+        self.assertEqual((self.up / 'VERSION.txt').read_text(encoding='utf-8'), 'new\n')
+        self.assertEqual(self._marker(), OLD_ID,
+                         '同步阶段就写了新标识：构建一旦失败，界面会谎报「已更新」')
+
+    def test_marker_written_after_successful_rebuild(self) -> None:
+        def fake_rebuild(rep):
+            self.rebuild_calls.append(1)
+            # 重建成功时，容器用的就是这份源码；此刻磁场上标识仍是旧的
+            self.assertEqual(self._marker(), OLD_ID)
+            return True
+
+        self._wire(fake_rebuild)
+        self.mod.update_upstream(self.rep)
+        self.assertEqual(len(self.rebuild_calls), 1)
+        self.assertEqual(self._marker(), NEW_ID, '重建成功后没把上游标识落盘')
+        self.assertIn('上游标识已同步', self.rep.text())
+
+    def test_marker_kept_when_rebuild_raises(self) -> None:
+        """构建失败（IO 打满 / 被重启打断）时标识保持旧值，交给界面提示不一致。"""
+        def boom(rep):
+            self.rebuild_calls.append(1)
+            raise RuntimeError('上游重建失败')
+
+        self._wire(boom)
+        with self.assertRaises(RuntimeError):
+            self.mod.update_upstream(self.rep)
+        self.assertEqual(self._marker(), OLD_ID, '重建失败却提前落盘了新标识')
+        self.assertIn('容器仍是旧版本', self.rep.levels('error'))
+
+    def test_marker_kept_when_rebuild_skipped(self) -> None:
+        """跳过重建（docker 不可用 / auths 没挂载卷）同样不能写新标识。"""
+        self._wire(lambda rep: False)
+        self.mod.update_upstream(self.rep)
+        self.assertEqual(self._marker(), OLD_ID, '没重建却写了新标识')
+        self.assertIn('未重建', self.rep.levels('warn'))
+
+    def test_retry_after_failed_rebuild_rebuilds_again(self) -> None:
+        """上次「源码已同步、重建失败」：重试时源码没变，但必须重建，不能只补标记。"""
+        self._wire(lambda rep: False)
+        self.mod.update_upstream(self.rep)          # 第一次：重建被跳过
+        self.assertEqual(self._marker(), OLD_ID)
+
+        def ok(rep):
+            self.rebuild_calls.append(1)
+            return True
+
+        self.mod.rebuild_upstream = ok  # type: ignore[assignment]
+        self.rep = _Rep()
+        self.mod.update_upstream(self.rep)
+        self.assertEqual(self.rebuild_calls, [1], '重试时只补写标记、没有重建容器')
+        self.assertEqual(self._marker(), NEW_ID)
+
+    def test_already_synced_is_noop(self) -> None:
+        """源码与标识都已是包内那份：不重建、不改标识（每次更新都白等一次构建）。"""
+        (self.up / 'VERSION.txt').write_bytes(b'new\n')
+        (self.up / '.upstream-id').write_bytes(NEW_ID.encode() + b'\n')
+        self._wire(lambda rep: self.rebuild_calls.append(1))
+        self.mod.update_upstream(self.rep)
+        self.assertEqual(self.rebuild_calls, [])
+        self.assertIn('无需重建', self.rep.text())
+        self.assertEqual(self._marker(), NEW_ID)
+
+    def test_marker_write_failure_is_reported(self) -> None:
+        """标记写不进去要单独报错（issue #240：目录不是持久化挂载 / 无写权限）。"""
+        with mock.patch.object(Path, 'write_text', side_effect=OSError('read-only')):
+            ok = self.mod._write_upstream_marker(self.bundle, self.rep)
+        self.assertFalse(ok)
+        self.assertIn('上游标识写入失败', self.rep.levels('error'))
+
+    def test_marker_missing_in_package_is_tolerated(self) -> None:
+        """包里没带 `.upstream-id`（老包）时不做任何事、也不报错。"""
+        (self.bundle / '.upstream-id').unlink()
+        self.assertTrue(self.mod._write_upstream_marker(self.bundle, self.rep))
+        self.assertEqual(self._marker(), OLD_ID)
+
+
+class RebuildResultTest(unittest.TestCase):
+    """`rebuild_upstream` 的返回值决定要不要落标记，边界必须钉死。"""
+
+    def setUp(self) -> None:
+        self.mod = _load()
+        self.rep = _Rep()
+        self.run_calls: list[list[str]] = []
+
+    def _patch(self, ids=('old-container-id', 'new-container-id'), *,
+               persisted=True, unusable=''):
+        seq = list(ids)
+
+        def fake_run(cmd, **kw):
+            self.run_calls.append(list(cmd))
+            return 0, ''
+
+        patches = [
+            mock.patch.object(self.mod, '_docker_unusable_hint', return_value=unusable),
+            mock.patch.object(self.mod, '_missing_copy_sources', return_value=[]),
+            mock.patch.object(self.mod, '_compose_cmd', return_value=['docker', 'compose']),
+            mock.patch.object(self.mod, 'run', side_effect=fake_run),
+            mock.patch.object(self.mod, 'wait_upstream_ready'),
+            mock.patch.object(self.mod, '_container_id',
+                              side_effect=lambda name: seq.pop(0) if seq else ''),
+            mock.patch.object(self.mod, '_auths_persisted', return_value=persisted),
+            mock.patch.object(self.mod, '_warn_build_resources'),
+            mock.patch.object(self.mod.shutil, 'disk_usage',
+                              side_effect=lambda _p: mock.Mock(free=10 * 1024 ** 3)),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_success_returns_true(self) -> None:
+        self._patch()
+        self.assertTrue(self.mod.rebuild_upstream(self.rep))
+
+    def test_docker_unusable_returns_false(self) -> None:
+        self._patch(unusable='没有 docker.sock 权限')
+        self.assertFalse(self.mod.rebuild_upstream(self.rep))
+
+    def test_auths_not_persisted_returns_false(self) -> None:
+        self._patch(persisted=False)
+        self.assertFalse(self.mod.rebuild_upstream(self.rep))
+
+    def test_container_not_replaced_returns_false(self) -> None:
+        """compose 返回 0 却沿用旧容器（#334）：跑着的不是新代码，不能算成功。"""
+        self._patch(ids=('same-id-123456789', 'same-id-123456789'))
+        self.assertFalse(self.mod.rebuild_upstream(self.rep))
+        self.assertIn('未变化', self.rep.text())
+
+    def test_unknown_container_id_counts_as_success(self) -> None:
+        """读不到容器 ID 时不能把成功的重建判成失败（会白落一次标记）。"""
+        self._patch(ids=('', ''))
+        self.assertTrue(self.mod.rebuild_upstream(self.rep))
+
+
+class BuildResourceWarningTest(unittest.TestCase):
+    """构建前预检：内存 / 磁盘余量 / 当前 iowait，只警告不阻断。"""
+
+    def setUp(self) -> None:
+        self.mod = _load()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.mod.UPSTREAM_DIR = Path(self._tmp.name)
+        self.rep = _Rep()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _warn(self, mem_kb=2_000_000, free_gb=10.0, iowait=1.0, disk_error=False):
+        disk = mock.Mock(free=int(free_gb * 1024 ** 3))
+        patches = [
+            mock.patch.object(self.mod, '_mem_available_kb', return_value=mem_kb),
+            mock.patch.object(self.mod, '_iowait_percent', return_value=iowait),
+            mock.patch.object(self.mod.shutil, 'disk_usage',
+                              side_effect=(OSError('no such dir') if disk_error
+                                           else None),
+                              return_value=None if disk_error else disk),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.mod._warn_build_resources(self.rep)
+        return self.rep.levels('warn')
+
+    def test_no_warning_on_healthy_host(self) -> None:
+        self.assertEqual(self._warn(), '')
+
+    def test_warns_on_low_memory(self) -> None:
+        out = self._warn(mem_kb=200 * 1024)
+        self.assertIn('可用内存', out)
+        self.assertIn('镜像模式', out, '必须给出低配机可执行的替代路径')
+
+    def test_warns_on_low_disk(self) -> None:
+        out = self._warn(free_gb=1.5)
+        self.assertIn('磁盘余量', out)
+
+    def test_warns_on_busy_io(self) -> None:
+        """现场机器内存 73%、swap 为 0，真正拖死它的是 iowait：必须单独报出来。"""
+        out = self._warn(iowait=85.0)
+        self.assertIn('磁盘 IO 等待 85%', out)
+        self.assertIn('#526', out)
+
+    def test_unknown_values_do_not_crash_or_warn(self) -> None:
+        """容器里 /proc 不全、目录还不存在时：不报错，也不误报。"""
+        self.assertEqual(self._warn(mem_kb=0, iowait=None, disk_error=True), '')
+
+    def test_iowait_percent_uses_deltas(self) -> None:
+        """占比看的是两次采样之间的增量，不是开机以来的平均值。"""
+        seq = [(1000, 10), (2000, 110)]        # Δtotal=1000，Δiowait=100 → 10%
+        with mock.patch.object(self.mod, '_cpu_times', side_effect=seq), \
+                mock.patch.object(self.mod.time, 'sleep'):
+            self.assertAlmostEqual(self.mod._iowait_percent(), 10.0, places=3)
+
+    def test_iowait_percent_rejects_bad_samples(self) -> None:
+        with mock.patch.object(self.mod, '_cpu_times',
+                               side_effect=[None, None]), \
+                mock.patch.object(self.mod.time, 'sleep'):
+            self.assertIsNone(self.mod._iowait_percent())
+        # 计数器没动（/proc/stat 读不到变化）→ 不知道，不当作「不忙」
+        with mock.patch.object(self.mod, '_cpu_times',
+                               side_effect=[(100, 5), (100, 5)]), \
+                mock.patch.object(self.mod.time, 'sleep'):
+            self.assertIsNone(self.mod._iowait_percent())
+
+
+if __name__ == '__main__':
+    unittest.main()
