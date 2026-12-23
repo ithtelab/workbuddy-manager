@@ -329,6 +329,17 @@ class WindowsHostSettingsTest(unittest.TestCase):
         self.assertIn("'--host', $bindHost", src)
 
 
+class WindowsLauncherCredentialLookupTest(unittest.TestCase):
+    def test_initial_credential_lookup_has_explicit_worker_scheduler(self) -> None:
+        """#569: health completion runs on the UI scheduler, but lookup must not."""
+        src = (_ROOT / 'windows' / 'launcher' / 'src' / 'MainForm.cs').read_text(encoding='utf-8-sig')
+        method = src.split('private void MaybeShowInitialCredentials()', 1)[1].split(
+            'private void OnShowInitialCredentials', 1)[0]
+        self.assertIn('TaskScheduler.Default', method)
+        self.assertIn('TaskScheduler.FromCurrentSynchronizationContext()', method)
+        self.assertIn('_credentialLookupRunning', method)
+        self.assertNotIn('users.json', method, 'first-run record may be written after the user file')
+
 class WindowsAutostartProjectTest(unittest.TestCase):
     """issue #388：开机自启不能只驻留托盘，还要能按偏好自动启动项目。"""
 

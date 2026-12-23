@@ -360,7 +360,10 @@ namespace WorkBuddyLauncher
                     Thread.Sleep(500);
                 }
                 return false;
-            }).ContinueWith(delegate(Task<bool> task)
+            // Health probe completion runs on the UI scheduler. Do not inherit
+            // that scheduler for the file polling loop (#569).
+            }, CancellationToken.None, TaskCreationOptions.None, TaskScheduler.Default)
+                .ContinueWith(delegate(Task<bool> task)
             {
                 _credentialLookupRunning = false;
                 if (IsDisposed || task.IsFaulted || !task.Result) { return; }
