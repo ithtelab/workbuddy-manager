@@ -1661,8 +1661,11 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     # 单号签到同样不向已禁用/失效账号发请求：它们需要的是重新登录或解除限制，
     # 不是拿旧 Token 反复换一个 401。找不到状态元数据时保守放行，沿用旧行为。
     try:
-        meta = next((a for a in wb2api.list_auth_accounts(base_dir)
-                     if a.get('file') == filename), {})
+        metas = await _checkin_account_metas(group, base_dir)
+        base_name = (filename[:-len(wb2api.DISABLED_SUFFIX)]
+                     if filename.endswith(wb2api.DISABLED_SUFFIX) else filename)
+        names = {filename, base_name, base_name + wb2api.DISABLED_SUFFIX}
+        meta = next((a for a in metas if a.get('file') in names), {})
     except Exception:  # noqa: BLE001
         meta = {}
     blocked = _checkin_block_reason(meta)
@@ -1963,6 +1966,8 @@ def _checkin_block_reason(acc: dict) -> str:
     skipped 处理、不写入签到失败日志，更不能再拿失效 Token 去打上游。
     处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
     """
+    if acc.get('disabled_by_panel'):
+        return '账号已在本面板临时禁用，已跳过签到'
     if acc.get('manual_disabled'):
         return '账号已被手动停用，已跳过签到'
     if acc.get('disabled'):
@@ -1972,6 +1977,28 @@ def _checkin_block_reason(acc: dict) -> str:
     if acc.get('is_expired'):
         return '账号登录令牌已过期，已跳过签到'
     return ''
+
+
+async def _checkin_account_metas(group: dict, base_dir: Path) -> list[dict]:
+    """读账号列表并合并上游运行时状态（disabled/manual_disabled/needs_relogin）。
+
+    list_auth_accounts 只读文件，不含 /status 的运行时字段；不合并的话
+    _checkin_block_reason 在生产里看不到上游禁用/手动停用状态，会拿作废
+    Token 继续打签到接口。状态查询失败不影响本地字段判断。
+    """
+    accounts = wb2api.list_auth_accounts(base_dir)
+    try:
+        if upstreamsvc.uses_local_group_pool(group):
+            status = grouppool.group_pool_status(group)
+        else:
+            status = await wb2api.get_status(
+                base_url=group['base_url'],
+                api_key=upstreamsvc.forward_api_key(group),
+            )
+        wb2api.merge_pool_status(accounts, status)
+    except Exception:  # noqa: BLE001
+        pass
+    return accounts
 
 
 @router.post('/accounts/checkin-all')
@@ -1988,8 +2015,9 @@ async def checkin_all(upstream_id: int | None = Query(None),
     多号在 1~2 秒内集中签到，是显著的多账号行为聚类。前端批量请求已同步延长
     超时，不再用「并发换 60 秒内返回」。
     """
-    base_dir = _require_dir(_group(upstream_id))
-    accounts = wb2api.list_auth_accounts(base_dir)
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    accounts = await _checkin_account_metas(group, base_dir)
     done_today = db.checkin_done_since(_today_start())
     sem = _checkin_semaphore()
 

@@ -101,6 +101,8 @@ class CheckinAllScopeTest(unittest.TestCase):
              mock.patch.object(realm, 'invalidate'), \
              mock.patch.object(wb2api, 'list_auth_accounts', return_value=accounts), \
              mock.patch.object(wb2api, 'read_account_file', side_effect=_read), \
+             mock.patch.object(wb2api, 'get_status',
+                               mock.AsyncMock(return_value={'connected': False})), \
              mock.patch.object(tencent, 'checkin', checkin):
             r = self.c.post('/api/accounts/checkin-all')
         self.assertEqual(r.status_code, 200, r.text)
@@ -191,6 +193,21 @@ class CheckinAllScopeTest(unittest.TestCase):
             self.assertTrue(rows[name]['inactive'])
             self.assertTrue(rows[name]['skipped'])
             self.assertEqual(rows[name]['code'], -2)
+
+    def test_panel_disabled_file_is_not_contacted(self) -> None:
+        """`.disabled` 文件（本地临时停用）在真实列表里没有 merged 字段，也必须跳过。"""
+        accounts = [
+            _acc('workbuddy-a.json', CN_UID, '甲'),
+            _acc('workbuddy-x.json.disabled', CN2_UID, '停用文件', disabled_by_panel=True),
+        ]
+        out = self._run(accounts, {CN_UID: 'cn', CN2_UID: 'cn'})
+        self.assertEqual(out['total'], 1)
+        self.assertEqual(out['succeeded'], 1)
+        self.assertEqual(out['inactive'], 1)
+        self.assertEqual(out['__checkin_calls'], 1, '面板临时停用的账号不应发签到请求')
+        row = {r['nickname']: r for r in out['results']}['停用文件']
+        self.assertTrue(row['skipped'])
+        self.assertIn('临时禁用', row['message'])
 
     def test_manual_batch_is_serial_with_random_gaps(self) -> None:
         """手动全部签到也必须有随机间隔，不能再 5 并发秒签。"""
