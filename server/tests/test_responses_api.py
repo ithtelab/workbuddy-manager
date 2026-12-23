@@ -840,6 +840,35 @@ class StreamContractTest(unittest.TestCase):
         self.assertEqual(terminal['response']['status'], 'completed')
         self.assertEqual(terminal['response']['usage']['output_tokens'], 3)
 
+    def test_message_phase_is_not_guessed_before_stream_finishes(self) -> None:
+        """#571: streaming bridges must not discard the final answer as commentary."""
+        for has_tool in (False, True):
+            with self.subTest(has_tool=has_tool):
+                t = R._StreamTranslator('m', 'resp_phase')
+                chunks = t.feed(delta(content='visible'))
+                # The content must stream immediately, without making a false phase claim.
+                early = event_payloads(chunks)
+                added = next(e for e in early
+                             if e['type'] == 'response.output_item.added'
+                             and e['item']['type'] == 'message')
+                self.assertNotIn('phase', added['item'])
+                self.assertTrue(any(e['type'] == 'response.output_text.delta' for e in early))
+                if has_tool:
+                    chunks += t.feed(delta(tool={'index': 0, 'id': 'call_1',
+                                                 'function': {'name': 'lookup', 'arguments': '{}'}}))
+                chunks += t.feed(delta(finish='tool_calls' if has_tool else 'stop'))
+                events = event_payloads(chunks)
+                done = next(e['item'] for e in events
+                            if e['type'] == 'response.output_item.done'
+                            and e['item']['type'] == 'message')
+                expected = 'commentary' if has_tool else 'final_answer'
+                self.assertEqual(done['phase'], expected)
+                self.assertEqual(done['id'], added['item']['id'])
+                terminal = next(e for e in events if e['type'] == 'response.completed')
+                completed = next(i for i in terminal['response']['output'] if i['id'] == done['id'])
+                self.assertEqual(completed, done)
+                self.assertEqual(done['content'][0]['text'], 'visible')
+
     def test_stream_starts_with_response_created(self) -> None:
         t = R._StreamTranslator('m', 'resp_1')
         first = t.feed(delta(content='x'))

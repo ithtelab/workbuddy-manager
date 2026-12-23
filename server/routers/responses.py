@@ -1375,7 +1375,9 @@ class _StreamTranslator:
                     'id': self.text_id,
                     'status': 'in_progress',
                     'role': 'assistant',
-                    'phase': 'commentary',
+                    # Chat deltas don't say whether text is a tool preamble or
+                    # a final answer. Leave the optional phase absent until the
+                    # item closes; guessing commentary hides final text (#571).
                     'content': [],
                 },
             }),
