@@ -319,15 +319,28 @@ class RegionPlumbingTest(LoginPollTestCase):
     """
 
     def test_poller_uses_region_from_start(self) -> None:
-        submit = mock.AsyncMock(return_value=(True, '地区已提交'))
+        order: list[str] = []
+
+        async def fake_submit(auth, reg):
+            order.append(f'submit:{reg}')
+            return True, f'地区已提交（{reg}）'
+
+        async def fake_reg(auth):
+            order.append('register')
+            return True, '地区注册已完成'
+
+        async def fake_trial(auth):
+            order.append('trial')
+            return True, 'trial 已领取'
+
         with mock.patch.object(tencent, 'poll_login',
                                mock.AsyncMock(return_value=dict(_READY_GLOBAL))), \
-             mock.patch.object(tencent, 'submit_region', submit), \
-             mock.patch.object(tencent, 'claim_trial',
-                               mock.AsyncMock(return_value=(True, '已领取'))), \
+             mock.patch.object(tencent, 'submit_region', fake_submit), \
+             mock.patch.object(tencent, 'registration_status', fake_reg), \
+             mock.patch.object(tencent, 'claim_trial', fake_trial), \
              mock.patch.object(self.accounts, '_LOGIN_POLL_SECONDS', 0.01), \
              mock.patch.object(tencent, 'checkin',
-                               mock.AsyncMock(return_value=(0, 'ok'))), \
+                               mock.AsyncMock(return_value=(-2, 'skip'))), \
              mock.patch.object(tencent, 'write_auth_file',
                                return_value=('workbuddy-u-gl.json', False)), \
              mock.patch.object(self.accounts.reload,
@@ -335,21 +348,23 @@ class RegionPlumbingTest(LoginPollTestCase):
             asyncio.run(self.accounts._poll_login_background(
                 's-gl', 'global', 'HK', None, _USER))
 
-        self.assertTrue(submit.called, '国际版没做地区登记 —— 新号聊天会报 14017')
-        self.assertEqual(submit.call_args[0][1], 'HK')
+        self.assertEqual(order, ['submit:HK', 'register', 'trial'],
+                         '国际版提交地区后必须再调 registration_status 完成激活，再领 trial')
 
     def test_poller_picks_up_region_that_arrives_later(self) -> None:
         """/auth/poll 带来的地区也要记下来给后台用（auth_start 时可能还没选）。"""
         self.accounts._login_regions['s-gl2'] = 'SG'
-        submit = mock.AsyncMock(return_value=(True, '地区已提交'))
+        submit = mock.AsyncMock(return_value=(True, '地区已提交（SG）'))
+        reg = mock.AsyncMock(return_value=(True, '地区注册已完成'))
         with mock.patch.object(tencent, 'poll_login',
                                mock.AsyncMock(return_value=dict(_READY_GLOBAL))), \
              mock.patch.object(tencent, 'submit_region', submit), \
+             mock.patch.object(tencent, 'registration_status', reg), \
              mock.patch.object(tencent, 'claim_trial',
                                mock.AsyncMock(return_value=(True, '已领取'))), \
              mock.patch.object(self.accounts, '_LOGIN_POLL_SECONDS', 0.01), \
              mock.patch.object(tencent, 'checkin',
-                               mock.AsyncMock(return_value=(0, 'ok'))), \
+                               mock.AsyncMock(return_value=(-2, 'skip'))), \
              mock.patch.object(tencent, 'write_auth_file',
                                return_value=('workbuddy-u-gl.json', False)), \
              mock.patch.object(self.accounts.reload,
@@ -359,6 +374,51 @@ class RegionPlumbingTest(LoginPollTestCase):
 
         self.assertEqual(submit.call_args[0][1], 'SG',
                          '后台轮询没读后来的地区（国际版会漏登记）')
+        reg.assert_awaited_once()
+
+    def test_poller_auto_detects_region_when_omitted(self) -> None:
+        """国际版未显式选地区且尚未激活时，自动检测地区并完成激活与 trial。"""
+        order: list[str] = []
+        reg_results = [(False, '尚未完成地区注册'), (True, '地区注册已完成')]
+
+        async def fake_reg(auth):
+            order.append('register')
+            return reg_results.pop(0)
+
+        async def fake_detect(auth):
+            order.append('detect')
+            return True, 'SG', '检测到地区 SG'
+
+        async def fake_submit(auth, reg):
+            order.append(f'submit:{reg}')
+            return True, f'地区已提交（{reg}）'
+
+        async def fake_trial(auth):
+            order.append('trial')
+            return True, 'trial 已领取'
+
+        with mock.patch.object(config, 'GLOBAL_AUTO_INIT', True), \
+             mock.patch.object(tencent, 'poll_login',
+                               mock.AsyncMock(return_value=dict(_READY_GLOBAL))), \
+             mock.patch.object(tencent, 'registration_status', fake_reg), \
+             mock.patch.object(tencent, 'detect_region', fake_detect), \
+             mock.patch.object(tencent, 'submit_region', fake_submit), \
+             mock.patch.object(tencent, 'claim_trial', fake_trial), \
+             mock.patch.object(self.accounts, '_LOGIN_POLL_SECONDS', 0.01), \
+             mock.patch.object(tencent, 'checkin',
+                               mock.AsyncMock(return_value=(-2, 'skip'))), \
+             mock.patch.object(tencent, 'write_auth_file',
+                               return_value=('workbuddy-u-gl.json', False)), \
+             mock.patch.object(self.accounts.reload,
+                               'request_reload_or_restart'):
+            asyncio.run(self.accounts._poll_login_background(
+                's-gl-auto', 'global', None, None, _USER))
+
+        self.assertEqual(order, ['register', 'detect', 'submit:SG', 'register', 'trial'])
+        cached = self.accounts._login_polls.get('s-gl-auto')
+        self.assertIsNotNone(cached)
+        assert cached is not None
+        self.assertIn('SG', cached.get('region_note', ''))
 
     def test_poll_route_remembers_region(self) -> None:
         """前端轮询带的地区要落到 state 上，供后台轮询下一轮读取。"""

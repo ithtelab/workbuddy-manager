@@ -176,6 +176,20 @@ class BillingHeaderTest(_Base):
         self.assertEqual(kw['headers'].get('X-User-Id'), 'u123',
                          '上游 trial_test.go 断言必须携带 X-User-Id')
 
+    def test_detect_region_carries_billing_headers(self) -> None:
+        auth = dict(self.AUTH, realm='global', domain='www.workbuddy.ai')
+        _run(tencent.detect_region(auth))
+        method, url, kw = self._last()
+        self.assertEqual(method, 'POST')
+        self.assertIn('/billing/area/get-user-area-info', url)
+        self.assertEqual(kw.get('json'), {'action': 'getUserAreaInfo'})
+        h = kw['headers']
+        self.assertEqual(h.get('X-User-Id'), 'u123')
+        self.assertEqual(h.get('Authorization'), 'Bearer TOK')
+        self.assertEqual(h.get('Origin'), 'https://www.workbuddy.ai')
+        self.assertEqual(h.get('X-CodeBuddy-Request'), '1')
+        self.assertTrue(h.get('X-Machine-ID'))
+
     def test_identity_headers_absent_when_unknown(self) -> None:
         """字段缺失时不发空头 —— 上游也是「非空才发」。"""
         _run(tencent.checkin({'access_token': 'TOK'}, 'cn'))

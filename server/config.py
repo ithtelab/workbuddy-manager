@@ -107,6 +107,9 @@ REFRESH_CONCURRENCY = max(1, _env_int('WB_REFRESH_CONCURRENCY', 3))
 # 「测活失败」先报到用户面前（真凶是这批批量请求）。8 与页面节奏匹配：缓存
 # 命中时不发请求，冷启动也够快。
 CREDITS_CONCURRENCY = max(1, _env_int('WB_CREDITS_CONCURRENCY', 8))
+# 国际版账号自动初始化（地区检测/提交 → 注册激活 → 领取 trial，以及后台 14017 冷却自愈）。
+# 默认开启；设为 0 时关闭自动检测与后台巡检（显式传参或手动调用初始化接口仍可用）。
+GLOBAL_AUTO_INIT = _env_bool('WB_GLOBAL_AUTO_INIT', True)
 TRUST_PROXY = _env('WB_TRUST_PROXY', '1') == '1'
 # 可信反向代理跳数：用于从 X-Forwarded-For 右侧取真实客户端 IP。
 # 前面直接是 1Panel/OpenResty 时保持 1；若还挂了 CDN 则设为 CDN+反代的层数。
