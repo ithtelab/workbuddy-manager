@@ -187,6 +187,14 @@
 docker run -d --name workbuddy-manager -p 127.0.0.1:7864:7864 -v /opt/workbuddy-manager/data:/app/data ghcr.io/ithtelab/workbuddy-manager:latest
 ```
 
+> 可选：要用「切换到 WorkBuddy 桌面端登录账号」，再加一条挂载把宿主 auth 目录
+> 挂进容器（默认不加 = 关闭，按钮置灰并给引导）：
+> `-v "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth:/host-workbuddy-auth"`
+> （macOS；Windows 用 `~/AppData/Local/...`，Linux 用 `~/.local/share/...`）。
+> 用 compose 部署时，跑 `bash deploy/enable-desktop-switch.sh` 可**自动检测系统**
+> 并把对应平台的路径写进 `.env`（`--disable` 关闭、`--path` 手动指定），
+> 再 `docker compose up -d` 即可。
+
 **③ 服务器一键脚本（装依赖、拉包、配 systemd）**
 
 ```bash
@@ -194,6 +202,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 ```
 
 装完浏览器打开 `http://<服务器>:7864`，首次启动的日志里会打印初始管理员密码。
+
+> **可选：WorkBuddy 桌面端账号切换**（账号页操作列新增的切换按钮）。原生 systemd
+> 部署时加 `--enable-desktop-switch`，脚本会检测当前系统、算出桌面登录态目录
+> （macOS `~/Library/Application Support/...`、Linux `~/.local/share/...`），写入
+> `.env` 的 `WB_DESKTOP_AUTH_DIR` 并放宽 systemd 权限：
+> `sudo bash deploy/install.sh --enable-desktop-switch`。
+> 默认不启用；Docker 部署请改用 compose 的 `WB_DESKTOP_AUTH_HOST` 挂载。
 
 > 上游源码随发布包一起分发，装完即可用。反向代理与 HTTPS、端口收敛、Windows 原生
 > 部署（无需 Docker）、本地开发等细节见 [部署指南](deploy/README.md) 与

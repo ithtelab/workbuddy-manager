@@ -126,9 +126,10 @@ class FrontendPostShapeTest(unittest.TestCase):
 
     def test_post_helper_sends_json_body(self) -> None:
         api = self.API_TS.read_text(encoding='utf-8')
-        # post 是箭头函数：const post = async <T>(url, body) => (await http.post(url, body)).data
+        # post 是箭头函数：(url, body, config?) => axios.post(url, body, config)
+        # 第三个参数只传 Axios 请求配置（如批量签到的超时），不会改变 body 位置。
         self.assertIn('const post =', api, 'post 封装不见了，本测试需要跟着改')
-        self.assertIn('http.post<T>(url, body)', api,
+        self.assertIn('http.post<T>(url, body, config)', api,
                       'post() 应把第二个参数作为 body 发出')
 
     def test_auth_start_passes_realm_in_body(self) -> None:
@@ -182,6 +183,9 @@ class PostParamLocationAuditTest(unittest.TestCase):
         # 国际版账号自动初始化（单号 / 批量）：分组按 `?upstream_id=` 传，其余参数走 JSON body。
         '/api/accounts/{filename}/init': {'upstream_id'},
         '/api/accounts/auto-init': {'upstream_id'},
+        # 桌面端账号切换（PR #559）：分组按 `?upstream_id=` 传，其余走 JSON body。
+        '/api/accounts/{filename}/switch-desktop': {'upstream_id'},
+        '/api/accounts/{filename}/switch-desktop/restore': {'upstream_id'},
         '/api/accounts/{filename}/clear-cooling': {'upstream_id'},
         '/api/accounts/{filename}/force-cooling': {'upstream_id'},
         '/api/accounts/{filename}/note': {'upstream_id'},

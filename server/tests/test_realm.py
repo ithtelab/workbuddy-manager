@@ -6,7 +6,7 @@
   1. realm 判定顺序：显式字段 > 域名后缀；**逃生门（enabled=false）恒 cn**
   2. 落盘用的 resolve_realm 不受逃生门影响（否则会把国际版账号永久写成 cn）
   3. 端点分派：billing 的路径候选顺序**两边相反**（照上游实现，不是笔误）
-  4. 国际版没有签到体系 → 直接跳过，不打上游请求
+  4. 国际版也支持每日签到 → 2026-12-16 抓包确认走 /v2 + 官方桌面端签到请求头
   5. 登录 state 的 realm 一致性（防止跨版本串用授权码）
 """
 from __future__ import annotations
@@ -92,13 +92,15 @@ class EndpointTest(unittest.TestCase):
                              '兜底路径要存在且只有它一条，与上游 chatPaths 同序')
 
     def test_billing_path_order_is_reversed(self) -> None:
-        """国际版无 /v2 前缀优先，国内版只有 /v2——两者顺序相反，照上游实现。"""
+        """余额路径仍按上游旧口径；签到两边都以抓包确认的 /v2 为首选。"""
         self.assertEqual(realm.billing_paths('cn', 'user-resource'),
                          ['/v2/billing/meter/get-user-resource'])
         self.assertEqual(realm.billing_paths('global', 'user-resource'),
                          ['/billing/meter/get-user-resource',
                           '/v2/billing/meter/get-user-resource'])
         self.assertEqual(realm.billing_paths('cn', 'daily-checkin'),
+                         ['/v2/billing/meter/daily-checkin'])
+        self.assertEqual(realm.billing_paths('global', 'daily-checkin'),
                          ['/v2/billing/meter/daily-checkin'])
 
     def test_origin_and_ua_per_realm(self) -> None:
@@ -175,24 +177,40 @@ class EndpointTest(unittest.TestCase):
 
 
 class CheckinSupportTest(unittest.TestCase):
-    def test_cn_supported_global_not(self) -> None:
+    def test_cn_and_global_supported(self) -> None:
         self.assertTrue(realm.supports_checkin('cn'))
-        self.assertFalse(realm.supports_checkin('global'))
+        self.assertTrue(realm.supports_checkin('global'))
+        self.assertTrue(realm.supports_compensation('cn'))
+        self.assertFalse(realm.supports_compensation('global'),
+                         '补偿仍只属于国内版，不能跟着签到一起放开')
 
-    def test_global_checkin_skips_without_request(self) -> None:
-        """国际版签到必须直接返回，不能打上游请求（避免风控）。"""
+    def test_global_checkin_posts_to_v2(self) -> None:
+        """国际版签到必须真正请求 /v2/billing/meter/daily-checkin，而不是跳过。"""
         import asyncio
-        called = []
+        calls = []
 
-        class Boom:
-            def __init__(self, *a, **k):
-                called.append(1)
+        class FakeResp:
+            status_code = 200
+            def json(self):
+                return {'code': 0, 'msg': 'OK', 'data': {'credit': 25}}
 
-        with mock.patch.object(config, 'http_client', Boom):
-            code, msg = asyncio.run(tencent.checkin('tok', 'global'))
-        self.assertEqual(code, -2)
-        self.assertIn('国际版', msg)
-        self.assertEqual(called, [], '不应发起任何 HTTP 请求')
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            async def post(self, url, **kw):
+                calls.append((url, kw))
+                return FakeResp()
+
+        with mock.patch.object(tencent, '_account_http_client', return_value=FakeClient()):
+            code, msg = asyncio.run(tencent.checkin(
+                {'access_token': 'tok', 'uid': 'g1', 'domain': 'www.workbuddy.ai'}, 'global'))
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(len(calls), 1)
+        url, kw = calls[0]
+        self.assertEqual(url, 'https://www.workbuddy.ai/v2/billing/meter/daily-checkin')
+        self.assertEqual(kw['json'], {})
 
 
 class StateRealmTest(unittest.TestCase):

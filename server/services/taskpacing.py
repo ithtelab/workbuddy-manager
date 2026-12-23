@@ -49,9 +49,9 @@ def delay_bounds() -> tuple[int, int]:
 
 
 class AccountPacer:
-    def __init__(self, task: str):
+    def __init__(self, task: str, bounds: tuple[int, int] | None = None):
         self.task = task
-        self.bounds = delay_bounds() if is_scheduled() else (0, 0)
+        self.bounds = bounds if bounds is not None else (delay_bounds() if is_scheduled() else (0, 0))
         self.enabled = self.bounds[1] > 0
         self.started = False
 
@@ -60,22 +60,38 @@ class AccountPacer:
             return
         if self.started:
             delay = random.randint(*self.bounds)
-            logger.info('scheduled %s: next account in %ss', self.task, delay)
+            logger.info('%s pacing: next account in %ss', self.task, delay)
             if delay:
                 await asyncio.sleep(delay)
         self.started = True
 
 
-async def run_accounts(task: str, accounts: list, action, needs_request=None) -> list:
-    if not is_scheduled():
+async def run_accounts(task: str, accounts: list, action, needs_request=None, *,
+                       min_bounds: tuple[int, int] = (0, 0)) -> list:
+    """按账号执行动作；min_bounds 是某些敏感任务（如签到）的最低安全间隔。
+
+    - 普通任务：保留原语义，手动请求并发、定时请求按上游 schedule 配置错峰；
+    - 传入 min_bounds 的任务：即使手动触发或 schedule 没配间隔，也至少按该
+      下限随机错峰并串行执行；定时配置更大时以配置为准。
+    """
+    scheduled = is_scheduled()
+    bounds = delay_bounds() if scheduled else (0, 0)
+    lo, hi = min_bounds
+    if hi > 0:
+        # 安全下限是最低要求，不能被「手动」或「没配置」绕过。
+        bounds = (max(bounds[0], lo), max(bounds[1], hi)) if bounds[1] > 0 else (lo, hi)
+    if bounds[1] <= 0:
         return list(await asyncio.gather(*(action(a) for a in accounts)))
     # One task can span several account groups; keep the gap at group boundaries.
-    pacers = _batch_pacers.get()
-    if task not in pacers:
-        pacers[task] = AccountPacer(task)
-    pacer = pacers[task]
-    if not pacer.enabled:
-        return list(await asyncio.gather(*(action(a) for a in accounts)))
+    pacers = _batch_pacers.get() if scheduled else None
+    if pacers is not None:
+        if task not in pacers:
+            pacers[task] = AccountPacer(task, bounds)
+        pacer = pacers[task]
+    else:
+        # 手动批量没有外层 scheduled_execution 上下文：每次调用单独建 pacer，
+        # 绝不把上一个手动批次的状态串到下一批。
+        pacer = AccountPacer(task, bounds)
     results = []
     for account in accounts:
         if needs_request is None or needs_request(account):

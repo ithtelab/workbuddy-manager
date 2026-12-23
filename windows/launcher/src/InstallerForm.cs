@@ -19,6 +19,7 @@ namespace WorkBuddyLauncher
         private TextBox _txtDir;
         private CheckBox _chkDesktop;
         private CheckBox _chkStartMenu;
+        private CheckBox _chkDesktopSwitch;
         private Label _lblSpace;
         private ProgressBar _progress;
         private Label _lblProgressTitle;
@@ -111,7 +112,14 @@ namespace WorkBuddyLauncher
             _chkStartMenu.Checked = true;
             _pageLocation.Controls.Add(_chkStartMenu);
 
-            _lblSpace = MakePageText(_pageLocation, string.Empty, 198, 40);
+            // 桌面端账号切换：默认不勾（可选功能，写 WB_DESKTOP_AUTH_DIR 到 .env）。
+            _chkDesktopSwitch = new CheckBox();
+            _chkDesktopSwitch.Text = "启用 WorkBuddy 桌面端账号切换（需本机装有桌面端）";
+            _chkDesktopSwitch.SetBounds(108, 188, 380, 22);
+            _chkDesktopSwitch.Checked = false;
+            _pageLocation.Controls.Add(_chkDesktopSwitch);
+
+            _lblSpace = MakePageText(_pageLocation, string.Empty, 218, 40);
             _lblSpace.ForeColor = SystemColors.GrayText;
         }
 
@@ -361,6 +369,25 @@ namespace WorkBuddyLauncher
             Diag("主程序复制完成");
             extracted.Add(LauncherPaths.AppExeName);
             extracted.Add(LauncherPaths.UninstallExeName);
+
+            // 桌面端账号切换（可选）：勾选时把 WB_DESKTOP_AUTH_DIR 写进 .env。
+            // 新安装 .env 还不存在（payload 里只有 .env.example）——这里直接创建，
+            // 首次启动的 prepare.ps1 检测到 .env 已存在就只做路径迁移、不会覆盖。
+            // 覆盖安装时 .env 保留，WriteDesktopAuthDir 幂等替换该行。
+            if (_chkDesktopSwitch.Checked)
+            {
+                string authDir = EnvConfig.DefaultDesktopAuthDir();
+                if (!string.IsNullOrEmpty(authDir) && Directory.Exists(authDir))
+                {
+                    EnvConfig.WriteDesktopAuthDir(LauncherPaths.EnvFilePath(target), authDir);
+                    Diag("已启用桌面端账号切换：" + authDir);
+                }
+                else
+                {
+                    // 没装桌面端：不写半截配置，界面之后会置灰并给引导。
+                    Diag("未检测到桌面端 auth 目录，跳过桌面切换启用：" + (authDir ?? "路径未知"));
+                }
+            }
 
             Report("正在记录安装清单…");
             InstallManifest.Write(target, extracted);

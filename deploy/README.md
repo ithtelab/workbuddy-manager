@@ -141,6 +141,16 @@ docker compose -f docker-compose.full.yml up -d
   入口脚本会自动把 socket 的属组授予业务进程，不必手工填 `DOCKER_GID`。
   不挂时这些功能会如实降级 —— 账号列保持空白，其余功能不受影响。
 
+**可选：桌面端账号切换**（默认关闭）。要用账号页的切换按钮，在 `.env` 里设置
+`WB_DESKTOP_AUTH_HOST` 为宿主 auth 目录（full compose 已预置挂载，未设置时挂
+`/dev/null`，按钮置灰并给引导）：
+
+```dotenv
+# Windows: ~/AppData/Local/CodeBuddyExtension/Data/Public/auth
+# macOS:   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+WB_DESKTOP_AUTH_HOST=/Users/you/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+```
+
 ### 许可
 
 上游为 MIT 许可（版权归原作者）。继续使用、修改、再分发都需保留它的 `LICENSE`
@@ -882,6 +892,16 @@ WB2API_START_SCRIPT=C:/path/to/workbuddy2api/start-workbuddy2api.cmd
 WB2API_STOP_SCRIPT=C:/path/to/workbuddy2api/stop-workbuddy2api.cmd
 WB2API_LOG_FILE=C:/path/to/workbuddy2api/data/server.err.log
 ```
+
+**可选：桌面端账号切换**（默认关闭）。要用账号页的切换按钮，在 `.env` 里加一行
+（Windows 图形安装器的「启用 WorkBuddy 桌面端账号切换」勾选会自动写它）：
+
+```dotenv
+WB_DESKTOP_AUTH_DIR=C:/Users/<you>/AppData/Local/CodeBuddyExtension/Data/Public/auth
+```
+
+不设置时 service 也会自动探测该标准路径；显式写入便于覆盖/排查。本机没装桌面端时
+按钮置灰并给引导，不影响其它功能。
 
 > **两路日志别配混**：上游把日志分成两路，面板也分别读取，所以「某个页面没数据」
 > 先看是不是指错了变量：

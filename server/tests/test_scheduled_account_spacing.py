@@ -38,12 +38,12 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
 
     def raw(self, filename, *args):
         return {'auth': {'accessToken': 'test', 'refreshToken': 'test',
-                         'realm': 'global' if filename == 'global' else 'cn'},
+                         'realm': 'cn'},
                 'account': {'uid': filename}}
 
     def fixture(self, uid):
         return {'uid': uid, 'file': uid, 'nickname': uid,
-                'checkin_supported': uid != 'global'}
+                'checkin_supported': uid != 'unsupported'}
 
     async def sleep(self, delay):
         self.events.append(('wait', delay))
@@ -51,7 +51,7 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
     async def test_daily_scheduler_spaces_real_checkin_path_across_groups(self):
         self.patch(dailyplan, '_task_groups', return_value=[{'id': 1, 'name': 'one'}, {'id': 2, 'name': 'two'}])
         def listing(path):
-            names = ['one', 'done', 'global'] if path.name == '1' else ['two', 'three']
+            names = ['one', 'done', 'unsupported'] if path.name == '1' else ['two', 'three']
             return [self.fixture(n) for n in names]
         self.patch(accounts.wb2api, 'list_auth_accounts', side_effect=listing)
         async def checkin(payload, realm):
@@ -102,6 +102,32 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
                 with taskpacing.scheduled_execution() if scheduled else nullcontext():
                     out = await asyncio.wait_for(taskpacing.run_accounts('checkin', [1, 2], action), .5)
                 self.assertEqual(out, [1, 2])
+
+    async def test_checkin_min_bounds_pace_manual_and_unconfigured_scheduled(self):
+        """签到传入 min_bounds：手动与 schedule 未配置时都不能退化成并发秒签。"""
+        async def action(account):
+            self.events.append(('request', account))
+            return account
+
+        self.patch(taskpacing.asyncio, 'sleep', side_effect=self.sleep)
+        self.patch(taskpacing.random, 'randint', side_effect=[7, 9, 7, 9])
+        # 手动批量：不在 scheduled_execution 上下文里。
+        self.configure(30, 120)  # schedule 里的大间隔只约束定时任务，不关手动的事
+        self.assertFalse(taskpacing.is_scheduled())
+        out = await taskpacing.run_accounts('checkin', [1, 2, 3], action,
+                                            min_bounds=(5, 15))
+        self.assertEqual(out, [1, 2, 3])
+        self.assertEqual(self.events, [('request', 1), ('wait', 7), ('request', 2),
+                                       ('wait', 9), ('request', 3)])
+        # 定时任务未配置间隔（0,0）时，安全下限仍生效。
+        self.events.clear()
+        self.configure(0, 0)
+        with taskpacing.scheduled_execution():
+            out = await taskpacing.run_accounts('checkin', [4, 5], action,
+                                                min_bounds=(5, 15))
+        self.assertEqual(out, [4, 5])
+        self.assertEqual(self.events, [('request', 4), ('wait', 7), ('request', 5)])
+        self.assertFalse(taskpacing.is_scheduled())
 
     async def test_cancellation_during_gap_prevents_next_account(self):
         waiting = asyncio.Event()

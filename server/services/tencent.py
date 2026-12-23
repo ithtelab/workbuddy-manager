@@ -31,11 +31,13 @@ from .realm import (
     billing_paths,
     chat_base,
     chat_paths,
+    checkin_headers,
     cli_ua,
     device_token_for,
     headers as realm_headers,
     realm_of,
     resolve_realm,
+    supports_compensation,
     supports_checkin,
 )
 
@@ -737,24 +739,25 @@ def is_already_checkin_message(code: int, message: str = '') -> bool:
 async def checkin(access_token: str | dict, realm: Realm = CN) -> tuple[int, str]:
     """每日签到。10001 = 今日已签到，属正常幂等。
 
-    **国际版没有签到体系**：上游调度器对 global 账号直接过滤、不发起任何请求
-    （理由是避免风控）。这里同样直接返回、不打接口——否则会白吃一个 4xx，
-    还可能被当成异常行为。
+    CN 与 global 都支持（2026-12-16 国际版官方桌面端抓包确认）：
+    `POST https://www.workbuddy.ai/v2/billing/meter/daily-checkin`，请求体 `{}`，
+    成功返回 HTTP 200 + `code=0`。国际版请求头走 `checkin_headers` 的桌面端形态；
+    国内版保持原 billing 头与 `/v2` 路径不变。
 
     access_token 可传字符串（只有 Authorization）或完整 auth dict
     （额外带上 X-User-Id 等身份头——上游 billing 域一直这么做，见 BillingHeaders）。
 
-    返回码：0 成功 / 10001 今日已签到 / -2 国际版跳过 / -3 上游瞬时拒绝
+    返回码：0 成功 / 10001 今日已签到 / -2 该版本不支持 / -3 上游瞬时拒绝
     （10001「签到失败，请稍后重试」，可退避重试）/ -1 网络或解析异常。
     """
     if not supports_checkin(realm):
-        return -2, '国际版无签到体系，已跳过'
+        return -2, '该账号不支持签到，已跳过'
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
             resp = await client.post(
                 f'{billing_base(realm)}{billing_paths(realm, "daily-checkin")[0]}',
                 json={},
-                headers=_billing_hdr(realm, access_token),
+                headers=checkin_headers(realm, access_token),
             )
         code, _ = _envelope(resp)
         if code == 0:
@@ -820,9 +823,10 @@ async def claim_compensation(access_token: str | dict,
       · `failed`  —— 网络或协议层失败（可重试）
       · `skipped` —— 国际版没有这个活动，未发请求
     """
-    if not supports_checkin(realm):
+    if not supports_compensation(realm):
         # 公告只面向国内版（原话「面向 WorkBuddy 国内版全量用户」）；国际版连这个
-        # 模块都没有，打过去只会白吃一次 4xx —— 与签到的门控同理。
+        # 模块都没有，打过去只会白吃一次 4xx。注意不能再用 supports_checkin：
+        # 国际版签到已放开，补偿仍然只属于国内版。
         return 'skipped', 0, '国际版无此活动，已跳过'
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
@@ -2271,4 +2275,3 @@ def aggregate_chat_sse(
         }],
         'usage': usage,
     }, None
-
