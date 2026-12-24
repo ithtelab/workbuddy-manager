@@ -78,9 +78,10 @@ class NonChatFilterTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def _fetch(self, models, cli_ids=None):
+    def _fetch(self, models, cli_ids=None, include_generation=False):
         _Client.payload = _models_payload(models, cli_ids)
-        return asyncio.run(tencent.fetch_models(self.AUTH))
+        return asyncio.run(tencent.fetch_models(
+            self.AUTH, include_generation=include_generation))
 
     def test_embedding_prefix_filtered(self) -> None:
         ok, out = self._fetch([
@@ -119,6 +120,34 @@ class NonChatFilterTest(unittest.TestCase):
         ])
         ids = [m['id'] for m in out]
         self.assertEqual(ids, ['glm-5.2'], f'图片生成模型应被过滤，实际 {ids}')
+
+    def test_generation_models_kept_and_classified_when_requested(self) -> None:
+        """模型中心要完整目录：生图 / 视频保留并标类型，嵌入模型仍剔除。"""
+        ok, out = self._fetch([
+            {'id': 'glm-5.2', 'maxInputTokens': 131072, 'maxOutputTokens': 32768},
+            {'id': 'hunyuan-image-alpha', 'maxInputTokens': 0, 'maxOutputTokens': 0,
+             'tags': ['text-to-image']},
+            {'id': 'minimax-video-h3', 'maxInputTokens': 0, 'maxOutputTokens': 0,
+             'tags': ['text-to-video']},
+            {'id': 'nes-embed', 'maxInputTokens': 8192, 'maxOutputTokens': 4096},
+        ], include_generation=True)
+        self.assertTrue(ok, out)
+        by_id = {m['id']: m for m in out}
+        self.assertEqual(set(by_id), {'glm-5.2', 'hunyuan-image-alpha', 'minimax-video-h3'})
+        self.assertEqual(by_id['hunyuan-image-alpha']['generation_kind'], 'image')
+        self.assertEqual(by_id['minimax-video-h3']['generation_kind'], 'video')
+        self.assertEqual(by_id['glm-5.2']['generation_kind'], '')
+
+    def test_generation_kind_uses_explicit_id_when_tags_missing(self) -> None:
+        ok, out = self._fetch([
+            {'id': 'hy-image-3.5', 'maxInputTokens': 0, 'maxOutputTokens': 0},
+            {'id': 'kling-video-v3', 'maxInputTokens': 0, 'maxOutputTokens': 0},
+        ], include_generation=True)
+        self.assertTrue(ok, out)
+        self.assertEqual({m['id']: m['generation_kind'] for m in out}, {
+            'hy-image-3.5': 'image',
+            'kling-video-v3': 'video',
+        })
 
     def test_boundary_values_kept(self) -> None:
         """边界：257 输出不算 tiny（上游是 <= 256）；无关 tag 不过滤。"""
@@ -161,6 +190,163 @@ class NonChatFilterTest(unittest.TestCase):
         # 未声明时是空值，不能瞎猜一个默认
         self.assertEqual(by_id['plain']['default_effort'], '')
         self.assertFalse(by_id['plain']['supports_images'])
+
+
+# 官方 /v3/config 里一条齐全的视频能力（2026-11-28 抓包里的 kling-video-v3，
+# 字段原样，只保留模型能力本身）。
+_VIDEO_CAPABILITY = {
+    'resolutions': ['720P', '1080P', '4K'], 'defaultResolution': '720P',
+    'aspectRatios': ['16:9', '9:16', '1:1'], 'defaultAspectRatio': '16:9',
+    'audioMode': 'switchable', 'defaultEnableAudio': True, 'defaultSeconds': 5,
+    'minSeconds': 3, 'maxSeconds': 15, 'maxPromptLength': 2500,
+    'maxReferenceVideos': 0, 'maxReferenceImages': 0, 'maxReferenceAudios': 0,
+    'maxReferenceMaterials': 0, 'allowMixedReferenceMaterials': False,
+    'supportsFirstFrame': True, 'supportsFirstLastFrame': True,
+    'lastFrameRequiresFirstFrame': True, 'framesExclusiveWithReferenceMaterials': False,
+    'referenceAudioRequiresVisualMaterial': False,
+}
+
+
+class GenerationModelsOutsideMenuTest(unittest.TestCase):
+    """生图 / 视频模型从不出现在客户端的对话菜单里。
+
+    2026-11-28 官方客户端抓包：`/v3/config` 的 `data.models` 有 58 个模型，其中
+    4 个是媒体模型；同一份响应里的 `agents[cli].models` 只有 17 个聊天模型。
+    此前两路都按 cli 菜单过滤，媒体模型整批消失，模型中心表现为「没有生图 /
+    视频模型」。上游网关是在过滤**之前**把这批模型另外留存的，这里同口径。
+    """
+
+    AUTH = {'access_token': 'T', 'realm': 'cn', 'uid': 'u'}
+    MODELS = [
+        {'id': 'glm-5.2', 'name': 'GLM-5.2', 'maxInputTokens': 1000000,
+         'maxOutputTokens': 64000},
+        {'id': 'hunyuan-image-alpha', 'name': 'Hunyuan Image Alpha',
+         'tags': ['text-to-image']},
+        {'id': 'hunyuan-image-alpha-edit', 'name': 'Hunyuan Image Alpha Edit',
+         'tags': ['image-to-image']},
+        {'id': 'kling-video-v3', 'name': 'Kling-Video-V3',
+         'tags': ['text-to-video', 'image-to-video'],
+         'videoGeneration': _VIDEO_CAPABILITY},
+        {'id': 'minimax-video-h3', 'name': 'MiniMax-H3',
+         'tags': ['text-to-video', 'image-to-video'],
+         'videoGeneration': _VIDEO_CAPABILITY},
+        {'id': 'nes-embedding-3', 'name': 'embedding', 'maxOutputTokens': 4096},
+    ]
+
+    def setUp(self) -> None:
+        p = mock.patch.object(config, 'http_client', _Client)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _fetch(self, models=None, realm='cn', include_generation=True, **data_extra):
+        _Client.payload = {'code': 0, 'data': {
+            'models': self.MODELS if models is None else models,
+            'agents': [{'name': 'cli', 'models': ['glm-5.2']}],
+            **data_extra,
+        }}
+        return asyncio.run(tencent.fetch_models(
+            {**self.AUTH, 'realm': realm}, include_generation=include_generation))
+
+    def test_media_models_outside_menu_are_kept_for_catalog(self) -> None:
+        ok, out = self._fetch()
+        self.assertTrue(ok, out)
+        by_id = {m['id']: m for m in out}
+        # 对话清单仍是 cli 菜单那一条，媒体模型排在后面
+        self.assertEqual([m['id'] for m in out], [
+            'glm-5.2', 'hunyuan-image-alpha', 'hunyuan-image-alpha-edit',
+            'kling-video-v3', 'minimax-video-h3'])
+        self.assertEqual(by_id['hunyuan-image-alpha']['generation_kind'], 'image')
+        self.assertEqual(by_id['hunyuan-image-alpha-edit']['generation_kind'], 'image')
+        self.assertEqual(by_id['kling-video-v3']['generation_kind'], 'video')
+        self.assertEqual(by_id['minimax-video-h3']['generation_kind'], 'video')
+        self.assertEqual(by_id['kling-video-v3']['name'], 'Kling-Video-V3')
+        self.assertTrue(by_id['kling-video-v3']['video_capability']['complete'])
+        self.assertEqual(by_id['glm-5.2']['generation_kind'], '')
+        # 嵌入这类真不能调的条目照旧剔除；内部标记不外漏
+        self.assertNotIn('nes-embedding-3', by_id)
+        for m in out:
+            self.assertNotIn('_non_chat', m)
+
+    def test_chat_only_callers_do_not_see_media_models(self) -> None:
+        """聊天模型选择器要的仍是对话清单，不受影响。"""
+        ok, out = self._fetch(include_generation=False)
+        self.assertTrue(ok, out)
+        self.assertEqual([m['id'] for m in out], ['glm-5.2'])
+
+    def test_disabled_media_model_is_dropped(self) -> None:
+        models = [dict(m) for m in self.MODELS]
+        models[1]['disabled'] = True
+        ok, out = self._fetch(models)
+        self.assertTrue(ok, out)
+        self.assertNotIn('hunyuan-image-alpha', {m['id'] for m in out})
+        self.assertIn('hunyuan-image-alpha-edit', {m['id'] for m in out})
+
+    def test_official_default_video_model_is_marked(self) -> None:
+        """官方默认视频模型取自同一份响应的 defaultVideoModel。"""
+        ok, out = self._fetch(defaultVideoModel='minimax-video-h3')
+        self.assertTrue(ok, out)
+        flags = {m['id']: m.get('is_default_video', False) for m in out}
+        self.assertTrue(flags['minimax-video-h3'])
+        self.assertFalse(flags['kling-video-v3'])
+        self.assertFalse(flags['hunyuan-image-alpha'])
+
+    def test_invalid_default_video_model_is_ignored(self) -> None:
+        """指向聊天模型、不存在的模型或不带能力的模型时，官方不采用，我们也不标。"""
+        for bad in ('glm-5.2', 'not-a-model'):
+            ok, out = self._fetch(defaultVideoModel=bad)
+            self.assertTrue(ok, out)
+            self.assertFalse(any(m.get('is_default_video') for m in out), bad)
+
+    def test_media_model_only_in_promotions_is_added(self) -> None:
+        """优惠数组里内嵌的媒体模型定义：上游实测国际版 hy-image-3.5 只放在这里。"""
+        ok, out = self._fetch(
+            models=[{'id': 'gpt-5.6-sol', 'name': 'GPT', 'maxInputTokens': 200000,
+                     'maxOutputTokens': 32000}],
+            realm='global',
+            modelPromotions=[
+                {'id': 'glm-52-night-discount', 'enabled': True,
+                 'discount': {'factor': 0.5}},
+                {'id': 'hy-image-3.5', 'name': 'Hy Image 3.5', 'tags': ['text-to-image']},
+            ])
+        self.assertTrue(ok, out)
+        by_id = {m['id']: m for m in out}
+        self.assertEqual(set(by_id), {'gpt-5.6-sol', 'hy-image-3.5'})
+        self.assertEqual(by_id['hy-image-3.5']['generation_kind'], 'image')
+        self.assertEqual(by_id['hy-image-3.5']['name'], 'Hy Image 3.5')
+        self.assertEqual(by_id['hy-image-3.5']['tags'], ['text-to-image'])
+
+    def test_promotion_without_generation_tags_is_not_a_model(self) -> None:
+        ok, out = self._fetch(
+            modelPromotions=[{'id': 'glm-52-night-discount', 'enabled': True}])
+        self.assertTrue(ok, out)
+        self.assertNotIn('glm-52-night-discount', {m['id'] for m in out})
+
+    def test_missing_config_probe_is_reported_not_hidden(self) -> None:
+        """/v3/config 没取到时仍算成功，但要把「结果残缺」说出来。"""
+        class _V3Down(_Client):
+            async def get(self, url, **kw):
+                if str(url).endswith('/v3/config'):
+                    return _Resp({'code': 400, 'msg': 'UA rejected'}, status=400)
+                return await super().get(url, **kw)
+
+        p = mock.patch.object(config, 'http_client', _V3Down)
+        p.start()
+        self.addCleanup(p.stop)
+        _Client.payload = {'code': 0, 'data': {
+            'models': [{'id': 'glm-5.2', 'name': 'GLM-5.2'}],
+            'agents': [{'name': 'cli', 'models': ['glm-5.2']}],
+        }}
+        notes: list[str] = []
+        ok, out = asyncio.run(tencent.fetch_models(
+            self.AUTH, include_generation=True, notes=notes))
+        self.assertTrue(ok, out)
+        self.assertEqual([m['id'] for m in out], ['glm-5.2'])
+        self.assertEqual(len(notes), 1)
+        self.assertIn('/v3/config 未取到', notes[0])
+        self.assertIn('400', notes[0])
+        # 不传 notes 的调用方照常工作
+        ok, out = asyncio.run(tencent.fetch_models(self.AUTH))
+        self.assertEqual([m['id'] for m in out], ['glm-5.2'])
 
 
 class GlobalModelScopeTest(unittest.TestCase):
@@ -538,7 +724,7 @@ class UpstreamFallbackPathTest(unittest.TestCase):
         self.assertNotIn(mid, modelcatalog._EFFORT_FALLBACK['cn'],
                          '这个模型不能出现在兜底表里，否则测不出字段映射')
 
-        async def tencent_fail(auth):
+        async def tencent_fail(auth, **kwargs):
             return False, 'token 过期'
 
         async def upstream():

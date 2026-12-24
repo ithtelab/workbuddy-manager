@@ -16,12 +16,14 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import json
 import time
 
 from .. import config
 from .errtext import err_text
 from . import tencent, wb2api, native_modality
+from .media_model_fallback import builtin_media_models
 
 # 成功缓存 5 分钟：模型清单变化很慢，没必要每次进页面都打腾讯
 _TTL_OK = 300
@@ -31,6 +33,9 @@ _TTL_FAIL = 60
 # 缓存**按版本分键**：国内版与国际版的模型清单完全不同，若共用一份，
 # 后拉取的那个会把前一个覆盖掉（两个版本的模型无法共存）。
 _cache: dict[str, dict] = {}
+# 同一事件循环、同一版本的并发目录请求共用一次取数，避免缓存失效时惊群。
+# 键带 loop id：同步路由会在工作线程自建事件循环，不能跨 loop 复用 Task。
+_inflight: dict[tuple[str, int], asyncio.Task] = {}
 
 
 def _slot(realm: str) -> dict:
@@ -57,6 +62,68 @@ def series_of(model_id: str) -> str:
         if mid.startswith(prefixes):
             return label
     return '其他'
+
+
+def _generation_kind(model: dict) -> str:
+    """统一目录条目的生成类型；聊天模型返回空串。"""
+    raw = str(model.get('generation_kind') or '').strip().lower()
+    if raw in ('image', 'video'):
+        return raw
+    if model.get('video_generation') is True:
+        return 'video'
+    if model.get('image_generation') is True:
+        return 'image'
+    modalities = model.get('modalities')
+    if isinstance(modalities, dict):
+        output = modalities.get('output')
+        if isinstance(output, list):
+            lowered = {str(x).strip().lower() for x in output}
+            if 'video' in lowered:
+                return 'video'
+            if 'image' in lowered:
+                return 'image'
+    return tencent.generation_kind_of(
+        str(model.get('id') or ''), model.get('tags') or [])
+
+
+def _merge_builtin_media(items: list[dict], realm: str) -> tuple[list[dict], int]:
+    """腾讯没下发某一类媒体模型时，用客户端随包内置条目补上这一类。
+
+    顺序照官方客户端：先看配置目录里有没有对应标签的模型，有就用目录里的；
+    一条都没有才落到随包 `product.json` 的内置模型——官方把它当最后的兜底，
+    正常账号走不到，所以腾讯已经下发了生图（或视频）模型时不再往里塞内置条目，
+    免得把没在目录里出现的模型摆给用户选。
+
+    远端条目优先：同 id 不覆盖，避免用静态元数据盖掉账号实际可用的名称或能力。
+    返回 ``(合并后的清单, 使用兜底元数据的条目数)``。
+    """
+    out = list(items)
+    by_id = {str(m.get('id') or ''): m for m in out if isinstance(m, dict)}
+    builtins = builtin_media_models(realm)
+    added = 0
+    # 第一遍：同 id 的远端条目只补它缺的元数据，不覆盖远端已经给出的类型与能力。
+    for builtin in builtins:
+        existing = by_id.get(str(builtin.get('id') or ''))
+        if existing is None or _generation_kind(existing):
+            continue
+        # 远端可能只给了 id、没带 tags/videoGeneration。
+        enriched = False
+        for field in ('name', 'tags', 'modalities', 'videoGeneration'):
+            if not existing.get(field) and builtin.get(field) is not None:
+                existing[field] = deepcopy(builtin[field])
+                enriched = True
+        if enriched:
+            added += 1
+    # 第二遍：某一类（生图 / 视频）远端一条都没给，才补这一类的内置模型。
+    delivered = {_generation_kind(m) for m in out if isinstance(m, dict)}
+    for builtin in builtins:
+        mid = str(builtin.get('id') or '')
+        if not mid or mid in by_id or _generation_kind(builtin) in delivered:
+            continue
+        out.append(builtin)
+        by_id[mid] = builtin
+        added += 1
+    return out, added
 
 
 def _pick_account() -> dict | None:
@@ -183,8 +250,22 @@ def _decorate(items: list[dict], realm: str = 'cn') -> list[dict]:
         # 默认档必须在支持列表内才有效（镜像上游的 containsEffort 校验）
         if eff_default and eff_default not in efforts:
             eff_default = ''
+        generation_kind = _generation_kind(m)
+        modalities = m.get('modalities') if isinstance(m.get('modalities'), dict) else None
         out.append({
             'id': mid,
+            'generation_kind': generation_kind,
+            'image_generation': generation_kind == 'image',
+            'video_generation': generation_kind == 'video',
+            'modalities': modalities,
+            # 视频模型能力（官方 videoGeneration）：生视频台据此给真实选项，而不是猜。
+            # 直连腾讯时条目上已是解析好的 `video_capability`；回退到上游 /v1/models 时
+            # 条目可能原样带着 `videoGeneration`，这里一并认，免得两种来源表现不同。
+            'video_capability': (m.get('video_capability')
+                                 if isinstance(m.get('video_capability'), dict)
+                                 else tencent.video_capability_of(m)),
+            # 官方客户端的默认视频模型（/v3/config 的 defaultVideoModel）。
+            'is_default_video': m.get('is_default_video') is True,
             **native_modality.describe(mid),
             'name': m.get('name') or '',
             'context_length': int(m.get('context_length') or 0),
@@ -228,7 +309,17 @@ async def catalog(realm: str = 'cn', force: bool = False) -> dict:
         out['cache_age'] = int(now - slot['at'])
         return out
 
-    result = await _build(realm, force=force)
+    loop = asyncio.get_running_loop()
+    key = (realm, id(loop))
+    task = _inflight.get(key)
+    if task is None:
+        task = asyncio.create_task(_build(realm, force=force))
+        _inflight[key] = task
+    try:
+        result = await asyncio.shield(task)
+    finally:
+        if task.done() and _inflight.get(key) is task:
+            _inflight.pop(key, None)
     slot.update({
         'at': now,
         'ttl': _TTL_OK if result.get('source') == 'tencent' else _TTL_FAIL,
@@ -262,16 +353,24 @@ async def _build(realm: str, force: bool = False) -> dict:
         token = _load_token(str(acct.get('file') or ''))
         if not token:
             continue
-        ok, data = await tencent.fetch_models({'access_token': token, 'realm': realm,
-                                               'domain': acct.get('domain', ''),
-                                               'proxy': acct.get('proxy', '')})
+        notes: list[str] = []
+        ok, data = await tencent.fetch_models(
+            {'access_token': token, 'realm': realm,
+             'domain': acct.get('domain', ''),
+             'proxy': acct.get('proxy', '')},
+            include_generation=True,
+            notes=notes,
+        )
         if ok and isinstance(data, list) and data:
+            merged, builtin_added = _merge_builtin_media(data, realm)
             return {
-                'models': _decorate(data, realm),
+                'models': _decorate(merged, realm),
                 'source': 'tencent',
-                'source_label': '腾讯模型接口（含显示名与推理档位）',
+                'source_label': ('腾讯模型接口 + 客户端内置媒体模型兜底'
+                                 if builtin_added else
+                                 '腾讯模型接口（含显示名与推理档位）'),
                 'via': acct.get('nickname') or acct.get('uid') or '',
-                'errors': errors,
+                'errors': errors + notes,
             }
         errors.append(f'{acct.get("nickname") or acct.get("uid")}: {data}')
 
@@ -287,10 +386,13 @@ async def _build(realm: str, force: bool = False) -> dict:
             picked = [_strip_realm_prefix(m) for m in items if _belongs(m, realm)]
             picked = [_map_upstream_model_fields(m) for m in picked if m.get('id')]
             if picked:
+                merged, builtin_added = _merge_builtin_media(picked, realm)
                 return {
-                    'models': _decorate(picked, realm),
+                    'models': _decorate(merged, realm),
                     'source': 'upstream',
-                    'source_label': '上游 /v1/models（无显示名；推理档位取上游透出值）',
+                    'source_label': ('上游 /v1/models + 客户端内置媒体模型兜底'
+                                     if builtin_added else
+                                     '上游 /v1/models（无显示名；推理档位取上游透出值）'),
                     'via': 'workbuddy2api',
                     'errors': errors,
                 }
@@ -433,12 +535,17 @@ def summarize(models: list[dict]) -> dict:
     """
     ids = [m.get('id', '') for m in models]
     reasoning = [m for m in models if m.get('efforts')]
+    image = [m for m in models if _generation_kind(m) == 'image']
+    video = [m for m in models if _generation_kind(m) == 'video']
     # 「大上下文」按 128K 起算（常见分档线），仅作浏览辅助
     large = [m for m in models if (m.get('context_length') or 0) >= 131072]
     max_ctx = max((m.get('context_length') or 0 for m in models), default=0)
     series = sorted({m.get('series') or series_of(str(m.get('id') or '')) for m in models})
     return {
         'total': len(models),
+        'chat': len(models) - len(image) - len(video),
+        'image': len(image),
+        'video': len(video),
         'reasoning': len(reasoning),
         'large_context': len(large),
         'max_context': max_ctx,

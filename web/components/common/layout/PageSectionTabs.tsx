@@ -5,9 +5,11 @@ import {
   Boxes,
   ClipboardList,
   Gift,
+  Image as ImageIcon,
   KeyRound,
   MessageSquare,
   Users,
+  Video,
 } from 'lucide-react';
 import {usePathname} from 'next/navigation';
 
@@ -42,6 +44,8 @@ const ICONS: Record<SectionNavIconKey, ReactNode> = {
   redPackets: <Gift className="h-3.5 w-3.5" />,
   models: <Boxes className="h-3.5 w-3.5" />,
   playground: <MessageSquare className="h-3.5 w-3.5" />,
+  imageStudio: <ImageIcon className="h-3.5 w-3.5" />,
+  videoStudio: <Video className="h-3.5 w-3.5" />,
 };
 
 export function PageSectionTabs() {

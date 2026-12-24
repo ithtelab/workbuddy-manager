@@ -1026,8 +1026,16 @@ async def _fetch_enterprise_credits(
         return False, None, f'企业额度查询异常: {err_text(exc)}', []
 
 
-async def fetch_models(auth: dict) -> tuple[bool, list | str]:
+async def fetch_models(auth: dict, *, include_generation: bool = False,
+                      notes: list[str] | None = None) -> tuple[bool, list | str]:
     """拉取该账号可用的 CLI 模型（含显示名、上下文、最大输出、推理档位）。
+
+    `include_generation=True` 时保留可识别的生图 / 视频生成模型，并带上
+    `generation_kind`。默认仍只返回聊天模型，避免聊天模型选择器列出无法按
+    chat 协议调用的条目；模型中心需要完整目录，因此会显式开启。
+
+    `notes` 传了列表时，往里追加「没让整次取数失败、但结果不完整」的说明
+    （目前只有一种：`/v3/config` 那一路没取到）。
 
     为什么要管理端自己拉、而不是用上游的 /v1/models：上游把腾讯返回的
     `name`（显示名）和 `reasoning.supportedEfforts`（推理档位）**丢掉了**，
@@ -1045,11 +1053,17 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
       - 国内版（上游 FetchModels）：企业端点按 agents 的 `cli` 列表过滤；
       - 国际版（上游 parseGlobalModelNames）：企业端点取 `data.models` **全量**，
         不看 agents——国际版模型目录不由国内版的 `cli` 白名单定义；
-      - `/v3/config` 两域都是**全量**（它没有 agents），但要过非对话过滤。
+      - `/v3/config` 的对话可见口径与国内版企业端点相同（它**同样带 agents**，
+        此前说它没有、按全量解析是错的）；但它的 `data.models` 是平台全量目录，
+        生图 / 视频模型只在这里、且从不在 cli 菜单里，所以在菜单过滤**之前**单独
+        留存（见 `_keep_generation_models`）。
       - `disabled` 的条目不收录，跳过无 id 的条目。
 
     合并口径与上游一致：`/v3/config` 条目为主（同 id 时字段以它为准），企业端点
     只补它没有的模型；输出顺序稳定（v3 在前、企业端点补充项在后）。
+
+    官方默认视频模型取自同一份 `/v3/config` 的 `defaultVideoModel`，在对应条目上
+    标 `is_default_video`（官方只在它确实是带完整能力的视频模型时才采用）。
 
     返回 (ok, models 或错误信息)。不含任何凭据。
     """
@@ -1096,11 +1110,19 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
     v3_data, v3_err = v3_res
     if ent_data is None and v3_data is None:
         return False, f'模型接口返回 {ent_err}（/v3/config 亦失败：{v3_err}）'
+    if v3_data is None and ent_data is not None and notes is not None:
+        # 两路只要有一路成功就算成功，但这种「成功」是残缺的：生图 / 视频模型只在
+        # /v3/config 的全量目录里。不说一声，界面上的表现就是「没有生图 / 视频模型」，
+        # 看不出其实是这一路没取到。
+        notes.append(f'/v3/config 未取到（{v3_err}），本次只有企业端点的对话菜单，'
+                     '生图 / 视频模型可能缺失')
 
     # 各自解析成「id → 条目」再合并。解析函数与 order 分离，是为了让合并
     # 能按「主路原序在前、补缺项在后」输出，而不是依赖字典的插入序。
-    ent_items, ent_order = _parse_model_payload(ent_data, realm)
-    v3_items, v3_order = _parse_model_payload(v3_data, realm)
+    ent_items, ent_order = _parse_model_payload(
+        ent_data, realm, include_generation=include_generation)
+    v3_items, v3_order = _parse_model_payload(
+        v3_data, realm, include_generation=include_generation)
     if not ent_items and not v3_items:
         return False, '模型接口未返回任何可用模型'
 
@@ -1114,6 +1136,14 @@ async def fetch_models(auth: dict) -> tuple[bool, list | str]:
             order.append(mid)
     for mid, item in merged.items():
         item.update(_image_capability(ent_items.get(mid), v3_items.get(mid)))
+    default_video = (str(v3_data.get('defaultVideoModel') or '').strip()
+                     if isinstance(v3_data, dict) else '')
+    official_default = merged.get(default_video)
+    if (default_video and include_generation
+            and official_default is not None
+            and official_default.get('generation_kind') == 'video'
+            and official_default.get('video_capability')):
+        official_default['is_default_video'] = True
     out = [merged[i] for i in order]
     if not out:
         return False, '模型接口未返回任何可用模型'
@@ -1140,7 +1170,9 @@ def _image_capability(enterprise: dict | None, config_v3: dict | None) -> dict:
     }
 
 
-def _parse_model_payload(data: object, realm: Realm) -> tuple[dict[str, dict], list[str]]:
+def _parse_model_payload(
+    data: object, realm: Realm, *, include_generation: bool = False,
+) -> tuple[dict[str, dict], list[str]]:
     """把一路响应解析成「id → 条目」与输出顺序。
 
     容忍两种形态：对象列表（常规）与字符串数组（窄表，只有模型名）。
@@ -1176,45 +1208,9 @@ def _parse_model_payload(data: object, realm: Realm) -> tuple[dict[str, dict], l
 
     info: dict[str, dict] = {}
     for m in raw_models:
-        if not isinstance(m, dict) or not m.get('id'):
-            continue
-        reasoning = m.get('reasoning') if isinstance(m.get('reasoning'), dict) else {}
-        efforts = reasoning.get('supportedEfforts')
-        mid = str(m['id'])
-        tags = m.get('tags') if isinstance(m.get('tags'), list) else []
-        info[mid] = {
-            'id': mid,
-            'name': str(m.get('name') or '').strip(),
-            'context_length': _as_int(m.get('maxInputTokens')),
-            'max_output_tokens': _as_int(m.get('maxOutputTokens')),
-            'disabled': bool(m.get('disabled')),
-            'efforts': [str(x) for x in efforts if x] if isinstance(efforts, list) else [],
-            # 推理默认档位（上游 2026-09-14 起解析并用于 thinking 决策）。
-            # 空 = 上游未声明，此时上游会回退到自己的硬编码默认。
-            'default_effort': str(reasoning.get('defaultEffort') or '').strip(),
-            # 官方平台图片输入声明；不代表模型原生多模态能力。
-            'supports_images': m.get('supportsImages') if type(m.get('supportsImages')) is bool else None,
-            # ── 以下为上游 2026-09-15 补齐的模型目录字段（我们直连腾讯，本就能取到）──
-            # 说明：字段名照上游 dynModelEntry 的 JSON 标签（descriptionZh / credits /
-            # tags / vendor …），那是它从同一接口解析出来的实测结果，不是猜的。
-            'description': str(m.get('descriptionZh') or '').strip(),
-            # 积分倍率原文（如 "x0.05"）：同一个 prompt 在不同模型上的扣费倍率，
-            # 用户据此挑更省的模型。仅展示，不参与选号（与上游口径一致）。
-            'credits': str(m.get('credits') or '').strip(),
-            'vendor': str(m.get('vendor') or '').strip(),
-            'tags': [str(t) for t in tags if t],
-            'is_default': bool(m.get('isDefault')),
-            'supports_reasoning': bool(m.get('supportsReasoning')),
-            'supports_tool_call': bool(m.get('supportsToolCall')),
-            'only_reasoning': bool(m.get('onlyReasoning')),
-            # 推理摘要模式（如 "auto"）；与 supportedEfforts 不同源
-            'reasoning_summary': str(reasoning.get('summary') or '').strip(),
-            # 非对话过滤（nes- / 输出≤256 / text-to-image）：**国内版全域**适用
-            # （上游在 CN 的 console 与 v3 两路都做）。国际版不做——那套规则源自
-            # 国内版 harness，套到国际版会重犯「用国内版口径裁剪国际版」的错误。
-            '_non_chat': realm != GLOBAL and _non_chat_model(
-                mid, _as_int(m.get('maxOutputTokens')), tags),
-        }
+        entry = _model_entry(m, realm)
+        if entry is not None:
+            info[entry['id']] = entry
 
     # 国内版：cli 列表为空时退回全部未禁用模型（上游此时直接报错，但管理端只是
     # 展示，给个可用列表比整页空白更有用，来源会在 UI 上如实标注）。
@@ -1226,12 +1222,96 @@ def _parse_model_payload(data: object, realm: Realm) -> tuple[dict[str, dict], l
         item = info.get(i)
         if not item or item['disabled']:
             continue
-        # 内部标记一律去掉（无论是否命中过滤）——否则它会随 API 响应漏到前端
+        # 内部标记一律去掉（无论是否命中过滤）——否则它会随 API 响应漏到前端。
+        # 模型中心需要完整目录：命中非聊天规则、但能确认是生图 / 视频生成时保留；
+        # 嵌入、补全、代码专用等真正不能按本网关媒体端点调用的条目仍然剔除。
         if item.pop('_non_chat', False):
-            continue
+            if not (include_generation and item.get('generation_kind')):
+                continue
         items[i] = item
         order.append(i)
+    if include_generation:
+        _keep_generation_models(info, items, order, data, realm)
     return items, order
+
+
+def _model_entry(m: dict, realm: Realm) -> dict | None:
+    """把腾讯模型对象解析成管理端统一的条目；没有 id 时返回 None。"""
+    if not isinstance(m, dict) or not m.get('id'):
+        return None
+    reasoning = m.get('reasoning') if isinstance(m.get('reasoning'), dict) else {}
+    efforts = reasoning.get('supportedEfforts')
+    mid = str(m['id'])
+    tags = m.get('tags') if isinstance(m.get('tags'), list) else []
+    return {
+        'id': mid,
+        'name': str(m.get('name') or '').strip(),
+        'context_length': _as_int(m.get('maxInputTokens')),
+        'max_output_tokens': _as_int(m.get('maxOutputTokens')),
+        'disabled': bool(m.get('disabled')),
+        'efforts': [str(x) for x in efforts if x] if isinstance(efforts, list) else [],
+        # 推理默认档位（上游 2026-09-14 起解析并用于 thinking 决策）。
+        # 空 = 上游未声明，此时上游会回退到自己的硬编码默认。
+        'default_effort': str(reasoning.get('defaultEffort') or '').strip(),
+        # 官方平台图片输入声明；不代表模型原生多模态能力。
+        'supports_images': m.get('supportsImages') if type(m.get('supportsImages')) is bool else None,
+        # ── 以下为上游 2026-09-15 补齐的模型目录字段（我们直连腾讯，本就能取到）──
+        # 说明：字段名照上游 dynModelEntry 的 JSON 标签（descriptionZh / credits /
+        # tags / vendor …），那是它从同一接口解析出来的实测结果，不是猜的。
+        'description': str(m.get('descriptionZh') or '').strip(),
+        # 积分倍率原文（如 "x0.05"）：同一个 prompt 在不同模型上的扣费倍率，
+        # 用户据此挑更省的模型。仅展示，不参与选号（与上游口径一致）。
+        'credits': str(m.get('credits') or '').strip(),
+        'vendor': str(m.get('vendor') or '').strip(),
+        'tags': [str(t) for t in tags if t],
+        'is_default': bool(m.get('isDefault')),
+        'supports_reasoning': bool(m.get('supportsReasoning')),
+        'supports_tool_call': bool(m.get('supportsToolCall')),
+        'only_reasoning': bool(m.get('onlyReasoning')),
+        # 推理摘要模式（如 "auto"）；与 supportedEfforts 不同源
+        'reasoning_summary': str(reasoning.get('summary') or '').strip(),
+        'generation_kind': generation_kind_of(mid, tags),
+        # 视频模型能力（官方 videoGeneration）：分辨率 / 秒数 / 宽高比 / 音频模式等。
+        'video_capability': video_capability_of(m),
+        # 非对话过滤（nes- / 输出≤256 / text-to-image）：**国内版全域**适用
+        # （上游在 CN 的 console 与 v3 两路都做）。国际版不做——那套规则源自
+        # 国内版 harness，套到国际版会重犯「用国内版口径裁剪国际版」的错误。
+        '_non_chat': realm != GLOBAL and _non_chat_model(
+            mid, _as_int(m.get('maxOutputTokens')), tags),
+    }
+
+
+def _keep_generation_models(info: dict[str, dict], items: dict[str, dict],
+                            order: list[str], data: object, realm: Realm) -> None:
+    """把被「可见性」挡在清单外的生图 / 视频模型补回目录。
+
+    对话清单的可见性与媒体模型是两回事：`/v3/config` 的 `data.models` 是平台
+    **全量**目录，客户端菜单（`agents[cli].models`）只是其中一个子集，而生图 /
+    视频模型从不出现在对话菜单里。按菜单过滤之后再去找它们，必然一条不剩——
+    2026-11-28 的官方客户端抓包即此：58 个模型里有 4 个媒体模型，cli 菜单 17 个
+    全是聊天模型。上游网关也是在过滤**之前**把这批模型另外留存的。
+
+    另有一处容易漏：优惠数组 `modelPromotions` 里会内嵌只有 id/name/tags 的
+    模型定义，上游把部分出图模型只放在那里（上游实测国际版 `hy-image-3.5`），
+    `data.models` 里没有。只补媒体生成类，其它形态没有实测样本，不猜。
+    """
+    for mid, item in info.items():
+        if mid in items or item['disabled']:
+            continue
+        item.pop('_non_chat', None)
+        if item.get('generation_kind'):
+            items[mid] = item
+            order.append(mid)
+    promotions = data.get('modelPromotions') if isinstance(data, dict) else None
+    for promo in promotions if isinstance(promotions, list) else []:
+        entry = _model_entry(promo, realm)
+        if entry is None or entry['id'] in items or entry['disabled']:
+            continue
+        entry.pop('_non_chat', None)
+        if not entry['generation_kind']:
+            continue
+        items[entry['id']] = entry
+        order.append(entry['id'])
 
 
 # 非对话模型的 tag 白名单（剔除）。除上游已有的 `text-to-image`，这里补上
@@ -1276,6 +1356,135 @@ _NON_CHAT_ID_SUFFIXES = ('-video', '-tts', '-audio')
 # 先于 `_NON_CHAT_ID_MARKERS` 判定 —— 否则 `xxx-video-understanding` 这种会被
 # 视频规则误伤。宁可漏剔一个，也别剔掉用户能用的模型。
 _CHAT_MULTIMODAL_MARKERS = ('understanding', '-vl', 'vl-', 'vision', 'multimodal', 'omni')
+
+_GENERATION_TAG_KINDS = {
+    'text-to-image': 'image',
+    'image-to-image': 'image',
+    'image-generation': 'image',
+    'text-to-video': 'video',
+    'image-to-video': 'video',
+    'video-generation': 'video',
+}
+
+
+def generation_kind_of(mid: str, tags: list | tuple) -> str:
+    """识别生图 / 视频生成模型，返回 ``image`` / ``video`` / 空串。
+
+    优先使用上游目录标签；标签缺失时只认明确的生成类命名，避免把
+    ``qwen-image-understanding`` 这类能读图但输出文字的聊天模型误归类。
+    """
+    for raw in tags or ():
+        kind = _GENERATION_TAG_KINDS.get(str(raw).strip().lower())
+        if kind:
+            return kind
+    low = (mid or '').strip().lower()
+    if (any(marker in low for marker in (
+            'text-to-video', 'image-to-video', 'video-generation', 'video-gen', '-video-'))
+            or low.endswith('-video')):
+        return 'video'
+    if any(marker in low for marker in (
+            'text-to-image', 'image-to-image', 'image-generation', 'image-gen',
+            'hunyuan-image', 'hy-image')):
+        return 'image'
+    return ''
+
+
+# ── 视频模型能力（官方客户端的 models[].videoGeneration）──────────────────────
+#
+# 官方客户端的生视频参数**不是硬编码**：它读模型元数据里的 `videoGeneration`
+# 对象（来自 GET /v3/config），能力齐全就严格校验（不在可选值里直接报错），
+# 不齐全才降级到硬编码兜底（720P/1080P、16:9/9:16/1:1、5 秒）。
+#
+# 我们直连腾讯接口时拿到的模型对象里本来就有这个字段，此前没解析 —— 所以生视频台
+# 的分辨率/时长/宽高比只能靠猜。这里按官方字段名原样解析下来，`complete` 复刻官方
+# 的 `hasCompleteVideoGeneration`：它决定前端走「严格按模型」还是「兜底」。
+
+_VIDEO_CAP_LIST_STR = ('resolutions', 'aspectRatios')
+_VIDEO_CAP_LIST_INT = ('supportedSeconds',)
+_VIDEO_CAP_STR = ('defaultResolution', 'defaultAspectRatio', 'audioMode')
+_VIDEO_CAP_INT = ('minSeconds', 'maxSeconds', 'defaultSeconds', 'maxPromptLength',
+                  'maxReferenceVideos', 'maxReferenceImages', 'maxReferenceAudios',
+                  'maxReferenceMaterials')
+_VIDEO_CAP_BOOL = ('allowMixedReferenceMaterials', 'defaultEnableAudio', 'supportsFirstFrame',
+                   'supportsFirstLastFrame', 'lastFrameRequiresFirstFrame',
+                   'framesExclusiveWithReferenceMaterials', 'referenceAudioRequiresVisualMaterial')
+_VIDEO_CAP_REQUIRED = ('maxReferenceVideos', 'maxReferenceImages', 'maxReferenceAudios',
+                       'maxReferenceMaterials', 'allowMixedReferenceMaterials',
+                       'defaultEnableAudio', 'supportsFirstFrame', 'supportsFirstLastFrame',
+                       'lastFrameRequiresFirstFrame', 'framesExclusiveWithReferenceMaterials',
+                       'referenceAudioRequiresVisualMaterial')
+
+
+def _video_capability_complete(cap: dict) -> bool:
+    """能力是否齐全（复刻官方 hasCompleteVideoGeneration）。"""
+    resolutions = cap.get('resolutions') or []
+    default_resolution = cap.get('defaultResolution')
+    if not resolutions or not default_resolution or default_resolution not in resolutions:
+        return False
+    supported = cap.get('supportedSeconds') or []
+    has_range = 'minSeconds' in cap and 'maxSeconds' in cap
+    if not supported and not has_range:
+        return False
+    default_seconds = cap.get('defaultSeconds')
+    if default_seconds is None:
+        return False
+    if supported:
+        if default_seconds not in supported:
+            return False
+    elif not (cap['minSeconds'] <= default_seconds <= cap['maxSeconds']):
+        return False
+    ratios = cap.get('aspectRatios') or []
+    default_ratio = cap.get('defaultAspectRatio')
+    if not ratios or not default_ratio or default_ratio not in ratios:
+        return False
+    if not cap.get('maxPromptLength'):
+        return False
+    if not cap.get('audioMode'):
+        return False
+    return all(key in cap for key in _VIDEO_CAP_REQUIRED)
+
+
+def video_capability_of(model: object) -> dict | None:
+    """解析模型对象里的 `videoGeneration`；没有或不是对象时返回 None。
+
+    字段名与官方保持一致（前端按同一套名字用），`complete` 是我们额外算的
+    「能力是否齐全」标记。未声明的字段一律不补 —— 缺失与 false 必须分开，
+    否则前端会把「上游没说」当成「不支持」。
+    """
+    if not isinstance(model, dict):
+        return None
+    raw = model.get('videoGeneration')
+    if not isinstance(raw, dict) or not raw:
+        return None
+    cap: dict = {}
+    for key in _VIDEO_CAP_LIST_STR:
+        value = raw.get(key)
+        if isinstance(value, list):
+            items = [str(x).strip() for x in value if str(x).strip()]
+            if items:
+                cap[key] = items
+    for key in _VIDEO_CAP_LIST_INT:
+        value = raw.get(key)
+        if isinstance(value, list):
+            items = [_as_int(x) for x in value if isinstance(x, (int, float)) and not isinstance(x, bool)]
+            items = [x for x in items if x > 0]
+            if items:
+                cap[key] = items
+    for key in _VIDEO_CAP_STR:
+        value = str(raw.get(key) or '').strip()
+        if value:
+            cap[key] = value
+    for key in _VIDEO_CAP_INT:
+        value = raw.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            cap[key] = int(value)
+    for key in _VIDEO_CAP_BOOL:
+        if type(raw.get(key)) is bool:
+            cap[key] = raw[key]
+    if not cap:
+        return None
+    cap['complete'] = _video_capability_complete(cap)
+    return cap
 
 
 def _non_chat_model(mid: str, max_output_tokens: int, tags: list) -> bool:

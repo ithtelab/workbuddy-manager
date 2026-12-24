@@ -24,8 +24,8 @@
  * 那三个来源各自解析出「href + 标签键」，与 `NAV_COMMANDS` 逐条比对——少一项、
  * 多一项、或者标签键写错，都会红。副本本身没错，**没人检查的副本**才是问题。
  *
- * 顺序是**有意排的**：底栏那 8 个在前（总览打头），被吸收的三页紧跟它们所属的
- * 那一节（账号 → 任务记录、密钥 → 红包、模型 → 聊天测试台），设置页 7 个 Tab 最后。
+ * 顺序是**有意排的**：底栏目的地在前（总览打头），各节子页紧跟它们所属的
+ * 那一节（账号 → 任务记录、密钥 → 红包、模型 → 聊天测试台、生图台、生视频台），设置页 Tab 最后。
  * 空查询时用户看到的就是这个顺序。
  *
  * ## 为什么匹配要做「归一化」
@@ -94,6 +94,10 @@ export const NAV_COMMANDS: readonly NavSeed[] = [
    keywords: 'models model price 模型 价格'},
   {href: '/playground', labelKey: 'nav.playground', groupKey: 'nav.models',
    keywords: 'playground chat 测试台 聊天'},
+  {href: '/image-studio', labelKey: 'nav.imageStudio', groupKey: 'nav.models',
+   keywords: 'image studio generation edit 生图 文生图 图生图 改图'},
+  {href: '/video-studio', labelKey: 'nav.videoStudio', groupKey: 'nav.models',
+   keywords: 'video studio generation 生视频 文生视频 图生视频'},
   {href: '/stats', labelKey: 'nav.stats', groupKey: 'nav.groupGovernance',
    keywords: 'stats statistics usage 统计 用量'},
   {href: '/logs', labelKey: 'nav.logs', groupKey: 'nav.groupGovernance',

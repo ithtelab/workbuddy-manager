@@ -171,11 +171,11 @@ async def playground_models(
     realm: str = 'cn',
     user: dict = Depends(security.current_user),
 ) -> dict:
-    """测试台的模型下拉：复用模型目录，带上可用的推理档位。
+    """测试台的模型下拉：复用模型目录，只保留聊天模型并带上推理档位。
 
     与「模型中心」同源，因此界面上的档位与实际模型能力一致，不会出现
-    「选了一个该模型不支持的档位、被上游静默降级」的困惑。
-    按版本取：国际版的模型与国内版几乎不重叠。
+    「选了一个该模型不支持的档位、被上游静默降级」的困惑。生图 / 视频模型
+    使用独立媒体接口，不能放进聊天下拉。按版本取：国际版与国内版几乎不重叠。
     """
     from ..services import modelcatalog
 
@@ -186,6 +186,7 @@ async def playground_models(
             {'id': m['id'], 'name': m.get('name') or m['id'],
              'efforts': m.get('efforts') or [], 'series': m.get('series') or ''}
             for m in (data.get('models') or [])
+            if not m.get('generation_kind')
         ],
         'source': data.get('source'),
         'source_label': data.get('source_label'),

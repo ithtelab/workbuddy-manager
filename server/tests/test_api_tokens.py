@@ -289,6 +289,11 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'POST /api/security/logs/clear',
         'POST /api/security/rules',
         'POST /api/sessions/revoke',
+        # Studio 会真实消耗积分，且 Cookie 写接口不接受管理 API Token。
+        'POST /api/studio/optimize-prompt',
+        'POST /api/studio/images',
+        'POST /api/studio/images/edits',
+        'POST /api/studio/videos',
         'POST /api/settings/upstream',
         # 数据库压缩会重建整库并短暂占锁（可用性动作），与 pgsync 恢复同级；
         # 2026-11-28 审查：只接受会话管理员。

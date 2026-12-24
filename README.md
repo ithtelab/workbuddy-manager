@@ -87,6 +87,7 @@
 - **多密钥分发** —— 每把密钥独立设版本、有效期、IP 数、IP / 模型白名单与额度
 - **模型别名映射** —— 把下游在用的名字映到实际模型，迁移无感
 - **模型中心** —— 账号可用模型单列一页：上下文、最大输出、思考档位
+- **生图台 / 生视频台** —— 模型中心内的两个台：选模型、写提示词（可选让聊天模型先优化一遍）、出图或提交视频任务并轮询进度；真实消耗积分，仅管理员可用
 - **全量审计** —— 每次调用记密钥、IP、模型、状态码、首字延迟、扣费与缓存命中
 
 ### 可视化设置
@@ -232,7 +233,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 | `POST` | `/v1/responses` `/responses` | 网关密钥 | OpenAI Responses API 兼容（流式 / 非流式） |
 | `POST` | `/v1/messages` | 网关密钥 | Anthropic Messages API 兼容（Claude Code 等） |
 | `POST` | `/v1/messages/count_tokens` | 网关密钥 | 按字符数粗估输入 token |
-| `GET` | `/v1/models` | 网关密钥 | 模型列表 |
+| `POST` | `/v1/images/generations` | 网关密钥 | 文生图 |
+| `POST` | `/v1/images/edits` | 网关密钥 | 图生图（JSON / multipart） |
+| `POST` | `/v1/videos` `/v1/videos/generations` | 网关密钥 | 提交视频生成任务 |
+| `POST` | `/v1/videos/tasks` | 网关密钥 | 查询视频任务（POST 形态） |
+| `GET` | `/v1/videos/{task_id}` | 网关密钥 | 查询视频任务 |
+| `GET` | `/v1/videos/{task_id}/content` | 网关密钥 | 流式下载视频成品 |
+| `GET` | `/v1/models` | 网关密钥 | 模型列表（媒体模型带 `image_generation` / `video_generation` 标记） |
 | `GET` | `/v1/usage` | 网关密钥 | 密钥自查：已用 / 剩余额度、有效期与模型范围（只读面板记录，不产生调用） |
 | `GET` | `/api/usage/token/` | 网关密钥 | 余额协议：当前密钥的剩余额度（供 new-api 客户端余额面板） |
 | `GET` | `/api/status` | 无 | 余额协议公开元数据：只声明数值单位，不含额度 |
@@ -272,7 +279,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 ## 已知限制
 
 - **账号出口线路**：管理端支持按账号绑定命名 HTTP/HTTPS 代理。聊天和上游后台任务还需 workbuddy2api 配套支持，配置与兼容条件见 [账号出口线路](docs/account-proxy-routes.md)。
-- **不支持图片生成**：网关只桥接对话 / Responses / Messages 接口，不提供 `/v1/images/generations`；模型目录里的 `supports_images` 表示「可以看图」（图片输入），不是「可以生图」。官方 App 的画布 / 生图走独立链路，反代没有对应入口。
+- **媒体生成成本随模型与参数变化**：生图、视频按上游回执的 `usage.credit` 计费，视频任务可能需要数分钟。媒体接口只应使用目录中带 `image_generation` / `video_generation` 标记的模型；聊天模型的 `supports_images` 仍只表示可以输入图片。
 - 请求的**请求体 / 响应体内容默认不留存**，仅记录元数据（模型、状态、Token、延迟、来源），以保护隐私。需要排查「模型为什么这么答」时，可在底栏「轨迹」里显式打开抓包：内容只写本机、密钥类字段先脱敏、按保留期自动清理（见 [调用抓包](docs/api-traffic-tap.md)）。
 - 用量统计按「天 × 密钥 × 模型」聚合；如需小时粒度可扩展 `usage_daily` 表。
 

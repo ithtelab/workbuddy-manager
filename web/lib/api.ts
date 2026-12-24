@@ -94,6 +94,9 @@ import type {
   WatchdogSaveResult,
   WatchdogStatus,
   WatchdogVerdict,
+  StudioImageResult,
+  StudioOptimizeResult,
+  StudioVideoTask,
 } from './types';
 
 export const http = axios.create({
@@ -620,6 +623,48 @@ export const playgroundApi = {
   /** 指定版本的可选模型 + 各自支持的推理档位（与模型中心同源） */
   models: (realm: Realm = 'cn') =>
     get<PlaygroundModels>('/api/playground/models', {realm}),
+};
+
+/* ── 生图台 / 生视频台 ─────────────────────────────── */
+//
+// 这两个台用的是**管理员登录态**通道（`/api/studio/*`），不需要 API Key —— 与
+// 聊天测试台同一形态。调用会真实消耗积分，因此全部端点都是管理员专属。
+//
+// 超时单独放大：默认 60 秒是给普通管理接口的，而一次生图实测要几十秒到一分多钟，
+// 走默认超时会「图还没出来就报网络错误」。
+const STUDIO_TIMEOUT = 300000;
+
+export const studioApi = {
+  /** 用聊天模型把原始描述改写成更出片的提示词（可选的一步） */
+  optimizePrompt: async (body: {
+    prompt: string;
+    kind: 'image' | 'video';
+    model: string;
+    realm: Realm;
+  }) =>
+    (await http.post<StudioOptimizeResult>('/api/studio/optimize-prompt', body,
+      {timeout: STUDIO_TIMEOUT})).data,
+  /** 文生图：同步返回 */
+  generateImage: async (body: Record<string, unknown>) =>
+    (await http.post<StudioImageResult>('/api/studio/images', body,
+      {timeout: STUDIO_TIMEOUT})).data,
+  /** 图生图：同步返回（`image` 传 data URL） */
+  editImage: async (body: Record<string, unknown>) =>
+    (await http.post<StudioImageResult>('/api/studio/images/edits', body,
+      {timeout: STUDIO_TIMEOUT})).data,
+  /** 提交视频任务：立刻拿 task_id，由界面轮询进度 */
+  submitVideo: async (body: Record<string, unknown>) =>
+    (await http.post<StudioVideoTask>('/api/studio/videos', body,
+      {timeout: STUDIO_TIMEOUT})).data,
+  /** 查询视频任务进度 */
+  videoTask: (taskId: string) =>
+    get<StudioVideoTask>(`/api/studio/videos/${encodeURIComponent(taskId)}`),
+  /**
+   * 由面板转发成品字节的地址。生视频台**不再用它**：播放与下载走任务回执里的签名
+   * 直链，由浏览器直连成品所在的存储；这里保留给确实需要经过面板的场景。
+   */
+  videoContentUrl: (taskId: string) =>
+    `${BASE_PATH}/api/studio/videos/${encodeURIComponent(taskId)}/content`,
 };
 
 /* ── API 密钥 ───────────────────────────────────────── */

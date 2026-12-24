@@ -21,10 +21,10 @@ from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
     accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, logs,
-    maintenance, models,
+    maintenance, media, models,
     playground,
     pgsync as pgsync_router, redpackets, responses, security as security_router,
-    proxies, settings, stats, system, tap as tap_router, tokens, upstreams,
+    proxies, settings, stats, studio, system, tap as tap_router, tokens, upstreams,
     watchdog as watchdog_router,
 )
 from .services import (
@@ -59,8 +59,11 @@ async def lifespan(app: FastAPI):
         # 完整 traceback（实测 150 行框架栈），见 exit_on_startup_failure 的说明。
         logsetup.exit_on_startup_failure(exc)
     try:
+        # 视频 abandoned task 的对账与 TTL 不能依赖客户端继续轮询。
+        media.start_scheduler()
         yield
     finally:
+        media.stop_scheduler()
         await _stop_services()
 
 
@@ -600,6 +603,11 @@ app.include_router(system.router)
 app.include_router(models.router)
 app.include_router(playground.router)
 app.include_router(gateway.router)
+# 图片生成/编辑与视频任务代理：复用 gateway 的鉴权、限流、分组路由与记账。
+app.include_router(media.router)
+# 模型中心里的「生图台 / 生视频台」：管理员登录态直连上游的媒体端点 + 提示词优化，
+# 供还没建密钥时先试（与聊天测试台同一形态，不作为对外入口）。
+app.include_router(studio.router)
 # 余额协议（/api/usage/token/ 与 /api/status）：客户端面板据此显示剩余额度
 app.include_router(balance.router)
 # Anthropic Messages API 兼容层（/v1/messages）——给只认该协议的客户端用
@@ -670,11 +678,14 @@ async def cache_headers(request: Request, call_next):
     response.headers.setdefault(
         'Content-Security-Policy',
         "default-src 'self'; "
-        "img-src 'self' data: blob:; "
+        "img-src 'self' data: blob: https://*.myqcloud.com; "
+        # 生成结果（图片 / 视频）是腾讯云存储上的签名直链：预览、播放与下载都由
+        # 浏览器直连，成品的字节不经过面板转发（面板的出口流量要花钱）。
+        "media-src 'self' blob: https://*.myqcloud.com; "
         "font-src 'self' data:; "
         "style-src 'self' 'unsafe-inline'; "
         "script-src 'self' 'unsafe-inline'; "
-        "connect-src 'self'; "
+        "connect-src 'self' https://*.myqcloud.com; "
         "frame-ancestors 'none'; "
         "base-uri 'self'; "
         "form-action 'self'",

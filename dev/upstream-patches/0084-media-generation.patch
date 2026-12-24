@@ -1,0 +1,5454 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index ae0e488..77d5245 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -77,6 +77,12 @@ type Config struct {
+ 		BillingBase string `json:"billing_base"`
+ 	} `json:"global"`
+ 
++	// Models 模型访问控制。裸名作用于两域，cn:/global: 只作用于对应域。
++	Models struct {
++		Hidden  []string `json:"hidden"`  // 黑名单：列表隐藏 + 点名拒绝
++		Allowed []string `json:"allowed"` // 白名单：空=不启用；非空时仅允许列表内模型
++	} `json:"models"`
++
+ 	Upstream struct {
+ 		// TimeoutSeconds 短 RPC（refresh/checkin/balance/FetchModels）总时长上限，默认 120。
+ 		TimeoutSeconds int `json:"timeout_seconds"`
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index d4c9918..0bdf57f 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -284,6 +284,9 @@ func main() {
+ 		PromptText:               cfg.PromptText,
+ 		// global realm 开关（handler 侧第三道闸：modelList 据此决定是否列 global 名单）。
+ 		GlobalEnabled: cfg.Global.Enabled,
++		// 模型白名单/黑名单：聊天、模型列表与媒体入口共用同一判定。
++		ModelsHidden:  cfg.Models.Hidden,
++		ModelsAllowed: cfg.Models.Allowed,
+ 		// 运维管理端点开关（config admin.enabled，默认 false）。
+ 		AdminEnabled: cfg.Admin.Enabled,
+ 	})
+diff --git a/internal/pool/media_cost_test.go b/internal/pool/media_cost_test.go
+new file mode 100644
+index 0000000..9bfaa57
+--- /dev/null
++++ b/internal/pool/media_cost_test.go
+@@ -0,0 +1,31 @@
++package pool
++
++import (
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestNoteMediaCostRecordsWithoutTextTokens(t *testing.T) {
++	p := New("")
++	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999})
++	p.SetCredits("u1", 100)
++	p.NoteMediaCost("u1", "hy-image-3.5", 0.27, 0)
++	p.NoteMediaCost("u1", "hy-image-3.5", 0.27, 0)
++	st, ok := p.Status("u1")
++	if !ok || len(st.ModelCosts) != 1 {
++		t.Fatalf("媒体实扣应进入 ModelCosts：%+v ok=%v", st.ModelCosts, ok)
++	}
++	mc := st.ModelCosts[0]
++	if mc.Samples != 2 || mc.CostPerReq != 0.27 {
++		t.Fatalf("媒体成本=%+v want samples=2 cost_per_req=0.27", mc)
++	}
++	if st.Credits != 100 { // 0.27 四舍五入为 0，不扣余额
++		t.Fatalf("小额媒体扣费余额=%d want 100", st.Credits)
++	}
++	p.NoteMediaCost("u1", "minimax-video-h3", 57.14, 0)
++	st2, _ := p.Status("u1")
++	if len(st2.ModelCosts) != 2 || st2.Credits != 43 {
++		t.Fatalf("视频实扣应记账并扣余额：%+v", st2)
++	}
++}
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index f5f1d9d..b13115f 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -193,9 +193,23 @@ func (p *Pool) ModelCost(uid, model string) (per1k float64, ok bool) {
+ // 限免结束事件：此前已累计确认为免费（tier 0）且本次 credit>0 时打一条明确日志
+ // （运维据此知道"免费午餐结束了"），判定在写入口做、只看覆盖前值。
+ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
+-	if uid == "" || model == "" || tokens <= 0 {
++	p.noteModelCost(uid, model, credit, tokens, true)
++}
++
++// NoteMediaCost 记录图片/视频的每次实扣。媒体可能没有文本 token（或只有少量
++// output_image_tokens），不能套用聊天请求的 2000-token 观测门槛；credit 仍按
++// 上游回执扣减账号余额，并写入同一份 ModelCosts 台账。
++func (p *Pool) NoteMediaCost(uid, model string, credit float64, tokens int) {
++	p.noteModelCost(uid, model, credit, tokens, false)
++}
++
++func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chatSample bool) {
++	if uid == "" || model == "" || (chatSample && tokens <= 0) {
+ 		return
+ 	}
++	if tokens < 0 {
++		tokens = 0
++	}
+ 	if credit < 0 {
+ 		credit = 0 // 防御：上游异常负扣费按 0 处理，不污染累计量
+ 	}
+@@ -227,8 +241,8 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
+ 			e.creditsExpiring -= d
+ 		}
+ 	}
+-	if tokens < modelCostMinTokens {
+-		// 观测门槛（issue #491）：短请求只扣余额，不更新成本账本（不创建条目、
++	if chatSample && tokens < modelCostMinTokens {
++		// 观测门槛（issue #491）：短聊天请求只扣余额，不更新成本账本（不创建条目、
+ 		// 不刷新 LastSeen），否则 max_tokens=5 探测会污染排序。
+ 		if credit > 0 {
+ 			p.dirty.Store(true)
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 68c4f10..cbd39c4 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -68,6 +68,11 @@ type Config struct {
+ 	// （modelList 不列 global 名单）。
+ 	GlobalEnabled bool
+ 
++	// ModelsHidden / ModelsAllowed 模型黑名单与白名单（config models.hidden/allowed）。
++	// 裸名作用于两域，cn:/global: 只作用于对应域；Allowed 为空表示不启用。
++	ModelsHidden  []string
++	ModelsAllowed []string
++
+ 	// AdminEnabled 运维管理端点开关（config admin.enabled，默认 false）。
+ 	// 关闭时 /admin/* 一律 404（而非 403——不向外暴露"这里存在管理面"）。
+ 	AdminEnabled bool
+@@ -117,6 +122,15 @@ type Handler struct {
+ 
+ 	cnCatalogRefreshing atomic.Bool
+ 	glCatalogRefreshing atomic.Bool
++
++	// 视频任务台账与重启后的有界探测器。
++	videoLedger *videoTaskStore
++	videoProbe  taskProber
++
++	// 模型访问控制快照（启动时归一化；聊天、模型列表与媒体入口共用）。
++	modelHidden    map[string]struct{}
++	modelAllowed   map[string]struct{}
++	modelAllowlist bool
+ }
+ 
+ // largeExclusions 返回「LargeRequestCooldown 窗口内已承接过大请求」的号集合，
+@@ -205,8 +219,26 @@ func NewHandler(cfg Config) *Handler {
+ 	if cfg.PromptMode == "" {
+ 		cfg.PromptMode = "passthrough" // 缺省 passthrough：透传客户端原始 system
+ 	}
+-	h := &Handler{cfg: cfg, mux: http.NewServeMux(), largeUsed: make(map[string][]time.Time)}
++	allowed, allowlist := normalizeAllowedModels(cfg.ModelsAllowed)
++	h := &Handler{
++		cfg:            cfg,
++		mux:            http.NewServeMux(),
++		largeUsed:      make(map[string][]time.Time),
++		videoLedger:    newVideoTaskStore(),
++		videoProbe:     newTaskProber(videoProbeConfig),
++		modelHidden:    normalizeHiddenModels(cfg.ModelsHidden),
++		modelAllowed:   allowed,
++		modelAllowlist: allowlist,
++	}
+ 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
++	// 媒体生成端点：与 chat 同鉴权面，但走独立上游通道与计费时机。
++	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, false) }))
++	h.mux.HandleFunc("POST /v1/images/edits", h.withAuth(func(w http.ResponseWriter, r *http.Request) { h.images(w, r, true) }))
++	h.mux.HandleFunc("POST /v1/videos", h.withAuth(h.videos))
++	h.mux.HandleFunc("POST /v1/videos/generations", h.withAuth(h.videos))
++	h.mux.HandleFunc("POST /v1/videos/tasks", h.withAuth(h.videoTasks))
++	h.mux.HandleFunc("GET /v1/videos/{task_id}", h.withAuth(h.videoTask))
++	h.mux.HandleFunc("GET /v1/videos/{task_id}/content", h.withAuth(h.videoContent))
+ 	// agenttool web search 透传（0057）：与 chat 同鉴权面；账号池轮转 +
+ 	// 15001 搜索配额软冷却（见 tool_search.go）。
+ 	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.toolSearch))
+@@ -451,6 +483,51 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
+ 	return entry
+ }
+ 
++// generationModelEntries 把被 nonChatModel 剔出对话列表的图片/视频模型单列。
++// 只使用最近一次目录解析的旁路留存，不额外请求上游，也不编造上下文能力。
++func (h *Handler) generationModelEntries() []map[string]any {
++	if h.cfg.Upstream == nil {
++		return nil
++	}
++	realms := []string{"cn"}
++	if h.cfg.GlobalEnabled {
++		realms = append(realms, "global")
++	}
++	var out []map[string]any
++	for _, realm := range realms {
++		for _, mi := range h.cfg.Upstream.GenerationModels(realm) {
++			kind := mi.GenerationKind
++			if kind != "image" && kind != "video" {
++				continue
++			}
++			if !h.allowedModel(realm, mi.ID) || h.hiddenModel(realm, mi.ID) {
++				continue
++			}
++			entry := map[string]any{
++				"id":       realm + ":" + mi.ID,
++				"object":   "model",
++				"created":  1753600000,
++				"owned_by": "workbuddy",
++			}
++			if kind == "video" {
++				entry["video_generation"] = true
++				entry["modalities"] = map[string]any{
++					"input":  []string{"text"},
++					"output": []string{"video"},
++				}
++			} else {
++				entry["image_generation"] = true
++				entry["modalities"] = map[string]any{
++					"input":  []string{"text", "image"},
++					"output": []string{"image"},
++				}
++			}
++			out = append(out, applyModelInfoFields(entry, mi))
++		}
++	}
++	return out
++}
++
+ // modelList 动态获取模型列表并包装成 OpenAI 格式（含 context_length）。
+ // CN 模型输出统一加 "cn:" 前缀（gateway 路由协议，与 resolveModel 对称）。
+ // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底；
+@@ -458,6 +535,9 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
+ func (h *Handler) modelList() []map[string]any {
+ 	out := make([]map[string]any, 0)
+ 	for _, mi := range h.fetchDynamicModels() {
++		if !h.allowedModel("cn", mi.ID) || h.hiddenModel("cn", mi.ID) {
++			continue
++		}
+ 		entry := map[string]any{
+ 			"id":       "cn:" + mi.ID,
+ 			"object":   "model",
+@@ -503,6 +583,9 @@ func (h *Handler) modelList() []map[string]any {
+ 		}
+ 		globalEfforts, globalDefaults := h.cfg.Upstream.GlobalEffortSnapshot()
+ 		for _, id := range globalIDs {
++			if !h.allowedModel("global", id) || h.hiddenModel("global", id) {
++				continue
++			}
+ 			entry := map[string]any{
+ 				"id":       "global:" + id,
+ 				"object":   "model",
+@@ -532,6 +615,7 @@ func (h *Handler) modelList() []map[string]any {
+ 			out = append(out, entry)
+ 		}
+ 	}
++	out = append(out, h.generationModelEntries()...)
+ 	return out
+ }
+ 
+@@ -648,6 +732,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	st := newChatStat(time.Now(), body, peek.Stream)
+ 	defer st.done()
+ 
++	if !h.allowedModel(realm, bareModel) {
++		st.status = http.StatusBadRequest
++		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", "model is not in the gateway allowlist, try another model")
++		return
++	}
++	if h.hiddenModel(realm, bareModel) {
++		st.status = http.StatusBadRequest
++		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", "model is hidden by gateway configuration, try another model")
++		return
++	}
++
+ 	tried := map[string]bool{}
+ 	var lastErr error
+ 	// 多号同时限流时，整池恢复时刻是**最早**那个重置墙钟（issue #403）。记录
+@@ -1717,8 +1812,8 @@ func (h *Handler) ResolveEffectiveModel(model string) (realm, bare, crossMode st
+ 	if mode == "off" || !h.cfg.GlobalEnabled || bare == "" {
+ 		return "cn", bare, ""
+ 	}
+-	cnHas := h.realmHasModel("cn", bare)
+-	glHas := h.realmHasModel("global", bare)
++	cnHas := h.allowedModel("cn", bare) && !h.hiddenModel("cn", bare) && h.realmHasModel("cn", bare)
++	glHas := h.allowedModel("global", bare) && !h.hiddenModel("global", bare) && h.realmHasModel("global", bare)
+ 	switch {
+ 	case cnHas && glHas:
+ 		return "", bare, mode
+diff --git a/internal/server/images.go b/internal/server/images.go
+new file mode 100644
+index 0000000..40fa575
+--- /dev/null
++++ b/internal/server/images.go
+@@ -0,0 +1,409 @@
++// images.go 图像端点：POST /v1/images/generations 与 POST /v1/images/edits。
++//
++// 模型前缀只用于网关选域，上游收到裸模型名。其余字段透传；multipart 编辑请求转换成
++// 上游需要的 JSON（文件转 data URL）。回程保留上游 OpenAI 形状与 usage.credit。
++package server
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"log"
++	"mime/multipart"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"workbuddy2api/internal/logfmt"
++	"workbuddy2api/internal/upstream"
++)
++
++const (
++	defaultImageModel = "cn:hunyuan-image-alpha"
++	imageAttempts     = 3
++)
++
++// imageMaxBody 覆盖 JSON data URL 与 multipart 原始请求体，与管理端默认 64 MiB 对齐；
++// multipart 单文件仍有 8 MiB 限制。使用 var 便于测试压缩上限。
++var imageMaxBody int64 = 64 << 20
++
++func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
++	start := time.Now()
++	raw, err := io.ReadAll(io.LimitReader(r.Body, imageMaxBody+1))
++	if err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
++		return
++	}
++	if int64(len(raw)) > imageMaxBody {
++		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "invalid_request", "图片请求体超过 64 MiB 上限")
++		return
++	}
++	req, err := imageRequest(r, raw, edit)
++	if err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
++		return
++	}
++	if n, ok := numberToInt(req["n"]); ok && n > 1 {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
++			"n>1 暂不支持：上游一次只出一张，请逐次请求（每次一张）")
++		return
++	}
++	prompt, _ := req["prompt"].(string)
++	if strings.TrimSpace(prompt) == "" {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
++			`prompt is required（例：{"model":"`+defaultImageModel+`","prompt":"一只猫"}）`)
++		return
++	}
++	realm, bare, err := h.imageModel(asString(req["model"]))
++	if err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", err.Error())
++		return
++	}
++	req["model"] = bare
++	out, err := json.Marshal(req)
++	if err != nil {
++		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
++		return
++	}
++
++	st := &chatStat{start: start, model: bare, mode: imageMode(edit), toks: -1}
++	defer st.done()
++	tried := map[string]bool{}
++	var lastErr error
++	for attempt := 0; attempt < imageAttempts; attempt++ {
++		if r.Context().Err() != nil {
++			lastErr = r.Context().Err()
++			st.status = 499
++			break
++		}
++		a := h.cfg.Pool.PickExcludingForRealm(tried, bare, realm)
++		if a == nil {
++			break
++		}
++		tried[a.UID] = true
++		st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
++
++		var data []byte
++		if edit {
++			data, err = h.cfg.Upstream.ImageEditsContext(r.Context(), a, json.RawMessage(out))
++		} else {
++			data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
++		}
++		if err != nil {
++			lastErr = err
++			var ue *upstream.Error
++			if errors.As(err, &ue) {
++				if h.mediaRequestRejected(a.UID, bare, ue) {
++					status := ue.Status
++					if status < 400 {
++						status = http.StatusBadRequest
++					}
++					st.status = status
++					writeOpenAIError(w, status, "upstream_error", ue.Msg)
++					return
++				}
++			}
++			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
++			continue
++		}
++		h.cfg.Pool.NoteSuccess(a.UID)
++		lastErr = nil
++		recordImageUsage(h, st, realm, a.UID, bare, data, req)
++		if asString(req["response_format"]) == "b64_json" {
++			data = b64JSONImages(r.Context(), data)
++		}
++		st.status = http.StatusOK
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write(data)
++		return
++	}
++
++	status, code := http.StatusBadGateway, "upstream_error"
++	var ue *upstream.Error
++	switch {
++	case len(tried) == 0:
++		status, code = http.StatusServiceUnavailable, "no_account"
++		if lastErr == nil {
++			lastErr = fmt.Errorf("没有可用的 %s 账号（图像只在 %s 域出图）", realm, realm)
++		}
++	case errors.As(lastErr, &ue) && ue.Status >= 400:
++		status = ue.Status
++	}
++	if st.status == 0 {
++		st.status = status
++	}
++	log.Printf("images model=%s realm=%s: 全部尝试失败（%d 个账号）：%v", bare, realm, len(tried), lastErr)
++	writeOpenAIError(w, status, code, lastErr.Error())
++}
++
++// firstAllowedGenerationImage 在白名单启用时，为缺省模型挑选首个允许且未隐藏的图片模型。
++func (h *Handler) firstAllowedGenerationImage() (string, string, bool) {
++	if !h.modelAllowlist || h.cfg.Upstream == nil {
++		return "", "", false
++	}
++	realms := []string{"cn"}
++	if h.cfg.GlobalEnabled {
++		realms = append(realms, "global")
++	}
++	for _, realm := range realms {
++		for _, mi := range h.cfg.Upstream.GenerationModels(realm) {
++			if mi.GenerationKind != "image" || h.hiddenModel(realm, mi.ID) || !h.allowedModel(realm, mi.ID) {
++				continue
++			}
++			return realm, mi.ID, true
++		}
++	}
++	return "", "", false
++}
++
++// imageModel 统一处理缺省模型、白名单、黑名单与已知模型种类。
++func (h *Handler) imageModel(model string) (string, string, error) {
++	named := strings.TrimSpace(model) != ""
++	if !named {
++		model = defaultImageModel
++	}
++	realm, bare := resolveModel(model)
++	if !h.allowedModel(realm, bare) {
++		if named {
++			return "", "", errors.New("model is not in the gateway allowlist, try another model")
++		}
++		fr, fb, ok := h.firstAllowedGenerationImage()
++		if !ok {
++			return "", "", errors.New("model is not in the gateway allowlist, try another model")
++		}
++		realm, bare = fr, fb
++	}
++	if h.hiddenModel(realm, bare) {
++		return "", "", errors.New("model is hidden by gateway configuration, try another model")
++	}
++	if mi, ok := h.generationModel(realm, bare); ok && mi.GenerationKind != "image" {
++		return "", "", fmt.Errorf("%s 不是图片模型（kind=%s）", bare, mi.GenerationKind)
++	}
++	return realm, bare, nil
++}
++
++func imageMode(edit bool) string {
++	if edit {
++		return "edit"
++	}
++	return "image"
++}
++
++// 媒体路由不存在或参数错误时，换号没有意义。只有账号类型不支持时才按账号和模型冷却。
++func (h *Handler) mediaRequestRejected(uid, model string, ue *upstream.Error) bool {
++	if ue.Status == http.StatusBadRequest || ue.Status == http.StatusNotFound {
++		if upstream.CodeOf(ue.Msg) == "11158" {
++			h.cfg.Pool.BlockModelBackoff(uid, model, "11158 model not allowed for account type")
++			return false
++		}
++		return true
++	}
++	if requestLevelFailFastKind(ue.Kind) {
++		return true
++	}
++	h.applyErrorPolicy(uid, ue.Kind, ue.Msg, model, ue)
++	return false
++}
++
++func requestLevelFailFastKind(kind upstream.ErrKind) bool {
++	switch kind {
++	case upstream.ErrBadParams, upstream.ErrPromptTooLong, upstream.ErrImageInvalid,
++		upstream.ErrEmptyMessage,
++		upstream.ErrContentBlocked, upstream.ErrFallbackModelMissing:
++		return true
++	}
++	return false
++}
++
++// recordImageUsage 把上游 usage 落到日志、metrics、ModelCosts 与分档实扣观测。
++func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare string, data []byte, req map[string]any) {
++	var env struct {
++		Quality string `json:"quality"`
++		Size    string `json:"size"`
++		Usage   struct {
++			InputTokens  int64   `json:"input_tokens"`
++			OutputTokens int64   `json:"output_tokens"`
++			TotalTokens  int64   `json:"total_tokens"`
++			Credit       float64 `json:"credit"`
++			ImageCounts  int64   `json:"output_image_counts"`
++			ImageTokens  int64   `json:"output_image_tokens"`
++			Coefficient  float64 `json:"output_image_coefficient"`
++		} `json:"usage"`
++	}
++	_ = json.Unmarshal(data, &env)
++	u := env.Usage
++	st.prompt, st.toks = int(u.InputTokens), int(u.TotalTokens)
++	if u.TotalTokens <= 0 {
++		st.toks = -1
++	}
++	if u.TotalTokens > 0 || u.Credit > 0 {
++		st.hasUsage = true
++	}
++	if u.Credit > 0 {
++		st.credit, st.hasCredit = u.Credit, true
++		h.cfg.Pool.NoteMediaCost(uid, bare, u.Credit, int(u.TotalTokens))
++		if h.cfg.Upstream != nil {
++			size := env.Size
++			if size == "" {
++				size, _ = req["size"].(string)
++			}
++			quality := env.Quality
++			if quality == "" {
++				quality, _ = req["quality"].(string)
++			}
++			h.cfg.Upstream.RecordImageCharge(realm, bare, size, quality, u.Credit, u.ImageTokens, u.Coefficient)
++		}
++	}
++	imgs := u.ImageCounts
++	if imgs == 0 {
++		imgs = 1
++	}
++	log.Printf("images %s model=%s: 出图 %d 张 credit=%.2f", logfmt.Label(uid, st.nick), bare, imgs, u.Credit)
++}
++
++func imageRequest(r *http.Request, raw []byte, edit bool) (map[string]any, error) {
++	ct := r.Header.Get("Content-Type")
++	if strings.HasPrefix(ct, "multipart/form-data") {
++		if !edit {
++			return nil, errors.New("文生图请用 application/json（multipart 只用于图生图）")
++		}
++		return multipartToImageJSON(raw, ct)
++	}
++	var req map[string]any
++	if err := json.Unmarshal(raw, &req); err != nil || req == nil {
++		return nil, errors.New("invalid JSON body")
++	}
++	if edit {
++		imgs, _ := req["image"].([]any)
++		if len(imgs) == 0 {
++			if one, ok := req["image"].(string); ok && one != "" {
++				imgs = []any{one}
++			}
++		}
++		if len(imgs) == 0 {
++			return nil, errors.New("图生图需要 image（data URL / URL，或 image 数组）")
++		}
++		req["image"] = imgs
++	}
++	return req, nil
++}
++
++func multipartToImageJSON(raw []byte, ct string) (map[string]any, error) {
++	br := multipart.NewReader(strings.NewReader(string(raw)), boundaryOf(ct))
++	form, err := br.ReadForm(int64(len(raw)) + 1024)
++	if err != nil {
++		return nil, fmt.Errorf("解析 multipart 失败: %w", err)
++	}
++	defer form.RemoveAll()
++	out := map[string]any{}
++	for k, vs := range form.Value {
++		if len(vs) == 0 {
++			continue
++		}
++		if k == "n" {
++			if n, err := strconv.Atoi(vs[0]); err == nil {
++				out[k] = n
++				continue
++			}
++		}
++		out[k] = vs[0]
++	}
++	for field, files := range form.File {
++		var list []any
++		for _, fh := range files {
++			du, err := fileToDataURL(fh)
++			if err != nil {
++				return nil, err
++			}
++			list = append(list, du)
++		}
++		switch field {
++		case "mask":
++			out["mask"] = list[0]
++		case "image", "images":
++			out["image"] = list
++		default:
++			out[field] = list
++		}
++	}
++	if _, ok := out["image"]; !ok {
++		return nil, errors.New("图生图需要 image 文件")
++	}
++	return out, nil
++}
++
++func fileToDataURL(fh *multipart.FileHeader) (string, error) {
++	f, err := fh.Open()
++	if err != nil {
++		return "", err
++	}
++	defer f.Close()
++	b, err := io.ReadAll(io.LimitReader(f, (8<<20)+1))
++	if err != nil {
++		return "", err
++	}
++	if len(b) > 8<<20 {
++		return "", errors.New("上传图片超过 8 MiB 上限")
++	}
++	ct := fh.Header.Get("Content-Type")
++	if ct == "" {
++		ct = "image/png"
++	}
++	return "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(b), nil
++}
++
++// b64JSONImages 在上游无视 response_format、只回直链时补做转换。取图失败保留 URL，
++// 因为图片已经生成并计费，不能因转码失败丢掉成品。
++func b64JSONImages(ctx context.Context, data []byte) []byte {
++	var obj map[string]any
++	if json.Unmarshal(data, &obj) != nil {
++		return data
++	}
++	items, _ := obj["data"].([]any)
++	changed := false
++	for _, it := range items {
++		m, ok := it.(map[string]any)
++		if !ok {
++			continue
++		}
++		u, _ := m["url"].(string)
++		if u == "" {
++			continue
++		}
++		raw, err := fetchMedia(ctx, u, mediaFetchMax)
++		if err != nil {
++			log.Printf("images: response_format=b64_json 取图失败，保留直链: %v", err)
++			continue
++		}
++		m["b64_json"] = base64.StdEncoding.EncodeToString(raw)
++		delete(m, "url")
++		changed = true
++	}
++	if !changed {
++		return data
++	}
++	out, err := json.Marshal(obj)
++	if err != nil {
++		return data
++	}
++	return out
++}
++
++func boundaryOf(ct string) string {
++	for _, part := range strings.Split(ct, ";") {
++		part = strings.TrimSpace(part)
++		if strings.HasPrefix(part, "boundary=") {
++			return strings.Trim(part[len("boundary="):], `"`)
++		}
++	}
++	return ""
++}
++
++func asString(v any) string {
++	s, _ := v.(string)
++	return s
++}
+diff --git a/internal/server/images_access_test.go b/internal/server/images_access_test.go
+new file mode 100644
+index 0000000..e981cae
+--- /dev/null
++++ b/internal/server/images_access_test.go
+@@ -0,0 +1,181 @@
++package server
++
++import (
++	"encoding/json"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/upstream"
++)
++
++const imageAccessCatalog = `{"code":0,"data":{"models":[
++	{"id":"glm-5.2","maxInputTokens":200000,"maxOutputTokens":32000},
++	{"id":"hunyuan-image-alpha","tags":["text-to-image"]},
++	{"id":"hunyuan-image-alpha-edit","tags":["image-to-image"]},
++	{"id":"other-image","tags":["text-to-image"]},
++	{"id":"minimax-video-h3","tags":["text-to-video","image-to-video"]}],
++	"agents":[{"name":"cli","models":["glm-5.2","hunyuan-image-alpha","other-image","minimax-video-h3"]}]}}`
++
++type catalogImageFake struct {
++	bodies   []string
++	postBody string
++}
++
++func (f *catalogImageFake) client() *upstream.Client {
++	return &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			body := imageAccessCatalog
++			if r.Method == http.MethodPost {
++				raw, _ := io.ReadAll(r.Body)
++				f.bodies = append(f.bodies, string(raw))
++				body = f.postBody
++			}
++			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
++				Body: io.NopCloser(strings.NewReader(body))}, nil
++		})},
++		ChatBaseCN: "https://cn.example", BillingBaseCN: "https://cn.example", GlobalEnabled: true,
++	}
++}
++
++func seedImageAccessCatalog(t *testing.T, h *Handler) {
++	t.Helper()
++	a := h.cfg.Pool.AuthByUID("c1")
++	if a == nil {
++		t.Fatal("missing cn account")
++	}
++	if _, err := h.cfg.Upstream.FetchModels(a); err != nil {
++		t.Fatalf("seed catalog: %v", err)
++	}
++}
++
++func TestImagesModelAccessControl(t *testing.T) {
++	t.Run("allowlist rejects named model", func(t *testing.T) {
++		f := &catalogImageFake{postBody: imageOK}
++		h := NewHandler(Config{Pool: imagePool(), Upstream: f.client(), ModelsAllowed: []string{"cn:other-image"}})
++		seedImageAccessCatalog(t, h)
++		rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`)
++		if rec.Code != 400 || len(f.bodies) != 0 || !strings.Contains(rec.Body.String(), "allowlist") {
++			t.Fatalf("code=%d posts=%d body=%s", rec.Code, len(f.bodies), rec.Body)
++		}
++	})
++
++	t.Run("hidden rejects named model", func(t *testing.T) {
++		f := &catalogImageFake{postBody: imageOK}
++		h := NewHandler(Config{Pool: imagePool(), Upstream: f.client(), ModelsHidden: []string{"cn:hunyuan-image-alpha"}})
++		seedImageAccessCatalog(t, h)
++		rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`)
++		if rec.Code != 400 || len(f.bodies) != 0 || !strings.Contains(rec.Body.String(), "hidden") {
++			t.Fatalf("code=%d posts=%d body=%s", rec.Code, len(f.bodies), rec.Body)
++		}
++	})
++
++	t.Run("default model falls back to allowed image", func(t *testing.T) {
++		f := &catalogImageFake{postBody: imageOK}
++		h := NewHandler(Config{Pool: imagePool(), Upstream: f.client(), ModelsAllowed: []string{"cn:other-image"}})
++		seedImageAccessCatalog(t, h)
++		rec := postImage(t, h, `{"prompt":"x"}`)
++		if rec.Code != 200 || len(f.bodies) != 1 {
++			t.Fatalf("code=%d posts=%d body=%s", rec.Code, len(f.bodies), rec.Body)
++		}
++		var sent map[string]any
++		_ = json.Unmarshal([]byte(f.bodies[0]), &sent)
++		if sent["model"] != "other-image" {
++			t.Fatalf("缺省模型应回落到白名单图片模型，实际 %v", sent["model"])
++		}
++	})
++
++	t.Run("known video model rejected by image endpoint", func(t *testing.T) {
++		f := &catalogImageFake{postBody: imageOK}
++		h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++		seedImageAccessCatalog(t, h)
++		rec := postImage(t, h, `{"model":"cn:minimax-video-h3","prompt":"x"}`)
++		if rec.Code != 400 || len(f.bodies) != 0 || !strings.Contains(rec.Body.String(), "不是图片模型") {
++			t.Fatalf("code=%d posts=%d body=%s", rec.Code, len(f.bodies), rec.Body)
++		}
++	})
++}
++
++func TestModelsListHonorsAccessControl(t *testing.T) {
++	resetModelsCache()
++	t.Cleanup(resetModelsCache)
++	f := &catalogImageFake{postBody: imageOK}
++	h := NewHandler(Config{
++		Pool: imagePool(), Upstream: f.client(),
++		ModelsAllowed: []string{"cn:other-image", "cn:minimax-video-h3"},
++		ModelsHidden:  []string{"cn:other-image"},
++	})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
++	if rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	var resp struct {
++		Data []map[string]any `json:"data"`
++	}
++	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
++	if len(resp.Data) != 1 || resp.Data[0]["id"] != "cn:minimax-video-h3" {
++		t.Fatalf("白名单∩黑名单过滤错：%+v", resp.Data)
++	}
++}
++
++func TestImagesBodyLimitIncludesMultipart(t *testing.T) {
++	old := imageMaxBody
++	imageMaxBody = 16
++	t.Cleanup(func() { imageMaxBody = old })
++	f := &imageFake{status: 200, body: imageOK}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++
++	rec := postImage(t, h, `{"prompt":"`+strings.Repeat("x", 32)+`"}`)
++	if rec.Code != http.StatusRequestEntityTooLarge || len(f.paths) != 0 {
++		t.Fatalf("JSON 超限 code=%d calls=%d", rec.Code, len(f.paths))
++	}
++
++	var buf strings.Builder
++	mw := multipart.NewWriter(&buf)
++	_ = mw.WriteField("prompt", strings.Repeat("x", 32))
++	_ = mw.Close()
++	req := httptest.NewRequest("POST", "/v1/images/edits", strings.NewReader(buf.String()))
++	req.Header.Set("Content-Type", mw.FormDataContentType())
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	if rec.Code != http.StatusRequestEntityTooLarge || len(f.paths) != 0 {
++		t.Fatalf("multipart 超限 code=%d calls=%d", rec.Code, len(f.paths))
++	}
++}
++
++func TestImagesModelBlockedRotatesAccount(t *testing.T) {
++	calls := 0
++	up := &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if strings.Contains(r.Header.Get("Authorization"), "at-bad") {
++				return &http.Response{StatusCode: 400, Header: http.Header{"Content-Type": []string{"application/json"}},
++					Body: io.NopCloser(strings.NewReader(`{"code":11158,"msg":"model [hunyuan-image-alpha] is not allowed for user type"}`))}, nil
++			}
++			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
++				Body: io.NopCloser(strings.NewReader(imageOK))}, nil
++		})},
++		ChatBaseCN: "https://cn.example", BillingBaseCN: "https://cn.example",
++	}
++	p := testPoolWith(
++		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
++		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
++	)
++	h := NewHandler(Config{Pool: p, Upstream: up})
++	rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`)
++	if rec.Code != 200 || calls != 2 {
++		t.Fatalf("11158 应轮转到有权限账号：code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
++	}
++	if requestLevelFailFastKind(upstream.ErrModelBlocked) {
++		t.Fatal("11158 不能作为请求级 fail-fast")
++	}
++	bad, _ := p.Status("bad")
++	if len(bad.RateLimitedModels) != 1 {
++		t.Fatalf("11158 应写入 (账号,模型) 避让：%+v", bad)
++	}
++}
+diff --git a/internal/server/images_test.go b/internal/server/images_test.go
+new file mode 100644
+index 0000000..085296d
+--- /dev/null
++++ b/internal/server/images_test.go
+@@ -0,0 +1,322 @@
++package server
++
++import (
++	"encoding/base64"
++	"encoding/json"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/upstream"
++)
++
++type imageFake struct {
++	mu     sync.Mutex
++	paths  []string
++	hosts  []string
++	bodies []string
++	status int
++	body   string
++}
++
++func (f *imageFake) client() *upstream.Client {
++	return &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			raw, _ := io.ReadAll(r.Body)
++			f.mu.Lock()
++			f.paths = append(f.paths, r.URL.Path)
++			f.hosts = append(f.hosts, r.URL.Host)
++			f.bodies = append(f.bodies, string(raw))
++			status, body := f.status, f.body
++			f.mu.Unlock()
++			return &http.Response{
++				StatusCode: status,
++				Header:     http.Header{"Content-Type": []string{"application/json"}},
++				Body:       io.NopCloser(strings.NewReader(body)),
++			}, nil
++		})},
++		ChatBaseCN:     "https://cn.example",
++		BillingBaseCN:  "https://cn.example",
++		ChatBaseGlobal: "https://global.example",
++		GlobalEnabled:  true,
++	}
++}
++
++const imageOK = `{"code":0,"msg":"OK","data":{"created":1791104365,"data":[{"url":"https://cos.example/img.png?sig=x"}],` +
++	`"usage":{"input_tokens":336,"output_tokens":518,"total_tokens":854,"credit":5.71}}}`
++
++func imagePool() *pool.Pool {
++	return testPoolWith(
++		&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
++		&auth.Auth{UID: "g1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.workbuddy.ai"},
++	)
++}
++
++func postImage(t *testing.T, h *Handler, body string) *httptest.ResponseRecorder {
++	t.Helper()
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/images/generations", strings.NewReader(body)))
++	return rec
++}
++
++func TestImagesGenerations(t *testing.T) {
++	f := &imageFake{status: 200, body: imageOK}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++
++	rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"一只猫","n":1,"size":"1024x1024"}`)
++	if rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	if f.paths[0] != "/v2/images/generations" || f.hosts[0] != "cn.example" {
++		t.Fatalf("落点 %s%s", f.hosts[0], f.paths[0])
++	}
++	var sent map[string]any
++	_ = json.Unmarshal([]byte(f.bodies[0]), &sent)
++	if sent["model"] != "hunyuan-image-alpha" || sent["size"] != "1024x1024" {
++		t.Fatalf("上游 body=%v", sent)
++	}
++	if !strings.Contains(rec.Body.String(), "https://cos.example/img.png") || !strings.Contains(rec.Body.String(), `"credit":5.71`) {
++		t.Fatalf("回程应保留 URL 与 usage：%s", rec.Body.String())
++	}
++
++	f.paths, f.hosts, f.bodies = nil, nil, nil
++	if rec := postImage(t, h, `{"model":"global:hy-image-3.5","prompt":"a cat"}`); rec.Code != 200 {
++		t.Fatalf("global 出图 code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	if f.hosts[0] != "global.example" {
++		t.Fatalf("global 应走 ChatBaseGlobal，实际 %s", f.hosts[0])
++	}
++
++	f.status, f.body = 400, `{"code":14401,"msg":"Create image failed with error: Image model [hunyuan-image-alpha] route config not found"}`
++	rec = postImage(t, h, `{"model":"global:hunyuan-image-alpha","prompt":"a cat"}`)
++	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "14401") {
++		t.Fatalf("上游错误应透传状态与原文：code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	if rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha"}`); rec.Code != 400 {
++		t.Fatalf("缺 prompt 应 400，实际 %d", rec.Code)
++	}
++	f.status, f.body = 200, imageOK
++	f.paths, f.bodies = nil, nil
++	if rec := postImage(t, h, `{"prompt":"一只猫"}`); rec.Code != 200 {
++		t.Fatalf("缺省模型应可用：%d %s", rec.Code, rec.Body.String())
++	}
++	var def map[string]any
++	_ = json.Unmarshal([]byte(f.bodies[0]), &def)
++	if def["model"] != "hunyuan-image-alpha" {
++		t.Fatalf("缺省模型=%v", def["model"])
++	}
++}
++
++func TestImagesGenerationsNoAccountForRealm(t *testing.T) {
++	f := &imageFake{status: 200, body: imageOK}
++	p := testPoolWith(&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
++	h := NewHandler(Config{Pool: p, Upstream: f.client()})
++	rec := postImage(t, h, `{"model":"global:hy-image-3.5","prompt":"a cat"}`)
++	if rec.Code != http.StatusServiceUnavailable || len(f.paths) != 0 {
++		t.Fatalf("code=%d calls=%d want 503 + 0 calls", rec.Code, len(f.paths))
++	}
++}
++
++func TestImagesChargeRecordedPerTier(t *testing.T) {
++	cases := []struct {
++		name  string
++		model string
++		realm string
++		bare  string
++		body  string
++		resp  string
++		size  string
++		qual  string
++		last  float64
++		toks  int64
++	}{
++		{
++			name: "global 回执自带 size/quality", model: "global:hy-image-3.5", realm: "global", bare: "hy-image-3.5",
++			body: `{"model":"global:hy-image-3.5","prompt":"a cat","size":"512x512"}`,
++			resp: `{"code":0,"data":{"created":1,"size":"1024x1024","quality":"high","data":[{"b64_json":"AAA"}],"usage":{"output_image_tokens":35333,"output_image_counts":1,"credit":4.84}}}`,
++			size: "1024x1024", qual: "high", last: 4.84, toks: 35333,
++		},
++		{
++			name: "CN 回落请求 size", model: "cn:hunyuan-image-alpha", realm: "cn", bare: "hunyuan-image-alpha",
++			body: `{"model":"cn:hunyuan-image-alpha","prompt":"a cat","size":"512x512"}`,
++			resp: `{"code":0,"data":{"created":1,"data":[{"url":"https://cos/x.png"}],"usage":{"input_tokens":334,"output_tokens":1118,"total_tokens":1452,"output_image_counts":1,"credit":5.71}}}`,
++			size: "512x512", last: 5.71,
++		},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			f := &imageFake{status: 200, body: c.resp}
++			up := f.client()
++			h := NewHandler(Config{Pool: imagePool(), Upstream: up})
++			rec := postImage(t, h, c.body)
++			if rec.Code != 200 {
++				t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
++			}
++			got := up.ImageCharges(c.realm, c.bare)
++			if len(got) != 1 || got[0].Size != c.size || got[0].Quality != c.qual || got[0].Last != c.last || got[0].LastTokens != c.toks {
++				t.Fatalf("分档=%+v", got)
++			}
++			uid := "c1"
++			if c.realm == "global" {
++				uid = "g1"
++			}
++			st, _ := h.cfg.Pool.Status(uid)
++			if len(st.ModelCosts) != 1 || st.ModelCosts[0].Samples != 1 {
++				t.Fatalf("图片实扣应进入 ModelCosts（即使 token 少于聊天门槛）：%+v", st.ModelCosts)
++			}
++		})
++	}
++}
++
++func TestImagesEdits(t *testing.T) {
++	f := &imageFake{status: 200, body: imageOK}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/images/edits",
++		strings.NewReader(`{"model":"cn:hunyuan-image-alpha-edit","prompt":"改成蓝色","image":"data:image/png;base64,AAAA"}`)))
++	if rec.Code != 200 || f.paths[0] != "/v2/images/edits" {
++		t.Fatalf("code=%d path=%s body=%s", rec.Code, f.paths[0], rec.Body.String())
++	}
++	var sent map[string]any
++	_ = json.Unmarshal([]byte(f.bodies[0]), &sent)
++	imgs, _ := sent["image"].([]any)
++	if len(imgs) != 1 || imgs[0] != "data:image/png;base64,AAAA" {
++		t.Fatalf("image 应归一成数组：%v", sent["image"])
++	}
++
++	var buf strings.Builder
++	mw := multipart.NewWriter(&buf)
++	_ = mw.WriteField("model", "cn:hunyuan-image-alpha-edit")
++	_ = mw.WriteField("prompt", "改成蓝色")
++	_ = mw.WriteField("n", "1")
++	fw, _ := mw.CreateFormFile("image", "in.png")
++	_, _ = fw.Write([]byte("PNGDATA"))
++	_ = mw.Close()
++	f.paths, f.bodies = nil, nil
++	rd := httptest.NewRequest("POST", "/v1/images/edits", strings.NewReader(buf.String()))
++	rd.Header.Set("Content-Type", mw.FormDataContentType())
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, rd)
++	if rec.Code != 200 {
++		t.Fatalf("multipart code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	_ = json.Unmarshal([]byte(f.bodies[0]), &sent)
++	imgs, _ = sent["image"].([]any)
++	if len(imgs) != 1 || !strings.HasPrefix(imgs[0].(string), "data:") || !strings.Contains(imgs[0].(string), ";base64,UE5HREFUQQ==") {
++		t.Fatalf("multipart image 应转 data URL：%v", sent["image"])
++	}
++	if sent["n"] != float64(1) || sent["prompt"] != "改成蓝色" {
++		t.Fatalf("multipart 字段透传错：%v", sent)
++	}
++
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/images/edits",
++		strings.NewReader(`{"model":"cn:hunyuan-image-alpha-edit","prompt":"x"}`)))
++	if rec.Code != 400 {
++		t.Fatalf("缺 image 应 400，实际 %d", rec.Code)
++	}
++}
++
++func TestImagesRetryRotatesAccount(t *testing.T) {
++	calls := 0
++	up := &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if strings.Contains(r.Header.Get("Authorization"), "at-bad") {
++				return &http.Response{StatusCode: 429, Header: http.Header{"Content-Type": []string{"application/json"}},
++					Body: io.NopCloser(strings.NewReader(`{"code":6004,"msg":"rate limited"}`))}, nil
++			}
++			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
++				Body: io.NopCloser(strings.NewReader(imageOK))}, nil
++		})},
++		ChatBaseCN: "https://cn.example", BillingBaseCN: "https://cn.example",
++	}
++	p := testPoolWith(
++		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
++		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
++	)
++	h := NewHandler(Config{Pool: p, Upstream: up})
++	rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"一只猫"}`)
++	if rec.Code != 200 || calls != 2 {
++		t.Fatalf("应换号成功：code=%d calls=%d body=%s", rec.Code, calls, rec.Body.String())
++	}
++	bad, _ := p.Status("bad")
++	if !bad.Cooling {
++		t.Fatalf("429 应让失败号进入冷却，后续选号跳过：%+v", bad)
++	}
++}
++
++func TestImagesFailFastOnAccountIndependentErrors(t *testing.T) {
++	for _, tc := range []struct{ name, model, body string }{
++		{"14401", "global:hunyuan-image-alpha", `{"code":14401,"msg":"route config not found"}`},
++		{"11101", "cn:hunyuan-image-alpha", `{"code":11101,"msg":"Unmarshal chat params failed"}`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			f := &imageFake{status: 400, body: tc.body}
++			p := testPoolWith(
++				&auth.Auth{UID: "a1", AccessToken: "at", ExpiresAt: 9999999999},
++				&auth.Auth{UID: "a2", AccessToken: "at", ExpiresAt: 9999999999},
++			)
++			if strings.HasPrefix(tc.model, "global:") {
++				p = testPoolWith(
++					&auth.Auth{UID: "a1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.workbuddy.ai"},
++					&auth.Auth{UID: "a2", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.workbuddy.ai"},
++				)
++			}
++			h := NewHandler(Config{Pool: p, Upstream: f.client()})
++			rec := postImage(t, h, `{"model":"`+tc.model+`","prompt":"a cat"}`)
++			if rec.Code != 400 || len(f.paths) != 1 {
++				t.Fatalf("code=%d calls=%d body=%s", rec.Code, len(f.paths), rec.Body.String())
++			}
++		})
++	}
++}
++
++func TestImagesRejectsNMoreThanOne(t *testing.T) {
++	f := &imageFake{status: 200, body: imageOK}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	if rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x","n":2}`); rec.Code != 400 || len(f.paths) != 0 {
++		t.Fatalf("n=2 应本地拒绝：code=%d calls=%d", rec.Code, len(f.paths))
++	}
++	if rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x","n":1}`); rec.Code != 200 {
++		t.Fatalf("n=1 应成功：%d %s", rec.Code, rec.Body.String())
++	}
++}
++
++func TestImagesB64JSONConversion(t *testing.T) {
++	allowMediaLoopback(t)
++	png := []byte("\x89PNG\r\n\x1a\n-fake-png-bytes")
++	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(png) }))
++	defer cdn.Close()
++	f := &imageFake{status: 200, body: `{"code":0,"data":{"created":1,"data":[{"url":"` + cdn.URL + `/i.png"}],"usage":{"credit":5.71}}}`}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x","response_format":"b64_json"}`)
++	if rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	var out struct {
++		Data []map[string]any `json:"data"`
++	}
++	_ = json.Unmarshal(rec.Body.Bytes(), &out)
++	if len(out.Data) != 1 || out.Data[0]["url"] != nil {
++		t.Fatalf("b64 响应不该保留 url：%v", out.Data)
++	}
++	raw, _ := base64.StdEncoding.DecodeString(asString(out.Data[0]["b64_json"]))
++	if string(raw) != string(png) {
++		t.Fatalf("b64 内容=%q", raw)
++	}
++}
++
++func allowMediaLoopback(t *testing.T) {
++	t.Helper()
++	old := mediaHostSuffixes
++	mediaHostSuffixes = []string{"127.0.0.1"}
++	t.Cleanup(func() { mediaHostSuffixes = old })
++}
+diff --git a/internal/server/logging.go b/internal/server/logging.go
+index fb5d7a4..cb3f917 100644
+--- a/internal/server/logging.go
++++ b/internal/server/logging.go
+@@ -23,6 +23,7 @@ var chatLogEnabled = true
+ 
+ // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
+ type chatStat struct {
++	line   string
+ 	start  time.Time
+ 	model  string
+ 	mode   string // "stream" | "sync"
+@@ -41,6 +42,11 @@ type chatStat struct {
+ 	cacheWr   int
+ 	credit    float64
+ 	hasCredit bool
++	// noMetricCredit 用于视频复查：日志可显示台账里的 credit，但 /v1/stats
++	// 不能把同一笔 completed 扣费重复累计。
++	noMetricCredit bool
++	// task 视频任务号；异步提交与后续轮询日志靠它串起来。
++	task string
+ 
+ 	logged bool
+ }
+@@ -64,7 +70,12 @@ func (s *chatStat) done() {
+ 	}
+ 	s.logged = true
+ 	total := time.Since(s.start)
+-	logChatRow(s.ttfb, total, s.model, s.mode, s.uid, s.nick, s.status, s.toks)
++	switch s.mode {
++	case "image", "edit", "video":
++		logMediaRow(total, s)
++	default:
++		logChatRow(s.ttfb, total, s.model, s.mode, s.uid, s.nick, s.status, s.toks)
++	}
+ 	recordChatMetric(s, total)
+ }
+ 
+@@ -279,3 +290,37 @@ func logChatRow(ttfb, total time.Duration, model, mode, uid, nick string, status
+ 		total.Seconds(),
+ 	)
+ }
++
++// logMediaRow 媒体请求流水行：保留模型、账号、状态，并显式带积分与视频任务号。
++func logMediaRow(total time.Duration, s *chatStat) {
++	if !chatLogEnabled {
++		return
++	}
++	seq := chatSeq.Add(1)
++	model := logfmt.Pad(logfmt.Truncate(s.model, chatModelWidth), chatModelWidth)
++	acct := logfmt.Pad(logfmt.Label(s.uid, s.nick), chatAcctWidth)
++	credit := "-"
++	if s.hasCredit {
++		credit = fmt.Sprintf("%.2f", s.credit)
++	}
++	task := s.task
++	if task == "" {
++		task = "-"
++	}
++	line := s.line
++	if line == "" {
++		line = "-"
++	}
++	fmt.Fprintf(os.Stdout, "| #%03d | %s | %s | %s | %d | %s | credit=%s | task=%s | total=%.1fs | line=%s |\n",
++		seq,
++		time.Now().Format("15:04:05"),
++		model,
++		s.mode,
++		s.status,
++		acct,
++		credit,
++		task,
++		total.Seconds(),
++		line,
++	)
++}
+diff --git a/internal/server/media_fetch.go b/internal/server/media_fetch.go
+new file mode 100644
+index 0000000..b54d36d
+--- /dev/null
++++ b/internal/server/media_fetch.go
+@@ -0,0 +1,129 @@
++// media_fetch.go 回读上游成品直链的共用出站口：图片转 b64_json 与视频 /content
++// 都走这里。只认上游产物域、不跟随重定向、绑定调用方 ctx，并限制字节与并发。
++package server
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++	"time"
++)
++
++var (
++	videoContentMax int64 = 256 << 20
++	mediaFetchMax   int64 = 32 << 20
++)
++
++var mediaFetchHTTP = &http.Client{
++	Timeout:       5 * time.Minute,
++	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++}
++
++var (
++	mediaFetchSlots = make(chan struct{}, 4)
++	mediaBusyWait   = 10 * time.Second
++)
++
++// 只允许腾讯云 COS 产物域；测试可临时改为回环地址。
++var mediaHostSuffixes = []string{".myqcloud.com"}
++
++var errMediaBusy = errors.New("成品回读并发已满，请稍后重试")
++
++type slotBody struct {
++	io.ReadCloser
++	once sync.Once
++}
++
++func (b *slotBody) Close() error {
++	err := b.ReadCloser.Close()
++	b.once.Do(func() { <-mediaFetchSlots })
++	return err
++}
++
++type mediaStatusError struct{ code int }
++
++func (e *mediaStatusError) Error() string { return fmt.Sprintf("直链回 %d", e.code) }
++
++type mediaTooLargeError struct{ limit int64 }
++
++func (e *mediaTooLargeError) Error() string {
++	return fmt.Sprintf("成品超过 %d MiB 上限", e.limit>>20)
++}
++
++func mediaHostAllowed(host string) bool {
++	host = strings.ToLower(strings.TrimSpace(host))
++	if host == "" {
++		return false
++	}
++	for _, suffix := range mediaHostSuffixes {
++		suffix = strings.ToLower(suffix)
++		if host == strings.TrimPrefix(suffix, ".") || strings.HasSuffix(host, suffix) {
++			return true
++		}
++	}
++	return false
++}
++
++// openMedia 只返回 200 的响应；调用方负责 Close。错误文本不带签名 URL。
++func openMedia(ctx context.Context, rawURL string) (*http.Response, error) {
++	u, err := url.Parse(rawURL)
++	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
++		return nil, errors.New("直链不是 http(s) URL")
++	}
++	if !mediaHostAllowed(u.Hostname()) {
++		return nil, fmt.Errorf("直链主机 %s 不在上游产物域内，不回读", u.Hostname())
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
++	if err != nil {
++		return nil, errors.New("构造回读请求失败")
++	}
++	wait := time.NewTimer(mediaBusyWait)
++	defer wait.Stop()
++	select {
++	case mediaFetchSlots <- struct{}{}:
++	case <-wait.C:
++		return nil, errMediaBusy
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	resp, err := mediaFetchHTTP.Do(req)
++	if err != nil {
++		<-mediaFetchSlots
++		var ue *url.Error
++		if errors.As(err, &ue) {
++			err = ue.Err
++		}
++		return nil, fmt.Errorf("连接 %s 失败：%w", u.Hostname(), err)
++	}
++	if resp.StatusCode != http.StatusOK {
++		resp.Body.Close()
++		<-mediaFetchSlots
++		return nil, &mediaStatusError{code: resp.StatusCode}
++	}
++	resp.Body = &slotBody{ReadCloser: resp.Body}
++	return resp, nil
++}
++
++func fetchMedia(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
++	resp, err := openMedia(ctx, rawURL)
++	if err != nil {
++		return nil, err
++	}
++	defer resp.Body.Close()
++	if resp.ContentLength > limit {
++		return nil, &mediaTooLargeError{limit: limit}
++	}
++	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
++	if err != nil {
++		return nil, fmt.Errorf("读取成品失败：%w", err)
++	}
++	if int64(len(raw)) > limit {
++		return nil, &mediaTooLargeError{limit: limit}
++	}
++	return raw, nil
++}
+diff --git a/internal/server/media_fetch_test.go b/internal/server/media_fetch_test.go
+new file mode 100644
+index 0000000..019eef5
+--- /dev/null
++++ b/internal/server/media_fetch_test.go
+@@ -0,0 +1,352 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"log"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/upstream"
++)
++
++func setMediaLimits(t *testing.T, video, image int64) {
++	t.Helper()
++	ov, oi := videoContentMax, mediaFetchMax
++	videoContentMax, mediaFetchMax = video, image
++	t.Cleanup(func() { videoContentMax, mediaFetchMax = ov, oi })
++}
++
++func captureLog(t *testing.T) *bytes.Buffer {
++	t.Helper()
++	var buf bytes.Buffer
++	log.SetOutput(&buf)
++	t.Cleanup(func() { log.SetOutput(io.Discard) })
++	return &buf
++}
++
++func chunkedBody(w http.ResponseWriter, n, size int) {
++	for i := 0; i < n; i++ {
++		_, _ = w.Write(bytes.Repeat([]byte("v"), size))
++		w.(http.Flusher).Flush()
++	}
++}
++
++func postB64Image(ctx context.Context, t *testing.T, url string) map[string]any {
++	t.Helper()
++	f := &imageFake{status: 200, body: `{"code":0,"msg":"OK","data":{"created":1,"data":[{"url":"` + url +
++		`"}],"usage":{"credit":5.71}}}`}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	rec := httptest.NewRecorder()
++	req := httptest.NewRequest("POST", "/v1/images/generations",
++		strings.NewReader(`{"model":"cn:hunyuan-image-alpha","prompt":"一只猫","response_format":"b64_json"}`)).WithContext(ctx)
++	h.ServeHTTP(rec, req)
++	var obj struct {
++		Data []map[string]any `json:"data"`
++	}
++	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &obj) != nil || len(obj.Data) != 1 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	return obj.Data[0]
++}
++
++func wantURLKept(t *testing.T, it map[string]any) {
++	t.Helper()
++	if it["url"] == nil || it["b64_json"] != nil {
++		t.Fatalf("应保留 url、不给 b64_json：%v", it)
++	}
++}
++
++func TestB64JSONRefusesNonProductHost(t *testing.T) {
++	var hits atomic.Int32
++	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		hits.Add(1)
++		_, _ = w.Write([]byte("png"))
++	}))
++	defer cdn.Close()
++	wantURLKept(t, postB64Image(context.Background(), t, cdn.URL+"/i.png"))
++	if hits.Load() != 0 {
++		t.Fatalf("白名单外主机不该被访问：%d", hits.Load())
++	}
++}
++
++func TestB64JSONDoesNotFollowRedirect(t *testing.T) {
++	allowMediaLoopback(t)
++	var hits atomic.Int32
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		hits.Add(1)
++		_, _ = w.Write([]byte("secret"))
++	}))
++	defer target.Close()
++	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		http.Redirect(w, r, target.URL+"/x", http.StatusFound)
++	}))
++	defer cdn.Close()
++	wantURLKept(t, postB64Image(context.Background(), t, cdn.URL+"/i.png"))
++	if hits.Load() != 0 {
++		t.Fatalf("重定向目标不该被访问：%d", hits.Load())
++	}
++}
++
++func TestB64JSONCanceledByRequestContext(t *testing.T) {
++	allowMediaLoopback(t)
++	started, gone, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
++	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		close(started)
++		select {
++		case <-r.Context().Done():
++			close(gone)
++		case <-release:
++		}
++	}))
++	defer cdn.Close()
++	defer close(release)
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	go func() { postB64Image(ctx, t, cdn.URL+"/i.png"); close(done) }()
++	<-started
++	cancel()
++	for _, c := range []chan struct{}{gone, done} {
++		select {
++		case <-c:
++		case <-time.After(3 * time.Second):
++			t.Fatal("请求 ctx 取消后取图没有中止")
++		}
++	}
++}
++
++func TestB64JSONKeepsURLOverLimit(t *testing.T) {
++	allowMediaLoopback(t)
++	setMediaLimits(t, 1<<20, 16)
++	cases := map[string]http.HandlerFunc{
++		"known":   func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(bytes.Repeat([]byte("p"), 64)) },
++		"chunked": func(w http.ResponseWriter, r *http.Request) { chunkedBody(w, 2, 32) },
++	}
++	for name, hd := range cases {
++		t.Run(name, func(t *testing.T) {
++			buf := captureLog(t)
++			cdn := httptest.NewServer(hd)
++			defer cdn.Close()
++			wantURLKept(t, postB64Image(context.Background(), t, cdn.URL+"/i.png"))
++			if !strings.Contains(buf.String(), "上限") {
++				t.Fatalf("应记录超限原因：%q", buf.String())
++			}
++		})
++	}
++}
++
++func TestMediaFetchBusyProtection(t *testing.T) {
++	allowMediaLoopback(t)
++	var hits atomic.Int32
++	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		hits.Add(1)
++		_, _ = w.Write([]byte("x"))
++	}))
++	defer cdn.Close()
++	for i := 0; i < cap(mediaFetchSlots); i++ {
++		mediaFetchSlots <- struct{}{}
++	}
++	defer func() {
++		for i := 0; i < cap(mediaFetchSlots); i++ {
++			<-mediaFetchSlots
++		}
++	}()
++	oldWait := mediaBusyWait
++	mediaBusyWait = 10 * time.Millisecond
++	t.Cleanup(func() { mediaBusyWait = oldWait })
++	if _, err := fetchMedia(context.Background(), cdn.URL+"/x", 1024); !errors.Is(err, errMediaBusy) {
++		t.Fatalf("并发已满应返回 errMediaBusy：%v", err)
++	}
++	if hits.Load() != 0 {
++		t.Fatalf("忙碌保护生效前不该访问成品域：%d", hits.Load())
++	}
++}
++
++type contentRig struct {
++	h   *Handler
++	f   *videoFake
++	cdn *httptest.Server
++}
++
++func newContentRig(t *testing.T, cdnHandler http.HandlerFunc) *contentRig {
++	t.Helper()
++	allowMediaLoopback(t)
++	rig := &contentRig{cdn: httptest.NewServer(cdnHandler)}
++	t.Cleanup(rig.cdn.Close)
++	rig.f = &videoFake{on: func(c videoCall) (int, string) {
++		if c.Path == "/v2/videos/tasks" {
++			return 200, videoDoneBody(rig.cdn.URL + "/v.mp4?sig=x")
++		}
++		return 404, videoNotMine
++	}}
++	rig.h = NewHandler(Config{Pool: probePool(1, ""), Upstream: rig.f.client()})
++	rig.h.videoLedger.put(videoTestTaskID, "a01", "cn", "minimax-video-h3")
++	rig.h.videoLedger.noteState(videoTestTaskID, videoTaskStateFromSubmit("queued"))
++	return rig
++}
++
++func videoDoneBody(url string) string {
++	return `{"code":0,"msg":"OK","data":{"id":"` + videoTestTaskID + `","status":"completed",` +
++		`"created_at":1793801279,"completed_at":1793801403,"data":[{"url":"` + url + `"}],` +
++		`"usage":{"output_video_duration":4,"output_video_tokens":200000,"total_tokens":200000,"output_video_coefficient":1,"credit":57.14},"size":"768P"}}`
++}
++
++func (r *contentRig) finish() {
++	r.h.videoLedger.noteState(videoTestTaskID, upstream.VideoTaskState{
++		ID: videoTestTaskID, Status: "completed", URLs: []string{r.cdn.URL + "/v.mp4?sig=x"},
++	})
++}
++
++func serveBytes(body string) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "video/mp4")
++		_, _ = io.WriteString(w, body)
++	}
++}
++
++func getContent(h *Handler, id string) *httptest.ResponseRecorder {
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/videos/"+id+"/content", nil))
++	return rec
++}
++
++func TestVideoContentQueriesOwnerWhenSnapshotStale(t *testing.T) {
++	rig := newContentRig(t, serveBytes("MP4DATA"))
++	rec := getContent(rig.h, videoTestTaskID)
++	if rec.Code != 200 || rec.Body.String() != "MP4DATA" {
++		t.Fatalf("code=%d body=%q", rec.Code, rec.Body.String())
++	}
++	if rec := getContent(rig.h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("第二次取字节 code=%d", rec.Code)
++	}
++	if rec := getVideo(t, rig.h, videoTestTaskID); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"credit":57.14`) {
++		t.Fatalf("查任务 code=%d body=%s", rec.Code, rec.Body)
++	}
++	if n := rig.f.count("/v2/videos/tasks"); n != 1 {
++		t.Fatalf("应只问一次所属账号：%d", n)
++	}
++	st, _ := rig.h.cfg.Pool.Status("a01")
++	if len(st.ModelCosts) != 1 || st.ModelCosts[0].Samples != 1 {
++		t.Fatalf("首次出片应恰好记一次账：%+v", st.ModelCosts)
++	}
++}
++
++func TestVideoContentNotReadyAndUnknown(t *testing.T) {
++	rig := newContentRig(t, serveBytes("MP4DATA"))
++	rig.f.on = func(videoCall) (int, string) { return 200, videoTaskRunning }
++	if rec := getContent(rig.h, videoTestTaskID); rec.Code != http.StatusConflict {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	before := len(rig.f.snapshot())
++	if rec := getContent(rig.h, "no-such-task"); rec.Code != http.StatusNotFound {
++		t.Fatalf("未知 id code=%d", rec.Code)
++	}
++	if n := len(rig.f.snapshot()); n != before {
++		t.Fatalf("未知 id 不该探测上游：%d → %d", before, n)
++	}
++}
++
++func TestVideoContentOverLimitKnownLengthFailsBeforeHeaders(t *testing.T) {
++	setMediaLimits(t, 16, 1<<20)
++	rig := newContentRig(t, serveBytes(strings.Repeat("v", 64)))
++	rig.finish()
++	rec := getContent(rig.h, videoTestTaskID)
++	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "vvvv") || rec.Header().Get("Content-Type") == "video/mp4" {
++		t.Fatalf("code=%d ct=%q body=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
++	}
++}
++
++func TestVideoContentOverLimitUnknownLengthAborts(t *testing.T) {
++	setMediaLimits(t, 16, 1<<20)
++	rig := newContentRig(t, func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "video/mp4")
++		chunkedBody(w, 2, 32)
++	})
++	rig.finish()
++	srv := httptest.NewServer(rig.h)
++	defer srv.Close()
++	client := &http.Client{Timeout: 5 * time.Second}
++	resp, err := client.Get(srv.URL + "/v1/videos/" + videoTestTaskID + "/content")
++	if err == nil {
++		defer resp.Body.Close()
++		if resp.Header.Get("Content-Length") != "" {
++			t.Fatalf("长度未知时不发 Content-Length：%q", resp.Header.Get("Content-Length"))
++		}
++		if _, err = io.ReadAll(resp.Body); err == nil {
++			t.Fatal("超限未知长度成品必须以错误收尾")
++		}
++	}
++	if ne, ok := err.(interface{ Timeout() bool }); ok && ne.Timeout() {
++		t.Fatalf("应被网关掐断而不是客户端超时：%v", err)
++	}
++}
++
++func TestVideoContentHeadDoesNotReadBody(t *testing.T) {
++	rig := newContentRig(t, func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "video/mp4")
++		w.Header().Set("Content-Length", "1048576")
++		w.WriteHeader(http.StatusOK)
++		w.(http.Flusher).Flush()
++		<-r.Context().Done()
++	})
++	rig.finish()
++	srv := httptest.NewServer(rig.h)
++	defer srv.Close()
++	client := &http.Client{Timeout: 3 * time.Second}
++	resp, err := client.Head(srv.URL + "/v1/videos/" + videoTestTaskID + "/content")
++	if err != nil {
++		t.Fatalf("HEAD 应立刻回头部：%v", err)
++	}
++	resp.Body.Close()
++	if resp.StatusCode != 200 || resp.Header.Get("Content-Length") != "1048576" {
++		t.Fatalf("HEAD code=%d length=%q", resp.StatusCode, resp.Header.Get("Content-Length"))
++	}
++}
++
++func TestVideoContentRefusesOffHostAndRedirect(t *testing.T) {
++	t.Run("off-host", func(t *testing.T) {
++		var hits atomic.Int32
++		rig := newContentRig(t, func(w http.ResponseWriter, r *http.Request) { hits.Add(1); _, _ = w.Write([]byte("x")) })
++		rig.finish()
++		mediaHostSuffixes = []string{".myqcloud.com"}
++		if rec := getContent(rig.h, videoTestTaskID); rec.Code != http.StatusBadGateway || hits.Load() != 0 {
++			t.Fatalf("code=%d hits=%d", rec.Code, hits.Load())
++		}
++	})
++	t.Run("redirect", func(t *testing.T) {
++		var hits atomic.Int32
++		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); _, _ = w.Write([]byte("secret")) }))
++		defer target.Close()
++		rig := newContentRig(t, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL+"/x", http.StatusFound) })
++		rig.finish()
++		if rec := getContent(rig.h, videoTestTaskID); rec.Code != http.StatusBadGateway || hits.Load() != 0 || strings.Contains(rec.Body.String(), "secret") {
++			t.Fatalf("code=%d hits=%d body=%s", rec.Code, hits.Load(), rec.Body)
++		}
++	})
++}
++
++func TestVideoContentErrorOmitsSignedURL(t *testing.T) {
++	rig := newContentRig(t, serveBytes("x"))
++	rig.finish()
++	rig.cdn.Close()
++	rec := getContent(rig.h, videoTestTaskID)
++	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "sig=x") {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++}
++
++func TestVideoContentFailedTaskIs409(t *testing.T) {
++	rig := newContentRig(t, serveBytes("x"))
++	rig.f.on = func(videoCall) (int, string) { return 200, videoTaskFailed }
++	rec := getContent(rig.h, videoTestTaskID)
++	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "失败") {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++}
+diff --git a/internal/server/media_logging_test.go b/internal/server/media_logging_test.go
+new file mode 100644
+index 0000000..190f65a
+--- /dev/null
++++ b/internal/server/media_logging_test.go
+@@ -0,0 +1,23 @@
++package server
++
++import (
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestMediaLogRowIncludesModelAccountCreditStatusAndTask(t *testing.T) {
++	withChatLog(t)
++	out := captureStdout(t, func() {
++		logMediaRow(1500*time.Millisecond, &chatStat{
++			model: "cn:minimax-video-h3", mode: "video", uid: "account-12345678", nick: "测试号",
++			status: http.StatusOK, credit: 57.14, hasCredit: true, task: "task-abc",
++		})
++	})
++	for _, want := range []string{"cn:minimax-video-h3", "测试号", "account-", "credit=57.14", "task=task-abc", "| 200 |"} {
++		if !strings.Contains(out, want) {
++			t.Fatalf("媒体日志缺少 %q：%s", want, out)
++		}
++	}
++}
+diff --git a/internal/server/media_models_test.go b/internal/server/media_models_test.go
+new file mode 100644
+index 0000000..5b01f24
+--- /dev/null
++++ b/internal/server/media_models_test.go
+@@ -0,0 +1,67 @@
++package server
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestModelsListGlobalMediaEntriesAndChatFiltering(t *testing.T) {
++	resetModelsCache()
++	t.Cleanup(resetModelsCache)
++	catalog := `{"code":0,"data":{"models":[
++		{"id":"glm-5.2","maxInputTokens":200000,"maxOutputTokens":32000},
++		{"id":"hy-image-3.5","tags":["text-to-image"]},
++		{"id":"minimax-video-h3","tags":["text-to-video","image-to-video"]},
++		{"id":"hunyuan-image-alpha","tags":["text-to-image"]},
++		{"id":"unknown-video-v9","tags":["text-to-video"]}],
++		"agents":[{"name":"cli","models":["glm-5.2","hy-image-3.5","minimax-video-h3"]}]}}`
++	up := &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
++				Body: io.NopCloser(strings.NewReader(catalog))}, nil
++		})},
++		ChatBaseCN: "https://cn.example", BillingBaseCN: "https://cn.example",
++		ChatBaseGlobal: "https://global.example", BillingBaseGlobal: "https://global.example", GlobalEnabled: true,
++	}
++	h := NewHandler(Config{GlobalEnabled: true, Pool: testPoolWith(&auth.Auth{UID: "g1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.workbuddy.ai"}), Upstream: up})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
++	if rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	var resp struct {
++		Data []map[string]any `json:"data"`
++	}
++	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
++	counts := map[string]int{}
++	for _, m := range resp.Data {
++		counts[asString(m["id"])]++
++	}
++	for _, id := range []string{"global:hy-image-3.5", "global:minimax-video-h3", "global:unknown-video-v9", "global:glm-5.2"} {
++		if counts[id] != 1 {
++			t.Fatalf("%s 应恰出现一次，实际 %d：%+v", id, counts[id], resp.Data)
++		}
++	}
++	if counts["global:hunyuan-image-alpha"] != 0 {
++		t.Fatalf("已知只在 cn 有路由的图片模型不该出现在 global：%+v", resp.Data)
++	}
++	for _, m := range resp.Data {
++		id := asString(m["id"])
++		if id == "global:hy-image-3.5" && m["image_generation"] != true {
++			t.Fatalf("hy-image 条目=%v", m)
++		}
++		if id == "global:minimax-video-h3" && m["video_generation"] != true {
++			t.Fatalf("minimax 条目=%v", m)
++		}
++		if id == "global:glm-5.2" && (m["image_generation"] != nil || m["video_generation"] != nil) {
++			t.Fatalf("聊天模型不该带媒体标记：%v", m)
++		}
++	}
++}
+diff --git a/internal/server/media_routes_test.go b/internal/server/media_routes_test.go
+new file mode 100644
+index 0000000..44f7611
+--- /dev/null
++++ b/internal/server/media_routes_test.go
+@@ -0,0 +1,62 @@
++package server
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func TestMediaRoutesRequireAPIKey(t *testing.T) {
++	h := NewHandler(Config{APIKey: "secret", Pool: imagePool(), Upstream: (&videoFake{}).client()})
++	routes := []struct{ method, path string }{
++		{"POST", "/v1/images/generations"},
++		{"POST", "/v1/images/edits"},
++		{"POST", "/v1/videos"},
++		{"POST", "/v1/videos/generations"},
++		{"POST", "/v1/videos/tasks"},
++		{"GET", "/v1/videos/task-1"},
++		{"GET", "/v1/videos/task-1/content"},
++	}
++	for _, rt := range routes {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest(rt.method, rt.path, strings.NewReader(`{}`)))
++		if rec.Code != http.StatusUnauthorized {
++			t.Fatalf("%s %s code=%d want 401", rt.method, rt.path, rec.Code)
++		}
++	}
++}
++
++func TestMediaRoutesAuthenticatedReachHandler(t *testing.T) {
++	f := &videoFake{}
++	h := NewHandler(Config{APIKey: "secret", Pool: imagePool(), Upstream: f.client()})
++	for _, rt := range []struct{ method, path, body string }{
++		{"POST", "/v1/images/generations", `{}`},
++		{"POST", "/v1/images/edits", `{}`},
++		{"POST", "/v1/videos", `{}`},
++		{"POST", "/v1/videos/generations", `{}`},
++		{"POST", "/v1/videos/tasks", `{}`},
++	} {
++		req := httptest.NewRequest(rt.method, rt.path, strings.NewReader(rt.body))
++		req.Header.Set("Authorization", "Bearer secret")
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, req)
++		if rec.Code == http.StatusUnauthorized || rec.Code == http.StatusNotFound {
++			t.Fatalf("%s %s 未到达 handler：%d %s", rt.method, rt.path, rec.Code, rec.Body)
++		}
++	}
++}
++
++func TestVideoTasksPostAndGetShareLookup(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 200, videoTaskRunning }}
++	h := NewHandler(Config{Pool: probePool(1, ""), Upstream: f.client()})
++	h.videoLedger.put("task-post", "a01", "cn", "minimax-video-h3")
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/videos/tasks", strings.NewReader(`{"task_id":"task-post"}`)))
++	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"id":"task-post"`) {
++		t.Fatalf("POST 查询 code=%d body=%s", rec.Code, rec.Body)
++	}
++	if rec := getVideo(t, h, "task-post"); rec.Code != 200 {
++		t.Fatalf("GET 查询 code=%d body=%s", rec.Code, rec.Body)
++	}
++}
+diff --git a/internal/server/metrics.go b/internal/server/metrics.go
+index e0d26f9..70acd3f 100644
+--- a/internal/server/metrics.go
++++ b/internal/server/metrics.go
+@@ -124,7 +124,7 @@ func recordChatMetric(s *chatStat, total time.Duration) {
+ 			mm.genSecSum += gen / 1000.0
+ 		}
+ 	}
+-	if s.hasCredit {
++	if s.hasCredit && !s.noMetricCredit {
+ 		mm.credit += s.credit
+ 	}
+ 
+diff --git a/internal/server/model_access.go b/internal/server/model_access.go
+new file mode 100644
+index 0000000..5150826
+--- /dev/null
++++ b/internal/server/model_access.go
+@@ -0,0 +1,77 @@
++package server
++
++import "strings"
++
++// normalizeHiddenModels 归一化模型黑名单：裸名作用于两域，cn:/global: 只作用于对应域。
++func normalizeHiddenModels(in []string) map[string]struct{} {
++	if len(in) == 0 {
++		return nil
++	}
++	out := make(map[string]struct{}, len(in)*2)
++	for _, model := range in {
++		model = strings.TrimSpace(model)
++		if model == "" {
++			continue
++		}
++		if prefix, bare, ok := strings.Cut(model, ":"); ok && (prefix == "cn" || prefix == "global") {
++			out[prefix+":"+bare] = struct{}{}
++		} else {
++			out["cn:"+model] = struct{}{}
++			out["global:"+model] = struct{}{}
++		}
++	}
++	if len(out) == 0 {
++		return nil
++	}
++	return out
++}
++
++// normalizeAllowedModels 归一化模型白名单；空列表或全空条目表示未启用。
++func normalizeAllowedModels(in []string) (map[string]struct{}, bool) {
++	if len(in) == 0 {
++		return nil, false
++	}
++	out := make(map[string]struct{}, len(in)*2)
++	for _, model := range in {
++		model = strings.TrimSpace(model)
++		if model == "" {
++			continue
++		}
++		if prefix, bare, ok := strings.Cut(model, ":"); ok && (prefix == "cn" || prefix == "global") {
++			out[prefix+":"+bare] = struct{}{}
++		} else {
++			out["cn:"+model] = struct{}{}
++			out["global:"+model] = struct{}{}
++		}
++	}
++	if len(out) == 0 {
++		return nil, false
++	}
++	return out, true
++}
++
++func modelAccessKey(realm, bare string) string {
++	if realm == "" {
++		realm = "cn"
++	}
++	return realm + ":" + bare
++}
++
++func (h *Handler) hiddenModel(realm, bare string) bool {
++	if bare == "" {
++		return false
++	}
++	_, ok := h.modelHidden[modelAccessKey(realm, bare)]
++	return ok
++}
++
++func (h *Handler) allowedModel(realm, bare string) bool {
++	if !h.modelAllowlist {
++		return true
++	}
++	if bare == "" {
++		return false
++	}
++	_, ok := h.modelAllowed[modelAccessKey(realm, bare)]
++	return ok
++}
+diff --git a/internal/server/model_access_test.go b/internal/server/model_access_test.go
+new file mode 100644
+index 0000000..2f302c2
+--- /dev/null
++++ b/internal/server/model_access_test.go
+@@ -0,0 +1,83 @@
++package server
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func TestNormalizeModelAccessLists(t *testing.T) {
++	hidden := normalizeHiddenModels([]string{" glm-5.2 ", "cn:secret", " "})
++	for _, key := range []string{"cn:glm-5.2", "global:glm-5.2", "cn:secret"} {
++		if _, ok := hidden[key]; !ok {
++			t.Fatalf("hidden 缺少 %s：%v", key, hidden)
++		}
++	}
++	if _, ok := hidden["global:secret"]; ok {
++		t.Fatal("cn: 前缀不应作用于 global")
++	}
++	allowed, enabled := normalizeAllowedModels([]string{" glm-5.2 ", "global:hy-image-3.5"})
++	if !enabled {
++		t.Fatal("非空白白名单应启用")
++	}
++	for _, key := range []string{"cn:glm-5.2", "global:glm-5.2", "global:hy-image-3.5"} {
++		if _, ok := allowed[key]; !ok {
++			t.Fatalf("allowed 缺少 %s：%v", key, allowed)
++		}
++	}
++	if _, ok := allowed["cn:hy-image-3.5"]; ok {
++		t.Fatal("global: 前缀不应作用于 cn")
++	}
++	if _, enabled := normalizeAllowedModels([]string{" ", ""}); enabled {
++		t.Fatal("全空白名单应视为未启用")
++	}
++}
++
++func TestChatModelAccessControl(t *testing.T) {
++	calls := 0
++	up := newFakeUpstream(t, func(string) (int, string, bool) {
++		calls++
++		return 200, sseOK, true
++	})
++	h := NewHandler(Config{Pool: imagePool(), Upstream: up, ModelsHidden: []string{"cn:glm-5.2"}})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
++		strings.NewReader(`{"model":"cn:glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
++	if rec.Code != 400 || calls != 0 || !strings.Contains(rec.Body.String(), "hidden") {
++		t.Fatalf("隐藏聊天模型应本地拒绝：code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
++	}
++}
++
++func TestVideosModelAccessControl(t *testing.T) {
++	t.Run("hidden", func(t *testing.T) {
++		f := &videoFake{on: func(videoCall) (int, string) { return 200, videoSubmitOK }}
++		h := NewHandler(Config{Pool: imagePool(), Upstream: f.client(), ModelsHidden: []string{"cn:minimax-video-h3"}})
++		rec := postVideo(t, h, `{"model":"cn:minimax-video-h3","prompt":"x","seconds":4}`)
++		if rec.Code != 400 || len(f.snapshot()) != 0 || !strings.Contains(rec.Body.String(), "hidden") {
++			t.Fatalf("code=%d calls=%d body=%s", rec.Code, len(f.snapshot()), rec.Body)
++		}
++	})
++	t.Run("known image model rejected", func(t *testing.T) {
++		f := &catalogImageFake{postBody: videoSubmitOK}
++		h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++		seedImageAccessCatalog(t, h)
++		rec := postVideo(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x","seconds":4}`)
++		if rec.Code != 400 || len(f.bodies) != 0 || !strings.Contains(rec.Body.String(), "不是视频模型") {
++			t.Fatalf("code=%d posts=%d body=%s", rec.Code, len(f.bodies), rec.Body)
++		}
++	})
++}
++
++func TestMediaModelAccessDoesNotExpandChatRealms(t *testing.T) {
++	const model = "deepseek-v4.1-flash"
++	h, _ := newCrossRealmTestHandler(t, "merge")
++	h.modelHidden = normalizeHiddenModels([]string{"global:" + model})
++	if realm, _, mode := h.ResolveEffectiveModel(model); realm != "cn" || mode != "" {
++		t.Fatalf("hidden global model must not enter merged pool: %q %q", realm, mode)
++	}
++	h.modelHidden = nil
++	h.modelAllowed, h.modelAllowlist = normalizeAllowedModels([]string{"global:" + model})
++	if realm, _, mode := h.ResolveEffectiveModel(model); realm != "global" || mode != "" {
++		t.Fatalf("global-only allowlist: %q %q", realm, mode)
++	}
++}
+diff --git a/internal/server/probe.go b/internal/server/probe.go
+new file mode 100644
+index 0000000..fc3b560
+--- /dev/null
++++ b/internal/server/probe.go
+@@ -0,0 +1,188 @@
++// probe.go 台账缺失任务的有界探测：负缓存、游标、全局限速、故障暂停，绝不罚号。
++package server
++
++import (
++	"context"
++	"errors"
++	"log"
++	"net/http"
++	"sync"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/logfmt"
++	"workbuddy2api/internal/upstream"
++)
++
++var (
++	errProbeSkipped  = errors.New("probe skipped")
++	errProbeNotFound = errors.New("task not found")
++	errProbeNotMine  = errors.New("not this account's task")
++)
++
++type probeConfig struct {
++	max    int
++	budget int
++	retry  time.Duration
++	keep   time.Duration
++	pause  time.Duration
++	missed int
++	label  string
++}
++
++type probeMiss struct {
++	retryAt, expire time.Time
++	cursor          int
++}
++
++type taskProber struct {
++	cfg probeConfig
++
++	mu          sync.Mutex
++	miss        map[string]*probeMiss
++	winStart    time.Time
++	winCount    int
++	pausedUntil time.Time
++}
++
++func newTaskProber(cfg probeConfig) taskProber {
++	return taskProber{cfg: cfg, miss: map[string]*probeMiss{}}
++}
++
++func (p *taskProber) begin(id string, now time.Time) (cursor int, ok bool) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if now.Before(p.pausedUntil) {
++		return 0, false
++	}
++	if m := p.miss[id]; m != nil {
++		if now.Before(m.retryAt) {
++			return 0, false
++		}
++		return m.cursor, true
++	}
++	return 0, true
++}
++
++func (p *taskProber) reserve(n int, now time.Time) int {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if now.Sub(p.winStart) >= time.Minute {
++		p.winStart, p.winCount = now, 0
++	}
++	if left := p.cfg.budget - p.winCount; n > left {
++		n = left
++	}
++	if n < 0 {
++		n = 0
++	}
++	p.winCount += n
++	return n
++}
++
++func (p *taskProber) missed(id string, advanced int, now time.Time) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.miss == nil {
++		p.miss = map[string]*probeMiss{}
++	}
++	m := p.miss[id]
++	if m == nil {
++		if len(p.miss) >= p.cfg.missed {
++			for k, v := range p.miss {
++				if now.After(v.expire) {
++					delete(p.miss, k)
++				}
++			}
++			for k := range p.miss {
++				if len(p.miss) < p.cfg.missed {
++					break
++				}
++				delete(p.miss, k)
++			}
++		}
++		m = &probeMiss{}
++		p.miss[id] = m
++	}
++	m.cursor += advanced
++	m.retryAt, m.expire = now.Add(p.cfg.retry), now.Add(p.cfg.keep)
++}
++
++func (p *taskProber) found(id string) {
++	p.mu.Lock()
++	delete(p.miss, id)
++	p.mu.Unlock()
++}
++
++func (p *taskProber) pause(now time.Time) {
++	p.mu.Lock()
++	p.pausedUntil = now.Add(p.cfg.pause)
++	p.mu.Unlock()
++}
++
++func (h *Handler) probeCandidates() []string {
++	var uids []string
++	for _, st := range h.cfg.Pool.List() {
++		if !st.Disabled {
++			uids = append(uids, st.UID)
++		}
++	}
++	return uids
++}
++
++func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, try func(a *auth.Auth) error) (*auth.Auth, error) {
++	now := time.Now()
++	cursor, ok := p.begin(id, now)
++	if !ok {
++		return nil, errProbeSkipped
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	uids := h.probeCandidates()
++	if len(uids) == 0 {
++		return nil, errProbeNotFound
++	}
++	n := p.reserve(min(p.cfg.max, len(uids)), now)
++	if n == 0 {
++		return nil, errProbeSkipped
++	}
++	tried := 0
++	for i := 0; i < n; i++ {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		tried++
++		a := h.cfg.Pool.AuthByUID(uids[(cursor+i)%len(uids)])
++		if a == nil {
++			continue
++		}
++		err := try(a)
++		if err == nil {
++			p.found(id)
++			return a, nil
++		}
++		if errors.Is(err, errProbeNotMine) {
++			continue
++		}
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		p.pause(time.Now())
++		p.missed(id, tried, time.Now())
++		log.Printf("%s task=%q: 探测被上游拒绝，暂停探测 %s：%v", p.cfg.label, id, p.cfg.pause, err)
++		return nil, err
++	}
++	p.missed(id, tried, time.Now())
++	return nil, errProbeNotFound
++}
++
++func probeNotMine(err error) bool {
++	var ue *upstream.Error
++	return errors.As(err, &ue) && (ue.Status == http.StatusNotFound ||
++		ue.Status == http.StatusForbidden || ue.Status == http.StatusBadRequest)
++}
++
++func probeAdoptLog(label, id string, a *auth.Auth) {
++	log.Printf("%s task=%q: 台账里没有，探测命中账号 %s（已收养）", label, id, logfmt.Label(a.UID, a.Nickname))
++}
+diff --git a/internal/server/videos.go b/internal/server/videos.go
+new file mode 100644
+index 0000000..a93fa0c
+--- /dev/null
++++ b/internal/server/videos.go
+@@ -0,0 +1,1080 @@
++// videos.go 视频生成网关：把上游 /v2/videos/* 异步任务包装成 OpenAI 风格接口。
++//
++// 任务只对提交它的账号可见，因此进程内台账绑定提交账号与查询账号。提交不扣费，
++// completed 时按 usage.credit 只记一次账；重启后可通过有界探测重新收养任务。
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"log"
++	"net/http"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/logfmt"
++	"workbuddy2api/internal/upstream"
++)
++
++const (
++	defaultVideoModel = "cn:minimax-video-h3"
++	videoAttempts     = 3
++	videoWaitDefault  = 15 * time.Minute
++	videoWaitMax      = 30 * time.Minute
++	videoTaskTTL      = 12 * time.Hour
++	videoTaskMax      = 2048
++	videoMaxBody      = 16 << 20
++)
++
++var videoPollInterval = 5 * time.Second
++
++const (
++	videoTaskMinPoll      = 3 * time.Second
++	videoRateLimitBackoff = 30 * time.Second
++)
++
++type videoTaskOwner struct {
++	UID     string
++	Realm   string
++	Model   string
++	Created time.Time
++	Charged bool
++
++	Credit   float64
++	Tokens   int64
++	Duration int64
++	Size     string
++	HasUsage bool
++
++	State    upstream.VideoTaskState
++	HasState bool
++	StateAt  time.Time
++
++	LastQueryAt  time.Time
++	LimitedUntil time.Time
++}
++
++type videoTaskResult struct {
++	Credit   float64
++	Tokens   int64
++	Duration int64
++	Size     string
++}
++
++type videoTaskStore struct {
++	mu      sync.Mutex
++	m       map[string]*videoTaskOwner
++	flights map[string]*videoFlight
++}
++
++func newVideoTaskStore() *videoTaskStore {
++	return &videoTaskStore{m: map[string]*videoTaskOwner{}, flights: map[string]*videoFlight{}}
++}
++
++func (s *videoTaskStore) put(id, uid, realm, model string) {
++	if s == nil || id == "" {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.m[id] = &videoTaskOwner{UID: uid, Realm: realm, Model: model, Created: time.Now()}
++	s.gcLocked()
++}
++
++func (s *videoTaskStore) get(id string) (videoTaskOwner, bool) {
++	if s == nil {
++		return videoTaskOwner{}, false
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	o, ok := s.m[id]
++	if !ok {
++		return videoTaskOwner{}, false
++	}
++	return *o, true
++}
++
++// adopt 只补台账缺失。已完成任务按“重启前大概已记账”处理，避免重复计费。
++func (s *videoTaskStore) adopt(id, uid, realm, model string, charged bool) {
++	if s == nil || id == "" || uid == "" {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if _, ok := s.m[id]; ok {
++		return
++	}
++	s.m[id] = &videoTaskOwner{UID: uid, Realm: realm, Model: model, Created: time.Now(), Charged: charged}
++	s.gcLocked()
++}
++
++func (s *videoTaskStore) claimCharge(id string) bool {
++	if s == nil {
++		return true
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	o, ok := s.m[id]
++	if !ok {
++		return true
++	}
++	if o.Charged {
++		return false
++	}
++	o.Charged = true
++	return true
++}
++
++func (s *videoTaskStore) noteResult(id string, st upstream.VideoTaskState) {
++	if s == nil || id == "" {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	o, ok := s.m[id]
++	if !ok {
++		return
++	}
++	if st.Credit > 0 || st.Tokens > 0 || st.Duration > 0 {
++		o.Credit, o.Tokens, o.Duration, o.HasUsage = st.Credit, st.Tokens, st.Duration, true
++	}
++	if st.Size != "" {
++		o.Size = st.Size
++	}
++}
++
++func (s *videoTaskStore) result(id string) (videoTaskResult, bool) {
++	if s == nil || id == "" {
++		return videoTaskResult{}, false
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	o, ok := s.m[id]
++	if !ok || (!o.HasUsage && o.Size == "") {
++		return videoTaskResult{}, false
++	}
++	return videoTaskResult{Credit: o.Credit, Tokens: o.Tokens, Duration: o.Duration, Size: o.Size}, true
++}
++
++func (s *videoTaskStore) markQuery(id string) {
++	if s == nil || id == "" {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if o, ok := s.m[id]; ok {
++		o.LastQueryAt = time.Now()
++	}
++}
++
++func (s *videoTaskStore) pollWait(id string) time.Duration {
++	if s == nil || id == "" {
++		return 0
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	o, ok := s.m[id]
++	if !ok {
++		return 0
++	}
++	now := time.Now()
++	if o.LimitedUntil.After(now) {
++		return o.LimitedUntil.Sub(now)
++	}
++	if !o.LastQueryAt.IsZero() {
++		if d := videoTaskMinPoll - now.Sub(o.LastQueryAt); d > 0 {
++			return d
++		}
++	}
++	return 0
++}
++
++func (s *videoTaskStore) noteLimited(id string, d time.Duration) {
++	if s == nil || id == "" || d <= 0 {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if o, ok := s.m[id]; ok {
++		o.LimitedUntil = time.Now().Add(d)
++	}
++}
++
++func (s *videoTaskStore) noteState(id string, st upstream.VideoTaskState) {
++	if s == nil || id == "" || st.Status == "" {
++		return
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if o, ok := s.m[id]; ok {
++		o.State, o.HasState, o.StateAt = st, true, time.Now()
++	}
++}
++
++func (s *videoTaskStore) cachedState(id string) (upstream.VideoTaskState, time.Time, bool) {
++	if s == nil || id == "" {
++		return upstream.VideoTaskState{}, time.Time{}, false
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	o, ok := s.m[id]
++	if !ok || !o.HasState {
++		return upstream.VideoTaskState{}, time.Time{}, false
++	}
++	return o.State, o.StateAt, true
++}
++
++type videoFlight struct {
++	done  chan struct{}
++	state upstream.VideoTaskState
++	uid   string
++	nick  string
++	err   error
++}
++
++// pollShared 合并并发同一任务查询，避免密集轮询触发上游 429。
++func (s *videoTaskStore) pollShared(id string, fn func() (upstream.VideoTaskState, string, string, error)) (upstream.VideoTaskState, string, string, error) {
++	return s.pollSharedContext(context.Background(), id, fn)
++}
++
++func (s *videoTaskStore) pollSharedContext(ctx context.Context, id string, fn func() (upstream.VideoTaskState, string, string, error)) (upstream.VideoTaskState, string, string, error) {
++	if s == nil {
++		return fn()
++	}
++	s.mu.Lock()
++	if s.flights == nil {
++		s.flights = map[string]*videoFlight{}
++	}
++	if f, ok := s.flights[id]; ok {
++		s.mu.Unlock()
++		select {
++		case <-f.done:
++			return f.state, f.uid, f.nick, f.err
++		case <-ctx.Done():
++			return upstream.VideoTaskState{}, "", "", ctx.Err()
++		}
++	}
++	f := &videoFlight{done: make(chan struct{})}
++	s.flights[id] = f
++	s.mu.Unlock()
++
++	func() {
++		defer func() {
++			if r := recover(); r != nil {
++				f.err = fmt.Errorf("video poll panic: %v", r)
++			}
++			s.mu.Lock()
++			delete(s.flights, id)
++			s.mu.Unlock()
++			close(f.done)
++		}()
++		f.state, f.uid, f.nick, f.err = fn()
++	}()
++	return f.state, f.uid, f.nick, f.err
++}
++
++func (s *videoTaskStore) gcLocked() {
++	if len(s.m) <= videoTaskMax {
++		cut := time.Now().Add(-videoTaskTTL)
++		for id, o := range s.m {
++			if o.Created.Before(cut) {
++				delete(s.m, id)
++			}
++		}
++		return
++	}
++	type pair struct {
++		id string
++		at time.Time
++	}
++	all := make([]pair, 0, len(s.m))
++	for id, o := range s.m {
++		all = append(all, pair{id, o.Created})
++	}
++	for i := 1; i < len(all); i++ {
++		for j := i; j > 0 && all[j].at.Before(all[j-1].at); j-- {
++			all[j], all[j-1] = all[j-1], all[j]
++		}
++	}
++	drop := len(all) - videoTaskMax*3/4
++	for i := 0; i < drop; i++ {
++		delete(s.m, all[i].id)
++	}
++}
++
++func (h *Handler) generationModel(realm, bare string) (upstream.ModelInfo, bool) {
++	if h.cfg.Upstream == nil {
++		return upstream.ModelInfo{}, false
++	}
++	for _, mi := range h.cfg.Upstream.GenerationModels(realm) {
++		if mi.ID == bare {
++			return mi, true
++		}
++	}
++	return upstream.ModelInfo{}, false
++}
++
++func (h *Handler) firstAllowedGenerationVideo() (string, string, bool) {
++	if !h.modelAllowlist || h.cfg.Upstream == nil {
++		return "", "", false
++	}
++	realms := []string{"cn"}
++	if h.cfg.GlobalEnabled {
++		realms = append(realms, "global")
++	}
++	for _, realm := range realms {
++		for _, mi := range h.cfg.Upstream.GenerationModels(realm) {
++			if mi.GenerationKind != "video" || h.hiddenModel(realm, mi.ID) || !h.allowedModel(realm, mi.ID) {
++				continue
++			}
++			return realm, mi.ID, true
++		}
++	}
++	return "", "", false
++}
++
++func (h *Handler) videoModel(model string) (string, string, error) {
++	named := strings.TrimSpace(model) != ""
++	if !named {
++		model = defaultVideoModel
++	}
++	realm, bare := resolveModel(model)
++	if !h.allowedModel(realm, bare) {
++		if named {
++			return "", "", errors.New("model is not in the gateway allowlist, try another model")
++		}
++		fr, fb, ok := h.firstAllowedGenerationVideo()
++		if !ok {
++			return "", "", errors.New("model is not in the gateway allowlist, try another model")
++		}
++		realm, bare = fr, fb
++	}
++	if h.hiddenModel(realm, bare) {
++		return "", "", errors.New("model is hidden by gateway configuration, try another model")
++	}
++	if mi, ok := h.generationModel(realm, bare); ok && mi.GenerationKind != "video" {
++		return "", "", fmt.Errorf("%s 不是视频模型（kind=%s）；视频模型：cn:minimax-video-h3 / cn:kling-video-v3", bare, mi.GenerationKind)
++	}
++	return realm, bare, nil
++}
++
++// videos 提交出视频任务：POST /v1/videos 与 POST /v1/videos/generations。
++func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
++	start := time.Now()
++	raw, err := io.ReadAll(io.LimitReader(r.Body, videoMaxBody+1))
++	if err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
++		return
++	}
++	if len(raw) > videoMaxBody {
++		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "invalid_request", "视频请求体超过 16 MiB 上限")
++		return
++	}
++	req, err := videoRequest(raw)
++	if err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
++		return
++	}
++	prompt, _ := req["prompt"].(string)
++	if strings.TrimSpace(prompt) == "" {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
++			`prompt is required（例：{"model":"`+defaultVideoModel+`","prompt":"一只猫在草地上奔跑","seconds":4}）`)
++		return
++	}
++	model, _ := req["model"].(string)
++	realm, bare, err := h.videoModel(model)
++	if err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", err.Error())
++		return
++	}
++
++	syncWait, waitSet := h.videoWait(req)
++	body, err := videoUpstreamBody(req, bare)
++	if err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
++		return
++	}
++	out, err := json.Marshal(body)
++	if err != nil {
++		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
++		return
++	}
++
++	st := &chatStat{start: start, model: bare, mode: "video", toks: -1}
++	defer st.done()
++	tried := map[string]bool{}
++	var lastErr error
++	for attempt := 0; attempt < videoAttempts; attempt++ {
++		if r.Context().Err() != nil {
++			lastErr = r.Context().Err()
++			st.status = 499
++			break
++		}
++		a := h.cfg.Pool.PickExcludingForRealm(tried, bare, realm)
++		if a == nil {
++			break
++		}
++		tried[a.UID] = true
++		st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
++
++		data, err := h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
++		if err != nil {
++			lastErr = err
++			var ue *upstream.Error
++			if errors.As(err, &ue) {
++				if h.mediaRequestRejected(a.UID, bare, ue) {
++					status := ue.Status
++					if status < 400 {
++						status = http.StatusBadRequest
++					}
++					st.status = status
++					writeOpenAIError(w, status, "upstream_error", ue.Msg)
++					return
++				}
++			}
++			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
++			continue
++		}
++
++		taskID, taskStatus := upstream.ParseVideoSubmit(data)
++		if taskID == "" {
++			lastErr = fmt.Errorf("上游提交回执缺少任务 id：%s", clipText(string(data), 200))
++			log.Printf("videos %s model=%s: %v", logfmt.Label(a.UID, a.Nickname), bare, lastErr)
++			continue
++		}
++		h.cfg.Pool.NoteSuccess(a.UID)
++		st.status = http.StatusOK
++		st.task = taskID
++		h.videoLedger.put(taskID, a.UID, realm, bare)
++		seed := videoTaskStateFromSubmit(taskStatus)
++		if seed.Status == "" {
++			seed.Status = "queued"
++		}
++		h.videoLedger.noteState(taskID, seed)
++		log.Printf("videos %s model=%s: 任务已提交 task=%s status=%s", logfmt.Label(a.UID, a.Nickname), bare, taskID, taskStatus)
++
++		if !waitSet || syncWait <= 0 {
++			writeJSON(w, http.StatusOK, videoTaskPayload(taskID, seed, model, h.videoLedger))
++			return
++		}
++		final, perr := h.awaitVideo(r.Context(), a, taskID, syncWait)
++		if r.Context().Err() != nil {
++			st.status = 499
++			log.Printf("videos task=%s: 客户端断开，停止同步等待（任务已提交，可继续查询）", taskID)
++			return
++		}
++		if perr != nil {
++			log.Printf("videos task=%s 等待失败：%v（任务已提交，可继续查询）", taskID, perr)
++			pending := upstream.VideoTaskState{Status: "queued"}
++			st.status = http.StatusAccepted
++			writeJSON(w, http.StatusAccepted, videoTaskPayload(taskID, pending, model, h.videoLedger))
++			return
++		}
++		if !final.Done() {
++			st.status = http.StatusAccepted
++			writeJSON(w, http.StatusAccepted, videoTaskPayload(taskID, final, model, h.videoLedger))
++			return
++		}
++		if !final.Succeeded() {
++			st.status = http.StatusBadGateway
++			writeOpenAIErrorHint(w, http.StatusBadGateway, "video_failed",
++				"上游出片失败："+final.ErrorText, "任务 "+taskID+" 已终止（failed），可重新提交")
++			return
++		}
++		if h.videoLedger.claimCharge(taskID) {
++			h.recordVideoUsage(st, realm, a.UID, bare, taskID, final)
++		}
++		st.status = http.StatusOK
++		writeJSON(w, http.StatusOK, videoTaskPayload(taskID, final, model, h.videoLedger))
++		return
++	}
++
++	status, code := http.StatusBadGateway, "upstream_error"
++	var ue *upstream.Error
++	switch {
++	case len(tried) == 0:
++		status, code = http.StatusServiceUnavailable, "no_account"
++		if lastErr == nil {
++			lastErr = fmt.Errorf("没有可用的 %s 账号（视频只在 %s 域出片）", realm, realm)
++		}
++	case errors.As(lastErr, &ue) && ue.Status >= 400:
++		status = ue.Status
++	}
++	if st.status == 0 {
++		st.status = status
++	}
++	log.Printf("videos model=%s realm=%s: 提交全部失败（%d 个账号）：%v", bare, realm, len(tried), lastErr)
++	writeOpenAIError(w, status, code, lastErr.Error())
++}
++
++func videoRequest(raw []byte) (map[string]any, error) {
++	var req map[string]any
++	if err := json.Unmarshal(raw, &req); err != nil || req == nil {
++		return nil, errors.New("invalid JSON body（视频生成只收 application/json）")
++	}
++	return req, nil
++}
++
++// videoUpstreamBody 转换客户端字段：image/last_image 改 URL 键，参考素材字符串数组改
++// 对象数组，resolution/aspect_ratio/enable_audio 收进 extra_parameters；wait 与
++// timeout_seconds 是网关开关，不下发。
++func videoUpstreamBody(req map[string]any, bare string) (map[string]any, error) {
++	out := map[string]any{"model": bare}
++	extra := map[string]any{}
++	if m, ok := req["extra_parameters"].(map[string]any); ok {
++		for k, v := range m {
++			extra[k] = v
++		}
++	}
++	for _, k := range []string{"resolution", "aspect_ratio", "enable_audio"} {
++		if v, ok := req[k]; ok && v != nil && v != "" {
++			extra[k] = v
++		}
++	}
++	if v, ok := req["watermark"].(bool); ok {
++		out["watermark"] = v
++	} else {
++		out["watermark"] = true
++	}
++	if s, _ := req["image"].(string); s != "" {
++		out["image_url"] = s
++	}
++	if s, _ := req["last_image"].(string); s != "" {
++		out["last_image_url"] = s
++	}
++	for client, urlKey := range map[string]string{
++		"reference_images": "image_url",
++		"reference_videos": "video_url",
++		"reference_audios": "audio_url",
++	} {
++		raw, ok := req[client]
++		if !ok || raw == nil {
++			continue
++		}
++		delete(req, client)
++		if items, ok := raw.([]any); ok {
++			if conv := referenceItems(items, urlKey); len(conv) > 0 {
++				out[client] = conv
++			}
++		}
++	}
++	if ref, ok := req["input_reference"].(map[string]any); ok {
++		if u, _ := ref["image_url"].(string); u != "" && out["image_url"] == nil {
++			out["image_url"] = u
++		}
++		delete(req, "input_reference")
++	}
++	if s, ok := req["seconds"].(string); ok {
++		if n, err := strconv.Atoi(s); err == nil {
++			req["seconds"] = n
++		}
++	}
++	if s, _ := req["size"].(string); s != "" {
++		if _, given := extra["aspect_ratio"]; !given {
++			if ar := aspectFromSize(s); ar != "" {
++				extra["aspect_ratio"] = ar
++			}
++		}
++		delete(req, "size")
++	}
++	for k, v := range req {
++		switch k {
++		case "extra_parameters", "resolution", "aspect_ratio", "enable_audio",
++			"wait", "timeout_seconds", "model", "image", "last_image":
++			continue
++		}
++		if v != nil {
++			out[k] = v
++		}
++	}
++	if len(extra) > 0 {
++		out["extra_parameters"] = extra
++	}
++	return out, nil
++}
++
++func referenceItems(items []any, urlKey string) []map[string]any {
++	out := make([]map[string]any, 0, len(items))
++	for _, it := range items {
++		var url string
++		switch v := it.(type) {
++		case string:
++			url = v
++		case map[string]any:
++			if s, _ := v[urlKey].(string); s != "" {
++				url = s
++			} else if s, _ := v["url"].(string); s != "" {
++				url = s
++			}
++		}
++		if url != "" {
++			out = append(out, map[string]any{urlKey: url})
++		}
++	}
++	return out
++}
++
++func aspectFromSize(s string) string {
++	var w, h int
++	if n, _ := fmt.Sscanf(s, "%dx%d", &w, &h); n != 2 || w <= 0 || h <= 0 {
++		return ""
++	}
++	switch {
++	case w == h:
++		return "1:1"
++	case w > h:
++		return "16:9"
++	default:
++		return "9:16"
++	}
++}
++
++func (h *Handler) videoWait(req map[string]any) (time.Duration, bool) {
++	wait, _ := req["wait"].(bool)
++	if !wait {
++		return 0, false
++	}
++	limit := videoWaitDefault
++	if v, ok := req["timeout_seconds"]; ok {
++		if n, ok := numberToInt(v); ok && n > 0 {
++			limit = time.Duration(n) * time.Second
++			if limit > videoWaitMax {
++				limit = videoWaitMax
++			}
++		}
++	}
++	return limit, true
++}
++
++func (h *Handler) awaitVideo(ctx context.Context, a *auth.Auth, taskID string, wait time.Duration) (upstream.VideoTaskState, error) {
++	ctx, cancel := context.WithTimeout(ctx, wait)
++	defer cancel()
++	deadline := time.Now().Add(wait)
++	var last upstream.VideoTaskState
++	for {
++		state, _, _, err := h.videoLedger.pollSharedContext(ctx, taskID, func() (upstream.VideoTaskState, string, string, error) {
++			h.videoLedger.markQuery(taskID)
++			data, err := h.cfg.Upstream.VideoTaskContext(ctx, a, taskID)
++			if err != nil {
++				return upstream.VideoTaskState{}, a.UID, a.Nickname, err
++			}
++			st := upstream.ParseVideoTask(data)
++			st.ID = taskID
++			return st, a.UID, a.Nickname, nil
++		})
++		if err != nil {
++			return last, err
++		}
++		last = state
++		h.videoLedger.noteResult(taskID, last)
++		h.videoLedger.noteState(taskID, last)
++		if last.Done() {
++			return last, nil
++		}
++		if time.Now().Add(videoPollInterval).After(deadline) {
++			return last, nil
++		}
++		t := time.NewTimer(videoPollInterval)
++		select {
++		case <-ctx.Done():
++			t.Stop()
++			return last, ctx.Err()
++		case <-t.C:
++		}
++	}
++}
++
++func (h *Handler) videoTask(w http.ResponseWriter, r *http.Request) {
++	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/videos/"), "/")
++	if id == "" || id == "tasks" || id == "generations" {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "缺少 task_id：GET /v1/videos/{task_id}")
++		return
++	}
++	h.pollVideoTask(w, r, id)
++}
++
++func (h *Handler) videoTasks(w http.ResponseWriter, r *http.Request) {
++	raw, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
++	if err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
++		return
++	}
++	var req struct {
++		TaskID string `json:"task_id"`
++		ID     string `json:"id"`
++	}
++	if err := json.Unmarshal(raw, &req); err != nil {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "invalid JSON body")
++		return
++	}
++	id := strings.TrimSpace(req.TaskID)
++	if id == "" {
++		id = strings.TrimSpace(req.ID)
++	}
++	if id == "" {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "task_id is required")
++		return
++	}
++	h.pollVideoTask(w, r, id)
++}
++
++func (h *Handler) videoContent(w http.ResponseWriter, r *http.Request) {
++	id := strings.TrimSuffix(strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/videos/"), "/"), "/content")
++	h.pollVideoTask(w, r, id, videoPollOpts{noProbe: true, serve: h.serveVideoContent})
++}
++
++func (h *Handler) serveVideoContent(w http.ResponseWriter, r *http.Request, st *chatStat, taskID string, state upstream.VideoTaskState) {
++	fail := func(status int, code, msg, hint string) {
++		st.status = status
++		writeOpenAIErrorHint(w, status, code, msg, hint)
++	}
++	recheck := "GET /v1/videos/" + taskID + " 复查"
++	if !state.Succeeded() {
++		msg := "任务还没有出片"
++		if state.Done() {
++			msg = "任务已失败，没有成品"
++		}
++		fail(http.StatusConflict, "video_not_ready", msg, "GET /v1/videos/"+taskID+" 查到 completed 再来取字节")
++		return
++	}
++	if len(state.URLs) == 0 {
++		fail(http.StatusBadGateway, "upstream_error", "任务已完成但上游没给成品直链", recheck)
++		return
++	}
++	resp, err := openMedia(r.Context(), state.URLs[0])
++	if errors.Is(err, errMediaBusy) {
++		w.Header().Set("Retry-After", "5")
++		fail(http.StatusServiceUnavailable, "media_busy", err.Error(), "稍后重试，或直接用 GET /v1/videos/"+taskID+" 里的直链下载")
++		return
++	}
++	if err != nil {
++		hint := recheck
++		var se *mediaStatusError
++		if errors.As(err, &se) {
++			hint = "签名直链一般 12 小时有效，过期请用 " + recheck
++		}
++		log.Printf("videos task=%q: 取成品失败：%v", taskID, err)
++		fail(http.StatusBadGateway, "upstream_error", "取成品失败："+err.Error(), hint)
++		return
++	}
++	defer resp.Body.Close()
++	n := resp.ContentLength
++	switch {
++	case n == 0:
++		fail(http.StatusBadGateway, "upstream_error", "成品直链回了空内容", recheck)
++		return
++	case n > videoContentMax:
++		fail(http.StatusBadGateway, "upstream_error",
++			fmt.Sprintf("成品 %d 字节，超过转发上限 %d MiB，不转发；请直接用 GET /v1/videos/%s 里的直链下载", n, videoContentMax>>20, taskID), "")
++		return
++	}
++	ct := resp.Header.Get("Content-Type")
++	if ct == "" {
++		ct = "video/mp4"
++	}
++	w.Header().Set("Content-Type", ct)
++	if n > 0 {
++		w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
++	}
++	w.WriteHeader(http.StatusOK)
++	st.status = http.StatusOK
++	if r.Method == http.MethodHead {
++		return
++	}
++	copyFailed := func(written int64, err error) {
++		if r.Context().Err() != nil {
++			st.status = 499
++			return
++		}
++		st.status = http.StatusBadGateway
++		log.Printf("videos task=%q: 成品转发中断（已转 %d 字节，上限 %d MiB）：%v", taskID, written, videoContentMax>>20, err)
++	}
++	if n > 0 {
++		if written, err := io.Copy(w, resp.Body); err != nil {
++			copyFailed(written, err)
++		}
++		return
++	}
++	written, err := io.Copy(w, io.LimitReader(resp.Body, videoContentMax+1))
++	if written > videoContentMax {
++		err = &mediaTooLargeError{limit: videoContentMax}
++	}
++	if err != nil {
++		copyFailed(written, err)
++		panic(http.ErrAbortHandler)
++	}
++}
++
++const videoNotFoundHint = "任务只对提交它的账号可见；网关重启后台账会清空，仍可用同一 task_id 重试（会有限次地逐个账号探测）"
++
++func writeVideoNotFound(w http.ResponseWriter, taskID, hint string) {
++	writeOpenAIErrorHint(w, http.StatusNotFound, "task_not_found", "查不到任务 "+taskID, hint)
++}
++
++func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth) (upstream.VideoTaskState, string, string, error) {
++	data, err := h.cfg.Upstream.VideoTaskContext(ctx, a, taskID)
++	if err != nil {
++		return upstream.VideoTaskState{}, a.UID, a.Nickname, err
++	}
++	state := upstream.ParseVideoTask(data)
++	if state.ID == "" {
++		state.ID = taskID
++	}
++	return state, a.UID, a.Nickname, nil
++}
++
++type videoPollOpts struct {
++	noProbe bool
++	serve   func(w http.ResponseWriter, r *http.Request, st *chatStat, taskID string, state upstream.VideoTaskState)
++}
++
++func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID string, opts ...videoPollOpts) {
++	var opt videoPollOpts
++	if len(opts) > 0 {
++		opt = opts[0]
++	}
++	reply := func(st *chatStat, state upstream.VideoTaskState, model string) {
++		if state.Tokens > 0 {
++			st.toks, st.hasUsage = int(state.Tokens), true
++		}
++		if state.Credit > 0 {
++			st.credit, st.hasCredit = state.Credit, true
++		}
++		if opt.serve != nil {
++			opt.serve(w, r, st, taskID, state)
++			return
++		}
++		st.status = http.StatusOK
++		writeJSON(w, http.StatusOK, videoTaskPayload(taskID, state, model, h.videoLedger))
++	}
++	st := &chatStat{start: time.Now(), model: "", mode: "video", toks: -1}
++	defer st.done()
++
++	owner, known := h.videoLedger.get(taskID)
++	if !known {
++		if opt.noProbe {
++			st.status = http.StatusNotFound
++			writeVideoNotFound(w, taskID, videoNotFoundHint)
++			return
++		}
++		h.pollUnknownVideoTask(r.Context(), w, st, taskID)
++		return
++	}
++	realm := owner.Realm
++	if realm == "" {
++		realm = "cn"
++	}
++	if cached, _, ok := h.videoLedger.cachedState(taskID); ok && cached.Done() {
++		st.uid, st.nick, st.model, st.task = owner.UID, "", owner.Model, taskID
++		if a := h.cfg.Pool.AuthByUID(owner.UID); a != nil {
++			st.nick, st.line = a.Nickname, a.ProxyName
++		}
++		st.noMetricCredit = true
++		reply(st, cached, requestedModel(owner.Model, realm))
++		return
++	}
++	if h.videoLedger.pollWait(taskID) > 0 {
++		if cached, _, ok := h.videoLedger.cachedState(taskID); ok {
++			st.uid, st.model, st.task = owner.UID, owner.Model, taskID
++			if a := h.cfg.Pool.AuthByUID(owner.UID); a != nil {
++				st.nick, st.line = a.Nickname, a.ProxyName
++			}
++			st.noMetricCredit = true
++			reply(st, cached, requestedModel(owner.Model, realm))
++			return
++		}
++	}
++
++	acct := h.cfg.Pool.AuthByUID(owner.UID)
++	if acct == nil {
++		st.status = http.StatusNotFound
++		writeVideoNotFound(w, taskID, videoNotFoundHint)
++		return
++	}
++	state, uid, nick, err := h.videoLedger.pollSharedContext(r.Context(), taskID, func() (upstream.VideoTaskState, string, string, error) {
++		h.videoLedger.markQuery(taskID)
++		return h.queryVideoTask(r.Context(), taskID, acct)
++	})
++	if err == nil {
++		st.uid, st.nick, st.line, st.model, st.task = uid, nick, acct.ProxyName, owner.Model, taskID
++		h.videoLedger.noteResult(taskID, state)
++		h.videoLedger.noteState(taskID, state)
++		charged := false
++		if state.Succeeded() && h.videoLedger.claimCharge(taskID) {
++			h.recordVideoUsage(st, realm, uid, owner.Model, taskID, state)
++			charged = true
++		}
++		st.noMetricCredit = !charged
++		reply(st, state, requestedModel(owner.Model, realm))
++		return
++	}
++	if r.Context().Err() != nil {
++		st.status = 499
++		return
++	}
++
++	var ue *upstream.Error
++	if errors.As(err, &ue) && ue.Status == http.StatusTooManyRequests {
++		st.uid, st.nick, st.task = uid, nick, taskID
++		h.videoLedger.noteLimited(taskID, videoRateLimitBackoff)
++		if cached, _, ok := h.videoLedger.cachedState(taskID); ok {
++			st.model = owner.Model
++			st.noMetricCredit = true
++			reply(st, cached, requestedModel(owner.Model, realm))
++			return
++		}
++		st.status = http.StatusTooManyRequests
++		writeOpenAIErrorHint(w, http.StatusTooManyRequests, "upstream_error", ue.Msg,
++			"上游对同一账号的密集查询限流：隔几秒再查；提交时用 wait=false 拿 task_id 更省心")
++		return
++	}
++
++	status, code := http.StatusNotFound, "task_not_found"
++	if errors.As(err, &ue) && ue.Status >= 400 {
++		status, code = ue.Status, "upstream_error"
++	}
++	st.status = status
++	log.Printf("videos task=%s: 查询失败：%v", taskID, err)
++	writeOpenAIErrorHint(w, status, code, "查不到任务 "+taskID, videoNotFoundHint)
++}
++
++func (h *Handler) recordVideoUsage(st *chatStat, realm, uid, bare, taskID string, state upstream.VideoTaskState) {
++	if bare == "" {
++		// 重启后探测收养的任务无法从 task id 反推模型；仍必须记录实扣，
++		// 用明确的未知模型桶而不是丢弃这笔账。
++		bare = "unknown-video"
++	}
++	st.model = bare
++	h.videoLedger.noteResult(taskID, state)
++	st.status = http.StatusOK
++	if state.Tokens > 0 {
++		st.toks = int(state.Tokens)
++		st.hasUsage = true
++	}
++	if state.Credit > 0 {
++		st.credit, st.hasCredit = state.Credit, true
++		h.cfg.Pool.NoteMediaCost(uid, bare, state.Credit, int(state.Tokens))
++	}
++	log.Printf("videos %s model=%s: 出片 task=%s %ds credit=%.2f realm=%s",
++		logfmt.Label(uid, st.nick), bare, taskID, state.Duration, state.Credit, realm)
++}
++
++func videoTaskStateFromSubmit(status string) upstream.VideoTaskState {
++	return upstream.VideoTaskState{Status: status}
++}
++
++func videoTaskPayload(taskID string, state upstream.VideoTaskState, model string, ledger *videoTaskStore) map[string]any {
++	if res, ok := ledger.result(taskID); ok {
++		if state.Credit <= 0 && res.Credit > 0 {
++			state.Credit, state.Tokens = res.Credit, res.Tokens
++			if state.Duration <= 0 {
++				state.Duration = res.Duration
++			}
++		}
++		if state.Size == "" {
++			state.Size = res.Size
++		}
++	}
++	out := map[string]any{
++		"id":                    taskID,
++		"object":                "video",
++		"task_id":               taskID,
++		"status":                openAIVideoStatus(state.Status),
++		"progress":              videoProgress(state),
++		"created_at":            state.CreatedAt,
++		"expires_at":            nil,
++		"remixed_from_video_id": nil,
++		"error":                 nil,
++	}
++	if model != "" {
++		out["model"] = model
++	}
++	if state.CompletedAt > 0 {
++		out["completed_at"] = state.CompletedAt
++	}
++	if state.Size != "" {
++		out["size"] = state.Size
++	}
++	if state.Duration > 0 {
++		out["seconds"] = strconv.FormatInt(state.Duration, 10)
++	}
++	if len(state.URLs) > 0 {
++		items := make([]map[string]any, 0, len(state.URLs))
++		for _, u := range state.URLs {
++			items = append(items, map[string]any{"url": u})
++		}
++		out["data"] = items
++		out["videos"] = items
++	}
++	if state.Credit > 0 {
++		out["usage"] = map[string]any{
++			"credit":                   state.Credit,
++			"output_video_tokens":      state.Tokens,
++			"output_video_duration":    state.Duration,
++			"output_video_coefficient": state.Coefficient,
++		}
++	}
++	switch {
++	case state.Succeeded():
++		out["hint"] = "视频地址是签名直链（约 12 小时有效）；需要长期保存请自行落盘，或 GET /v1/videos/" + taskID + "/content 取字节。"
++	case state.Done():
++		out["error"] = map[string]any{"code": "video_failed", "message": state.ErrorText}
++	default:
++		out["hint"] = "任务未完成：GET /v1/videos/" + taskID + " 继续查（或 POST /v1/videos/tasks {\"task_id\":\"" + taskID + "\"}）"
++	}
++	return out
++}
++
++func openAIVideoStatus(s string) string {
++	switch s {
++	case "", "queued", "pending", "created":
++		return "queued"
++	case "completed", "succeeded", "success":
++		return "completed"
++	case "failed", "error":
++		return "failed"
++	}
++	return "in_progress"
++}
++
++func videoProgress(state upstream.VideoTaskState) int {
++	if state.Succeeded() {
++		return 100
++	}
++	return 0
++}
++
++func clipText(s string, n int) string {
++	if len(s) <= n {
++		return s
++	}
++	return logfmt.Truncate(s, n) + "…"
++}
++
++func numberToInt(v any) (int, bool) {
++	switch n := v.(type) {
++	case float64:
++		return int(n), true
++	case int:
++		return n, true
++	case int64:
++		return int(n), true
++	case json.Number:
++		i, err := n.Int64()
++		return int(i), err == nil
++	}
++	return 0, false
++}
++
++func requestedModel(bare, realm string) string {
++	if bare == "" {
++		return ""
++	}
++	return realm + ":" + bare
++}
+diff --git a/internal/server/videos_cancel_test.go b/internal/server/videos_cancel_test.go
+new file mode 100644
+index 0000000..02739c7
+--- /dev/null
++++ b/internal/server/videos_cancel_test.go
+@@ -0,0 +1,84 @@
++package server
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/upstream"
++)
++
++func TestVideoSyncWaitStopsWhenClientGone(t *testing.T) {
++	fastVideoPoll(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		switch c.Path {
++		case "/v2/videos/generations":
++			return 200, videoSubmitOK
++		case "/v2/videos/tasks":
++			cancel()
++			return 200, videoTaskRunning
++		}
++		return 404, `{"code":404,"msg":"unexpected"}`
++	}}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	req := httptest.NewRequest("POST", "/v1/videos/generations",
++		strings.NewReader(`{"prompt":"x","seconds":4,"wait":true,"timeout_seconds":60}`)).WithContext(ctx)
++	done := make(chan struct{})
++	go func() {
++		h.ServeHTTP(httptest.NewRecorder(), req)
++		close(done)
++	}()
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("客户端断开后同步等待没有停下")
++	}
++	polls := f.count("/v2/videos/tasks")
++	time.Sleep(50 * time.Millisecond)
++	if got := f.count("/v2/videos/tasks"); got != polls {
++		t.Fatalf("handler 返回后仍在轮询：%d → %d", polls, got)
++	}
++	if _, ok := h.videoLedger.get(videoTestTaskID); !ok {
++		t.Fatal("任务已提交，应留在台账里")
++	}
++}
++
++func TestVideoSyncWaitCancelsInFlightQuery(t *testing.T) {
++	fastVideoPoll(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	started := make(chan struct{})
++	up := &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			if r.URL.Path == "/v2/videos/generations" {
++				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
++					Body: io.NopCloser(strings.NewReader(videoSubmitOK))}, nil
++			}
++			close(started)
++			<-r.Context().Done()
++			return nil, r.Context().Err()
++		})},
++		ChatBaseCN: "https://cn.example", BillingBaseCN: "https://cn.example",
++	}
++	h := NewHandler(Config{Pool: probePool(1, ""), Upstream: up})
++	req := httptest.NewRequest("POST", "/v1/videos/generations",
++		strings.NewReader(`{"prompt":"x","seconds":4,"wait":true,"timeout_seconds":60}`)).WithContext(ctx)
++	done := make(chan struct{})
++	go func() { h.ServeHTTP(httptest.NewRecorder(), req); close(done) }()
++	<-started
++	cancel()
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("客户端取消后，在途上游查询没有随 context 终止")
++	}
++	if _, ok := h.videoLedger.get(videoTestTaskID); !ok {
++		t.Fatal("任务已提交，应留在台账里")
++	}
++}
+diff --git a/internal/server/videos_openai_spec_test.go b/internal/server/videos_openai_spec_test.go
+new file mode 100644
+index 0000000..bf246d0
+--- /dev/null
++++ b/internal/server/videos_openai_spec_test.go
+@@ -0,0 +1,127 @@
++package server
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/upstream"
++)
++
++func TestVideoPayloadMatchesOpenAISpec(t *testing.T) {
++	cases := []struct {
++		state  upstream.VideoTaskState
++		status string
++	}{
++		{upstream.VideoTaskState{Status: "queued"}, "queued"},
++		{upstream.VideoTaskState{Status: "running"}, "in_progress"},
++		{upstream.VideoTaskState{Status: "succeeded"}, "completed"},
++		{upstream.VideoTaskState{Status: "completed"}, "completed"},
++		{upstream.VideoTaskState{Status: "failed", ErrorText: "内容审核未通过"}, "failed"},
++	}
++	for _, c := range cases {
++		got := videoTaskPayload("t1", c.state, "cn:minimax-video-h3", &videoTaskStore{})
++		if got["status"] != c.status || got["object"] != "video" {
++			t.Fatalf("state=%q payload=%v", c.state.Status, got)
++		}
++		if _, ok := got["progress"].(int); !ok {
++			t.Fatalf("progress 必须是数字：%#v", got["progress"])
++		}
++		if got["remixed_from_video_id"] != nil || got["expires_at"] != nil {
++			t.Fatalf("未知字段应给 null：%#v", got)
++		}
++	}
++	done := videoTaskPayload("t2", upstream.VideoTaskState{
++		Status: "completed", Duration: 4, Size: "768P", Credit: 57.14, URLs: []string{"https://cos.example/v.mp4"},
++	}, "cn:minimax-video-h3", &videoTaskStore{})
++	if done["seconds"] != "4" || done["progress"] != 100 || done["error"] != nil {
++		t.Fatalf("done=%v", done)
++	}
++	failed := videoTaskPayload("t3", upstream.VideoTaskState{Status: "failed", ErrorText: "boom"}, "", &videoTaskStore{})
++	e, ok := failed["error"].(map[string]any)
++	if !ok || e["message"] != "boom" {
++		t.Fatalf("failed error=%#v", failed["error"])
++	}
++}
++
++func TestVideoOpenAIPathAcceptsSpecBody(t *testing.T) {
++	fastVideoPoll(t)
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		switch c.Path {
++		case "/v2/videos/generations":
++			return 200, `{"code":0,"data":{"id":"task-1","status":"queued"}}`
++		case "/v2/videos/tasks":
++			return 200, `{"code":0,"data":{"id":"task-1","status":"completed","video_url":"https://cos.example/v.mp4","usage":{"credit":57.14}}}`
++		}
++		return 404, videoNotMine
++	}}
++	h := NewHandler(Config{Pool: probePool(2, ""), Upstream: f.client()})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/videos", strings.NewReader(
++		`{"model":"cn:minimax-video-h3","prompt":"一只猫","seconds":"4","size":"1280x720",`+
++			`"input_reference":{"image_url":"https://img.example/a.png"},"wait":true}`)))
++	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"status":"completed"`) {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	var sent map[string]any
++	for _, c := range f.snapshot() {
++		if c.Path == "/v2/videos/generations" {
++			_ = json.Unmarshal([]byte(c.Body), &sent)
++		}
++	}
++	if sent["seconds"] != float64(4) || sent["image_url"] != "https://img.example/a.png" {
++		t.Fatalf("OpenAI 字段转换错：%v", sent)
++	}
++	if _, bad := sent["size"]; bad {
++		t.Fatalf("size 不该下发：%v", sent)
++	}
++	ep, _ := sent["extra_parameters"].(map[string]any)
++	if ep["aspect_ratio"] != "16:9" {
++		t.Fatalf("extra_parameters=%v", sent["extra_parameters"])
++	}
++}
++
++func TestVideoContentEndpoint(t *testing.T) {
++	mp4 := []byte("\x00\x00\x00\x18ftypmp42fake-bytes")
++	allowMediaLoopback(t)
++	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "video/mp4")
++		_, _ = w.Write(mp4)
++	}))
++	defer cdn.Close()
++	h := NewHandler(Config{Pool: probePool(1, ""), Upstream: (&videoFake{on: func(videoCall) (int, string) { return 200, videoTaskRunning }}).client()})
++	h.videoLedger.put("done-1", "a01", "cn", "minimax-video-h3")
++	h.videoLedger.noteState("done-1", upstream.VideoTaskState{Status: "completed", URLs: []string{cdn.URL + "/v.mp4"}})
++	h.videoLedger.put("run-1", "a01", "cn", "minimax-video-h3")
++	h.videoLedger.noteState("run-1", upstream.VideoTaskState{Status: "running"})
++
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/videos/done-1/content", nil))
++	if rec.Code != 200 || rec.Body.String() != string(mp4) || rec.Header().Get("Content-Type") != "video/mp4" {
++		t.Fatalf("code=%d ct=%q body=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
++	}
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/videos/run-1/content", nil))
++	if rec.Code != http.StatusConflict {
++		t.Fatalf("没出片 code=%d body=%s", rec.Code, rec.Body)
++	}
++	rec = httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/videos/ghost/content", nil))
++	if rec.Code != http.StatusNotFound {
++		t.Fatalf("未知任务 code=%d body=%s", rec.Code, rec.Body)
++	}
++}
++
++func TestVideoTaskPathUnaffectedByContent(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) {
++		return 200, `{"code":0,"data":{"id":"task-9","status":"running"}}`
++	}}
++	h := NewHandler(Config{Pool: probePool(1, ""), Upstream: f.client()})
++	h.videoLedger.put("task-9", "a01", "cn", "minimax-video-h3")
++	rec := getVideo(t, h, "task-9")
++	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"id":"task-9"`) {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++}
+diff --git a/internal/server/videos_poll_test.go b/internal/server/videos_poll_test.go
+new file mode 100644
+index 0000000..fa82dc6
+--- /dev/null
++++ b/internal/server/videos_poll_test.go
+@@ -0,0 +1,187 @@
++package server
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++type pollModeFake struct {
++	mu   sync.Mutex
++	mode string
++}
++
++func (p *pollModeFake) set(mode string) {
++	p.mu.Lock()
++	p.mode = mode
++	p.mu.Unlock()
++}
++
++func (p *pollModeFake) get() string {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.mode
++}
++
++func newPollModeFake(mode string) (*pollModeFake, *videoFake) {
++	m := &pollModeFake{mode: mode}
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		switch c.Path {
++		case "/v2/videos/generations":
++			return 200, videoSubmitOK
++		case "/v2/videos/tasks":
++			switch m.get() {
++			case "limit":
++				return http.StatusTooManyRequests, `{"code":14003,"msg":"Too many requests. Please retry after a while"}`
++			case "done":
++				return 200, videoTaskDone
++			default:
++				return 200, videoTaskRunning
++			}
++		}
++		return 404, `{"code":404,"msg":"unexpected"}`
++	}}
++	return m, f
++}
++
++func submitAsync(t *testing.T, h *Handler) {
++	t.Helper()
++	rec := postVideo(t, h, `{"prompt":"x","seconds":4,"wait":false}`)
++	if rec.Code != 200 {
++		t.Fatalf("提交失败 code=%d body=%s", rec.Code, rec.Body)
++	}
++}
++
++func ageQuery(h *Handler, id string, d time.Duration) {
++	h.videoLedger.mu.Lock()
++	defer h.videoLedger.mu.Unlock()
++	if o, ok := h.videoLedger.m[id]; ok {
++		o.LastQueryAt = time.Now().Add(-d)
++	}
++}
++
++func TestVideoPollSingleFlight(t *testing.T) {
++	_, f := newPollModeFake("running")
++	inner := f.on
++	f.on = func(c videoCall) (int, string) {
++		if c.Path == "/v2/videos/tasks" {
++			time.Sleep(60 * time.Millisecond)
++		}
++		return inner(c)
++	}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	submitAsync(t, h)
++	const n = 4
++	var wg sync.WaitGroup
++	codes := make([]int, n)
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/videos/"+videoTestTaskID, nil))
++			codes[i] = rec.Code
++		}(i)
++	}
++	wg.Wait()
++	for i, code := range codes {
++		if code != 200 {
++			t.Fatalf("并发查询 #%d code=%d", i, code)
++		}
++	}
++	if got := f.count("/v2/videos/tasks"); got != 1 {
++		t.Fatalf("并发同一任务只该打一次上游，实际 %d 次", got)
++	}
++}
++
++func TestVideoPollThrottle(t *testing.T) {
++	_, f := newPollModeFake("running")
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	submitAsync(t, h)
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("首次查询 code=%d body=%s", rec.Code, rec.Body)
++	}
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("护栏内查询 code=%d body=%s", rec.Code, rec.Body)
++	}
++	if n := f.count("/v2/videos/tasks"); n != 1 {
++		t.Fatalf("最小间隔内第二次查询不该打上游：%d", n)
++	}
++	ageQuery(h, videoTestTaskID, 2*videoTaskMinPoll)
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("过护栏 code=%d body=%s", rec.Code, rec.Body)
++	}
++	if n := f.count("/v2/videos/tasks"); n != 2 {
++		t.Fatalf("过最小间隔应再打一次：%d", n)
++	}
++}
++
++func TestVideoCompletedServedFromLedger(t *testing.T) {
++	_, f := newPollModeFake("done")
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	submitAsync(t, h)
++	first := getVideo(t, h, videoTestTaskID)
++	if first.Code != 200 {
++		t.Fatalf("首次查询 code=%d body=%s", first.Code, first.Body)
++	}
++	var got map[string]any
++	_ = json.Unmarshal(first.Body.Bytes(), &got)
++	usage, _ := got["usage"].(map[string]any)
++	if got["status"] != "completed" || usage["credit"] != 57.14 {
++		t.Fatalf("首次回执=%v", got)
++	}
++	second := getVideo(t, h, videoTestTaskID)
++	var got2 map[string]any
++	_ = json.Unmarshal(second.Body.Bytes(), &got2)
++	usage2, _ := got2["usage"].(map[string]any)
++	if second.Code != 200 || usage2["credit"] != 57.14 || got2["size"] != "768P" {
++		t.Fatalf("复查回执=%v", got2)
++	}
++	if n := f.count("/v2/videos/tasks"); n != 1 {
++		t.Fatalf("出片后复查不该打上游：%d", n)
++	}
++	st, _ := h.cfg.Pool.Status("c1")
++	if len(st.ModelCosts) != 1 || st.ModelCosts[0].Samples != 1 {
++		t.Fatalf("只该记一次账：%+v", st.ModelCosts)
++	}
++}
++
++func TestVideoRateLimitedServedFromCache(t *testing.T) {
++	m, f := newPollModeFake("running")
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	submitAsync(t, h)
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("先查一次 code=%d body=%s", rec.Code, rec.Body)
++	}
++	m.set("limit")
++	ageQuery(h, videoTestTaskID, 2*videoTaskMinPoll)
++	rec := getVideo(t, h, videoTestTaskID)
++	if rec.Code != 200 {
++		t.Fatalf("限流时应回缓存 200：%d %s", rec.Code, rec.Body)
++	}
++	var got map[string]any
++	_ = json.Unmarshal(rec.Body.Bytes(), &got)
++	if got["status"] != "in_progress" {
++		t.Fatalf("缓存状态=%v", got["status"])
++	}
++	calls := f.count("/v2/videos/tasks")
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("冷却窗口内 code=%d body=%s", rec.Code, rec.Body)
++	}
++	if n := f.count("/v2/videos/tasks"); n != calls {
++		t.Fatalf("冷却窗口内不该打上游：%d → %d", calls, n)
++	}
++}
++
++func TestVideoRateLimitUnknownTask(t *testing.T) {
++	_, f := newPollModeFake("limit")
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	rec := getVideo(t, h, "1312831544-WandVideo-not-ours")
++	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "gateway_hint") {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++}
+diff --git a/internal/server/videos_probe.go b/internal/server/videos_probe.go
+new file mode 100644
+index 0000000..465e49c
+--- /dev/null
++++ b/internal/server/videos_probe.go
+@@ -0,0 +1,95 @@
++// videos_probe.go 视频任务的有界探测：台账缺失时尝试各账号，命中后收养。
++package server
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/upstream"
++)
++
++const (
++	videoProbeMax    = 5
++	videoProbeBudget = 30
++	videoProbeRetry  = 30 * time.Second
++	videoProbeKeep   = 10 * time.Minute
++	videoProbePause  = 30 * time.Second
++	videoProbeMissed = 1024
++)
++
++var videoProbeConfig = probeConfig{
++	max: videoProbeMax, budget: videoProbeBudget, retry: videoProbeRetry,
++	keep: videoProbeKeep, pause: videoProbePause, missed: videoProbeMissed,
++	label: "videos",
++}
++
++var (
++	errVideoProbeSkipped = errProbeSkipped
++	errVideoNotFound     = errProbeNotFound
++)
++
++func (h *Handler) probeVideoTask(ctx context.Context, taskID string) (upstream.VideoTaskState, string, string, error) {
++	var state upstream.VideoTaskState
++	a, err := h.probeAccounts(ctx, &h.videoProbe, taskID, func(a *auth.Auth) error {
++		data, err := h.cfg.Upstream.VideoTaskContext(ctx, a, taskID)
++		if err != nil {
++			if probeNotMine(err) {
++				return errProbeNotMine
++			}
++			return err
++		}
++		state = upstream.ParseVideoTask(data)
++		if state.ID == "" {
++			state.ID = taskID
++		}
++		return nil
++	})
++	if err != nil {
++		return upstream.VideoTaskState{}, "", "", err
++	}
++	h.videoLedger.adopt(taskID, a.UID, a.Realm(), "", state.Done())
++	probeAdoptLog(videoProbeConfig.label, taskID, a)
++	return state, a.UID, a.Nickname, nil
++}
++
++func (h *Handler) pollUnknownVideoTask(ctx context.Context, w http.ResponseWriter, st *chatStat, taskID string) {
++	state, uid, nick, err := h.videoLedger.pollSharedContext(ctx, taskID, func() (upstream.VideoTaskState, string, string, error) {
++		return h.probeVideoTask(ctx, taskID)
++	})
++	if err != nil {
++		if ctx.Err() != nil {
++			st.status = 499
++			return
++		}
++		var ue *upstream.Error
++		if errors.As(err, &ue) && ue.Status == http.StatusTooManyRequests {
++			st.status = http.StatusTooManyRequests
++			writeOpenAIErrorHint(w, http.StatusTooManyRequests, "upstream_error", ue.Msg,
++				"上游对同一账号的密集查询限流：隔几秒再查；提交时用 wait=false 拿 task_id 更省心")
++			return
++		}
++		st.status = http.StatusNotFound
++		hint := videoNotFoundHint
++		if errors.Is(err, errVideoProbeSkipped) {
++			hint = "这个 task_id 近期刚探测过或探测额度已用尽，网关没有再问上游；过一会儿再试"
++		}
++		writeVideoNotFound(w, taskID, hint)
++		return
++	}
++	owner, _ := h.videoLedger.get(taskID)
++	st.uid, st.nick, st.model, st.task = uid, nick, owner.Model, taskID
++	st.status = http.StatusOK
++	if state.Tokens > 0 {
++		st.toks, st.hasUsage = int(state.Tokens), true
++	}
++	if state.Credit > 0 {
++		st.credit, st.hasCredit = state.Credit, true
++		// 收养的 completed 任务按已记账处理，日志显示积分但不再累计 metrics。
++		st.noMetricCredit = true
++	}
++	h.videoLedger.noteState(taskID, state)
++	writeJSON(w, http.StatusOK, videoTaskPayload(taskID, state, requestedModel(owner.Model, owner.Realm), h.videoLedger))
++}
+diff --git a/internal/server/videos_probe_test.go b/internal/server/videos_probe_test.go
+new file mode 100644
+index 0000000..2702965
+--- /dev/null
++++ b/internal/server/videos_probe_test.go
+@@ -0,0 +1,192 @@
++package server
++
++import (
++	"fmt"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++)
++
++const videoNotMine = `{"code":404,"msg":"task not found"}`
++
++func probePool(n int, globalUID string) *pool.Pool {
++	var auths []*auth.Auth
++	for i := 1; i <= n; i++ {
++		a := &auth.Auth{UID: fmt.Sprintf("a%02d", i), AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"}
++		if a.UID == globalUID {
++			a.Domain = "www.workbuddy.ai"
++		}
++		auths = append(auths, a)
++	}
++	return testPoolWith(auths...)
++}
++
++func expireQuietPeriod(h *Handler, id string) {
++	h.videoProbe.mu.Lock()
++	if h.videoProbe.miss[id] != nil {
++		h.videoProbe.miss[id].retryAt = time.Now().Add(-time.Second)
++	}
++	h.videoProbe.mu.Unlock()
++}
++
++func TestVideoProbeBoundedPerRequest(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 404, videoNotMine }}
++	h := NewHandler(Config{Pool: probePool(12, ""), Upstream: f.client()})
++	for i := 0; i < 3; i++ {
++		rec := getVideo(t, h, "ghost")
++		if rec.Code != 404 {
++			t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++		}
++		if i > 0 && !strings.Contains(rec.Body.String(), "近期刚探测过") {
++			t.Fatalf("静默期提示缺失：%s", rec.Body)
++		}
++	}
++	if n := f.count("/v2/videos/tasks"); n != videoProbeMax {
++		t.Fatalf("3 次查询共打上游 %d 次，want %d", n, videoProbeMax)
++	}
++}
++
++func TestVideoProbeCursorAdvancesAndAdopts(t *testing.T) {
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		if c.Host == "global.example" {
++			return 200, videoTaskDone
++		}
++		return 404, videoNotMine
++	}}
++	h := NewHandler(Config{Pool: probePool(12, "a08"), Upstream: f.client()})
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 404 {
++		t.Fatalf("首次应 404：%d %s", rec.Code, rec.Body)
++	}
++	expireQuietPeriod(h, videoTestTaskID)
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("游标重试应命中 a08：%d %s", rec.Code, rec.Body)
++	}
++	o, ok := h.videoLedger.get(videoTestTaskID)
++	if !ok || o.UID != "a08" || o.Realm != "global" || !o.Charged {
++		t.Fatalf("收养状态=%+v ok=%v", o, ok)
++	}
++	before := f.count("/v2/videos/tasks")
++	getVideo(t, h, videoTestTaskID)
++	if n := f.count("/v2/videos/tasks"); n != before {
++		t.Fatalf("收养终态后不该再探测：%d → %d", before, n)
++	}
++}
++
++func TestVideoProbeAdoptsRunningTaskUncharged(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 200, videoTaskRunning }}
++	h := NewHandler(Config{Pool: probePool(3, ""), Upstream: f.client()})
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	o, ok := h.videoLedger.get(videoTestTaskID)
++	if !ok || o.UID != "a01" || o.Realm != "cn" || o.Charged {
++		t.Fatalf("收养状态=%+v ok=%v", o, ok)
++	}
++}
++
++func TestVideoProbeGlobalBudget(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 404, videoNotMine }}
++	h := NewHandler(Config{Pool: probePool(12, ""), Upstream: f.client()})
++	skipped := 0
++	for i := 0; i < 50; i++ {
++		rec := getVideo(t, h, fmt.Sprintf("ghost-%d", i))
++		if rec.Code != 404 {
++			t.Fatalf("code=%d", rec.Code)
++		}
++		if strings.Contains(rec.Body.String(), "额度已用尽") {
++			skipped++
++		}
++	}
++	if n := f.count("/v2/videos/tasks"); n != videoProbeBudget {
++		t.Fatalf("探测 %d 次 want %d", n, videoProbeBudget)
++	}
++	if skipped == 0 {
++		t.Fatal("额度用尽后应带提示")
++	}
++}
++
++func TestVideoProbe429PausesWithoutCoolingAccounts(t *testing.T) {
++	_, f := newPollModeFake("limit")
++	p := probePool(12, "")
++	h := NewHandler(Config{Pool: p, Upstream: f.client()})
++	avail := len(p.AvailableUIDsForRealm("cn"))
++	if rec := getVideo(t, h, "ghost-429"); rec.Code != http.StatusTooManyRequests {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	if n := f.count("/v2/videos/tasks"); n != 1 {
++		t.Fatalf("遇限流应立即停手：%d", n)
++	}
++	if n := len(p.AvailableUIDsForRealm("cn")); n != avail {
++		t.Fatalf("探测 429 不该冷却账号：%d → %d", avail, n)
++	}
++	getVideo(t, h, "ghost-other")
++	if n := f.count("/v2/videos/tasks"); n != 1 {
++		t.Fatalf("暂停期内仍在探测：%d", n)
++	}
++}
++
++func TestVideoKnownTaskOwnerGoneDoesNotProbe(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 200, videoTaskRunning }}
++	h := NewHandler(Config{Pool: probePool(3, ""), Upstream: f.client()})
++	h.videoLedger.put("orphan", "removed-uid", "cn", "minimax-video-h3")
++	if rec := getVideo(t, h, "orphan"); rec.Code != 404 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	if n := f.count("/v2/videos/tasks"); n != 0 {
++		t.Fatalf("所属账号不在池里时不该探测：%d", n)
++	}
++}
++
++func TestVideoAdoptedCompletedTaskNotChargedAgain(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 200, videoTaskDone }}
++	p := probePool(2, "")
++	h := NewHandler(Config{Pool: p, Upstream: f.client()})
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	if st, _ := p.Status("a01"); len(st.ModelCosts) != 0 {
++		t.Fatalf("重启后收养已完成任务不应重复记账：%+v", st.ModelCosts)
++	}
++}
++
++func TestVideoAdoptedRunningTaskChargedOnce(t *testing.T) {
++	polls := 0
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		if c.Path != "/v2/videos/tasks" {
++			return 404, videoNotMine
++		}
++		polls++
++		if polls == 1 {
++			return 200, videoTaskRunning
++		}
++		return 200, videoTaskDone
++	}}
++	p := probePool(2, "")
++	h := NewHandler(Config{Pool: p, Upstream: f.client()})
++	getVideo(t, h, videoTestTaskID)
++	ageQuery(h, videoTestTaskID, 2*videoTaskMinPoll)
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	}
++	st, _ := p.Status("a01")
++	if len(st.ModelCosts) != 1 || st.ModelCosts[0].Samples != 1 {
++		t.Fatalf("收养的运行中任务应只记一次：%+v", st.ModelCosts)
++	}
++}
++
++func TestVideoPollFailureDoesNotCoolAccount(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 500, `{"code":500,"msg":"boom"}` }}
++	p := probePool(2, "")
++	h := NewHandler(Config{Pool: p, Upstream: f.client()})
++	getVideo(t, h, "ghost-500")
++	for _, uid := range []string{"a01", "a02"} {
++		st, _ := p.Status(uid)
++		if st.Cooling || st.Disabled || st.ErrTotal != 0 {
++			t.Fatalf("探测失败不该罚号 %s：%+v", uid, st)
++		}
++	}
++}
+diff --git a/internal/server/videos_test.go b/internal/server/videos_test.go
+new file mode 100644
+index 0000000..a9f4d2a
+--- /dev/null
++++ b/internal/server/videos_test.go
+@@ -0,0 +1,461 @@
++package server
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++	"unicode/utf8"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/upstream"
++)
++
++const (
++	videoTestTaskID  = "1312831544-WandVideo-abc123"
++	videoSubmitOK    = `{"code":0,"msg":"OK","data":{"id":"` + videoTestTaskID + `","status":"queued","created_at":1793801279,"request_id":"rid1"}}`
++	videoTaskRunning = `{"code":0,"msg":"OK","data":{"id":"` + videoTestTaskID + `","status":"running","created_at":1793801279}}`
++	videoTaskDone    = `{"code":0,"msg":"OK","data":{"id":"` + videoTestTaskID + `","status":"completed",` +
++		`"created_at":1793801279,"completed_at":1793801403,"data":[{"url":"https://cos.example/v.mp4?sig=x"}],` +
++		`"usage":{"output_video_duration":4,"output_video_tokens":200000,"total_tokens":200000,"output_video_coefficient":1,"credit":57.14},"size":"768P"}}`
++	videoTaskFailed  = `{"code":0,"msg":"OK","data":{"id":"` + videoTestTaskID + `","status":"failed","msg":"content blocked"}}`
++	videoBadDuration = `{"code":14407,"msg":"Create video failed with error: unsupported video duration: 1 seconds, supported range: 4-15 seconds"}`
++)
++
++type videoCall struct {
++	Path, Host, Body string
++}
++
++type videoFake struct {
++	mu    sync.Mutex
++	calls []videoCall
++	on    func(c videoCall) (int, string)
++}
++
++func (f *videoFake) client() *upstream.Client {
++	return &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			raw, _ := io.ReadAll(r.Body)
++			c := videoCall{Path: r.URL.Path, Host: r.URL.Host, Body: string(raw)}
++			f.mu.Lock()
++			f.calls = append(f.calls, c)
++			f.mu.Unlock()
++			status, body := 200, ""
++			if f.on != nil {
++				status, body = f.on(c)
++			}
++			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}},
++				Body: io.NopCloser(strings.NewReader(body))}, nil
++		})},
++		ChatBaseCN: "https://cn.example", BillingBaseCN: "https://cn.example",
++		ChatBaseGlobal: "https://global.example", GlobalEnabled: true,
++	}
++}
++
++func (f *videoFake) snapshot() []videoCall {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	out := make([]videoCall, len(f.calls))
++	copy(out, f.calls)
++	return out
++}
++
++func (f *videoFake) count(path string) int {
++	n := 0
++	for _, c := range f.snapshot() {
++		if c.Path == path {
++			n++
++		}
++	}
++	return n
++}
++
++func fastVideoPoll(t *testing.T) {
++	t.Helper()
++	old := videoPollInterval
++	videoPollInterval = time.Millisecond
++	t.Cleanup(func() { videoPollInterval = old })
++}
++
++func postVideo(t *testing.T, h *Handler, body string) *httptest.ResponseRecorder {
++	t.Helper()
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/videos/generations", strings.NewReader(body)))
++	return rec
++}
++
++func getVideo(t *testing.T, h *Handler, id string) *httptest.ResponseRecorder {
++	t.Helper()
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/videos/"+id, nil))
++	return rec
++}
++
++func TestVideoUpstreamBody(t *testing.T) {
++	got, err := videoUpstreamBody(map[string]any{
++		"prompt": "一只猫在草地上奔跑", "seconds": float64(4), "aspect_ratio": "16:9",
++		"enable_audio": false, "resolution": "768P", "image": "https://cos.example/first.png",
++		"last_image": "https://cos.example/last.png", "wait": false, "timeout_seconds": float64(600),
++		"negative_prompt": "模糊", "seed": float64(42),
++	}, "minimax-video-h3")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got["model"] != "minimax-video-h3" || got["image_url"] == nil || got["last_image_url"] == nil {
++		t.Fatalf("body=%v", got)
++	}
++	for _, k := range []string{"image", "last_image", "wait", "timeout_seconds"} {
++		if _, ok := got[k]; ok {
++			t.Fatalf("%s 不该下发：%v", k, got)
++		}
++	}
++	if got["watermark"] != true || got["seed"] != float64(42) || got["negative_prompt"] != "模糊" {
++		t.Fatalf("透传/默认值错：%v", got)
++	}
++	extra, _ := got["extra_parameters"].(map[string]any)
++	if extra["aspect_ratio"] != "16:9" || extra["enable_audio"] != false || extra["resolution"] != "768P" {
++		t.Fatalf("extra=%v", extra)
++	}
++	got2, _ := videoUpstreamBody(map[string]any{"prompt": "x", "watermark": false}, "m")
++	if got2["watermark"] != false {
++		t.Fatalf("显式 watermark=false 被覆盖：%v", got2)
++	}
++}
++
++func TestVideoUpstreamReferenceMaterials(t *testing.T) {
++	var req map[string]any
++	body := `{"prompt":"x","reference_images":["https://a/1.png",{"image_url":"https://a/2.png"},""],
++	          "reference_videos":["https://a/1.mp4",{"url":"https://a/2.mp4"},{"audio_url":"错键"}],
++	          "reference_audios":"https://a/1.wav","seed":7}`
++	if err := json.Unmarshal([]byte(body), &req); err != nil {
++		t.Fatal(err)
++	}
++	got, err := videoUpstreamBody(req, "m")
++	if err != nil {
++		t.Fatal(err)
++	}
++	imgs, _ := got["reference_images"].([]map[string]any)
++	if len(imgs) != 2 || imgs[0]["image_url"] != "https://a/1.png" || imgs[1]["image_url"] != "https://a/2.png" {
++		t.Fatalf("reference_images=%v", got["reference_images"])
++	}
++	vids, _ := got["reference_videos"].([]map[string]any)
++	if len(vids) != 2 || vids[1]["video_url"] != "https://a/2.mp4" {
++		t.Fatalf("reference_videos=%v", got["reference_videos"])
++	}
++	if _, ok := got["reference_audios"]; ok {
++		t.Fatalf("非数组 reference_audios 必须丢掉：%v", got)
++	}
++	if got["seed"] != float64(7) {
++		t.Fatalf("未知字段应透传：%v", got)
++	}
++}
++
++func TestVideosSubmitAsync(t *testing.T) {
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		if c.Path == "/v2/videos/generations" {
++			return 200, videoSubmitOK
++		}
++		return 404, `{"code":404,"msg":"unexpected"}`
++	}}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	rec := postVideo(t, h, `{"prompt":"一只猫在草地上奔跑","seconds":4,"aspect_ratio":"16:9","wait":false}`)
++	if rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	var got map[string]any
++	_ = json.Unmarshal(rec.Body.Bytes(), &got)
++	if got["id"] != videoTestTaskID || got["task_id"] != videoTestTaskID || got["status"] != "queued" {
++		t.Fatalf("回执=%v", got)
++	}
++	calls := f.snapshot()
++	if len(calls) != 1 || calls[0].Path != "/v2/videos/generations" || calls[0].Host != "cn.example" {
++		t.Fatalf("calls=%+v", calls)
++	}
++	var sent map[string]any
++	_ = json.Unmarshal([]byte(calls[0].Body), &sent)
++	if sent["model"] != "minimax-video-h3" || sent["prompt"] != "一只猫在草地上奔跑" || sent["seconds"] != float64(4) {
++		t.Fatalf("sent=%v", sent)
++	}
++	if _, ok := sent["wait"]; ok {
++		t.Fatalf("wait 不该下发：%v", sent)
++	}
++}
++
++func TestVideosSubmitDefaultsToAsync(t *testing.T) {
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		if c.Path == "/v2/videos/generations" {
++			return 200, videoSubmitOK
++		}
++		return 200, videoTaskDone
++	}}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	for _, body := range []string{
++		`{"prompt":"x","seconds":4}`,
++		`{"prompt":"x","seconds":4,"timeout_seconds":600}`,
++	} {
++		rec := postVideo(t, h, body)
++		var got map[string]any
++		_ = json.Unmarshal(rec.Body.Bytes(), &got)
++		if rec.Code != 200 || got["task_id"] != videoTestTaskID || got["status"] != "queued" {
++			t.Fatalf("body=%s code=%d resp=%v", body, rec.Code, got)
++		}
++	}
++	if f.count("/v2/videos/tasks") != 0 {
++		t.Fatalf("缺省异步不应轮询：%d", f.count("/v2/videos/tasks"))
++	}
++}
++
++func TestVideosSyncWaitsForCompletion(t *testing.T) {
++	fastVideoPoll(t)
++	polls := 0
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		switch c.Path {
++		case "/v2/videos/generations":
++			return 200, videoSubmitOK
++		case "/v2/videos/tasks":
++			polls++
++			if polls == 1 {
++				return 200, videoTaskRunning
++			}
++			return 200, videoTaskDone
++		}
++		return 404, `{"code":404,"msg":"unexpected"}`
++	}}
++	p := imagePool()
++	h := NewHandler(Config{Pool: p, Upstream: f.client()})
++	rec := postVideo(t, h, `{"prompt":"x","seconds":4,"wait":true}`)
++	if rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	var got map[string]any
++	_ = json.Unmarshal(rec.Body.Bytes(), &got)
++	if got["status"] != "completed" || got["size"] != "768P" || got["seconds"] != "4" {
++		t.Fatalf("回执=%v", got)
++	}
++	usage, _ := got["usage"].(map[string]any)
++	if usage["credit"] != 57.14 {
++		t.Fatalf("usage=%v", usage)
++	}
++	st, _ := p.Status("c1")
++	if len(st.ModelCosts) != 1 || st.ModelCosts[0].Samples != 1 {
++		t.Fatalf("视频成本未记账：%+v", st.ModelCosts)
++	}
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("再查 code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	st2, _ := p.Status("c1")
++	if st2.ModelCosts[0].Samples != 1 {
++		t.Fatalf("重复查询不得重复记账：%+v", st2.ModelCosts)
++	}
++}
++
++func TestVideosFailedTaskReturns502(t *testing.T) {
++	fastVideoPoll(t)
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		if c.Path == "/v2/videos/generations" {
++			return 200, videoSubmitOK
++		}
++		return 200, videoTaskFailed
++	}}
++	p := imagePool()
++	h := NewHandler(Config{Pool: p, Upstream: f.client()})
++	rec := postVideo(t, h, `{"prompt":"x","seconds":4,"wait":true}`)
++	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "content blocked") {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	if st, _ := p.Status("c1"); len(st.ModelCosts) != 0 {
++		t.Fatalf("失败任务不该记账：%+v", st.ModelCosts)
++	}
++}
++
++func TestVideosBadDurationFailsFast(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 400, videoBadDuration }}
++	p := testPoolWith(
++		&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
++		&auth.Auth{UID: "c2", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
++	)
++	h := NewHandler(Config{Pool: p, Upstream: f.client()})
++	rec := postVideo(t, h, `{"prompt":"x","seconds":1}`)
++	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "supported range: 4-15") || f.count("/v2/videos/generations") != 1 {
++		t.Fatalf("code=%d calls=%d body=%s", rec.Code, f.count("/v2/videos/generations"), rec.Body.String())
++	}
++	for _, uid := range []string{"c1", "c2"} {
++		st, _ := p.Status(uid)
++		if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.BreakerFails != 0 || st.ConsecutiveFails != 0 {
++			t.Fatalf("%s 被处罚：%+v", uid, st)
++		}
++	}
++}
++
++func TestVideosMissingPrompt(t *testing.T) {
++	f := &videoFake{}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	rec := postVideo(t, h, `{"seconds":4}`)
++	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "prompt is required") || len(f.snapshot()) != 0 {
++		t.Fatalf("code=%d calls=%d body=%s", rec.Code, len(f.snapshot()), rec.Body.String())
++	}
++}
++
++func TestVideosUnknownTask(t *testing.T) {
++	f := &videoFake{on: func(videoCall) (int, string) { return 404, `{"code":404,"msg":"task not found"}` }}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	rec := getVideo(t, h, "nonexistent-task")
++	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "gateway_hint") || f.count("/v2/videos/tasks") == 0 {
++		t.Fatalf("code=%d calls=%d body=%s", rec.Code, f.count("/v2/videos/tasks"), rec.Body.String())
++	}
++}
++
++func TestVideosTaskLedger(t *testing.T) {
++	s := newVideoTaskStore()
++	s.put("t1", "c1", "cn", "minimax-video-h3")
++	o, ok := s.get("t1")
++	if !ok || o.UID != "c1" || o.Realm != "cn" || o.Model != "minimax-video-h3" {
++		t.Fatalf("put/get=%+v ok=%v", o, ok)
++	}
++	if !s.claimCharge("t1") || s.claimCharge("t1") {
++		t.Fatal("claimCharge 应只成功一次")
++	}
++	s.adopt("t2", "g1", "global", "kling-video-v3", false)
++	s.adopt("t2", "c9", "cn", "x", false)
++	if o, _ := s.get("t2"); o.UID != "g1" {
++		t.Fatalf("adopt 覆盖了已有条目：%+v", o)
++	}
++}
++
++func TestModelsListMediaEntries(t *testing.T) {
++	resetModelsCache()
++	t.Cleanup(resetModelsCache)
++	catalog := `{"code":0,"data":{"models":[
++		{"id":"glm-5.2","maxInputTokens":200000,"maxOutputTokens":32000},
++		{"id":"minimax-video-h3","name":"MiniMax-H3","tags":["text-to-video","image-to-video"]},
++		{"id":"kling-video-v3","name":"Kling-V3","tags":["text-to-video","image-to-video"]},
++		{"id":"hunyuan-image-alpha","name":"Hunyuan Image","tags":["text-to-image"]},
++		{"id":"hunyuan-image-alpha-edit","name":"Hunyuan Edit","tags":["image-to-image"]},
++		{"id":"unknown-video-v9","tags":["text-to-video"]}],
++		"agents":[{"name":"cli","models":["glm-5.2"]}]}}`
++	up := &upstream.Client{
++		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
++			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
++				Body: io.NopCloser(strings.NewReader(catalog))}, nil
++		})},
++		ChatBaseCN: "https://cn.example", BillingBaseCN: "https://cn.example", GlobalEnabled: true,
++	}
++	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: up})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
++	if rec.Code != 200 {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	var resp struct {
++		Data []map[string]any `json:"data"`
++	}
++	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
++	byID := map[string]map[string]any{}
++	for _, m := range resp.Data {
++		byID[asString(m["id"])] = m
++	}
++	for _, id := range []string{"cn:minimax-video-h3", "cn:kling-video-v3", "cn:unknown-video-v9"} {
++		m := byID[id]
++		if m == nil || m["video_generation"] != true || m["image_generation"] != nil {
++			t.Fatalf("视频条目 %s=%v", id, m)
++		}
++		mod, _ := m["modalities"].(map[string]any)
++		out, _ := mod["output"].([]any)
++		if len(out) != 1 || out[0] != "video" {
++			t.Fatalf("视频 modalities=%v", m["modalities"])
++		}
++	}
++	for _, id := range []string{"cn:hunyuan-image-alpha", "cn:hunyuan-image-alpha-edit"} {
++		m := byID[id]
++		if m == nil || m["image_generation"] != true || m["video_generation"] != nil {
++			t.Fatalf("图片条目 %s=%v", id, m)
++		}
++		mod, _ := m["modalities"].(map[string]any)
++		out, _ := mod["output"].([]any)
++		if len(out) != 1 || out[0] != "image" {
++			t.Fatalf("图片 modalities=%v", m["modalities"])
++		}
++	}
++	if byID["cn:glm-5.2"] == nil {
++		t.Fatal("普通聊天模型应保留")
++	}
++}
++
++const videoTaskDoneNoUsage = `{"id":"` + videoTestTaskID + `","status":"completed","created_at":1793801279,` +
++	`"completed_at":1793801403,"data":[{"url":"https://cos.example/out.mp4?sig=y"}]}`
++
++func TestVideoRepeatPollKeepsUsage(t *testing.T) {
++	fastVideoPoll(t)
++	polls := 0
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		switch c.Path {
++		case "/v2/videos/generations":
++			return 200, videoSubmitOK
++		case "/v2/videos/tasks":
++			polls++
++			if polls == 1 {
++				return 200, videoTaskDone
++			}
++			return 200, videoTaskDoneNoUsage
++		}
++		return 404, `{"code":404,"msg":"unexpected"}`
++	}}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	rec := postVideo(t, h, `{"prompt":"x","seconds":4,"wait":false}`)
++	var sub map[string]any
++	_ = json.Unmarshal(rec.Body.Bytes(), &sub)
++	taskID := asString(sub["task_id"])
++	var first, second map[string]any
++	_ = json.Unmarshal(getVideo(t, h, taskID).Body.Bytes(), &first)
++	_ = json.Unmarshal(getVideo(t, h, taskID).Body.Bytes(), &second)
++	use, _ := first["usage"].(map[string]any)
++	use2, _ := second["usage"].(map[string]any)
++	if use == nil || use["credit"] != 57.14 || use2 == nil || use2["credit"] != 57.14 {
++		t.Fatalf("first=%v second=%v", first, second)
++	}
++	if second["size"] != "768P" || second["seconds"] != "4" {
++		t.Fatalf("重复查询应补齐 size/seconds：%v", second)
++	}
++	st, _ := h.cfg.Pool.Status("c1")
++	if len(st.ModelCosts) != 1 || st.ModelCosts[0].Samples != 1 {
++		t.Fatalf("应只记一次账：%+v", st.ModelCosts)
++	}
++}
++
++func TestVideoRepeatPollDoesNotDoubleMetricsCredit(t *testing.T) {
++	resetMetricsForTest(t)
++	f := &videoFake{on: func(c videoCall) (int, string) {
++		if c.Path == "/v2/videos/generations" {
++			return 200, videoSubmitOK
++		}
++		return 200, videoTaskDone
++	}}
++	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
++	submitAsync(t, h)
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("首次查询 code=%d body=%s", rec.Code, rec.Body)
++	}
++	if rec := getVideo(t, h, videoTestTaskID); rec.Code != 200 {
++		t.Fatalf("复查 code=%d body=%s", rec.Code, rec.Body)
++	}
++	if got := MetricsSnapshotOf().Total.Credit; got != 57.14 {
++		t.Fatalf("重复轮询不该重复累计 metrics credit：%v", got)
++	}
++}
++
++func TestClipTextRuneSafe(t *testing.T) {
++	s := strings.Repeat("上游提交回执缺少任务 id", 30)
++	for _, n := range []int{1, 2, 3, 5, 7, 200, 199} {
++		got := clipText(s, n)
++		if !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
++			t.Fatalf("n=%d 切出非法文本: %q", n, got)
++		}
++	}
++	if got := clipText("短", 200); got != "短" {
++		t.Fatalf("未超限不该改动: %q", got)
++	}
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index e0a1248..214480a 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -808,6 +808,13 @@ type Client struct {
+ 	// 见 global_models.go。按实例持有，测试新建 Client 即隔离。
+ 	globalModels fetchGlobalModelsCache
+ 
++	// imageModels/imageCharges 是媒体生成模型的旁路目录与分档实扣观测。
++	// 模型按实例隔离；实扣为内存态，重启清零，长期账本仍由 pool.ModelCosts 负责。
++	imageMu       sync.Mutex
++	imageModels   map[string][]ModelInfo
++	imageChargeMu sync.Mutex
++	imageCharges  map[string]ImageChargeAgg
++
+ 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
+ 	SanitizeFingerprints bool
+ 
+@@ -1781,6 +1788,8 @@ type ModelInfo struct {
+ 	MaxAllowedSize    int64    // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
+ 	ReasoningEffort   string   // reasoning.effort 推理模式（与 supportedEfforts 数组不同源）
+ 	ReasoningSummary  string   // reasoning.summary 推理摘要模式（如 "auto"）
++	// GenerationKind 媒体生成类型（image/video），由目录旁路留存设置。
++	GenerationKind string
+ }
+ 
+ // dynModelEntry 上游模型目录（CN /console 与 global /v2 同构）的单条模型解析形态，
+@@ -1865,7 +1874,8 @@ func (c *Client) modelsPath(a *auth.Auth) string {
+ // 来源：harness buddy.ts:547-555。三类规则：
+ //   - id 前缀 nes-/completion-/codewise-：嵌入/补全/代码专用模型，选了报 code=11102。
+ //   - maxOutputTokens ≤ 256：tiny 输出非对话模型。
+-//   - tags 含 text-to-image：图片生成模型，非本网关用途。
++//   - tags 含 text-to-image / image-to-image / text-to-video / image-to-video：
++//     媒体生成模型，不能作为对话模型列出。
+ func nonChatModel(id string, maxOutputTokens int64, tags []string) bool {
+ 	id = strings.ToLower(strings.TrimSpace(id))
+ 	for _, p := range [...]string{"nes-", "completion-", "codewise-"} {
+@@ -1876,12 +1886,20 @@ func nonChatModel(id string, maxOutputTokens int64, tags []string) bool {
+ 	if maxOutputTokens > 0 && maxOutputTokens <= 256 {
+ 		return true
+ 	}
++	return generationKind(tags) != ""
++}
++
++// generationKind 从 tags 判媒体生成类型（空串 = 非生成模型）。
++func generationKind(tags []string) string {
+ 	for _, t := range tags {
+-		if t == "text-to-image" {
+-			return true
++		switch strings.ToLower(strings.TrimSpace(t)) {
++		case "text-to-image", "image-to-image":
++			return "image"
++		case "text-to-video", "image-to-video":
++			return "video"
+ 		}
+ 	}
+-	return false
++	return ""
+ }
+ 
+ // FetchModels 调上游动态模型接口（CN 侧；global 账号按 modelsPath 走 /v2，v3 补充
+@@ -2022,16 +2040,20 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
+ 	if len(cliIDs) == 0 {
+ 		return nil, fmt.Errorf("no cli agent models found")
+ 	}
+-	// dynMap 收集模型字段；nonChatModel 过滤在写入 dynMap 前执行，
+-	// 确保非对话条目（nes-/completion-/codewise- 前缀、maxOutputTokens≤256、
+-	// tags 含 text-to-image）根本不进返回列表（来源：harness buddy.ts:547-555）。
++	// 媒体模型在过滤前旁路留存，供 /v1/models 单列；对话列表仍由 nonChatModel 剔除。
++	allInfos := make([]ModelInfo, 0, len(env.Data.Models))
+ 	dynMap := make(map[string]dynModelEntry, len(env.Data.Models))
+ 	for _, m := range env.Data.Models {
++		if m.ID == "" || m.Disabled {
++			continue
++		}
++		allInfos = append(allInfos, m.modelInfo())
+ 		if nonChatModel(m.ID, m.MaxOutputTokens, m.Tags) {
+ 			continue
+ 		}
+ 		dynMap[m.ID] = m
+ 	}
++	c.stashGenerationModels(a.Realm(), allInfos)
+ 	out := make([]ModelInfo, 0, len(cliIDs))
+ 	for _, id := range cliIDs {
+ 		m, ok := dynMap[id]
+@@ -2086,6 +2108,8 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+ 	if len(names) == 0 {
+ 		return nil, fmt.Errorf("v3 config empty list")
+ 	}
++	// 媒体模型先留存，再按对话口径过滤；窄表没有 tags 时不猜测。
++	c.stashGenerationModels(a.Realm(), infos)
+ 	// v3 面全量 models 不经 agents[cli] 过滤，nes-/completion-/codewise- 嵨补全/图片
+ 	// 生成等非对话条目（企业端点的 nonChatModel 口径）同样要挡在目录外——
+ 	// 这里按同一 nonChatModel 规则过滤（selected ID 会选模型报 code=11102）。
+diff --git a/internal/upstream/global_models.go b/internal/upstream/global_models.go
+index fe3651e..d078f6d 100644
+--- a/internal/upstream/global_models.go
++++ b/internal/upstream/global_models.go
+@@ -158,15 +158,24 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
+ 	if len(efforts) > 0 || len(defaults) > 0 {
+ 		c.storeEfforts("global", efforts, defaults)
+ 	}
++	// 媒体生成模型从对话名单剔除，并在旁路目录单独保留。
++	c.stashGenerationModels("global", infos)
+ 
+ 	// 成功：探测结果去重。names/infos 均落缓存；倍率等选号敏感字段只透出展示，
+-	// 不注入 costTier（§3.D2 不变）。
++	// 不注入 costTier（§3.D2 不变）。对象目录里带媒体 tags 的条目不进对话名单。
++	infoByID := make(map[string]ModelInfo, len(infos))
++	for _, mi := range infos {
++		infoByID[mi.ID] = mi
++	}
+ 	seen := make(map[string]bool, len(names))
+ 	merged := make([]string, 0, len(names))
+ 	for _, id := range names {
+ 		if id == "" || seen[id] {
+ 			continue
+ 		}
++		if mi, ok := infoByID[id]; ok && nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
++			continue
++		}
+ 		seen[id] = true
+ 		merged = append(merged, id)
+ 	}
+diff --git a/internal/upstream/imagecharge_test.go b/internal/upstream/imagecharge_test.go
+new file mode 100644
+index 0000000..a45b162
+--- /dev/null
++++ b/internal/upstream/imagecharge_test.go
+@@ -0,0 +1,45 @@
++package upstream
++
++import "testing"
++
++func TestRecordImageChargeBuckets(t *testing.T) {
++	c := New()
++	c.RecordImageCharge("global", "gpt-image-2.5-sunburst", "1024x1024", "low", 0.55, 3997, 0)
++	c.RecordImageCharge("global", "gpt-image-2.5-sunburst", "1024x1024", "low", 0.55, 3997, 0)
++	c.RecordImageCharge("global", "gpt-image-2.5-sunburst", "1024x1024", "high", 4.84, 35333, 0)
++	c.RecordImageCharge("cn", "hunyuan-image-alpha", "512x512", "", 5.71, 0, 0)
++	c.RecordImageCharge("global", "gpt-image-2.5-sunburst", "1024x1024", "low", 0, 0, 0)
++
++	got := c.ImageCharges("global", "gpt-image-2.5-sunburst")
++	if len(got) != 2 {
++		t.Fatalf("分档数=%d want 2: %+v", len(got), got)
++	}
++	if got[0].Quality != "low" || got[0].Samples != 2 {
++		t.Fatalf("第一档应是 low×2，得到 %+v", got[0])
++	}
++	if got[0].Avg != 0.55 || got[0].LastTokens != 3997 {
++		t.Errorf("low 档 avg=%v tokens=%d want 0.55 / 3997", got[0].Avg, got[0].LastTokens)
++	}
++	if got[1].Quality != "high" || got[1].Avg != 4.84 || got[1].LastTokens != 35333 {
++		t.Errorf("high 档 %+v want avg 4.84 tokens 35333", got[1])
++	}
++	if cn := c.ImageCharges("cn", "hunyuan-image-alpha"); len(cn) != 1 || cn[0].Avg != 5.71 || cn[0].Quality != "" {
++		t.Errorf("CN 档 %+v want 单档 5.71 且无画质", cn)
++	}
++	if none := c.ImageCharges("global", "no-such-model"); len(none) != 0 {
++		t.Errorf("未出图模型应返回空，得到 %+v", none)
++	}
++}
++
++func TestImageChargeKeyDistinguishesMissingFields(t *testing.T) {
++	c := New()
++	c.RecordImageCharge("cn", "hunyuan-image-alpha", "", "", 5.71, 0, 0)
++	c.RecordImageCharge("cn", "hunyuan-image-alpha", "", "", 5.71, 0, 0)
++	got := c.ImageCharges("cn", "hunyuan-image-alpha")
++	if len(got) != 1 || got[0].Samples != 2 {
++		t.Fatalf("空尺寸/画质应落同一桶，得到 %+v", got)
++	}
++	if got[0].Last != 5.71 || got[0].Avg != 5.71 {
++		t.Errorf("avg/last=%v/%v want 5.71", got[0].Avg, got[0].Last)
++	}
++}
+diff --git a/internal/upstream/images.go b/internal/upstream/images.go
+new file mode 100644
+index 0000000..159e8f0
+--- /dev/null
++++ b/internal/upstream/images.go
+@@ -0,0 +1,207 @@
++// images.go 文生图 / 图生图：POST {chatBase}/v2/images/generations 与 /v2/images/edits。
++//
++// 上游回程已是 OpenAI 形状 {created,data:[{url}],usage{...,credit}}；网关只拆信封，
++// 不转存字节。模型按 tags 从对话列表剔除，并通过 GenerationModels 单独暴露。
++package upstream
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"sort"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++const (
++	imagesPath = "/v2/images/generations"
++	editsPath  = "/v2/images/edits"
++)
++
++// ImageGenerations 文生图，返回上游 data 对象（OpenAI 形状，可直接透出）。
++func (c *Client) ImageGenerations(a *auth.Auth, body any) (json.RawMessage, error) {
++	return c.ImageGenerationsContext(context.Background(), a, body)
++}
++
++func (c *Client) ImageGenerationsContext(ctx context.Context, a *auth.Auth, body any) (json.RawMessage, error) {
++	return c.growthJSONContext(ctx, a, http.MethodPost, imagesPath, body)
++}
++
++// ImageEdits 图生图（image 为 data URL 数组），同样返回 OpenAI 形状的 data。
++func (c *Client) ImageEdits(a *auth.Auth, body any) (json.RawMessage, error) {
++	return c.ImageEditsContext(context.Background(), a, body)
++}
++
++func (c *Client) ImageEditsContext(ctx context.Context, a *auth.Auth, body any) (json.RawMessage, error) {
++	return c.growthJSONContext(ctx, a, http.MethodPost, editsPath, body)
++}
++
++// ImageChargeAgg 出图实扣按「尺寸 × 画质」分档的聚合。
++// 不同模型/域的计费口径可能不同，不能用混算均值替代分档观测。
++type ImageChargeAgg struct {
++	Realm   string `json:"realm"`
++	Model   string `json:"model"`
++	Size    string `json:"size,omitempty"`
++	Quality string `json:"quality,omitempty"`
++	// Samples 该档累计次数；Credits 累计实扣；Avg 平均每次请求实扣。
++	Samples int     `json:"samples"`
++	Credits float64 `json:"credits"`
++	Avg     float64 `json:"avg"`
++	// Last 最近一次的实扣与输出图像 token（反推单价用）。
++	Last       float64 `json:"last"`
++	LastTokens int64   `json:"last_output_image_tokens,omitempty"`
++	// LastCoefficient 上游给出的倍率值，仅展示，不用于重算价格。
++	LastCoefficient float64 `json:"last_output_image_coefficient,omitempty"`
++	LastAt          string  `json:"last_at,omitempty"`
++}
++
++func imageChargeKey(realm, model, size, quality string) string {
++	if size == "" {
++		size = "-"
++	}
++	if quality == "" {
++		quality = "-"
++	}
++	return realm + ":" + model + "@" + size + "/" + quality
++}
++
++// RecordImageCharge 记录一次出图实扣。只在 credit > 0 时记录，不编造缺失用量。
++func (c *Client) RecordImageCharge(realm, model, size, quality string, credit float64, tokens int64, coefficient float64) {
++	if c == nil || model == "" || credit <= 0 {
++		return
++	}
++	key := imageChargeKey(realm, model, size, quality)
++	c.imageChargeMu.Lock()
++	defer c.imageChargeMu.Unlock()
++	if c.imageCharges == nil {
++		c.imageCharges = make(map[string]ImageChargeAgg)
++	}
++	agg := c.imageCharges[key]
++	agg.Realm, agg.Model = realm, model
++	if size != "" {
++		agg.Size = size
++	}
++	if quality != "" {
++		agg.Quality = quality
++	}
++	agg.Samples++
++	agg.Credits += credit
++	agg.Avg = agg.Credits / float64(agg.Samples)
++	agg.Last = credit
++	if tokens > 0 {
++		agg.LastTokens = tokens
++	}
++	if coefficient > 0 {
++		agg.LastCoefficient = coefficient
++	}
++	agg.LastAt = time.Now().Format(time.RFC3339)
++	c.imageCharges[key] = agg
++}
++
++// ImageCharges 返回某域某模型的全部分档（样本多的在前）。内存态，重启清零。
++func (c *Client) ImageCharges(realm, model string) []ImageChargeAgg {
++	if c == nil {
++		return nil
++	}
++	c.imageChargeMu.Lock()
++	defer c.imageChargeMu.Unlock()
++	out := make([]ImageChargeAgg, 0, 4)
++	for _, agg := range c.imageCharges {
++		if agg.Realm == realm && agg.Model == model {
++			out = append(out, agg)
++		}
++	}
++	sort.Slice(out, func(i, j int) bool {
++		if out[i].Samples != out[j].Samples {
++			return out[i].Samples > out[j].Samples
++		}
++		return out[i].Avg > out[j].Avg
++	})
++	return out
++}
++
++// stashGenerationModels 从目录解析结果里留存媒体生成模型。按 ID 合并而非覆盖，
++// 避免多路目录探测的返回顺序决定最终名单。
++func (c *Client) stashGenerationModels(realm string, entries []ModelInfo) {
++	media := make([]ModelInfo, 0, len(entries))
++	for _, m := range entries {
++		if kind := generationKind(m.Tags); kind != "" {
++			m.GenerationKind = kind
++			media = append(media, m)
++		}
++	}
++	if len(media) == 0 {
++		return
++	}
++	c.imageMu.Lock()
++	defer c.imageMu.Unlock()
++	if c.imageModels == nil {
++		c.imageModels = map[string][]ModelInfo{}
++	}
++	merged := map[string]ModelInfo{}
++	for _, m := range c.imageModels[realm] {
++		merged[m.ID] = m
++	}
++	for _, m := range media {
++		merged[m.ID] = m
++	}
++	c.imageModels[realm] = sortedInfos(merged)
++}
++
++func sortedInfos(byID map[string]ModelInfo) []ModelInfo {
++	ids := make([]string, 0, len(byID))
++	for id := range byID {
++		ids = append(ids, id)
++	}
++	sort.Strings(ids)
++	out := make([]ModelInfo, 0, len(ids))
++	for _, id := range ids {
++		out = append(out, byID[id])
++	}
++	return out
++}
++
++// imageRouteRealm 只写实测过的「图像模型 → 有路由的域」。未知模型不猜，照常列出。
++var imageRouteRealm = map[string]string{
++	"hunyuan-image-alpha":      "cn",
++	"hunyuan-image-alpha-edit": "cn",
++	"hy-image-3.5":             "global",
++}
++
++// imageDeadModels 上游已下架、两域都没有路由的出图模型。
++var imageDeadModels = map[string]bool{
++	"gpt-image-2.5-sunburst": true,
++}
++
++// GenerationModels 返回最近一次目录解析留存的出图/出视频模型。
++// 媒体模型已从对话列表剔除；这里按 image/video 类型单独供 /v1/models 使用。
++func (c *Client) GenerationModels(realm string) []ModelInfo {
++	if c == nil {
++		return nil
++	}
++	c.imageMu.Lock()
++	defer c.imageMu.Unlock()
++	src := c.imageModels[realm]
++	out := make([]ModelInfo, 0, len(src))
++	for _, m := range src {
++		if m.GenerationKind == "video" {
++			if videoDeadModels[m.ID] {
++				continue
++			}
++			if r, known := videoRouteRealm[m.ID]; known && r != realm {
++				continue
++			}
++			out = append(out, m)
++			continue
++		}
++		if imageDeadModels[m.ID] {
++			continue
++		}
++		if r, known := imageRouteRealm[m.ID]; known && r != realm {
++			continue
++		}
++		out = append(out, m)
++	}
++	return out
++}
+diff --git a/internal/upstream/images_test.go b/internal/upstream/images_test.go
+new file mode 100644
+index 0000000..c96016a
+--- /dev/null
++++ b/internal/upstream/images_test.go
+@@ -0,0 +1,92 @@
++package upstream
++
++import "testing"
++
++func TestNonChatModelAndGenerationKind(t *testing.T) {
++	cases := []struct {
++		name     string
++		id       string
++		maxOut   int64
++		tags     []string
++		nonChat  bool
++		kindWant string
++	}{
++		{"出图", "hunyuan-image-alpha", 0, []string{"text-to-image"}, true, "image"},
++		{"改图", "hunyuan-image-alpha-edit", 0, []string{"image-to-image"}, true, "image"},
++		{"出视频", "seedance-2.5", 0, []string{"text-to-video", "image-to-video"}, true, "video"},
++		{"改视频（大写/空白容错）", "x", 0, []string{" Text-To-Video "}, true, "video"},
++		{"普通对话模型", "glm-5.2", 32000, []string{"craft"}, false, ""},
++		{"craft + 视频标签仍算出视频", "y", 32000, []string{"craft", "text-to-video"}, true, "video"},
++		{"前缀过滤仍生效", "codewise-jump", 0, nil, true, ""},
++		{"tiny 输出仍过滤", "z", 256, nil, true, ""},
++	}
++	for _, c := range cases {
++		if got := nonChatModel(c.id, c.maxOut, c.tags); got != c.nonChat {
++			t.Errorf("%s: nonChatModel=%v want %v", c.name, got, c.nonChat)
++		}
++		if got := generationKind(c.tags); got != c.kindWant {
++			t.Errorf("%s: generationKind=%q want %q", c.name, got, c.kindWant)
++		}
++	}
++}
++
++func TestStashGenerationModelsMergesPerID(t *testing.T) {
++	c := &Client{}
++	c.stashGenerationModels("global", []ModelInfo{
++		{ID: "hy-image-3.5", Tags: []string{"text-to-image"}},
++	})
++	c.stashGenerationModels("global", []ModelInfo{
++		{ID: "hunyuan-image-alpha", Tags: []string{"text-to-image"}},
++		{ID: "seedance-2.5", Tags: []string{"text-to-video", "image-to-video"}},
++		{ID: "glm-5.2", Tags: []string{"craft"}},
++	})
++	got := c.GenerationModels("global")
++	if len(got) != 2 {
++		t.Fatalf("global 留存应合并成 2 条（窄目录不能顶掉宽目录；hunyuan 无本域路由须剔除），实际 %d：%+v", len(got), got)
++	}
++	kinds := map[string]string{}
++	for _, m := range got {
++		kinds[m.ID] = m.GenerationKind
++	}
++	if kinds["hy-image-3.5"] != "image" || kinds["seedance-2.5"] != "video" {
++		t.Fatalf("kind 标记不对：%+v", kinds)
++	}
++	if _, bad := kinds["hunyuan-image-alpha"]; bad {
++		t.Fatalf("国际侧无路由的 hunyuan-image-alpha 不得出现在 global 列表：%+v", got)
++	}
++	again := c.GenerationModels("global")
++	for i := range got {
++		if got[i].ID != again[i].ID {
++			t.Fatalf("留存顺序不稳定：%v vs %v", got, again)
++		}
++	}
++}
++
++func TestGenerationModelsRouteFilter(t *testing.T) {
++	c := &Client{}
++	for _, realm := range []string{"cn", "global"} {
++		c.stashGenerationModels(realm, []ModelInfo{
++			{ID: "hunyuan-image-alpha", Tags: []string{"text-to-image"}},
++			{ID: "hy-image-3.5", Tags: []string{"text-to-image"}},
++			{ID: "gpt-image-2.5-sunburst", Tags: []string{"text-to-image"}},
++			{ID: "brand-new-image-v9", Tags: []string{"text-to-image"}},
++		})
++	}
++	ids := func(realm string) map[string]bool {
++		out := map[string]bool{}
++		for _, m := range c.GenerationModels(realm) {
++			out[m.ID] = true
++		}
++		return out
++	}
++	cn, gl := ids("cn"), ids("global")
++	if !cn["hunyuan-image-alpha"] || cn["hy-image-3.5"] || cn["gpt-image-2.5-sunburst"] {
++		t.Fatalf("cn 列表应含 hunyuan、不含 hy-image-3.5 与已下架的 sunburst：%v", cn)
++	}
++	if !gl["hy-image-3.5"] || gl["hunyuan-image-alpha"] || gl["gpt-image-2.5-sunburst"] {
++		t.Fatalf("global 列表应含 hy-image-3.5、不含 hunyuan 与 sunburst：%v", gl)
++	}
++	if !cn["brand-new-image-v9"] || !gl["brand-new-image-v9"] {
++		t.Fatalf("未实测的模型应照旧列出：cn=%v global=%v", cn, gl)
++	}
++}
+diff --git a/internal/upstream/media_client_test.go b/internal/upstream/media_client_test.go
+new file mode 100644
+index 0000000..4919b2f
+--- /dev/null
++++ b/internal/upstream/media_client_test.go
+@@ -0,0 +1,69 @@
++package upstream
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestMediaClientPathsAndBodies(t *testing.T) {
++	type seen struct{ path, body string }
++	var calls []seen
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		raw, _ := io.ReadAll(r.Body)
++		calls = append(calls, seen{r.URL.Path, string(raw)})
++		w.Header().Set("Content-Type", "application/json")
++		switch r.URL.Path {
++		case imagesPath:
++			_, _ = w.Write([]byte(`{"code":0,"data":{"created":1,"data":[{"url":"https://cos.example/i.png"}],"usage":{"credit":5.71}}}`))
++		case editsPath:
++			_, _ = w.Write([]byte(`{"code":0,"data":{"created":1,"data":[{"url":"https://cos.example/e.png"}],"usage":{"credit":5.71}}}`))
++		case videoGenerationsPath:
++			_, _ = w.Write([]byte(`{"code":0,"data":{"id":"task-1","status":"queued"}}`))
++		case videoTasksPath:
++			_, _ = w.Write([]byte(`{"code":0,"data":{"id":"task-1","status":"completed","data":[{"url":"https://cos.example/v.mp4"}],"usage":{"credit":57.14}}}`))
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	defer srv.Close()
++	c := New()
++	c.HTTP = srv.Client()
++	c.ChatBaseCN, c.BillingBaseCN = srv.URL, srv.URL
++	a := &auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"}
++
++	if raw, err := c.ImageGenerations(a, map[string]any{"model": "hunyuan-image-alpha", "prompt": "cat"}); err != nil || !json.Valid(raw) {
++		t.Fatalf("ImageGenerations raw=%s err=%v", raw, err)
++	}
++	if raw, err := c.ImageEdits(a, map[string]any{"model": "hunyuan-image-alpha-edit", "image": []string{"data:image/png;base64,AA"}}); err != nil || !json.Valid(raw) {
++		t.Fatalf("ImageEdits raw=%s err=%v", raw, err)
++	}
++	if raw, err := c.VideoGenerations(a, map[string]any{"model": "minimax-video-h3", "seconds": 4}); err != nil {
++		t.Fatalf("VideoGenerations err=%v", err)
++	} else if id, _ := ParseVideoSubmit(raw); id != "task-1" {
++		t.Fatalf("submit id=%q raw=%s", id, raw)
++	}
++	if raw, err := c.VideoTask(a, "task-1"); err != nil {
++		t.Fatalf("VideoTask err=%v", err)
++	} else if st := ParseVideoTask(raw); !st.Succeeded() || st.Credit != 57.14 {
++		t.Fatalf("task state=%+v", st)
++	}
++	want := []string{imagesPath, editsPath, videoGenerationsPath, videoTasksPath}
++	if len(calls) != len(want) {
++		t.Fatalf("calls=%+v", calls)
++	}
++	for i, path := range want {
++		if calls[i].path != path || !json.Valid([]byte(calls[i].body)) {
++			t.Fatalf("call[%d]=%+v want path=%s JSON body", i, calls[i], path)
++		}
++	}
++	var taskBody map[string]any
++	_ = json.Unmarshal([]byte(calls[3].body), &taskBody)
++	if taskBody["task_id"] != "task-1" {
++		t.Fatalf("task query body=%v", taskBody)
++	}
++}
+diff --git a/internal/upstream/travel.go b/internal/upstream/travel.go
+index ba7f895..bab76c3 100644
+--- a/internal/upstream/travel.go
++++ b/internal/upstream/travel.go
+@@ -4,6 +4,7 @@ package upstream
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"encoding/json"
+ 	"errors"
+ 	"io"
+@@ -44,6 +45,11 @@ type TravelState struct {
+ // growthJSON 发 growth 域请求并解信封；body 为 nil 时不带请求体。
+ // 错误语义与 doJSON 一致：HTTP 非 2xx / 业务 code != 0 → *Error。
+ func (c *Client) growthJSON(a *auth.Auth, method, path string, body any) (json.RawMessage, error) {
++	return c.growthJSONContext(context.Background(), a, method, path, body)
++}
++
++// growthJSONContext 与 growthJSON 同协议，但请求生命周期跟随调用方 ctx。
++func (c *Client) growthJSONContext(ctx context.Context, a *auth.Auth, method, path string, body any) (json.RawMessage, error) {
+ 	var rdr io.Reader
+ 	if body != nil {
+ 		raw, err := json.Marshal(body)
+@@ -52,7 +58,7 @@ func (c *Client) growthJSON(a *auth.Auth, method, path string, body any) (json.R
+ 		}
+ 		rdr = bytes.NewReader(raw)
+ 	}
+-	req, err := http.NewRequest(method, c.chatBase(a)+path, rdr)
++	req, err := http.NewRequestWithContext(ctx, method, c.chatBase(a)+path, rdr)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/upstream/videos.go b/internal/upstream/videos.go
+new file mode 100644
+index 0000000..8812af6
+--- /dev/null
++++ b/internal/upstream/videos.go
+@@ -0,0 +1,160 @@
++// videos.go 出视频 / 查任务：POST {chatBase}/v2/videos/generations 与 /v2/videos/tasks。
++//
++// 任务只对提交它的账号可见。成品是 COS 签名直链，网关默认只转发 URL；需要长期保存时
++// 由客户端落盘或走 /v1/videos/{task_id}/content。
++package upstream
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++
++	"workbuddy2api/internal/auth"
++)
++
++const (
++	videoGenerationsPath = "/v2/videos/generations"
++	videoTasksPath       = "/v2/videos/tasks"
++)
++
++// VideoGenerations 提交出视频任务，返回上游信封拆包后的 data。
++func (c *Client) VideoGenerations(a *auth.Auth, body any) (json.RawMessage, error) {
++	return c.VideoGenerationsContext(context.Background(), a, body)
++}
++
++func (c *Client) VideoGenerationsContext(ctx context.Context, a *auth.Auth, body any) (json.RawMessage, error) {
++	return c.growthJSONContext(ctx, a, http.MethodPost, videoGenerationsPath, body)
++}
++
++// VideoTask 查询视频任务。调用方必须传入提交该任务的账号。
++func (c *Client) VideoTask(a *auth.Auth, taskID string) (json.RawMessage, error) {
++	return c.VideoTaskContext(context.Background(), a, taskID)
++}
++
++func (c *Client) VideoTaskContext(ctx context.Context, a *auth.Auth, taskID string) (json.RawMessage, error) {
++	return c.growthJSONContext(ctx, a, http.MethodPost, videoTasksPath, map[string]any{"task_id": taskID})
++}
++
++// VideoTaskState 轮询回执的解析结果。上游缺字段时保留零值，不编造。
++type VideoTaskState struct {
++	ID          string
++	Status      string // queued / running / completed / failed（原样保留）
++	CreatedAt   int64
++	CompletedAt int64
++	URLs        []string
++	Size        string
++	Duration    int64
++	Tokens      int64
++	Coefficient float64
++	Credit      float64
++	ErrorText   string
++}
++
++func (s VideoTaskState) Done() bool {
++	switch s.Status {
++	case "completed", "failed", "succeeded", "success":
++		return true
++	}
++	return false
++}
++
++func (s VideoTaskState) Succeeded() bool {
++	switch s.Status {
++	case "completed", "succeeded", "success":
++		return true
++	}
++	return false
++}
++
++// ParseVideoTask 宽解析任务回执：支持 data[].url 与顶层 url/video_url。
++func ParseVideoTask(raw []byte) VideoTaskState {
++	var st VideoTaskState
++	var env struct {
++		ID          string          `json:"id"`
++		TaskID      string          `json:"task_id"`
++		Status      string          `json:"status"`
++		CreatedAt   int64           `json:"created_at"`
++		CompletedAt int64           `json:"completed_at"`
++		Size        string          `json:"size"`
++		URL         string          `json:"url"`
++		VideoURL    string          `json:"video_url"`
++		Msg         string          `json:"msg"`
++		Message     string          `json:"message"`
++		Error       json.RawMessage `json:"error"`
++		Data        []struct {
++			URL string `json:"url"`
++		} `json:"data"`
++		Usage struct {
++			Duration    int64   `json:"output_video_duration"`
++			Tokens      int64   `json:"output_video_tokens"`
++			Coefficient float64 `json:"output_video_coefficient"`
++			Credit      float64 `json:"credit"`
++		} `json:"usage"`
++	}
++	if err := json.Unmarshal(raw, &env); err != nil {
++		return st
++	}
++	st.ID = env.ID
++	if st.ID == "" {
++		st.ID = env.TaskID
++	}
++	st.Status = env.Status
++	st.CreatedAt, st.CompletedAt = env.CreatedAt, env.CompletedAt
++	st.Size = env.Size
++	st.Duration = env.Usage.Duration
++	st.Tokens = env.Usage.Tokens
++	st.Coefficient = env.Usage.Coefficient
++	st.Credit = env.Usage.Credit
++	st.ErrorText = env.Msg
++	if st.ErrorText == "" {
++		st.ErrorText = env.Message
++	}
++	if st.ErrorText == "" && len(env.Error) > 0 {
++		var s string
++		if json.Unmarshal(env.Error, &s) == nil {
++			st.ErrorText = s
++		} else {
++			var obj struct {
++				Message string `json:"message"`
++			}
++			if json.Unmarshal(env.Error, &obj) == nil {
++				st.ErrorText = obj.Message
++			}
++		}
++	}
++	for _, d := range env.Data {
++		if d.URL != "" {
++			st.URLs = append(st.URLs, d.URL)
++		}
++	}
++	if len(st.URLs) == 0 {
++		if env.VideoURL != "" {
++			st.URLs = append(st.URLs, env.VideoURL)
++		} else if env.URL != "" {
++			st.URLs = append(st.URLs, env.URL)
++		}
++	}
++	return st
++}
++
++// ParseVideoSubmit 从提交回执取 task id 与初始状态（顶层 id 优先，兼容 task_id）。
++func ParseVideoSubmit(raw []byte) (taskID, status string) {
++	var env struct {
++		ID     string `json:"id"`
++		TaskID string `json:"task_id"`
++		Status string `json:"status"`
++	}
++	if json.Unmarshal(raw, &env) != nil {
++		return "", ""
++	}
++	taskID = env.ID
++	if taskID == "" {
++		taskID = env.TaskID
++	}
++	return taskID, env.Status
++}
++
++// videoRouteRealm 与图片同口径：只写实测单域模型；nil 表示当前已知视频模型两域均有路由。
++var videoRouteRealm map[string]string
++
++var videoDeadModels = map[string]bool{}
+diff --git a/internal/upstream/videos_test.go b/internal/upstream/videos_test.go
+new file mode 100644
+index 0000000..6eb9e7e
+--- /dev/null
++++ b/internal/upstream/videos_test.go
+@@ -0,0 +1,95 @@
++package upstream
++
++import "testing"
++
++const (
++	videoSubmitRaw = `{"id":"1312831544-WandVideo-9f2c","status":"queued","created_at":1793801279,"request_id":"8f0c"}`
++	videoTaskRaw   = `{"id":"1312831544-WandVideo-9f2c","status":"completed","created_at":1793801279,` +
++		`"completed_at":1793801403,"data":[{"url":"https://aigc-output-video.cos.example/x_0.mp4?q-signature=abc"}],` +
++		`"usage":{"output_tokens":200000,"output_video_tokens":200000,"total_tokens":200000,` +
++		`"output_video_duration":4,"output_video_coefficient":1,"credit":57.14},"size":"768P"}`
++	videoTaskFailRaw = `{"id":"t-fail","status":"failed","msg":"content blocked by safety checker"}`
++)
++
++func TestParseVideoSubmit(t *testing.T) {
++	id, status := ParseVideoSubmit([]byte(videoSubmitRaw))
++	if id != "1312831544-WandVideo-9f2c" || status != "queued" {
++		t.Fatalf("id/status=%q/%q", id, status)
++	}
++	if id, _ := ParseVideoSubmit([]byte(`{"task_id":"t-2","status":"pending"}`)); id != "t-2" {
++		t.Fatalf("task_id 字段应兼容，got %q", id)
++	}
++	if id, status := ParseVideoSubmit([]byte(`<html>`)); id != "" || status != "" {
++		t.Fatalf("坏 JSON 应回空：%q %q", id, status)
++	}
++}
++
++func TestParseVideoTaskDone(t *testing.T) {
++	st := ParseVideoTask([]byte(videoTaskRaw))
++	if st.Status != "completed" || !st.Done() || !st.Succeeded() {
++		t.Fatalf("终态解析错：%+v", st)
++	}
++	if len(st.URLs) != 1 || st.URLs[0] != "https://aigc-output-video.cos.example/x_0.mp4?q-signature=abc" {
++		t.Fatalf("成品 URL 解析错：%v", st.URLs)
++	}
++	if st.Credit != 57.14 || st.Tokens != 200000 || st.Duration != 4 || st.Size != "768P" {
++		t.Fatalf("用量解析错：%+v", st)
++	}
++	if st.CompletedAt != 1793801403 {
++		t.Fatalf("completed_at=%d", st.CompletedAt)
++	}
++}
++
++func TestParseVideoTaskFailedAndRunning(t *testing.T) {
++	fail := ParseVideoTask([]byte(videoTaskFailRaw))
++	if !fail.Done() || fail.Succeeded() || fail.ErrorText == "" {
++		t.Fatalf("failed 应 Done、不成功且带原因：%+v", fail)
++	}
++	running := ParseVideoTask([]byte(`{"id":"t","status":"running"}`))
++	if running.Done() {
++		t.Fatal("running 不是终态")
++	}
++	alt := ParseVideoTask([]byte(`{"id":"t","status":"completed","video_url":"https://x/v.mp4"}`))
++	if len(alt.URLs) != 1 || alt.URLs[0] != "https://x/v.mp4" {
++		t.Fatalf("顶层 video_url 应识别：%v", alt.URLs)
++	}
++}
++
++func TestGenerationModelsVideoRouteFilter(t *testing.T) {
++	c := New()
++	c.stashGenerationModels("cn", []ModelInfo{
++		{ID: "minimax-video-h3", Tags: []string{"text-to-video", "image-to-video"}},
++		{ID: "kling-video-v3", Tags: []string{"text-to-video", "image-to-video"}},
++		{ID: "hunyuan-image-alpha", Tags: []string{"text-to-image"}},
++		{ID: "hy-image-3.5", Tags: []string{"text-to-image"}},
++		{ID: "unknown-video-model", Tags: []string{"text-to-video"}},
++	})
++	cn := map[string]string{}
++	for _, m := range c.GenerationModels("cn") {
++		cn[m.ID] = m.GenerationKind
++	}
++	if cn["minimax-video-h3"] != "video" || cn["kling-video-v3"] != "video" {
++		t.Fatalf("cn 应列出两个实测视频模型：%v", cn)
++	}
++	if cn["hunyuan-image-alpha"] != "image" {
++		t.Fatalf("cn 的出图模型不能被视频逻辑弄丢：%v", cn)
++	}
++	if _, ok := cn["hy-image-3.5"]; ok {
++		t.Fatalf("hy-image-3.5 只有 global 路由，不该出现在 cn：%v", cn)
++	}
++	if cn["unknown-video-model"] != "video" {
++		t.Fatalf("未知视频模型照旧列出：%v", cn)
++	}
++
++	c.stashGenerationModels("global", []ModelInfo{
++		{ID: "minimax-video-h3", Tags: []string{"text-to-video"}},
++		{ID: "hy-image-3.5", Tags: []string{"text-to-image"}},
++	})
++	global := map[string]string{}
++	for _, m := range c.GenerationModels("global") {
++		global[m.ID] = m.GenerationKind
++	}
++	if global["minimax-video-h3"] != "video" {
++		t.Fatalf("global 也有 minimax 路由，应列出：%v", global)
++	}
++}

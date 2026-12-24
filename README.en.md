@@ -95,6 +95,7 @@ upstream repo is gone, and its source is now maintained here.
 - **Key distribution** — per-key realm, expiry, IP count, IP / model allowlists and quota
 - **Model aliases** — map the names your downstream uses onto the real models
 - **Model centre** — every usable model on one page: context, max output, thinking tiers
+- **Image / video studio** — two studios inside the model centre: pick a model, write a prompt (optionally let a chat model optimise it first), then generate images or submit video tasks and poll their progress; spends real credits, admin only
 - **Full audit trail** — key, IP, model, status, TTFB, billing and cache hits per call
 
 ### Visual settings
@@ -206,7 +207,13 @@ in [the usage guide](docs/usage.md).
 | `POST` | `/v1/responses` `/responses` | gateway key | OpenAI Responses API compatible (streaming / non-streaming) |
 | `POST` | `/v1/messages` | gateway key | Anthropic Messages API compatible (Claude Code, etc.) |
 | `POST` | `/v1/messages/count_tokens` | gateway key | Rough input-token estimate (by character count) |
-| `GET` | `/v1/models` | gateway key | Model list |
+| `POST` | `/v1/images/generations` | gateway key | Text-to-image generation |
+| `POST` | `/v1/images/edits` | gateway key | Image editing (JSON / multipart) |
+| `POST` | `/v1/videos` `/v1/videos/generations` | gateway key | Submit a video generation task |
+| `POST` | `/v1/videos/tasks` | gateway key | Query a video task (POST form) |
+| `GET` | `/v1/videos/{task_id}` | gateway key | Query a video task |
+| `GET` | `/v1/videos/{task_id}/content` | gateway key | Stream the generated video |
+| `GET` | `/v1/models` | gateway key | Model list (media models include `image_generation` / `video_generation`) |
 | `GET` | `/v1/usage` | gateway key | Self-check for one key: used / remaining quota, expiry, model scope (reads panel records; makes no call) |
 | `GET` | `/api/usage/token/` | gateway key | Balance protocol: remaining quota for the current key (new-api balance panels) |
 | `GET` | `/api/status` | none | Public balance metadata: declares the unit only, never the amount |
@@ -248,10 +255,10 @@ Threat model and hardening notes: [security notes](docs/security-notes.md) and t
 - **Per-account egress routes**: the panel can bind a named HTTP/HTTPS proxy per account.
   Chat and upstream background tasks also require matching support in workbuddy2api;
   configuration and compatibility are covered in [account proxy routes](docs/account-proxy-routes.md).
-- **Image generation is not supported**: the gateway only bridges chat / Responses / Messages
-  and does not expose `/v1/images/generations`. A model's `supports_images` flag means **image
-  input**, not image generation; the official app's canvas/image flow is a separate path with
-  no proxy equivalent.
+- **Media generation cost varies by model and parameters**: image and video requests are
+  billed from upstream `usage.credit`; video tasks may take several minutes. Only models
+  advertised with `image_generation` / `video_generation` should be used with the media
+  endpoints, and `supports_images` still means image input for chat models.
 - Request and response **bodies are not stored by default** — only metadata (model, status, tokens,
   latency, source), to protect privacy. When you need to answer "why did
   the model say that", turn on capture under Traces in the dock: content stays on this machine,
