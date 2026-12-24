@@ -1765,17 +1765,15 @@ async def tools_search(request: Request):
     if err:
         return err
 
-    try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001
-        _record(key, ip, '', '', 400, 0, 0, 0, ua, '请求体不是合法 JSON', False,
-                account_expected=False)
-        return _oai_error('请求体必须是 JSON 对象', 400, 'invalid_request_error', 'invalid_body')
-
-    if not isinstance(body, dict):
-        _record(key, ip, '', '', 400, 0, 0, 0, ua, '请求体不是 JSON 对象', False,
-                account_expected=False)
-        return _oai_error('请求体必须是 JSON 对象', 400, 'invalid_request_error', 'invalid_body')
+    # Use the shared streaming reader so this endpoint observes the same actual
+    # body-size cap as chat, Responses, and Anthropic.  Calling request.json()
+    # here buffers the complete body before parsing and lets one authenticated
+    # request bypass the gateway's memory-exhaustion guard.
+    body, body_error = await _read_json_body(request)
+    if body_error:
+        _record(key, ip, '', '', body_error.status_code, 0, 0, 0, ua,
+                '请求体超限或格式无效', False, account_expected=False)
+        return body_error
 
     query = str(body.get('query') or '').strip()
     if not isinstance(body.get('query'), str) or not query:
