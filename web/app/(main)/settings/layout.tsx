@@ -34,7 +34,6 @@ import {RichText} from '@/lib/i18n/rich-text';
 import {settingsApi, upstreamApi, errText} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {UpstreamEndpoints} from '@/components/settings/UpstreamEndpoints';
-import {AccountRiskWarnings} from '@/components/common/accounts/AccountRiskWarnings';
 import {hoursToText, parseHours} from '@/lib/upstream-schedule';
 import {
   DEFAULT_SETTINGS_TAB,
@@ -1235,7 +1234,6 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
               挪到这里：这一页就是账号保护策略的配置处（连续失败自动暂停、
               账号冷却、账号管理接口都在下面），预警与它解释的策略同处，
               属于「要查的时候来找」而非「天天挡路」。 */}
-          <AccountRiskWarnings allGroups />
           {/* 多上游（账号池分组）：密钥绑定上游 = 请求只走那个池，见 server/upstreamsvc.py。
               放在 config.json 字段之前：它是「本端接了几个上游」的清单，
               而下面那批字段描述的是**默认上游自身**的配置。 */}
