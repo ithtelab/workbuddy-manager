@@ -27,8 +27,9 @@ from fastapi.responses import JSONResponse  # noqa: E402
 from server.routers import gateway  # noqa: E402
 
 
-def _request(body: bytes | None, key: str | None = 'wbk_test') -> object:
-    """构造一个最小 Request 形状（json()/headers/url.path/client_ip 由 mock 承担）。"""
+def _request(body: bytes | None, key: str | None = 'wbk_test',
+             chunks: list[bytes] | None = None) -> object:
+    """构造一个最小 Request 形状（stream()/headers/url.path 由 mock 承担）。"""
     sent = {'done': False}
 
     async def receive():
@@ -43,11 +44,10 @@ def _request(body: bytes | None, key: str | None = 'wbk_test') -> object:
         class url:  # noqa: N801
             path = '/v1/tools/search'
 
-        @staticmethod
-        async def json():
-            if body is None:
-                raise ValueError('no body')
-            return json.loads(body)
+        async def stream(self):
+            if body is not None:
+                for chunk in (chunks or [body]):
+                    yield chunk
 
     req = _Req()
     req._receive = receive
@@ -55,7 +55,12 @@ def _request(body: bytes | None, key: str | None = 'wbk_test') -> object:
 
 
 def _run(coro):
-    return asyncio.new_event_loop().run_until_complete(coro)
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
 
 
 class ToolSearchRoute(unittest.TestCase):
@@ -159,6 +164,26 @@ class ToolSearchRoute(unittest.TestCase):
         self._patch_common(key={'name': 'k'}, upstream={'base_url': 'http://up', 'api_key': 'gk'})
         resp = _run(gateway.tools_search(_request(b'not json')))
         self.assertEqual(resp.status_code, 400)
+
+    def test_non_object_json_400(self):
+        self._patch_common(key={'name': 'k'}, upstream={'base_url': 'http://up', 'api_key': 'gk'})
+        resp = _run(gateway.tools_search(_request(b'["query"]')))
+        self.assertEqual(resp.status_code, 400)
+        self.assertNotIn('posted_json', self.captured)
+
+    def test_body_limit_rejects_before_upstream_call(self):
+        """tools/search must share the gateway body cap with other data-plane routes."""
+        self._patch_common(key={'name': 'k'}, upstream={'base_url': 'http://up', 'api_key': 'gk'})
+        with mock.patch.object(gateway, 'max_body_bytes', return_value=8):
+            # No Content-Length: this models chunked transfer and proves the
+            # running read-size check cannot be bypassed by omitting the header.
+            resp = _run(gateway.tools_search(
+                _request(b'{"query":"x"}', chunks=[b'{"query"', b':"x"}']),
+            ))
+        self.assertEqual(resp.status_code, 413)
+        self.assertNotIn('posted_json', self.captured)
+        self.recorded.assert_called_once()
+        self.assertEqual(self.recorded.call_args.args[4], 413)
 
     # ---- 透传 ----
 
