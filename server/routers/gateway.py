@@ -1788,8 +1788,15 @@ async def tools_search(request: Request):
     # request bypass the gateway's memory-exhaustion guard.
     body, body_error = await _read_json_body(request)
     if body_error:
+        if body_error.status_code == 400:
+            # 保持 /v1/tools/search 既有错误契约：非法 JSON 与非对象 JSON
+            # 都返回 400 + invalid_body，不能因为复用共享读取器变成 code=null。
+            _record(key, ip, '', '', 400, 0, 0, 0, ua,
+                    '请求体不是合法 JSON 或不是 JSON 对象', False, account_expected=False)
+            return _oai_error('请求体必须是 JSON 对象', 400,
+                              'invalid_request_error', 'invalid_body')
         _record(key, ip, '', '', body_error.status_code, 0, 0, 0, ua,
-                '请求体超限或格式无效', False, account_expected=False)
+                '请求体超限', False, account_expected=False)
         return body_error
 
     query = str(body.get('query') or '').strip()

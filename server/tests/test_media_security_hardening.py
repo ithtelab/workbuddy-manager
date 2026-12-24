@@ -289,6 +289,35 @@ class MediaSecurityHardeningTest(unittest.TestCase):
                 db.release_video_reservation(f'r-{i}', self.key['id'], error='test cleanup')
         self.assertEqual(db.query_one('SELECT reserved_video_tokens FROM api_keys')['reserved_video_tokens'], 0)
 
+    def test_due_video_tasks_rotates_past_stuck_pending(self) -> None:
+        """最早的 pending 任务不能长期占住每轮配额，后面任务必须能轮到。"""
+        for i in range(30):
+            db.execute(
+                "INSERT INTO request_logs (ts, key_id, protocol, task_id, settled, task_status) "
+                "VALUES (?, ?, 'video', ?, 0, 'queued')",
+                (1000 + i, self.key['id'], f'stuck-{i}'))
+        first = db.due_video_tasks(now=2000, ttl=86400, limit=25)
+        first_ids = {r['task_id'] for r in first if r['task_id']}
+        self.assertEqual(len(first_ids), 25)
+        second = db.due_video_tasks(now=2000, ttl=86400, limit=25)
+        second_ids = {r['task_id'] for r in second if r['task_id']}
+        self.assertEqual(len(second_ids - first_ids), 5, '第二轮应轮到未被查询的任务')
+        self.assertEqual(len(first_ids | second_ids), 30)
+
+    def test_due_video_slots_rotate_too(self) -> None:
+        for i in range(30):
+            db.execute(
+                'INSERT INTO video_task_reservations (id, key_id, ts, settled, submit_deadline) '
+                'VALUES (?, ?, ?, 0, 0)',
+                (f'slot-{i}', self.key['id'], 1000 + i))
+        first = db.due_video_tasks(now=2000, ttl=86400, limit=25)
+        first_ids = {r['id'] for r in first if not r['task_id']}
+        self.assertEqual(len(first_ids), 25)
+        second = db.due_video_tasks(now=2000, ttl=86400, limit=25)
+        second_ids = {r['id'] for r in second if not r['task_id']}
+        self.assertEqual(len(second_ids - first_ids), 5)
+        self.assertEqual(len(first_ids | second_ids), 30)
+
     def test_background_reconciliation_settles_abandoned_task(self) -> None:
         state = {'n': 0}
 

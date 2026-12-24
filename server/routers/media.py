@@ -230,11 +230,32 @@ def _first_int(usage: dict, names: tuple[str, ...]) -> int:
     return 0
 
 
+def _optional_int(usage: dict, names: tuple[str, ...]) -> int | None:
+    for name in names:
+        if name not in usage:
+            continue
+        value = usage.get(name)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number >= 0:
+            return number
+    return None
+
+
 def _media_usage(usage: object) -> tuple[dict, int, int, float | None]:
     data = usage if isinstance(usage, dict) else {}
     pt = _first_int(data, ('prompt_tokens', 'input_tokens', 'input_image_tokens'))
-    ct = _first_int(data, ('completion_tokens', 'output_tokens', 'output_image_tokens', 'output_video_tokens',
-                           'image_tokens', 'total_tokens'))
+    ct = _optional_int(data, ('completion_tokens', 'output_tokens', 'output_image_tokens',
+                              'output_video_tokens', 'image_tokens'))
+    # 只有 total_tokens、没有 output 字段时，输出 token 应为 total - input；
+    # 直接拿 total 当 completion 会把输入算两遍（例如 input=10, total=30 → 40）。
+    if ct is None:
+        total = _optional_int(data, ('total_tokens',))
+        ct = max(0, total - pt) if total is not None else 0
     return data, pt, ct, gateway._usage_credit(data)
 
 

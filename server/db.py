@@ -209,7 +209,10 @@ CREATE TABLE IF NOT EXISTS request_logs (
   -- 提交时原子创建的占槽凭据，以及当时绑定的上游快照。后台对账必须回到
   -- 原上游，不能因为管理员后来改绑密钥而查询另一个账号池。
   reservation_id    TEXT,
-  video_upstream_id INTEGER
+  video_upstream_id INTEGER,
+  -- 后台对账轮转标记：每次被取走查询后写入当前时间，按最久未对账优先，
+  -- 避免最早的一批 pending 任务长期占住每轮配额，饿死后面已完成的任务。
+  video_checked_at  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON request_logs(ts);
 
@@ -229,7 +232,8 @@ CREATE TABLE IF NOT EXISTS video_task_reservations (
   error         TEXT,
   settled       INTEGER NOT NULL DEFAULT 0,
   submit_deadline INTEGER,
-  token_released INTEGER NOT NULL DEFAULT 0
+  token_released INTEGER NOT NULL DEFAULT 0,
+  checked_at    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_video_reservations_pending
 ON video_task_reservations(key_id, settled, ts);
@@ -1004,6 +1008,8 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('request_logs', 'reservation_id', 'TEXT'),
     ('request_logs', 'video_upstream_id', 'INTEGER'),
     ('video_task_reservations', 'submit_deadline', 'INTEGER'),
+    ('request_logs', 'video_checked_at', 'INTEGER NOT NULL DEFAULT 0'),
+    ('video_task_reservations', 'checked_at', 'INTEGER NOT NULL DEFAULT 0'),
     # DeepSeek 官方价估算的费用（issue #380）。三张表都要加：
     #   · request_logs —— 日志页逐条显示；
     #   · usage_daily / usage_hourly —— 统计页按模型 / 按密钥 / 趋势图求和。
@@ -1989,20 +1995,52 @@ def release_video_reservation(reservation_id: str, key_id: int,
 
 
 def due_video_tasks(*, now: int, ttl: int, limit: int = 25) -> list[dict]:
-    """取最老的未结算任务与占槽；后台每批有界，避免拖住事件循环。"""
-    logs = query(
-        "SELECT id, key_id, task_id, ts, model, mapped_model, ip, ua, "
-        'reservation_id, video_upstream_id FROM request_logs '
-        "WHERE COALESCE(protocol, 'chat') = 'video' AND COALESCE(settled, 0) = 0 "
-        'AND task_id IS NOT NULL AND task_id <> ? ORDER BY ts ASC, id ASC LIMIT ?',
-        ('', max(1, int(limit))),
-    )
-    slots = query(
-        'SELECT id, key_id, ts, ip, model, mapped_model, ua, upstream_id '
-        'FROM video_task_reservations WHERE settled = 0 AND (submit_deadline IS NULL OR submit_deadline <= ?) '
-        'ORDER BY ts ASC, id ASC LIMIT ?',
-        (now, max(1, int(limit))),
-    )
+    """取最久未被对账的未结算任务与占槽；后台每批有界，避免拖住事件循环。
+
+    只按 ts 取最老的一批会让长期 pending 的任务占住每轮名额，后面已完成的任务
+    永远轮不到（每轮都是同一批前 25 条）。这里按上次对账时间轮转：每批取出后
+    立即更新 checked_at，下一轮先轮到没查过/更久没查过的任务；返回行数仍受
+    limit 限制，查询与标记在同一事务里完成。
+    """
+    lim = max(1, int(limit))
+    stamp = int(now)
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            logs = conn.execute(
+                "SELECT id, key_id, task_id, ts, model, mapped_model, ip, ua, "
+                'reservation_id, video_upstream_id FROM request_logs '
+                "WHERE COALESCE(protocol, 'chat') = 'video' AND COALESCE(settled, 0) = 0 "
+                "AND task_id IS NOT NULL AND task_id <> '' "
+                'ORDER BY COALESCE(video_checked_at, 0) ASC, ts ASC, id ASC LIMIT ?',
+                (lim,),
+            ).fetchall()
+            slots = conn.execute(
+                'SELECT id, key_id, ts, ip, model, mapped_model, ua, upstream_id '
+                'FROM video_task_reservations WHERE settled = 0 '
+                'AND (submit_deadline IS NULL OR submit_deadline <= ?) '
+                'ORDER BY COALESCE(checked_at, 0) ASC, ts ASC, id ASC LIMIT ?',
+                (stamp, lim),
+            ).fetchall()
+            if logs:
+                ids = [int(r['id']) for r in logs]
+                marks = ','.join('?' * len(ids))
+                conn.execute(
+                    f'UPDATE request_logs SET video_checked_at = ? WHERE id IN ({marks})',
+                    (stamp, *ids),
+                )
+            if slots:
+                ids = [str(r['id']) for r in slots]
+                marks = ','.join('?' * len(ids))
+                conn.execute(
+                    f'UPDATE video_task_reservations SET checked_at = ? WHERE id IN ({marks})',
+                    (stamp, *ids),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     return ([dict(r) for r in logs]
             + [dict(r, task_id='', video_upstream_id=r['upstream_id']) for r in slots])
 

@@ -164,11 +164,13 @@ class ToolSearchRoute(unittest.TestCase):
         self._patch_common(key={'name': 'k'}, upstream={'base_url': 'http://up', 'api_key': 'gk'})
         resp = _run(gateway.tools_search(_request(b'not json')))
         self.assertEqual(resp.status_code, 400)
+        self.assertEqual(json.loads(resp.body)['error']['code'], 'invalid_body')
 
     def test_non_object_json_400(self):
         self._patch_common(key={'name': 'k'}, upstream={'base_url': 'http://up', 'api_key': 'gk'})
         resp = _run(gateway.tools_search(_request(b'["query"]')))
         self.assertEqual(resp.status_code, 400)
+        self.assertEqual(json.loads(resp.body)['error']['code'], 'invalid_body')
         self.assertNotIn('posted_json', self.captured)
 
     def test_body_limit_rejects_before_upstream_call(self):

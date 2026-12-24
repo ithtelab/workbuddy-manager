@@ -104,6 +104,24 @@ class MediaProxyTest(unittest.TestCase):
         self.assertEqual(tuple(row), (35333, 35333))
         self.assertEqual(media._media_usage(dict(usage, output_tokens=17))[2], 17)
 
+    def test_input_plus_total_tokens_not_double_counted(self):
+        usage = {'input_tokens': 10, 'total_tokens': 30, 'credit': 0.1}
+        with self._upstream(lambda r: httpx.Response(200, json={'data': [], 'usage': usage})):
+            r = self.client.post('/v1/images/generations', headers=self.headers,
+                                 json={'model': 'global:hy-image-3.5', 'prompt': 'x'})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(media._media_usage(usage)[1:3], (10, 20))
+        self.assertEqual(media._media_usage({'total_tokens': 30})[1:3], (0, 30))
+        self.assertEqual(
+            media._media_usage({'input_tokens': 10, 'output_tokens': 0, 'total_tokens': 30})[1:3],
+            (10, 0))
+        row = db.query_one('SELECT used_tokens, daily_used_tokens FROM api_keys WHERE id=?',
+                           (self.key['id'],))
+        self.assertEqual(tuple(row), (30, 30), '总额度只能计 30，不能把输入重复算成 40')
+        log = db.query_one('SELECT prompt_tokens, completion_tokens FROM request_logs '
+                           'WHERE key_id=? ORDER BY id DESC LIMIT 1', (self.key['id'],))
+        self.assertEqual(tuple(log), (10, 20))
+
     def test_exhausted_key_can_read_but_not_generate(self):
         keysvc.update_key(self.key['id'], {'quota': 1, 'daily_quota': 1, 'quota_credit': 1})
         def handler(req):
