@@ -1,0 +1,200 @@
+diff --git a/internal/upstream/payload.go b/internal/upstream/payload.go
+--- a/internal/upstream/payload.go
++++ b/internal/upstream/payload.go
+@@ -55,6 +55,7 @@
+ 	//   - 翻译后删别名字段（上游 Go struct 未知字段宽松，但留着徒增 body 体积与
+ 	//     排障噪音）。
+ 	translateMaxCompletionTokens(obj)
++	normalizeStopParameter(obj)
+ 	// stream_options 仅当 body 未显式带时补 {include_usage: true}（D7）：
+ 	// 官方 CLI 流式必发该字段，上游据此在末帧返回 usage 用量；显式带则不覆盖。
+ 	if _, has := obj["stream_options"]; !has {
+@@ -140,6 +141,25 @@
+ 	}
+ }
+ 
++// normalizeStopParameter 把 OpenAI 的 string|string[] stop 字段适配为上游 Go
++// 请求的 []string。空字符串会被当成空停止序列，因此删除该字段而不是发送 [""]；
++// 数组与 null 原样保留，其他类型维持现状交给上游校验。
++func normalizeStopParameter(obj map[string]any) {
++	stop, exists := obj["stop"]
++	if !exists {
++		return
++	}
++	value, ok := stop.(string)
++	if !ok {
++		return
++	}
++	if value == "" {
++		delete(obj, "stop")
++		return
++	}
++	obj["stop"] = []string{value}
++}
++
+ // effortRank 档位从低到高。
+ var effortRank = map[string]int{"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
+ 
+diff --git a/internal/upstream/payload_test.go b/internal/upstream/payload_test.go
+--- a/internal/upstream/payload_test.go
++++ b/internal/upstream/payload_test.go
+@@ -416,3 +416,40 @@
+ 		}
+ 	})
+ }
++
++func TestNormalizeStopParameter(t *testing.T) {
++	cases := []struct {
++		name string
++		in   string
++		want any
++		has  bool
++	}{
++		{name: "string becomes singleton array", in: `"stop":"\n\n"`, want: []any{"\n\n"}, has: true},
++		{name: "empty string removed", in: `"stop":""`, want: nil, has: false},
++		{name: "array preserved", in: `"stop":["a","b"]`, want: []any{"a", "b"}, has: true},
++		{name: "null preserved", in: `"stop":null`, want: nil, has: true},
++		{name: "missing unchanged", in: ``, want: nil, has: false},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			body := `{"model":"m","messages":[]`
++			if tc.in != "" {
++				body += "," + tc.in
++			}
++			body += `}`
++			out := PrepareBodyOptWithEfforts([]byte(body), false, nil)
++			var obj map[string]any
++			if err := json.Unmarshal(out, &obj); err != nil {
++				t.Fatal(err)
++			}
++			got, has := obj["stop"]
++			if has != tc.has {
++				t.Fatalf("has stop=%v, want %v; body=%s", has, tc.has, out)
++			}
++			if tc.has && !reflect.DeepEqual(got, tc.want) {
++				t.Fatalf("stop=%#v, want %#v", got, tc.want)
++			}
++		})
++	}
++}
+diff --git a/internal/upstream/retry_policy.go b/internal/upstream/retry_policy.go
+new file mode 100644
+--- /dev/null
++++ b/internal/upstream/retry_policy.go
+@@ -0,0 +1,17 @@
++package upstream
++
++import "encoding/json"
++
++// RetryDisabled 判断上游错误体是否显式要求不得重试。只有显式 JSON false 才是
++// 权威信号；字段缺失、JSON 畸形或类型不符时，保留调用方既有重试/轮转行为。
++func RetryDisabled(body []byte) bool {
++	var parsed struct {
++		RetryPolicy struct {
++			Retry *bool `json:"retry"`
++		} `json:"retry_policy"`
++	}
++	if err := json.Unmarshal(body, &parsed); err != nil {
++		return false
++	}
++	return parsed.RetryPolicy.Retry != nil && !*parsed.RetryPolicy.Retry
++}
+diff --git a/internal/upstream/retry_policy_test.go b/internal/upstream/retry_policy_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/upstream/retry_policy_test.go
+@@ -0,0 +1,26 @@
++package upstream
++
++import "testing"
++
++func TestRetryDisabled(t *testing.T) {
++	cases := []struct {
++		name string
++		body string
++		want bool
++	}{
++		{"explicit false", `{"retry_policy":{"retry":false}}`, true},
++		{"explicit true", `{"retry_policy":{"retry":true}}`, false},
++		{"missing policy", `{"code":11101}`, false},
++		{"missing retry field", `{"retry_policy":{}}`, false},
++		{"malformed json", `{bad`, false},
++		{"wrong type", `{"retry_policy":{"retry":"false"}}`, false},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := RetryDisabled([]byte(tc.body)); got != tc.want {
++				t.Fatalf("RetryDisabled(%s)=%v, want %v", tc.body, got, tc.want)
++			}
++		})
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -1178,6 +1178,20 @@
+ 				st.status = http.StatusBadRequest
+ 				return
+ 			}
++			// 上游明确声明 retry_policy.retry=false 的参数错误：换账号不会改变
++			// 请求体，立即 400 透传原文，不轮转、不罚号（issue #577）。
++			if kind == upstream.ErrBadParams && upstream.RetryDisabled(respBody) {
++				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
++				fail(acct.UID)
++				msg := string(respBody)
++				if strings.TrimSpace(msg) == "" {
++					msg = "request parameters were rejected by the upstream service"
++				}
++				writeOpenAIErrorHint(w, http.StatusBadRequest, "invalid_request", msg,
++					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
++				st.status = http.StatusBadRequest
++				return
++			}
+ 			// 11133「Invalid request parameters」：上游对**请求本身**的拒绝（如 Kimi 系
+ 			// 模型要求工具 schema 里 enum 必须带 type，缺了整单 400）。同一 body 换任何
+ 			// 账号都会得到同一个 400 —— 轮转只会把无效请求放大 MaxRotate 倍，而
+diff --git a/internal/server/handler_test.go b/internal/server/handler_test.go
+--- a/internal/server/handler_test.go
++++ b/internal/server/handler_test.go
+@@ -238,6 +238,38 @@
+ 	}
+ }
+ 
++// TestChatBadParamsWithRetryDisabledFailsFast 上游明确 retry_policy.retry=false
++// 的 11101 是请求体问题：首遇即 400 透传，不轮转、不罚账号（issue #577）。
++func TestChatBadParamsWithRetryDisabledFailsFast(t *testing.T) {
++	calls := 0
++	raw := `{"code":11101,"msg":"Unmarshal chat params failed with error: json: cannot unmarshal string into Go struct field Request.stop of type []string","retry_policy":{"retry":false}}`
++	up := newFakeUpstream(t, func(_ string) (int, string, bool) {
++		calls++
++		return 400, raw, false
++	})
++	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
++	h := NewHandler(Config{Pool: p, Upstream: up})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[],"stop":"\n\n"}`)))
++
++	if rec.Code != http.StatusBadRequest {
++		t.Fatalf("code=%d body=%s want 400", rec.Code, rec.Body)
++	}
++	if calls != 1 {
++		t.Fatalf("upstream calls=%d want 1 (no rotation)", calls)
++	}
++	if !assertJSONErrorCode(t, rec.Body.String(), "invalid_request") {
++		t.Fatalf("body=%s want invalid_request error code", rec.Body)
++	}
++	if !strings.Contains(rec.Body.String(), "cannot unmarshal string") {
++		t.Fatalf("body=%s should preserve upstream detail", rec.Body)
++	}
++	st, _ := p.Status("u1")
++	if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.BreakerFails != 0 {
++		t.Fatalf("request parameter error must not penalize account: %+v", st)
++	}
++}
++
+ // TestChatAllBadParams503CarriesUpstreamBody 全部账号都 11101 时 503 文案必须包含
+ // 上游原始 11101 信息（不再是空洞的 no_healthy_account）。
+ // 现状即透传 lastErr.Error()（含上游 body），本测试把它锁定为回归。
