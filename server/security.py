@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import secrets
 import threading
@@ -327,7 +328,7 @@ def _unsign(token: str, secret: str) -> dict | None:
         if not hmac.compare_digest(expect, sig):
             return None
         obj = json.loads(payload)
-        if obj.get('exp', 0) < time.time():
+        if obj.get('exp', 0) <= time.time():
             return None
         return obj
     except Exception:
@@ -382,6 +383,9 @@ def renew_session(token: str) -> str | None:
     expires = min(obj['exp'], started + config.SESSION_DAYS * 86400)
     if expires <= now:
         return None
+    if expires < obj['exp']:
+        # 同一登录早先签发的副本可能仍有更长的有效期。退出时必须覆盖它们。
+        obj.setdefault('original_exp', obj['exp'])
     return _sign(json.dumps({**obj, 'iat': now, 'exp': expires}), cfg['secret'])
 
 
@@ -647,8 +651,22 @@ def _session_id(obj: dict) -> str:
 
 
 def _session_revoked(row: dict, obj: dict) -> bool:
-    return (obj.get('sv', 0) != int(row.get('sv') or 0)
-            or _session_id(obj) in row.get('logged_out', {}))
+    # 损坏的吊销记录不能当作「从未退出」，也不能让 /me 或 /logout 抛 500。
+    version = row.get('sv', 0)
+    if type(version) is not int and not (isinstance(version, str) and version.isdecimal()):
+        return True
+    try:
+        if obj.get('sv', 0) != int(version) or int(version) < 0:
+            return True
+    except (ValueError, OverflowError):
+        return True
+    entries = row.get('logged_out', {})
+    if not isinstance(entries, dict):
+        return True
+    if any(type(end) is not int and not (type(end) is float and math.isfinite(end))
+           for end in entries.values()):
+        return True
+    return _session_id(obj) in entries
 
 
 def logout_session(token: str) -> None:
@@ -666,7 +684,7 @@ def logout_session(token: str) -> None:
         # 仅保存随机会话标识和截止时间。超过绝对期限后旧 cookie 已无法使用。
         now = time.time()
         entries = {sid: end for sid, end in row.get('logged_out', {}).items() if end > now}
-        entries[_session_id(obj)] = obj['exp']
+        entries[_session_id(obj)] = max(obj['exp'], obj.get('original_exp', obj['exp']))
         row['logged_out'] = entries
         save_users(cfg)
 
@@ -732,6 +750,10 @@ def _cookie_identity(request: Request, cfg: dict) -> dict:
         raise HTTPException(status_code=401, detail='未登录')
     if _session_revoked(row, obj):
         # 改密码 / 改角色 / 手动吊销之后，旧 token 作废
+        raise HTTPException(status_code=401, detail='登录状态已失效，请重新登录')
+    # 缩短部署的总期限后，未走到续期的旧 Cookie 也应按当前期限过期。
+    started = obj.get('orig')
+    if isinstance(started, int) and started + config.SESSION_DAYS * 86400 <= time.time():
         raise HTTPException(status_code=401, detail='登录状态已失效，请重新登录')
     if idle_expired(obj):
         # 闲置超时（滑动窗口）：常用的人会不断续期，放着不用的到点失效。

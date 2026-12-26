@@ -349,6 +349,50 @@ class RevokeEndpointTest(_UsersCase):
         security.revoke_sessions('admin')
         self.assertNotIn('logged_out', security.load_users()['users'][0])
 
+    @mock.patch.object(config, 'SESSION_IDLE_HOURS', 12)
+    def test_logout_survives_shorter_renewal_and_later_expiry_cleanup(self) -> None:
+        start = int(time.time())
+        with mock.patch.object(config, 'SESSION_DAYS', 7):
+            with mock.patch('server.security.time.time', return_value=start):
+                token = security.issue_token('admin', 'admin')
+            for hours in (10, 17):
+                with mock.patch('server.security.time.time', return_value=start + hours * 3600):
+                    token = security.renew_session(token)
+                    self.assertIsNotNone(token)
+        with mock.patch.object(config, 'SESSION_DAYS', 1):
+            with mock.patch('server.security.time.time', return_value=start + 22 * 3600):
+                shorter = security.renew_session(token)
+                self.assertEqual(self._payload(shorter)['exp'], start + 86400)
+                security.logout_session(shorter)
+            with mock.patch('server.security.time.time', return_value=start + 25 * 3600):
+                security.logout_session(security.issue_token('admin', 'admin'))
+        with mock.patch.object(config, 'SESSION_DAYS', 7), \
+                mock.patch('server.security.time.time', return_value=start + 25 * 3600):
+            self.client.cookies.set(config.COOKIE_NAME, token)
+            self.assertEqual(self.client.get('/api/me').status_code, 401)
+            self.assertIsNone(security.renew_session(token))
+
+    def test_shortened_lifetime_applies_before_renewal(self) -> None:
+        with mock.patch.object(config, 'SESSION_DAYS', 7):
+            token = security.issue_token('admin', 'admin', orig=int(time.time()) - 86500)
+        self.client.cookies.set(config.COOKIE_NAME, token)
+        with mock.patch.object(config, 'SESSION_DAYS', 1):
+            self.assertEqual(self.client.get('/api/me').status_code, 401)
+
+    def test_malformed_revocation_metadata_fails_closed_until_reset(self) -> None:
+        for field, value in [('sv', 'invalid'), ('logged_out', None), ('logged_out', {'old': 'invalid'})]:
+            with self.subTest(field=field, value=value):
+                token = security.issue_token('admin', 'admin')
+                with security.edit_users() as cfg:
+                    cfg['users'][0][field] = value
+                self.client.cookies.clear()
+                self.client.cookies.set(config.COOKIE_NAME, token)
+                self.assertEqual(self.client.get('/api/me').status_code, 401)
+                self.assertEqual(self.client.post('/api/logout').status_code, 200)
+                security.revoke_sessions('admin')
+                self.client.cookies.set(config.COOKIE_NAME, security.issue_token('admin', 'admin'))
+                self.assertEqual(self.client.get('/api/me').status_code, 200)
+
     def test_self_password_change_never_renews_old_session(self) -> None:
         self._login_before_renewal()
         r = self.client.patch('/api/users/admin', json={'password': 'changed-for-test-2026'})
