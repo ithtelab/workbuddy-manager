@@ -169,7 +169,6 @@ function VideoStudio({historyKey}: {historyKey: string}) {
       },
       onDone: (job) => {
         if (job.url) notify.ok(tRef.current('studio.videoDone'));
-        else notify.info(tRef.current('studio.videoLinkLoading'));
       },
       onError: (job, error) =>
         notify.err(
