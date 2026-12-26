@@ -93,10 +93,12 @@ jobs:
     runs-on: ubuntu-latest
     # 只在**本仓库的默认分支**上构建，分支叫什么名字都行。其余分支的推送会进到这里
     # 但被跳过 —— 跳过不消耗构建时间，也不会让 latest 标签被 feature 分支覆盖。
-    if: github.ref_name == github.event.repository.default_branch
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
     steps:
       - name: 检出代码
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # 先把前端构建好，再交给 Dockerfile 复用（Dockerfile 的逻辑是「有 web/out
       # 就直接用，没有才在容器里现场构建」）。好处有两个：
@@ -219,10 +221,12 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: 输出结果
+        env:
+          IMAGE_NAMES: ${{ steps.image.outputs.names }}
         run: |
           # 摘要是给人看的，所以这里直接给出**可以原样粘贴**的命令 —— 文档里只能写
           # `ghcr.io/<你的用户名>/…` 这种占位符，真实镜像名只有跑到这一步才知道。
-          PULL_IMAGE=$(printf '%s\n' "${{ steps.image.outputs.names }}" | head -n 1)
+          PULL_IMAGE=$(printf '%s\n' "$IMAGE_NAMES" | head -n 1)
           {
             echo "## 镜像已推送"
             echo ""
@@ -235,7 +239,7 @@ jobs:
             echo "全部标签："
             echo ""
             echo '```'
-            echo "${{ steps.image.outputs.names }}" | while read -r n; do
+            printf '%s\n' "$IMAGE_NAMES" | while read -r n; do
               [ -n "$n" ] || continue
               echo "$n:latest"
               echo "$n:sha-${GITHUB_SHA::7}"

@@ -26,28 +26,36 @@ concurrency:
 
 jobs:
   promote:
+    # 上游源码等预发布资产不参与镜像提升。
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: 解析版本与镜像名
         id: vars
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          TAG="${{ github.event.release.tag_name || inputs.tag }}"
+          # 标签也用于目录名、步骤输出和 staging-<版本>（最多 128 字节）。
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ || ${#TAG} -gt 121 ]]; then
+            echo "::error::请使用 vX.Y.Z 格式的版本标签"
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-          IMAGE="ghcr.io/${{ github.repository_owner }}/workbuddy-manager"
-          UPSTREAM="ghcr.io/${{ github.repository_owner }}/workbuddy2api"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/workbuddy-manager"
+          UPSTREAM="ghcr.io/${GITHUB_REPOSITORY_OWNER}/workbuddy2api"
           echo "image=${IMAGE,,}" >> "$GITHUB_OUTPUT"
           echo "upstream=${UPSTREAM,,}" >> "$GITHUB_OUTPUT"
 
       - name: 确认 Release 已正式发布（非草稿/非预发布）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.vars.outputs.tag }}
         run: |
-          TAG="${{ steps.vars.outputs.tag }}"
-          IS_DRAFT=$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft -q .isDraft)
-          PRE=$(gh release view "$TAG" --repo "${{ github.repository }}" --json isPrerelease -q .isPrerelease)
-          if [ "$IS_DRAFT" != "false" ] || [ "$PRE" != "false" ]; then
-            echo "::error::$TAG 不是正式发布（draft=$IS_DRAFT prerelease=$PRE），拒绝提升镜像"
+          PUBLISHED=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            -q '.isDraft == false and .isPrerelease == false')
+          if [ "$PUBLISHED" != "true" ]; then
+            echo "::error::$TAG 尚未正式发布，拒绝提升镜像"
             exit 1
           fi
 

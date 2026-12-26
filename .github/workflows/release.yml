@@ -28,11 +28,7 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
-  # 推容器镜像到 GHCR 需要显式声明 packages: write —— 只给 contents 会被拒
-  # （实测报错：denied: installation not allowed to Create organization package）。
-  packages: write
+permissions: {}
 
 # 同一 tag 只允许一个发版作业在跑：并发重跑会互相覆盖 Release 资产与
 # `:latest`/版本镜像 tag（2026-11-28 审查 H3）。不取消进行中的那一次。
@@ -42,25 +38,33 @@ concurrency:
 
 jobs:
   release:
+    permissions:
+      contents: write
+      packages: write
     runs-on: ubuntu-latest
-    # 供后面的 installer 作业复用同一个 tag（workflow_dispatch 时 tag 来自输入）
+    # 手工补建时，工作流所在分支的 SHA 可能与实际发布标签不同。
     outputs:
       tag: ${{ steps.vars.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - name: 解析版本号
         id: vars
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
+          # 标签也用于目录名、步骤输出和 staging-<版本>（最多 128 字节）。
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ || ${#TAG} -gt 121 ]]; then
+            echo "::error::请使用 vX.Y.Z 格式的版本标签"
+            exit 1
           fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: source
         with:
-          ref: ${{ steps.vars.outputs.tag }}
+          ref: refs/tags/${{ steps.vars.outputs.tag }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: 安装 Node
@@ -170,6 +174,11 @@ jobs:
           # 面板读本机容器的镜像 label 即可判断「镜像部署且与本次发布同源」，
           # 不再要求镜像部署用户的磁盘上有源码目录（issue #254）。
           UPSTREAM_ID="$(cat "$STAGE/upstream/.upstream-id")"
+          UPSTREAM_ID="${UPSTREAM_ID%$'\r'}"
+          if [[ ! "$UPSTREAM_ID" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::包内 upstream/.upstream-id 应为 64 位小写十六进制标识"
+            exit 1
+          fi
           echo "upstream_id=$UPSTREAM_ID" >> $GITHUB_OUTPUT
           # 写入版本标记：管理端「系统更新」页与安装流程据此显示当前版本
           echo "${TAG}" > "$STAGE/.version"
@@ -410,11 +419,11 @@ jobs:
         if: github.event_name == 'push' || inputs.tag != ''
         id: image
         run: |
-          IMAGE="ghcr.io/${{ github.repository_owner }}/workbuddy-manager"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/workbuddy-manager"
           echo "name=${IMAGE,,}" >> $GITHUB_OUTPUT
           # 上游镜像名也给一份（全小写）：has_upstream=0 时后面的“解析上游镜像名”
           # 步骤会被跳过，但管理端构建仍需要这个名字拼 fallback。
-          UPSTREAM="ghcr.io/${{ github.repository_owner }}/workbuddy2api"
+          UPSTREAM="ghcr.io/${GITHUB_REPOSITORY_OWNER}/workbuddy2api"
           echo "upstream_name=${UPSTREAM,,}" >> $GITHUB_OUTPUT
 
       # 下面这几步与镜像构建同属「附属产物」链路，一并加 continue-on-error：
@@ -445,7 +454,7 @@ jobs:
         if: steps.pack.outputs.has_upstream == '1' && (github.event_name == 'push' || inputs.tag != '')
         id: upstream_image
         run: |
-          IMAGE="ghcr.io/${{ github.repository_owner }}/workbuddy2api"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/workbuddy2api"
           echo "name=${IMAGE,,}" >> $GITHUB_OUTPUT
 
       - name: 构建并推送上游镜像（amd64 + arm64）
@@ -463,7 +472,7 @@ jobs:
           # （2026-11-28 审查 H3）。
           tags: |
             ${{ steps.upstream_image.outputs.name }}:staging-${{ steps.vars.outputs.version }}
-            ${{ steps.upstream_image.outputs.name }}:sha-${{ github.sha }}
+            ${{ steps.upstream_image.outputs.name }}:sha-${{ steps.source.outputs.commit }}
           labels: |
             org.opencontainers.image.version=${{ steps.vars.outputs.version }}
             dev.workbuddy.upstream-id=${{ steps.pack.outputs.upstream_id }}
@@ -503,7 +512,7 @@ jobs:
           # 正式发布后提升（2026-11-28 审查 H3）。
           tags: |
             ${{ steps.image.outputs.name }}:staging-${{ steps.vars.outputs.version }}
-            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+            ${{ steps.image.outputs.name }}:sha-${{ steps.source.outputs.commit }}
           # 关掉 provenance 证明：它会在 manifest list 里塞入 attestation 条目，
           # 某些旧版 Docker（< 25）拉取时会报 unknown/unknown platform。
           # 本项目不依赖该证明，关掉换来更干净的索引。
@@ -588,11 +597,14 @@ jobs:
   # uv.exe 兜底（首次启动联网准备环境），不阻断出包。
   installer:
     needs: release
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.release.outputs.tag }}
+          ref: ${{ needs.release.outputs.commit }}
+          persist-credentials: false
           # build.ps1 用 git describe 取版本号写进 exe 的文件属性
           fetch-depth: 0
 
