@@ -26,8 +26,10 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -36,23 +38,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 _ROOT = Path(__file__).resolve().parents[2]
 
 
-def _batch_files() -> list[Path]:
-    """仓库里所有面向用户的批处理脚本（跳过 node_modules 与 .git）。"""
+def _script_files(suffixes: tuple[str, ...], root: Path = _ROOT) -> list[Path]:
+    """只检查项目脚本，不扫描依赖、生成目录或任意名字的本地 Python 环境。"""
+    ignored = {'.git', 'node_modules', '.next', '.tools', '.runtime', 'dist'}
     found: list[Path] = []
-    for p in _ROOT.rglob('*.cmd'):
-        parts = set(p.parts)
-        if 'node_modules' in parts or '.git' in parts:
+    for folder, dirs, files in os.walk(root):
+        if 'pyvenv.cfg' in files and Path(folder) != root:
+            dirs.clear()
             continue
-        found.append(p)
-    for p in _ROOT.rglob('*.bat'):
-        parts = set(p.parts)
-        if 'node_modules' in parts or '.git' in parts:
-            continue
-        found.append(p)
+        dirs[:] = [d for d in dirs if d not in ignored]
+        found.extend(Path(folder) / name for name in files if name.lower().endswith(suffixes))
     return sorted(found)
 
 
+def _batch_files() -> list[Path]:
+    return _script_files(('.cmd', '.bat'))
+
+
 class BatchScriptEncodingTest(unittest.TestCase):
+    def test_local_venv_is_not_a_project_script_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = root / 'local-env'
+            (env / 'Scripts').mkdir(parents=True)
+            (env / 'pyvenv.cfg').touch()
+            (env / 'Scripts' / 'Activate.ps1').touch()
+            (env / 'Scripts' / 'activate.bat').touch()
+            (root / 'install.ps1').touch()
+            (root / 'start.cmd').touch()
+            self.assertEqual(_script_files(('.ps1', '.cmd', '.bat'), root),
+                             [root / 'install.ps1', root / 'start.cmd'])
+
     def test_found_scripts(self) -> None:
         """先确认扫到了东西，否则下面几条会在空集合上「通过」。"""
         files = _batch_files()
@@ -137,10 +153,7 @@ class GitAttributesTest(unittest.TestCase):
         命令），`.ps1` 相反：PowerShell 认 BOM，本仓的 .ps1 一律带。
         """
         offenders = []
-        for path in _ROOT.rglob('*.ps1'):
-            parts = set(path.parts)
-            if parts & {'.git', 'node_modules', '.next', '.tools', '.runtime', 'dist'}:
-                continue
+        for path in _script_files(('.ps1',)):
             if not path.read_bytes().startswith(bytes([0xEF, 0xBB, 0xBF])):
                 offenders.append(str(path.relative_to(_ROOT)))
         self.assertEqual(
