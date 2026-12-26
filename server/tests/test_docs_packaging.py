@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 _ROOT = Path(__file__).resolve().parents[2]
 _WORKFLOW = _ROOT / '.github' / 'workflows' / 'release.yml'
+_WINDOWS_BUILD = _ROOT / 'windows' / 'launcher' / 'build.ps1'
 _DOCS = _ROOT / 'docs'
 
 
@@ -108,6 +109,18 @@ class DocsPackagingTest(unittest.TestCase):
     def test_whitelisted_files_exist(self) -> None:
         missing = [n for n in self.whitelist if not (_DOCS / n).is_file()]
         self.assertEqual(missing, [], f'白名单里的文件不存在：{missing}')
+
+    def test_windows_installer_ships_the_same_docs(self) -> None:
+        script = _WINDOWS_BUILD.read_text(encoding='utf-8-sig')
+        group = re.search(r'\$docsList\s*=\s*@\(([^)]*)\)', script)
+        self.assertIsNotNone(group, '找不到 Windows 安装包的文档白名单')
+        self.assertCountEqual(re.findall(r"'([^']+)'", group[1]), self.whitelist)
+        self.assertIn('foreach ($name in $docsList)', script)
+
+    def test_windows_installer_has_server_fallbacks(self) -> None:
+        script = _WINDOWS_BUILD.read_text(encoding='utf-8-sig')
+        for name in (r'deploy\update.py', 'CHANGELOG.md'):
+            self.assertIn(f"Join-Path $stageDir 'server\\{name}'", script)
 
     def test_images_are_shipped(self) -> None:
         """截图是 README 的一部分：少了它们用户看到的是裂图。"""

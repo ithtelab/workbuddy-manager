@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -164,11 +166,9 @@ class GitAttributesTest(unittest.TestCase):
 
     def test_rule_is_not_vacuous(self) -> None:
         """反证：确认这条规则真的会作用于我们的脚本路径（而不是没匹配上）。"""
-        import subprocess
-
         r = subprocess.run(
             ['git', 'check-attr', 'eol', '--', 'deploy/windows-native/start-workbuddy2api.cmd'],
-            cwd=str(_ROOT), capture_output=True, text=True, timeout=60,
+            cwd=str(_ROOT), capture_output=True, text=True, timeout=60, check=False,
         )
         if r.returncode != 0:
             self.skipTest('本环境没有 git，跳过（CI 上会跑）')
@@ -239,6 +239,80 @@ class WindowsUpdaterIntegrityTest(unittest.TestCase):
         self.assertLess(src.index('Read-Host'), src.index('stop.ps1'),
                         '确认排在了停服务之后 —— 用户点「不要」时服务已经被停了')
 
+    def test_dependencies_use_staged_requirements_and_project_python(self) -> None:
+        src = self._src()
+        install = src.index(r"$reqFile = Join-Path $stage 'server\requirements.txt'")
+        replace = src.index('    Replace-Dir (Join-Path $stage')
+        self.assertLess(src.index('$pyExe = Get-WbPython -Root $root'), install)
+        self.assertLess(src.index('if ($extractExit -ne 0)'), install)
+        sync = src[install:replace]
+        self.assertIn('& $uvExe pip install -r $reqFile --python $pyExe', sync)
+        self.assertIn('& $pyExe -m pip install -r $reqFile', sync)
+        self.assertIn('$installExit = $LASTEXITCODE', sync)
+        self.assertRegex(sync, r'if \(\$installExit -ne 0\) \{\s*Fail-Update')
+        self.assertNotIn('pip install', src[replace:])
+
+    def test_dependency_failure_keeps_installed_files_and_version(self) -> None:
+        shell = shutil.which('powershell.exe') or shutil.which('pwsh')
+        if not shell:
+            self.skipTest('需要 PowerShell 执行临时目录中的更新脚本片段')
+        # 只执行解压后的部分。所有路径均在临时目录，两个安装命令都用本地脚本代替。
+        src = self._src()
+        body = src[src.index('function Restore-Scripts'):src.index('$startNow = Read-Host')]
+        body = body.replace(r'.tools\uv\uv.exe', r'.tools\uv\uv.ps1')
+        setup = r"""
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+$stage = Join-Path $root 'stage'
+$tempTar = Join-Path $root 'update_temp.tar.gz'
+$backupDir = Join-Path $root 'backup'
+$scriptsToProtect = @()
+$extractExit = 0
+$pyExe = Join-Path $root 'python.ps1'
+$latestVer = 'v2'
+"""
+        for tool, code in [('uv', 17), ('pip', 19), ('uv', 0), ('pip', 0),
+                           ('missing', 0), ('empty', 0)]:
+            with self.subTest(tool=tool, code=code), tempfile.TemporaryDirectory(prefix='wb test ') as tmp:
+                root = Path(tmp)
+                (root / 'backup').mkdir()
+                (root / 'update_temp.tar.gz').touch()
+                (root / '.version').write_text('v1')
+                for name in ('server/main.py', 'web/out/index.html', 'server/requirements.txt'):
+                    for base, value in [(root, 'old'), (root / 'stage', 'new')]:
+                        file = base / name
+                        file.parent.mkdir(parents=True, exist_ok=True)
+                        if value == 'new' and name.endswith('requirements.txt'):
+                            if tool == 'missing':
+                                continue
+                            if tool == 'empty':
+                                value = ''
+                        file.write_text(value)
+                python = root / 'python.ps1'
+                stub = root / '.tools/uv/uv.ps1' if tool == 'uv' else python
+                stub.parent.mkdir(parents=True, exist_ok=True)
+                stub.write_text(f'Set-Content args.txt -Value $args -Encoding UTF8\nexit {code}\n')
+                script = root / 'check.ps1'
+                script.write_text(setup + body, encoding='utf-8-sig')
+                run = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-File', str(script)],
+                                     cwd=root, capture_output=True, timeout=30, check=False)
+                valid = tool in ('uv', 'pip')
+                success = valid and code == 0
+                self.assertEqual(run.returncode, 0 if success else 1, (run.stdout, run.stderr))
+                self.assertEqual(b'[SUCCESS]' in run.stdout, success)
+                self.assertEqual((root / '.version').read_text(), 'v2' if success else 'v1')
+                for name in ('server/main.py', 'web/out/index.html', 'server/requirements.txt'):
+                    self.assertEqual((root / name).read_text(), 'new' if success else 'old')
+                self.assertFalse((root / 'stage').exists())
+                self.assertFalse((root / 'update_temp.tar.gz').exists())
+                args = root / 'args.txt'
+                if valid:
+                    req = str(root / 'stage/server/requirements.txt')
+                    expected = ['pip', 'install', '-r', req]
+                    expected = expected + ['--python', str(python)] if tool == 'uv' else ['-m'] + expected
+                    self.assertEqual(args.read_text(encoding='utf-8-sig').splitlines(), expected)
+                else:
+                    self.assertFalse(args.exists())
 
 
 class WindowsScriptLayoutTest(unittest.TestCase):

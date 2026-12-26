@@ -582,9 +582,10 @@ function Restore-Scripts {
 
 function Fail-Update([string]$message) {
     Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $tempTar -Force -ErrorAction SilentlyContinue
     Restore-Scripts
     Write-Host "[ERROR] $message" -ForegroundColor Red
-    Write-Host "[ERROR] 本次更新已中止，现有文件未做替换。" -ForegroundColor Red
+    Write-Host "[ERROR] 本次更新已中止，未写入新版本号。请排查问题后再启动服务。" -ForegroundColor Red
     exit 1
 }
 
@@ -592,10 +593,33 @@ if ($extractExit -ne 0) {
     Fail-Update "解压失败（退出码 $extractExit）—— 包可能损坏或被篡改"
 }
 # 必需产物校验：缺了任何一个都说明包不完整，绝不能进入替换阶段
-foreach ($need in @('server\main.py', 'web\out\index.html')) {
-    if (-not (Test-Path (Join-Path $stage $need))) {
+foreach ($need in @('server\main.py', 'web\out\index.html', 'server\requirements.txt')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $stage $need) -PathType Leaf)) {
         Fail-Update "发布包缺少 $need，拒绝替换"
     }
+}
+
+# ── 10. 先用暂存包的依赖清单更新项目 Python，成功后才替换程序 ──
+# Windows PowerShell 5.1 不会因外部程序退出码非零而自动抛错。
+# 两个分支都显式指定上面 Get-WbPython 找到的项目解释器，禁止回退到系统 pip。
+Write-Host "[INFO] 正在同步 Python 依赖库..." -ForegroundColor Cyan
+$uvExe = Join-Path $root '.tools\uv\uv.exe'
+$reqFile = Join-Path $stage 'server\requirements.txt'
+if ((Get-Item -LiteralPath $reqFile).Length -eq 0) {
+    Fail-Update "发布包中的 Python 依赖清单为空，拒绝替换"
+}
+try {
+    if (Test-Path -LiteralPath $uvExe -PathType Leaf) {
+        & $uvExe pip install -r $reqFile --python $pyExe
+    } else {
+        & $pyExe -m pip install -r $reqFile
+    }
+    $installExit = $LASTEXITCODE
+} catch {
+    Fail-Update "无法安装 Python 依赖，已保留原程序文件。请检查项目运行环境后重试。"
+}
+if ($installExit -ne 0) {
+    Fail-Update "安装 Python 依赖失败（退出码 $installExit），已保留原程序文件。请检查网络和 Python 环境后重试。"
 }
 
 # 目录替换：先改名为 .old，再把新目录换上去；失败就把旧的换回来。
@@ -657,16 +681,6 @@ foreach ($ucmd in $upstreamCmds) {
         $content = $content.Replace('[IO.Path]::GetFullPath($env:WB2API_EXE)', '[IO.Path]::GetFullPath(\"$env:WB2API_EXE\")')
         [System.IO.File]::WriteAllText($fullCmd, $content)
     }
-}
-
-# ── 10. 同步 Python 运行环境依赖 ────────────────────────
-Write-Host "[INFO] 正在同步 Python 依赖库..." -ForegroundColor Cyan
-$uvExe = Join-Path $root '.tools\uv\uv.exe'
-$reqFile = Join-Path $root 'server\requirements.txt'
-
-if ((Test-Path $reqFile) -and $pyExe) {
-    if (Test-Path $uvExe) { & $uvExe pip install -r $reqFile --python $pyExe }
-    else { & $pyExe -m pip install -r $reqFile }
 }
 
 Write-Host "==================================================" -ForegroundColor Green

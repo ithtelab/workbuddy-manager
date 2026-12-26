@@ -241,7 +241,7 @@ curl -L https://wb.example.com/v1/videos/TASK_ID/content \
 
 默认关闭。需要时，在运行管理端的 Python 环境安装 `python -m pip install --upgrade "Pillow>=13.0.0"` 并重启管理端。然后在「设置 → 系统更新 → 图片上下文预算」选择「自动」或「始终应用」并保存。
 
-这个设置作用于所有密钥。启用后部分较早的截图会有损压缩，历史中从新到旧第 41 张起可能被文字占位。文字内容和远程图片链接保持不变。完整规则见[图片上下文预算](https://github.com/ithtelab/workbuddy-manager/blob/main/docs/image-budget.md)。
+这个设置作用于所有密钥。启用后部分较早的截图会有损压缩，历史中从新到旧第 41 张起可能被文字占位。文字内容和远程图片链接保持不变。完整规则见[图片上下文预算](image-budget.md)。
 
 </details>
 

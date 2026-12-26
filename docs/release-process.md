@@ -189,12 +189,14 @@
 #    server/main.py 的 version、CHANGELOG.md
 python -m unittest discover -s server/tests -t .   # 全绿才继续
 
-# 2) 提交并推送
-git add -A && git commit -m "chore(release): vX.Y.Z"
-git push origin main
+# 2) 在发布分支提交变更，通过 PR 合入 main，等待检查通过
+git add server/main.py CHANGELOG.md
+git commit -m "chore(release): vX.Y.Z"
+# 合并后核对远程 main 的提交和已验证的 PR 内容
+git fetch origin main
 
 # 3) 打 tag（CI 会构建并创建一个**草稿** Release，CI 不发布）
-git tag vX.Y.Z && git push origin vX.Y.Z
+git tag vX.Y.Z origin/main && git push origin vX.Y.Z
 
 # 4) 等 CI 完成后，下载**最终产物**核对
 gh release download vX.Y.Z --repo ithtelab/workbuddy-manager \
@@ -203,12 +205,14 @@ bash deploy/verify-release.sh /tmp/vX.Y.Z/workbuddy-manager-vX.Y.Z.tar.gz
 #    → 打印本地 sha256，与 Releases 页面「产物校验（sha256）」里的值比一眼
 tar tzf /tmp/vX.Y.Z/workbuddy-manager-vX.Y.Z.tar.gz | head -5      # 抽查包结构
 #    再解开看 .version 与 server/main.py 的版本号
+#    核对 ZIP、Windows 安装器及其 .sha256，并确认两个 staging 镜像均有 amd64/arm64。
+#    兼容 v1.0.85 及更早版本时，按下文给核对过的 tar.gz 补签并验签。
 
 # 5) 核对无误后**发布**（草稿对用户不可见，这一步才让版本生效）
 gh release edit vX.Y.Z --repo ithtelab/workbuddy-manager --draft=false
 #    发布后 Publish Images 工作流会自动把 staging-<版本> 镜像提升为
 #    :<版本> 与 :latest；在这之前用户拉不到本次镜像。
-#    只适用于 v1.0.86+：更早的更新器仍强制要求 .sig，需手动下载安装一次。
+#    如未提供 .sig，v1.0.85 及更早版本需要手动下载安装一次。
 ```
 
 关键的一条：**草稿不发布，用户永远看不到这个版本** —— 面板与更新器的版本检查都读
@@ -217,9 +221,8 @@ gh release edit vX.Y.Z --repo ithtelab/workbuddy-manager --draft=false
 用户侧看到的一直是上一个**已发布且产物齐全**的版本。
 
 2026-10-14 起**新版本更新器不再要求签名**：只核对发布页给的 sha256 与文件大小
-（发布说明里就印着那个哈希，工作流自动附上）。发版流程也**不再生成或上传 `.sig`**。
-停在 v1.0.85 及更早的更新器仍强制验签，这批老部署需要手动下载安装一次才能接上
-新链路；取舍与信任边界见 [release-signing.md](release-signing.md)。
+（发布说明里就印着那个哈希，工作流自动附上）。CI 不接触私钥。维护者可在本机为
+v1.0.85 及更早版本补签并上传 `.sig`，见 [release-signing.md](release-signing.md)。
 
 ## 发布包字节的可复现性
 
@@ -229,38 +232,34 @@ CI 打包时固定了文件排序、mtime 与属主，并让 gzip 不写时间�
 
 ## 发布包里放哪些文档
 
-发布包只装**用户文档**（`docs/` 下的 9 篇：使用指南、功能一览、界面预览、开发与架构、
-安全说明、API Token、账号出口线路、安全审查报告、发布包签名），外加 `docs/images/`
-里的截图。名单在 `.github/workflows/release.yml` 的 `docs-pack` 段，由
+发布包只装**用户文档**及 `docs/images/` 里的截图。新增用户文档时，同步更新
+两份 README、`.github/workflows/release.yml` 的 `docs-pack` 段和
+`windows/launcher/build.ps1` 的 `$docsList`。两份打包名单由
 `server/tests/test_docs_packaging.py` 双向守着（README 链到的必须在名单里；名单里
 不许有 README 链不到的），打包时还有一道反向核对（包内 `docs/` 出现计划外文件即失败）。
 
 **维护者/开发的文档留在仓库里、不进包**：发布流程、签名密钥管理、i18n 说明、
 命名兼容笔记、上游修复记录、功能提案、设计与实现方案。理由两条：用户在安装目录里
 翻到这些没有用；更要紧的是「内部细节被写进这些文档 → 静默分发给所有部署，收不回来」。
-想让一篇文档进包，在 README 里链一下就够了 —— 它会自动被算进用户文档集合；
-反过来，若某篇用户文档链到了内部文档，那篇内部文档也会被判成用户文档（测试会要求
-把它加进名单），要么链、要么不链，别留个死链给用户。
+检查范围还包括用户文档之间的相对链接。若链接指向内部文档，测试也会要求把它加入
+名单。请在打包前确认链接目标适合公开分发。
 
 > 已经发布出去的旧包不会因此改变（发布包是快照）：这份名单只对**下一次及以后**的
 > 发版生效。
 
 ## 多人协作时的分工
 
-仓库有 write 权限的协作者**可以直接推 tag**，推了就触发 CI 建**草稿** Release ——
-但**发布**这一步只在维护者手上（`protect-tags` 规则集把 tag 创建限制给管理员角色，
-发布草稿也只有维护者会做）。所以协作发版的分工是「**协作者准备，维护者核对并发布**」：
+协作者准备版本 PR。维护者在检查通过并合并后，给已核对的提交打标签、检查草稿并发布。
 
 **协作者可以独立完成的部分**
 
 ```bash
-# 改 .version 与 server/main.py 的 version、CHANGELOG.md 加段落
+# 改 server/main.py 的 version、CHANGELOG.md 加段落，.version 由打包流程生成
 python -m unittest discover -s server/tests -t .   # 全绿
-# 走 PR 合入 main，再推 tag
-git tag vX.Y.Z && git push origin vX.Y.Z
+# 提交 PR
 ```
 
-**维护者收尾（核对 + 发布）**
+**维护者收尾（按上面的发版步骤打标签、核对并发布）**
 
 ```bash
 gh release download vX.Y.Z --repo ithtelab/workbuddy-manager \
@@ -271,7 +270,7 @@ tar tzf /tmp/vX.Y.Z/workbuddy-manager-vX.Y.Z.tar.gz | head -5              # 抽
 gh release edit vX.Y.Z --repo ithtelab/workbuddy-manager --draft=false
 ```
 
-**协作者推完 tag、维护者还没核对之前，用户侧什么都看不到**：CI 建的是草稿，而版本
+**维护者推完 tag、还没核对之前，用户侧什么都看不到**：CI 建的是草稿，而版本
 检查读的 `releases/latest` 会跳过草稿 —— 不会出现「点了更新却拿到半成品」的窗口期。
 核对无误、发布之后版本才对用户生效。
 
@@ -322,13 +321,19 @@ gh api graphql -f query='{ repository(owner:"ithtelab", name:"workbuddy-manager"
 
 > 用角色而不是具体用户，是为了以后增减管理员时不用改规则。
 
-## 为什么现在不用操心「签名自动化」
+## 为旧版更新器补签
 
-2026-10-14 起发布包不做离线私钥签名，改成核对发布页给的 sha256 与文件大小（CI 会把
-哈希自动印进发布说明）。于是「私钥要不要进 CI」这个长期争论在这条链路上不再存在，
-也再没有「维护者必须先在本机签一次、用户才装得上」的窗口期。当时为什么不把私钥放进
-CI（能合并 PR 的攻击者可以改 workflow 把密钥外传）、现在的信任边界、以及老版本怎么
-过渡，都在 [release-signing.md](release-signing.md)。
+维护者在本机对已经核对过的最终 tar.gz 签名，用旧版更新器信任的公钥验签。
+只把签名文件上传到对应的草稿，私钥始终留在本机。签名后若重建了草稿，须重新下载
+实际产物并复核。当前更新器的校验方式见 [release-signing.md](release-signing.md)。
+
+```bash
+archive=/tmp/vX.Y.Z/workbuddy-manager-vX.Y.Z.tar.gz
+git show v1.0.85:deploy/release-signing-key.pub | sed 's/^/release /' > /tmp/vX.Y.Z/allowed_signers
+ssh-keygen -Y sign -f ~/.ssh/workbuddy-release -n file "$archive"
+ssh-keygen -Y verify -f /tmp/vX.Y.Z/allowed_signers -I release -n file -s "$archive.sig" < "$archive" &&
+  gh release upload vX.Y.Z "$archive.sig" --repo ithtelab/workbuddy-manager
+```
 
 ## 如果网络不稳
 
