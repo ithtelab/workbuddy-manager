@@ -791,6 +791,8 @@ export interface RequestLog {
    * 稍后刷新即有）。null 也可能是「日志已滚掉」或「上游没在跑容器」。
    */
   account: string | null;
+  /** false 表示无需回填。旧版 API 缺少该字段时沿用原有提示。 */
+  account_expected?: boolean;
 }
 
 export interface UsagePoint {
