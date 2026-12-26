@@ -1900,13 +1900,13 @@ async def refresh_all_credits(
     async def one(
         acc: dict,
     ) -> tuple[str, int | float | None, str, bool, int | None, list[dict]]:
-        try:
-            raw = wb2api.read_account_file(acc['file'], base_dir)
-        except Exception as exc:  # noqa: BLE001
-            return acc['uid'], None, f'读取失败: {exc}', False, None, []
         # 信号量包住**整次取数**而不是只包网络那一段：缓存命中时它几乎瞬时，
-        # 冷启动时这才是真正要限流的窗口。
+        # 等到有空位才读凭证，避免排队期间账号已经重登或续期。
         async with sem:
+            try:
+                raw = wb2api.read_account_file(acc['file'], base_dir)
+            except Exception as exc:  # noqa: BLE001
+                return acc['uid'], None, f'读取失败: {exc}', False, None, []
             ok, value, message, cached, age, expiries = await creditsvc.get_credits(
                 _auth_dict(raw, base_dir), force=force, nickname=str(acc.get('nickname') or ''),
             )

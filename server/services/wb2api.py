@@ -282,7 +282,7 @@ _SESSION_DEAD_CACHE: dict = {'at': 0.0, 'set': set()}
 
 def _session_dead_cached() -> set[str]:
     now = time.time()
-    if now - float(_SESSION_DEAD_CACHE['at']) > 30:
+    if not 0 <= now - float(_SESSION_DEAD_CACHE['at']) <= 30:
         try:
             from .credits import session_dead_uids
             _SESSION_DEAD_CACHE['set'] = session_dead_uids()
@@ -444,7 +444,7 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
         if a['needs_relogin']:
             a['credits'] = None
             if not a.get('invalid_reason'):
-                a['invalid_reason'] = '登录态失效（被上游作废），需重登'
+                a['invalid_reason'] = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。

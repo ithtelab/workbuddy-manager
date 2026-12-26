@@ -868,6 +868,14 @@ def compensation_already_claimed(data: object) -> bool:
     return False
 
 
+def _credit_envelope(resp: httpx.Response) -> tuple[int, Any]:
+    # 代理拒绝、节流与临时服务错误优先于响应体，不能拿错误页里的 code
+    # 给账号累计登录失败，也不能把 5xx 中的旧账单当成一次成功查询。
+    if resp.status_code in (407, 429) or resp.status_code >= 500:
+        return resp.status_code, None
+    return _envelope(resp)
+
+
 async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list[dict]]:
     """查询账号**实时**积分余额与各套餐到期时间。
 
@@ -934,7 +942,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 if resp.status_code != 404:
                     break
         assert resp is not None
-        code, data = _envelope(resp)
+        code, data = _credit_envelope(resp)
         if code != 0 or not data:
             return False, None, f'查询失败 code={code}', []
 
@@ -1004,7 +1012,7 @@ async def _fetch_enterprise_credits(
             resp = await client.post(
                 f'{billing_base(realm)}{path}', json={}, headers=hdr
             )
-        code, data = _envelope(resp)
+        code, data = _credit_envelope(resp)
         if code != 0 or not isinstance(data, dict):
             return False, None, f'企业额度查询失败 code={code}', []
 
