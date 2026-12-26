@@ -7,6 +7,7 @@
 唯一的信息源是它的**运行日志**：
 
     | #971 | 14:58:13 | deepseek-v4.1-flash | stream | 200 | 6509授(3a3a19b1) | TTFB=1083ms | ...
+    | #972 | 14:58:14 | hunyuan-image-alpha | image | 200 | 猫猫(aaaabbbb) | credit=7.26 | task=- | ...
 
 Docker 模式下 `docker logs --timestamps` 会给每行加**纳秒级**的 RFC3339 前缀；
 原生模式写文件时没有这层前缀，而**行内只有 `HH:MM:SS`**（上游 `logging.go` 用的
@@ -56,23 +57,18 @@ _POLL_SECONDS = 15
 # （实测高峰期也就每 15 秒几十条）；读太多只是白白解析。
 _TAIL = 500
 
-# 上游的对话请求行。格式见 workbuddy2api `internal/server/logging.go`：
-#   | #%03d | HH:MM:SS | model | stream/nostream | status | 昵称(uid8) | TTFB= | tok= | ... | total= |
-#
-# 开头的 docker 时间戳单独用 `_TS_PREFIX` 剥离，不写进这个正则。
-_CHAT_LINE = re.compile(
-    r'\|\s*#\d+\s*\|'          # | #971 |
-    r'\s*[\d:]+\s*\|'          # | 14:58:13 |
-    r'\s*[^|]+\s*\|'           # | deepseek-v4.1-flash |
-    r'\s*\S+\s*\|'             # | stream |
-    r'\s*(?P<status>\d+)\s*\|'   # | 200 |   ← 状态码
-    r'\s*(?P<acct>[^|]+?)\s*\|'  # | 6509授(3a3a19b1) |   ← 账号
-    r'\s*TTFB=',               # 用它锚定「后面还有请求字段」，避免误吃任务日志
+# 上游 internal/server/logging.go 的两种请求行共用前六列。第七列分别为
+# TTFB=（聊天）和 credit=（生图、编辑图片、视频），媒体行还带 task=（#583）。
+# 不能只认 credit=：签到等业务日志也会写积分，但不应参与请求账号匹配。
+_REQUEST_LINE = re.compile(
+    r'\|\s*#\d+\s*\|'
+    r'\s*[\d:]+\s*\|'
+    r'(?P<model>[^|]+)\|'
+    r'\s*(?P<mode>[^\s|]+)\s*\|'
+    r'\s*(?P<status>\d{1,3})\s*\|'
+    r'(?P<acct>[^|]+)\|'
+    r'\s*(?:TTFB=|credit=[^|]+\|\s*task=(?P<task>[^|]+)\|)',
 )
-
-# 模型名在上面那条正则里没单独捕获（它前面有两个「任意非竖线」段，写成命名组
-# 会和 status 的匹配打架）。这里按竖线切开后**按位置取**，位置由上游格式固定。
-_MODEL_POS = 3
 
 # docker --timestamps 的前缀：2026-09-23T06:58:13.123895379Z
 _TS_PREFIX = re.compile(r'^(?P<stamp>\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s+')
@@ -96,7 +92,7 @@ def _total_ms(line: str) -> int | None:
         return None
     try:
         return int(round(float(m.group('sec')) * 1000))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -107,17 +103,17 @@ def _total_ms(line: str) -> int | None:
 # 最硬的依据**。结束秒只是近似：并发请求前后脚结束时，就近匹配会把一条的账号填给
 # 另一条，被挤掉的那条永远留空（实测 10 分钟 179 条里 22 条配错）。回填时先按它
 # 对号，见 db._pick_account_row。
-TOK_FIELD = re.compile(r'\btok=(?P<n>\d+)\b')
+TOK_FIELD = re.compile(r'\btok=(?P<n>\d{1,18})\b')
 
 
 def _tok(line: str) -> int | None:
     """从上游请求行里取出 completion tokens；usage 缺失（`tok=-`）返回 None。"""
     m = TOK_FIELD.search(line)
-    return int(m.group('n')) if m and int(m.group('n')) > 0 else None
+    return (int(m.group('n')) or None) if m else None
 
 
 # 原生写日志时上游只有时钟，没有日期：| #971 | 14:58:13 | ...
-_NATIVE_CLOCK = re.compile(r'\|\s*#\d+\s*\|\s*(?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2})\s*\|')
+_NATIVE_CLOCK = re.compile(r'\|\s*#\d+\s*\|\s*(?P<h>[01]\d|2[0-3]):(?P<m>[0-5]\d):(?P<s>[0-5]\d)\s*\|')
 
 def _parse_docker_ts(raw: str) -> int | None:
     """解析 docker --timestamps 的 RFC3339 UTC 前缀。"""
@@ -215,21 +211,33 @@ def _request_entry(line: str, ts: int) -> dict | None:
     账号列**原样保留**（没选出账号时是 `-`）：是当作账号事件还是「无账号」事件，
     由调用方按 `_has_account` 分流，两种事件用的是同一条日志行、同一个时刻。
     """
-    m = _CHAT_LINE.search(line)
+    m = _REQUEST_LINE.search(line)
     if not m:
         return None
-    parts = [p.strip() for p in line.split('|')]
-    model = parts[_MODEL_POS] if len(parts) > _MODEL_POS else ''
+    mode, task = m.group('mode', 'task')
+    media = mode in ('image', 'edit', 'video')
+    if task is not None and not media:
+        return None
+    model = m.group('model').strip()
     # 模型名为空时**不能**参与匹配：`model = ''` 会命中「模型列也是空」的那些行
     # （历史记录里存在），等于把账号填到一条毫不相干的日志上。宁可漏填。
     if not model:
         return None
     entry = {'ts': ts, 'model': model, 'account': _normalize_account(m.group('acct')),
              'event_id': _event_id(line, ts)}
-    total_ms = _total_ms(line)
+    # 只从指标列取数，昵称、模型名中的 tok= / total= 不能影响匹配。
+    metrics = line[m.end():]
+    if media:
+        entry['protocol'] = 'video' if mode == 'video' else 'image'
+        entry['status'] = int(m.group('status'))
+        if mode == 'video' and task is not None:
+            # task=- 是没有拿到任务号的提交失败；旧式 TTFB 行没有这一列。
+            task = task.strip()
+            entry['task_id'] = '' if task == '-' else task
+    total_ms = _total_ms(metrics)
     if total_ms is not None:
         entry['total_ms'] = total_ms
-    tok = _tok(line)
+    tok = None if media else _tok(metrics)
     if tok:
         entry['tok'] = tok
     return entry
@@ -309,7 +317,7 @@ def parse_no_account_lines(lines: list[str], mtime: float | None = None) -> list
 # 最近一次采集的事实快照，供「为什么账号列一直是空的」自诊断用。
 # 采集循环每轮覆盖，读侧拿到的是一份一致的小字典。
 _last: dict = {
-    'checked_at': 0, 'lines': 0, 'parsed': 0, 'filled': 0, 'error': '',
+    'checked_at': 0, 'lines': 0, 'parsed': 0, 'no_account': 0, 'filled': 0, 'error': '',
 }
 
 # 只诊断近期、且超过正常采集等待时间的记录。300 秒是回看范围，不是超时。
@@ -370,7 +378,7 @@ def _collect_once() -> int:
     # 一次性发布完整快照，读侧不会看到新 parsed 配上上一轮 filled。
     global _last
     _last = {'checked_at': int(time.time()), 'lines': len(lines),
-             'parsed': len(entries), 'filled': filled, 'error': ''}
+             'parsed': len(entries), 'no_account': len(no_account), 'filled': filled, 'error': ''}
     return filled
 
 
@@ -441,14 +449,16 @@ def status() -> dict:
                     '或改用 WB2API_MODE=native / systemd。'
                 )
             return info
+    # 只有未选出账号的流水也说明格式正确，不能误报成日志排版变化。
+    recognized = snap['parsed'] or snap.get('no_account', 0)
     if not snap['checked_at']:
         info['hint'] = '采集还没跑过第一轮（启动后最多 15 秒）。稍等再看。'
     elif snap['error']:
         info['hint'] = f"账号采集失败：{snap['error']}。请重新检查日志读取与数据库状态。"
-    elif snap['lines'] and not snap['parsed']:
-        info['hint'] = ('读到了日志，但没有一行符合上游的请求格式。多半是上游版本变化改了'
-                        '日志排版 —— 请把日志里一条 chat 请求的原文贴出来。')
-    elif snap['parsed'] and _has_pending_accounts(
+    elif snap['lines'] and not recognized:
+        info['hint'] = ('读到了日志，但没有一行符合上游的请求格式。请检查日志来源和上游版本。'
+                        '如需反馈，请先遮盖账号、任务号等敏感信息。')
+    elif recognized and _has_pending_accounts(
             int(time.time()) - _PENDING_WINDOW,
             min(int(time.time()) - _PENDING_GRACE, snap['checked_at'] - _PENDING_GRACE)):
         info['hint'] = ('存在超过 60 秒仍未回填账号的近期请求'

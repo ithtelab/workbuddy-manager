@@ -18,7 +18,7 @@ SCHEMA = (
     'CREATE TABLE request_logs ('
     'id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, model TEXT, mapped_model TEXT, '
     'status INTEGER, latency_ms INTEGER, completion_tokens INTEGER, '
-    'account TEXT, account_expected INTEGER)'
+    'account TEXT, account_expected INTEGER, protocol TEXT)'
 )
 
 MATCHES = (
