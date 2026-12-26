@@ -861,7 +861,8 @@ async def list_accounts(upstream_id: int | None = Query(None),
     # 分组的账号——与「移动时落错目录」是同一类串组错误。列表给空，由
     # manageable 标记让界面说明「该分组未配置本地账号目录」。
     accounts = wb2api.list_auth_accounts(base_dir) if base_dir else []
-    if upstreamsvc.uses_local_group_pool(group):
+    local_group_pool = upstreamsvc.uses_local_group_pool(group)
+    if local_group_pool:
         status = grouppool.group_pool_status(group)
     else:
         status = await wb2api.get_status(base_url=group['base_url'],
@@ -888,6 +889,7 @@ async def list_accounts(upstream_id: int | None = Query(None),
         'accounts': accounts,
         'pool_synced': synced,
         'pool_available': bool(status.get('connected')),
+        'local_group_pool': local_group_pool,
         # 分组上下文：前端据此标注「本列表来自哪个分组」，并决定能否在这里
         # 管理账号（没有本地目录的分组只能看，不能加 / 移 / 删）。
         'upstream': {

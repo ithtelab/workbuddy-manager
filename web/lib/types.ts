@@ -161,6 +161,8 @@ export interface AccountsResponse {
   pool_synced?: number;
   /** 上游是否可达 */
   pool_available?: boolean;
+  /** 是否由面板直接管理同址分组的独立账号池。 */
+  local_group_pool?: boolean;
   /**
    * 分组上下文（多账号池）：这次列表来自哪个分组。默认分组也带这个字段
    * （is_default = true）——界面靠它标注「本列表属于哪一组」。

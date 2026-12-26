@@ -1048,6 +1048,7 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(r_accts.status_code, 200, r_accts.text)
         accts_data = r_accts.json()
         self.assertTrue(accts_data['pool_available'])
+        self.assertTrue(accts_data['local_group_pool'])
         self.assertEqual({a['uid'] for a in accts_data['accounts']}, {UID_IN_1, UID_IN_2})
         self.assertTrue(all(a['in_pool'] for a in accts_data['accounts']))
 
