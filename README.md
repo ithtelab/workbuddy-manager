@@ -148,7 +148,7 @@
 
 ## 官方下载源
 
-**建议从本仓库的 [Releases](https://github.com/ithtelab/workbuddy-manager/releases) 下载。** 官方发布包提供 sha256 与 `.sig` 签名，更新器会核对它们；从别处获得的包无法按这条校验链确认来源与完整性，请自行判断，并**不要为此跳过摘要或签名校验**（`WB_SKIP_SIGNATURE=1` 等）。
+**请从本仓库的 [Releases](https://github.com/ithtelab/workbuddy-manager/releases) 下载。** 当前更新器会核对发布页提供的文件大小和 SHA-256。若提示「未比对」，请手动核对发布说明中的摘要。部分版本另附供旧版更新器使用的 `.sig` 签名。请勿跳过完整性校验，详见[发布包校验说明](docs/release-signing.md)。
 
 本项目以 MIT 许可开源，欢迎任何人在许可证范围内使用、修改与分发；出现其他来源的构建属于正常现象，请以本仓库的发布说明与校验值为准。
 
@@ -296,6 +296,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 - [账号出口线路](docs/account-proxy-routes.md) —— 每个账号走不同代理出口
 - [API 令牌](docs/api-tokens.md) —— 只读令牌与作用域
 - [调用抓包](docs/api-traffic-tap.md) —— 回放每一次调用的完整上下文
+- [图片上下文预算](docs/image-budget.md) —— 长会话截图压缩、保留规则与可选依赖
 - [Web 搜索透传](docs/web-search-passthrough.md) —— `/v1/tools/search` 的用法与上游补丁要求
 - [页面监控](docs/watchdog.md) —— 上游网页改版检测、LLM 判读与邮件 / QQ 通知
 - [QQ 机器人通知与开放接口](docs/qq-bot.md) —— AstrBot 对接、UMO 与机器人控制边界

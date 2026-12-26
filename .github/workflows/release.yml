@@ -12,7 +12,7 @@
 #     核对」这段时间用户看不到这个版本，避免了「点了更新却拿到半成品」
 #     （issue #127/#129 就是那个窗口期）。维护者核对后执行
 #     `gh release edit <tag> --draft=false` 发布。
-#   * 2026-10-14 起不再有「维护者离线私钥签名」这一步 —— 取舍与边界见
+#   * CI 不持有签名私钥。当前更新器核对摘要，旧版兼容签名由维护者离线处理，见
 #     docs/release-signing.md。
 name: Release
 
@@ -121,7 +121,7 @@ jobs:
           # server/tests/test_docs_packaging.py 双向守着（README 链到的必须
           # 在名单里；名单里不许有 README 链不到的）。
           # docs-pack:begin
-          DOCS_LIST="usage.md features.md screenshots.md development.md security-notes.md api-tokens.md api-traffic-tap.md web-search-passthrough.md account-proxy-routes.md SECURITY-AUDIT.md release-signing.md watchdog.md qq-bot.md"
+          DOCS_LIST="usage.md features.md screenshots.md development.md security-notes.md api-tokens.md api-traffic-tap.md web-search-passthrough.md account-proxy-routes.md SECURITY-AUDIT.md release-signing.md watchdog.md qq-bot.md image-budget.md"
           mkdir -p "$STAGE/docs"
           for f in $DOCS_LIST; do
             cp "docs/$f" "$STAGE/docs/" || { echo "::error::发布包缺少用户文档 docs/$f"; exit 1; }
@@ -410,9 +410,8 @@ jobs:
       # 只能靠 QEMU 模拟跑，或者干脆报 `no matching manifest for linux/arm64`。
       # 两个架构合并成一个 manifest list，用户 `docker pull` 时按自身架构自动选。
       #
-      # 注意：镜像不由本项目做额外签名，发布包（tar.gz）也一样 —— 两者都依赖
-      # GitHub / GHCR 账号安全与传输层的 HTTPS，README 与 docs/release-signing.md
-      # 里如实说明了这层信任边界（2026-10-14 起取消了原来的离线私钥签名）。
+      # 镜像没有额外签名。当前更新器核对发布包摘要和大小，两者均依赖
+      # GitHub / GHCR 账号安全与传输层的 HTTPS，详见 docs/release-signing.md。
       - name: 解析镜像名
         # GHCR 要求仓库名全小写，而 repository_owner 可能含大写。
         # build-push-action 的 tags 里没法做大小写转换，先在这里算好。
@@ -562,8 +561,8 @@ jobs:
 
           > 用户侧一键更新（deploy/update.py）会核对发布页给的 sha256 与文件大小，
           > 不符即拒绝安装。**发布**是让版本对用户生效的那一步，漏了它用户永远
-          > 看不到这个版本。2026-10-14 起不再有「维护者离线私钥签名」这一步，
-          > 取舍见 docs/release-signing.md。
+          > 看不到这个版本。若需兼容 v1.0.85 及更早的更新器，发布前请在本机补签并
+          > 验签，详见 docs/release-process.md。
 
           部署方式（解压后）：
           ```bash

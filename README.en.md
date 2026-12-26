@@ -158,7 +158,7 @@ More screenshots: [full gallery](docs/screenshots.md).
 
 ## Official download source
 
-**We recommend downloading from this repository's [Releases](https://github.com/ithtelab/workbuddy-manager/releases).** Official packages ship with a sha256 digest and `.sig` signature, and the updater verifies both. Packages obtained elsewhere cannot be verified through that chain, so judge the source yourself — and **never disable the digest or signature checks** (`WB_SKIP_SIGNATURE=1`, etc.) to install one.
+**Download from this repository's [Releases](https://github.com/ithtelab/workbuddy-manager/releases).** The current updater checks the file size and SHA-256 when GitHub supplies them. If it cannot compare the digest, check it against the release notes manually. Some releases also include a `.sig` file for older updaters. Keep integrity checks enabled. See [Package verification](docs/release-signing.md).
 
 This project is open source under the MIT licence, and anyone may use, modify and redistribute it within that licence. Builds from other sources existing is expected; treat this repository's release notes and checksums as the reference.
 
@@ -281,6 +281,7 @@ Threat model and hardening notes: [security notes](docs/security-notes.md) and t
 - [API tokens](docs/api-tokens.md) — read-only tokens and scopes
 - [Request traces](docs/api-traffic-tap.md) — replay the full context of every call
 - [Web search passthrough](docs/web-search-passthrough.md) — `/v1/tools/search` usage and upstream patch requirement
+- [Image context budget](docs/image-budget.md) — screenshot compression, retention rules and optional dependencies
 - [Page watchdog](docs/watchdog.md) — upstream page change detection, LLM triage, email / QQ alerts
 - [QQ notifications & open API](docs/qq-bot.md) — AstrBot integration, UMO, bot control boundaries
 

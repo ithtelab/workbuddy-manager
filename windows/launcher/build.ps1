@@ -556,6 +556,11 @@ Copy-Tree (Join-Path $repoRoot 'server') (Join-Path $stageDir 'server') @('__pyc
 Copy-Tree (Join-Path $repoRoot 'web\out') (Join-Path $stageDir 'web\out')
 Copy-Tree (Join-Path $repoRoot 'deploy') (Join-Path $stageDir 'deploy')
 
+# 与通用包一致，保留面板读取更新日志和运行更新器时使用的 server 内副本。
+New-Item -ItemType Directory -Path (Join-Path $stageDir 'server\deploy') -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $repoRoot 'deploy\update.py') -Destination (Join-Path $stageDir 'server\deploy\update.py') -Force
+Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $stageDir 'server\CHANGELOG.md') -Force
+
 # windows\ 只带运行所需脚本（不携带 launcher 构建工具自身）
 $winScripts = @('start.cmd', 'stop.cmd', 'update.cmd', 'start.ps1', 'stop.ps1', 'update.ps1',
     'service-tools.ps1', 'prepare.ps1', 'python-env.ps1', 'README.md')
@@ -568,13 +573,14 @@ foreach ($name in $winScripts) {
 
 # 用户文档白名单（与 release.yml 的 docs-pack 名单保持一致）
 $docsList = @('usage.md', 'features.md', 'screenshots.md', 'development.md', 'security-notes.md',
-    'api-tokens.md', 'account-proxy-routes.md', 'SECURITY-AUDIT.md', 'release-signing.md')
+    'api-tokens.md', 'api-traffic-tap.md', 'web-search-passthrough.md', 'account-proxy-routes.md',
+    'SECURITY-AUDIT.md', 'release-signing.md', 'watchdog.md', 'qq-bot.md', 'image-budget.md')
 $stageDocs = Join-Path $stageDir 'docs'
 New-Item -ItemType Directory $stageDocs -Force | Out-Null
 foreach ($name in $docsList) {
     $source = Join-Path (Join-Path $repoRoot 'docs') $name
     if (Test-Path $source) { Copy-Item $source $stageDocs -Force }
-    else { Write-Warn2 ('用户文档缺失：docs\' + $name) }
+    else { throw ('用户文档缺失：docs\' + $name) }
 }
 if (Test-Path (Join-Path $repoRoot 'docs\images')) {
     Copy-Tree (Join-Path $repoRoot 'docs\images') (Join-Path $stageDocs 'images')
