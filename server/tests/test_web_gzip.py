@@ -10,7 +10,9 @@
 """
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -18,6 +20,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.testclient import TestClient
 
 from server import config
+from server.tests.static_app import load_static_app
 
 
 class GzipBehaviourTest(unittest.TestCase):
@@ -98,9 +101,19 @@ class StaticOnlyGzipTest(unittest.TestCase):
     静态产物；这里钉住「管理面 JSON 不压、静态产物压」两条。
     """
 
-    def setUp(self) -> None:
-        from server import main
-        self.c = TestClient(main.app)
+    @classmethod
+    def setUpClass(cls) -> None:
+        # CI 使用真实导出的 chunk。未构建时用一个超过压缩阈值的本地文件，
+        # 两种情况下都在当前目录上重新挂载 /_next，避免复用旧目录。
+        static = config.STATIC_DIR
+        if not static.is_dir():
+            static = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+            chunks = static / '_next' / 'static' / 'chunks'
+            chunks.mkdir(parents=True)
+            (chunks / 'probe.js').write_bytes(b'x' * (config.GZIP_MIN_SIZE + 1))
+        cls.static = static
+        cls.c = TestClient(load_static_app(cls, static))
+        cls.addClassCleanup(cls.c.close)
 
     def test_api_json_not_compressed(self) -> None:
         r = self.c.get('/api/status', headers={'Accept-Encoding': 'gzip'})
@@ -109,17 +122,16 @@ class StaticOnlyGzipTest(unittest.TestCase):
                          '管理面 JSON 不该被压缩（minimum_size 在流式转发下会失效）')
 
     def test_static_chunk_compressed(self) -> None:
-        from server import config
-        static = config.STATIC_DIR
-        probe = static / '_next' / 'static' / 'chunks'
-        files = sorted(probe.glob('*.js')) if probe.is_dir() else []
-        if not files:
-            self.skipTest('没有构建产物（web/out），跳过静态压缩断言')
-        rel = files[0].relative_to(static).as_posix()
+        probe = self.static / '_next' / 'static' / 'chunks'
+        files = list(probe.glob('*.js'))
+        self.assertTrue(files, '静态导出缺少 JS chunk')
+        chunk = max(files, key=lambda path: path.stat().st_size)
+        rel = chunk.relative_to(self.static).as_posix()
         r = self.c.get('/' + rel, headers={'Accept-Encoding': 'gzip'})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.headers.get('content-encoding'), 'gzip')
         self.assertIn('accept-encoding', r.headers.get('vary', '').lower())
+        self.assertEqual(r.content, chunk.read_bytes())
 
     def test_event_stream_not_compressed(self) -> None:
         """SSE 走的是非静态路径，StaticGzipMiddleware 直接放行。"""
