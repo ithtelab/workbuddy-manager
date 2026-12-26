@@ -2247,6 +2247,7 @@
     "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt",
     "该账号不支持签到，已跳过": "이 계정은 출석을 지원하지 않아 건너뜀",
     "Cookie 写请求必须携带同源 Origin": "Cookie 인증 쓰기 요청에는 동일 출처의 Origin 헤더가 필요합니다",
+    "请求 Origin 无效": "요청의 Origin 헤더가 유효하지 않습니다",
     "禁止跨站或同站子域的 Cookie 写请求": "교차 사이트 또는 같은 사이트 하위 도메인의 Cookie 쓰기 요청은 허용되지 않습니다",
     "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "요청의 Origin이 패널의 출처와 일치하지 않습니다 (리버스 프록시가 Host와 X-Forwarded-Proto를 전달하도록 하거나, 패널의 공개 출처를 WB_CORS_ORIGINS에 입력하세요)"
   },

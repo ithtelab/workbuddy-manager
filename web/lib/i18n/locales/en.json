@@ -2274,6 +2274,7 @@
     "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt",
     "该账号不支持签到，已跳过": "This account is not eligible for check-in; skipped",
     "Cookie 写请求必须携带同源 Origin": "Cookie-authenticated write requests must carry a same-origin Origin header",
+    "请求 Origin 无效": "Invalid Origin header",
     "禁止跨站或同站子域的 Cookie 写请求": "Cross-site or same-site subdomain Cookie write requests are not allowed",
     "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "The request Origin does not match the panel origin (have the reverse proxy pass through Host and X-Forwarded-Proto, or put the panel's public origin into WB_CORS_ORIGINS)"
   },

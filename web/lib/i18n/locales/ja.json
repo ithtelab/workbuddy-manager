@@ -2247,6 +2247,7 @@
     "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt",
     "该账号不支持签到，已跳过": "このアカウントはチェックイン非対応のためスキップしました",
     "Cookie 写请求必须携带同源 Origin": "Cookie 認証の書き込みリクエストには同一オリジンの Origin ヘッダーが必要です",
+    "请求 Origin 无效": "リクエストの Origin ヘッダーが無効です",
     "禁止跨站或同站子域的 Cookie 写请求": "クロスサイトまたは同一サイトのサブドメインからの Cookie 書き込みリクエストは禁止されています",
     "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "リクエストの Origin がパネルの配信元と一致しません（リバースプロキシで Host と X-Forwarded-Proto を渡すか、パネルの公開オリジンを WB_CORS_ORIGINS に設定してください）"
   },

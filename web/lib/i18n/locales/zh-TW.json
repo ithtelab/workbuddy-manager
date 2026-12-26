@@ -2247,6 +2247,7 @@
     "/app/data/prompt-custom.txt": "/app/data/prompt-custom.txt",
     "该账号不支持签到，已跳过": "此帳號不支援簽到，已跳過",
     "Cookie 写请求必须携带同源 Origin": "Cookie 寫入請求必須帶同源 Origin",
+    "请求 Origin 无效": "請求的 Origin 無效",
     "禁止跨站或同站子域的 Cookie 写请求": "禁止跨站或同站子網域的 Cookie 寫入請求",
     "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "請求 Origin 與面板來源不一致（反向代理請透傳 Host 與 X-Forwarded-Proto，或把面板的公開來源填進 WB_CORS_ORIGINS）"
   },
