@@ -86,7 +86,7 @@ class NavigationPathsTest(unittest.TestCase):
     """站内跳转 / 请求入口必须带前缀（PR 列举的那份清单）。"""
 
     def test_browser_redirects_use_base_path(self) -> None:
-        """整页跳转的目标要么直接带 BASE_PATH，要么来自本文件里带 BASE_PATH 的变量。
+        r"""整页跳转的目标要么直接带 BASE_PATH，要么来自本文件里带 BASE_PATH 的变量。
 
         第二种是常态（`const loginPath = \`${BASE_PATH}/login\`` 之后再赋值），所以
         判据是「赋值语句里出现 BASE_PATH，或它引用的标识符在本文件里被赋予了带

@@ -67,6 +67,12 @@ jobs:
           cache: pip
           cache-dependency-path: server/requirements.txt
 
+      - name: 检查所有受版本控制的 Python 脚本语法
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          git ls-files -z -- '*.py' | xargs -0 -r python -W error::SyntaxWarning -m py_compile
+
       - name: 后端与集成测试
         if: github.event_name == 'pull_request'
         env:
