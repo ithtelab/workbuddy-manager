@@ -244,7 +244,7 @@ class SourceIntrospectionTest(_Case):
 
     def test_settings_rows_are_allowlisted(self) -> None:
         for key in ('model_map', 'github_token', 'update_proxy',
-                    'http_proxy', 'credits_snapshot'):
+                    'http_proxy', 'credits_snapshot', 'wecom_relogin'):
             self.db.execute('INSERT INTO settings(key, value) VALUES(?, ?)',
                             (key, 'x'))
         src = pgsync._SqliteSource(config.DB_PATH)
@@ -255,7 +255,7 @@ class SourceIntrospectionTest(_Case):
             src.close()
         self.assertIn('model_map', [row[0] for row in rows])
         for secret in ('github_token', 'update_proxy', 'http_proxy',
-                       'credits_snapshot'):
+                       'credits_snapshot', 'wecom_relogin'):
             self.assertNotIn(secret, [row[0] for row in rows])
 
 

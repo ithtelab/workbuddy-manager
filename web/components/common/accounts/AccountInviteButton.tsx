@@ -17,8 +17,9 @@ import {
 } from '@/components/animate-ui/radix/dialog';
 
 export function AccountInviteButton({account}: {account: Account}) {
-  const {me} = useAuth();
+  const {me, verifiedUsername} = useAuth();
   const t = useT();
+  if (!verifiedUsername || me?.username !== verifiedUsername) return null;
   const key = inviteStorageKey(BASE_PATH, me, account);
   if (!key) return null;
   return (
