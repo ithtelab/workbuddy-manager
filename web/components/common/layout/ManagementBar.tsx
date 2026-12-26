@@ -1,6 +1,5 @@
 import {useState, useEffect, useRef, useCallback} from 'react';
 import {FloatingDock} from '@/components/ui/floating-dock';
-import packageJson from '../../../package.json';
 import {
   MessageCircleIcon,
   BarChart3,
@@ -99,15 +98,9 @@ export function ManagementBar() {
   const [dockTipStep, setDockTipStep] = useState(0);
   /** 受管账号数量（真实数据，供个人信息面板展示） */
   const [accountCount, setAccountCount] = useState<number | null>(null);
-  /**
-   * 真实运行版本（取自后端）。
-   *
-   * 为什么不用 `package.json` 里的 version：那个字段没人维护——它停在 1.0.0，
-   * 于是「关于」永远显示 1.0.0；用户刚更新完也看到旧号，会以为更新没生效。
-   * 后端版本号才是更新流程实际替换的（`server/main.py` 的 app.version），
-   * 以它为准才不会骗人。
-   */
+  // null 表示加载中，空串表示暂不可用。仅展示后端报告的运行版本。
   const [runtimeVersion, setRuntimeVersion] = useState<string | null>(null);
+  const versionKnown = !!runtimeVersion;
   const dockRef = useRef<HTMLDivElement>(null);
   const dialogTrigger = useRef<string | null>(null);
   const dockViewportRef = useRef<DockViewport>('desktop');
@@ -282,21 +275,24 @@ export function ManagementBar() {
     }
   }, []);
 
-  // 取真实运行版本（后端为准）。失败就退回 package.json，不让面板空白。
+  // 版本查询也会访问上游。按需读取，失败后重新打开资料可再试。
   useEffect(() => {
+    if (!profileOpen || versionKnown) return;
     let alive = true;
+    setRuntimeVersion(null);
     systemApi
       .versions()
       .then((v) => {
-        if (alive && v?.manager) setRuntimeVersion(v.manager);
+        const value = typeof v?.manager === 'string' ? v.manager.trim() : '';
+        if (alive) setRuntimeVersion(/^v?0\.0\.0$/i.test(value) ? '' : value);
       })
       .catch(() => {
-        /* 未登录/网络异常：保留 package.json 的回退值即可 */
+        if (alive) setRuntimeVersion('');
       });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [profileOpen, versionKnown]);
 
   // 拉取受管账号数量；账号页增删后通过自定义事件刷新
   useEffect(() => {
@@ -999,13 +995,15 @@ export function ManagementBar() {
               <div className="space-y-2">
                 <div className="text-xs font-medium">{t('profile.about')}</div>
                 <div className="space-y-1.5">
-                  <div className="text-[11px] font-light text-muted-foreground">
-                    {/* 版本以后端为准（package.json 里那个没人维护，停在 1.0.0）；
-                        构建时间由 next.config 在构建时注入，不再用手写的死值。 */}
-                    {runtimeVersion
-                      ? `Version ${runtimeVersion}`
-                      : `Version ${packageJson.version}${t('profile.versionFallback')}`}
-                    {BUILD_TIME ? `, Build At ${BUILD_TIME}` : ''}
+                  <div className="flex flex-wrap gap-x-2 gap-y-1 text-[11px] font-light text-muted-foreground">
+                    <span role="status" className="min-w-0 break-all">
+                      {runtimeVersion === null
+                        ? t('common.loading')
+                        : runtimeVersion
+                          ? t('update.managerVersion', {v: runtimeVersion})
+                          : t('profile.versionFallback')}
+                    </span>
+                    {BUILD_TIME && <span>{t('profile.buildTime', {v: BUILD_TIME})}</span>}
                   </div>
                   <div className="text-[11px] font-light leading-5 text-muted-foreground">
                     {t('profile.aboutDesc')}

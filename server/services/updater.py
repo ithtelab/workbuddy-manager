@@ -1070,7 +1070,7 @@ def _fetch_remote_versions() -> dict:
     except urllib.error.HTTPError as exc:
         result['manager']['error'] = '未找到 Release' if exc.code == 404 else f'HTTP {exc.code}'
     except Exception as exc:  # noqa: BLE001
-        result['manager']['error'] = str(exc)[:120]
+        result['manager']['error'] = redact_credentials(str(exc))[:120]
 
     return result
 
@@ -1125,7 +1125,7 @@ def check_updates(force: bool = False) -> dict:
             # 界面把主按钮改成「全部更新」，避免面板升了、上游还是旧代码。
             'upstream_changed': upstream_changed(
                 release_upstream_id, running_upstream_id, manager_stale),
-            'error': str(cache.get('manager', {}).get('error') or ''),
+            'error': redact_credentials(str(cache.get('manager', {}).get('error') or '')),
             # stale=True：这一节的值来自**上一次**成功检测（本次失败了），
             # 界面不能据此下「已是最新」的结论（issue #204）。
             'stale': bool(cache.get('manager', {}).get('stale')),

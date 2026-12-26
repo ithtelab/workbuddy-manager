@@ -19,6 +19,13 @@ from ..services import changelog, updater, wb2api
 
 router = APIRouter(prefix='/api/system', tags=['system'])
 
+# 更新器会把状态文件的字段合并到进度里。只读响应只挑选界面需要的字段，
+# 避免旧版本或将来新增的诊断数据（进程号、路径、命令输出等）一起透出。
+_VIEWER_UPDATE_FIELDS = (
+    'available', 'running', 'ok', 'step', 'version', 'updater_found', 'upstream_id',
+    'in_container', 'can_update_upstream', 'started_at', 'finished_at', 'duration',
+)
+
 
 class UpdateIn(BaseModel):
     target: str = Field(pattern='^(manager|upstream|both)$')
@@ -30,13 +37,13 @@ class UpdateIn(BaseModel):
 def update_status(user: dict = Depends(security.current_user)) -> dict:
     """更新进度与当前版本（含运行中的日志）。"""
     status = updater.read_status()
-    is_admin = str((user or {}).get('role') or '') == 'admin'
-    # 日志里可能有代理地址、绝对路径与命令输出：只给管理员。只读账号仍能看到
-    # 版本与「是否在更新」，但拿不到实现细节（旧版对 viewer 是全量返回的）。
-    status['log_tail'] = updater.tail_log(80) if is_admin else ''
-    if not is_admin:
-        status['logs'] = []
-    return status
+    if user.get('role') == 'admin':
+        return {**status, 'log_tail': updater.tail_log(80)}
+    public = {key: status[key] for key in _VIEWER_UPDATE_FIELDS if key in status}
+    integrity = status.get('integrity')
+    if isinstance(integrity, dict):
+        public['integrity'] = {k: integrity[k] for k in ('status', 'digest') if k in integrity}
+    return {**public, 'logs': [], 'log_tail': '', 'upstream_dir': ''}
 
 
 @router.post('/update')
@@ -189,9 +196,14 @@ def check_update(force: bool = False, user: dict = Depends(security.current_user
     结果缓存 6 小时以免触发 GitHub 限流；`force=true` 可强制刷新，
     但会打 GitHub API（未认证配额有限），因此只允许管理员强制刷新。
     """
-    if force and user.get('role') != 'admin':
-        force = False
-    return updater.check_updates(force=force)
+    is_admin = user.get('role') == 'admin'
+    result = updater.check_updates(force=force and is_admin)
+    manager = result.get('manager') or {}
+    error = manager.get('error')
+    if not is_admin and error and not re.fullmatch(r'HTTP [0-9]{3}|未找到 Release', str(error)):
+        # 错误详情可能来自旧缓存，保留失败标记和上次成功结果，不透传网络异常。
+        return {**result, 'manager': {**manager, 'error': '更新检测失败'}}
+    return result
 
 
 @router.get('/versions')
@@ -208,7 +220,7 @@ async def versions(user: dict = Depends(security.current_user)) -> dict:
         'manager': updater.current_version(),
         'upstream_connected': upstream_ok,
         'upstream_accounts': upstream_total,
-        'upstream_dir': str(updater._upstream_dir()),
+        'upstream_dir': str(updater._upstream_dir()) if user.get('role') == 'admin' else '',
     }
 
 

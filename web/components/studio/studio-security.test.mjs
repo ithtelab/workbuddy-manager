@@ -43,6 +43,7 @@ import {
   REQUEST_JSON_OVERHEAD_BYTES,
 } from './upload-limits.ts';
 import {
+  createVideoLinkLookup,
   createVideoPoller,
   isDoneVideoStatus,
   isFinalVideoStatus,
@@ -344,6 +345,83 @@ function deferred() {
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test('completed videos get one automatic link lookup, then only an explicit retry', async () => {
+  const job = {id: 'ready', status: 'completed', ts: Date.now(), credit: 5};
+  const link = 'https://bucket.cos.myqcloud.com/result.mp4';
+  const requests = [];
+  const found = [];
+  let pending;
+  const response = deferred();
+  const lookup = createVideoLinkLookup({
+    fetchTask: async (id) => {
+      requests.push(id);
+      if (requests.length === 1) throw new Error('upstream unavailable');
+      if (requests.length === 2) return {data: [{url: 'javascript:void(0)'}]};
+      return response.promise;
+    },
+    onPending: (ids) => { pending = [...ids]; },
+    onFound: (job, url) => found.push([job.id, url]),
+  });
+  lookup.setJobs([
+    job,
+    {...job, id: 'has-link', url: link},
+    {...job, id: 'running', status: 'queued'},
+    {...job, id: 'expired', ts: Date.now() - JOB_TTL_MS},
+    {...job, id: 'failed', status: 'failed'},
+  ]);
+  await flush();
+  assert.deepEqual(pending, []);
+  lookup.setJobs([{...job}]);
+  lookup.retry({...job, ts: job.ts - 1});
+  assert.deepEqual(requests, ['ready']);
+  lookup.retry(job);
+  await flush();
+  assert.deepEqual(found, []);
+  lookup.retry(job);
+  lookup.retry(job);
+  lookup.setJobs([{...job}]);
+  assert.deepEqual(pending, ['ready']);
+  response.resolve({videos: [{url: link}], usage: {credit: 99}});
+  await flush();
+  assert.deepEqual(found, [['ready', link]]);
+  assert.equal(job.credit, 5);
+  assert.deepEqual(pending, []);
+  lookup.setJobs([{...job, url: link}]);
+  lookup.retry(job);
+  assert.deepEqual(requests, ['ready', 'ready', 'ready']);
+  lookup.stop();
+});
+
+test('link lookups stay serial and ignore stale or cancelled responses', async () => {
+  const first = {id: 'one', status: 'success', ts: Date.now()};
+  const next = {...first, id: 'two'};
+  const link = 'https://bucket.cos.myqcloud.com/result.mp4';
+  const requests = [];
+  const found = [];
+  const lookup = createVideoLinkLookup({
+    fetchTask: (id, signal) => {
+      const task = deferred();
+      requests.push({id, signal, task});
+      return task.promise;
+    },
+    onPending: () => {},
+    onFound: (job, url) => found.push([job.id, url]),
+  });
+  lookup.setJobs([first, next]);
+  lookup.setJobs([{...first, url: link}, next]);
+  assert.equal(requests.length, 1);
+  requests[0].task.resolve({data: [{url: link + '?older'}]});
+  await flush();
+  assert.deepEqual(requests.map(r => r.id), ['one', 'two']);
+  lookup.stop();
+  assert.ok(requests[1].signal.aborted);
+  requests[1].task.resolve({data: [{url: link}]});
+  await flush();
+  lookup.retry(next);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(found, []);
+});
 
 test('video poller runs requests serially and schedules only after the round completes', async () => {
   const timers = fakeTimers();
