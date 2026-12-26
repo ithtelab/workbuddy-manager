@@ -1552,6 +1552,18 @@ export interface GatewayCors {
   admin_origins: string[];
 }
 
+/** 图片预算按 Base64 数据长度计。仅 mode 可写，阈值和保留范围由网关返回。 */
+export interface ImageBudget {
+  mode: 'off' | 'auto' | 'on';
+  available: boolean;
+  trigger_count: number;
+  trigger_total_bytes: number;
+  trigger_single_bytes: number;
+  keep_current: number;
+  keep_history: number;
+  max_history: number;
+}
+
 /** 更新日志中的一条（level 1 = 二级缩进，作为子项展示） */
 export interface ChangelogItem {
   level: number;

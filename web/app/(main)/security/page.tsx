@@ -50,6 +50,7 @@ const AUDIT_LABEL_KEYS: Record<string, string> = {
   add_user: 'security.auditAddUser',
   update_security: 'security.auditSecurity',
   update_key_rpm: 'security.auditKeyRpm',
+  update_image_budget: 'imageBudget.audit',
 };
 
 /**
@@ -67,6 +68,8 @@ function auditDetail(detail: string | null | undefined, t: (key: string, params?
       const from = /^来源\s+(.+)$/.exec(part);
       if (from) return t('security.detailFrom', {ip: from[1]});
       if (part === '密码=已重置') return t('security.detailPasswordReset');
+      const budget = /^图片预算=(off|auto|on)$/.exec(part);
+      if (budget) return t(`imageBudget.${budget[1]}`);
       const role = /^角色=(.+)$/.exec(part);
       if (role) return t('security.detailRole', {role: role[1]});
       // 「段=upstream,pool」：本次实际改动过的配置段。段名是后端的键名，不翻译，

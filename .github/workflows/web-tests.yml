@@ -74,3 +74,10 @@ jobs:
         run: |
           python -m pip install --quiet -r server/requirements.txt
           python -m unittest discover -s server/tests -t . -b -v
+
+      - name: 可选图片处理依赖与编解码测试
+        if: github.event_name == 'pull_request'
+        run: |
+          python -m pip install --quiet --only-binary=:all: 'Pillow>=13.0.0'
+          python -c "from server.services.imagebudget import _pillow; assert _pillow() is not None"
+          python -m unittest server.tests.test_image_budget server.tests.test_image_budget_api -b -v

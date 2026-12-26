@@ -140,6 +140,8 @@ CREATE INDEX IF NOT EXISTS idx_tokens_prefix ON api_tokens(prefix);
   即便调用者持有 `admin` scope 的 token——让「能改代码的入口」只对真人开放。
 - 同理，**自动更新开关** `PUT /api/settings/auto-update` 也只对会话开放：打开它
   等于授权面板在无人值守时自行下载安装新版本并重启服务，与一键更新同一风险级别。
+- **图片上下文预算** `GET /api/settings/image-budget` 与 `PUT /api/settings/image-budget`
+  仅对管理员会话开放。开启后会影响所有密钥的后续请求，部分历史截图可能有损压缩或改用文字占位。
 
 ## 与前端 / SDK 的衔接
 
