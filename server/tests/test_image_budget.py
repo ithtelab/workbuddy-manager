@@ -8,6 +8,7 @@ import io
 import random
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from server.services import imagebudget as budget
@@ -34,6 +35,26 @@ def _history(count, url=_SAMPLE):
 
 
 class BudgetPolicyTest(unittest.TestCase):
+    def test_requires_complete_stable_pillow_release_and_codecs(self):
+        image = SimpleNamespace()
+        codecs = {'jpg', 'zlib'}
+        pil = SimpleNamespace(Image=image, features=SimpleNamespace(check_codec=codecs.__contains__))
+        self.addCleanup(budget._pillow.cache_clear)
+        with patch.dict('sys.modules', {'PIL': pil}):
+            for version in ('12.99.99', '13', '13.0', '13.invalid', '13.0.0rc1',
+                            '13.0.0.dev1', '14.1.0b1', '13.0.0.1', '13.0.0\n', None):
+                with self.subTest(version=version):
+                    budget._pillow.cache_clear()
+                    image.__version__ = version
+                    self.assertIsNone(budget._pillow())
+            for version in ('13.0.0', '13.0.0.post1', '13.1.2', '14.0.0'):
+                budget._pillow.cache_clear()
+                image.__version__ = version
+                self.assertIs(budget._pillow(), image)
+            codecs.remove('jpg')
+            budget._pillow.cache_clear()
+            self.assertIsNone(budget._pillow())
+
     def test_corrupt_or_missing_setting_is_off(self):
         for value in (None, True, 1, {}, 'on', {'mode': []}, {'mode': 'unknown'},
                       {'mode': 'on', 'custom': 1}, {'mode': 'off'}):

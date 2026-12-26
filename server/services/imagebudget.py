@@ -51,7 +51,10 @@ def _pillow():
     """仅在管理端查状态或压缩线程中加载。不要用旧版解码外部图片。"""
     try:
         from PIL import Image, features
-        if (int(Image.__version__.split('.')[0]) >= 13
+        # 仅接受完整正式版本和正式版后续修订，拒绝预发布、开发版及无法核实的版本。
+        release = re.fullmatch(r'([1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+                               r'(?:\.post(?:0|[1-9][0-9]*))?', Image.__version__)
+        if (release and tuple(map(int, release.groups())) >= (13, 0, 0)
                 and features.check_codec('jpg') and features.check_codec('zlib')):
             return Image
     except Exception:
