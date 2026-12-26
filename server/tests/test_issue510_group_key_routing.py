@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from unittest import mock
 
@@ -252,6 +253,10 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
     """完整复现并验证 Issue #510 的全链路行为。"""
 
     def setUp(self) -> None:
+        from server.routers import gateway
+        window = mock.patch.object(gateway, '_rate', OrderedDict())
+        window.start()
+        self.addCleanup(window.stop)
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self._orig = (
@@ -633,6 +638,10 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
                 for _ in range(2):
                     response = chat(model)
                     self.assertEqual(response.status_code, want, response.text)
+                    if want == 429:
+                        self.assertGreater(int(response.headers['retry-after']), 0)
+                    else:
+                        self.assertNotIn('retry-after', response.headers)
                 self.assertEqual(len(self.harness.tencent_hits), 1, '冷却中的模型不应重发')
                 status = self.client.get('/api/upstream/status', params={'upstream_id': gid}).json()
                 self.assertEqual(status['healthy'], 1)
@@ -741,6 +750,27 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(self.harness.default_upstream_hits, [])
 
     # ── 5) 组内无可用账号时绝不越界泄漏到组外 ────────────────────────
+    def test_empty_group_has_no_account_to_backfill(self) -> None:
+        """本地直接拒绝的请求不会出现在默认上游日志中，不能等到超时后误报警。"""
+        gid = self._create_same_instance_group('空分组', self.group_a_dir)
+        key = self._create_key('local-no-account', upstream_id=gid)
+        auth = {'Authorization': f"Bearer {key['key']}"}
+        for path in ('/v1/chat/completions', '/v1/messages', '/v1/responses'):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    body = {'model': 'glm-5.2', 'stream': stream, 'max_tokens': 20,
+                            'messages': [{'role': 'user', 'content': 'hi'}]}
+                    if path == '/v1/responses':
+                        body = {'model': 'glm-5.2', 'stream': stream, 'input': 'hi'}
+                    response = self.client.post(path, headers=auth, json=body)
+                    self.assertEqual(response.status_code, 503)
+                    row = self.client.get('/api/logs').json()['items'][0]
+                    self.assertIsNone(row['account'])
+                    self.assertIs(row['account_expected'], False)
+        self.assertEqual(self.client.get('/api/logs', params={'account': 'none'}).json()['total'], 0)
+        self.assertEqual(self.harness.default_upstream_hits, [])
+        self.assertEqual(self.harness.tencent_hits, [])
+
     def test_never_leaks_to_outside_accounts_when_group_has_no_available_account(self) -> None:
         """空分组、全部停用、无对应版本账号、或组内全部故障时，一律报错拒绝，绝不回落默认池。"""
         gid = self._create_same_instance_group('空与故障组', self.group_a_dir)

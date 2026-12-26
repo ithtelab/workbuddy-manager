@@ -651,8 +651,11 @@ def _oai_err_response(
     err_type: str = 'api_error',
     code: str | None = None,
     account_label: str = '',
+    retry_at: float | None = None,
 ) -> _GroupResponse:
-    headers = {GROUP_ACCOUNT_HEADER: account_label} if account_label else None
+    headers = {GROUP_ACCOUNT_HEADER: account_label} if account_label else {}
+    if retry_at is not None and math.isfinite(retry_at):
+        headers['retry-after'] = str(max(1, math.ceil(retry_at - time.time())))
     return _GroupResponse(
         status_code,
         json_data={'error': {'message': message, 'type': err_type, 'code': code}},
@@ -670,6 +673,7 @@ def _cached_model_error(
     """
     now = time.time()
     reasons: set[str] = set()
+    first_reset = float('inf')
     with _lock:
         for acct in accounts:
             if acct['realm'] != target_realm:
@@ -681,12 +685,14 @@ def _cached_model_error(
                     or (0 < acct['expires_at'] <= now and not acct['refresh_token'])):
                 return None
             reasons.add(block[1])
+            first_reset = min(first_reset, block[0])
     if reasons == {_MODEL_MISSING_REASON}:
         return _oai_err_response('11102: service info not found', 404,
                                  err_type='invalid_request_error', code='model_not_found')
     if reasons == {_MODEL_RATE_REASON}:
         return _oai_err_response('6004: model rate limit', 429,
-                                 err_type='rate_limit_error', code='rate_limit_exceeded')
+                                 err_type='rate_limit_error', code='rate_limit_exceeded',
+                                 retry_at=first_reset)
     return None
 
 
@@ -910,6 +916,7 @@ class GroupPoolClient:
                 err_type='rate_limit_error',
                 code='rate_limit_exceeded',
                 account_label=last_account_label,
+                retry_at=best_rate_limit_until,
             )
         detail = f'（最后原因：{last_error_msg}）' if last_error_msg else ''
         return _oai_err_response(

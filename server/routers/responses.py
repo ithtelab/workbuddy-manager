@@ -290,6 +290,16 @@ def _failed(message: str, status: int, err_type: str = 'api_error',
     return gateway._oai_error(message, status, err_type, code, hint)
 
 
+def _http_error_response(failure: gateway._UpstreamFailure) -> JSONResponse:
+    """开流前收到 HTTP 错误，保留模型缺失语义、上游建议和重试时间。"""
+    if failure.missing_model:
+        return failure.openai_response()
+    response = _failed(_upstream_error_text(failure.body, fallback=failure.text[:500]),
+                       failure.status, hint=gateway._error_hint(failure.body))
+    response.headers.update(failure.headers)
+    return response
+
+
 def _upstream_error_text(data: object, resp: object = None,
                          *, fallback: str = '') -> str:
     """从上游错误体里取出人可读的原因（拿不到就退回原文/默认文案）。
@@ -1748,7 +1758,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     # 鉴权：与 gateway._authorize 同一套检查、同一顺序（含版本隔离与配额）
     # 映射先算：版本归属判的是**映射后**的实际模型名（issue #47）
     mapped = gateway._map_model(model)
-    key, ip, auth_err = gateway._authorize(request, model, mapped=mapped)
+    key, ip, auth_err = gateway._authorize(request, model, mapped=mapped, protocol='responses')
     if auth_err:
         return auth_err
 
@@ -1764,7 +1774,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         payload = to_chat_request(body, custom_tool_names, bridge)
     except Exception as exc:  # noqa: BLE001
         gateway._record(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
-                        account_expected=False)
+                        account_expected=False, protocol='responses')
         return _failed(f'请求转换失败：{exc}', 400)
 
     if not payload.get('messages'):
@@ -1791,7 +1801,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         upstream = upstreamsvc.resolve_for_key(key)
     except upstreamsvc.UpstreamUnavailable as exc:
         gateway._record(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
-                        account_expected=False)
+                        account_expected=False, protocol='responses')
         return _failed(str(exc), 503, 'api_error', 'upstream_unavailable')
     url = f'{upstream["base_url"]}/v1/chat/completions'
     # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
@@ -1816,17 +1826,20 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 usage = data.get('usage') or {}
             except Exception:  # noqa: BLE001
                 data = None
+            failure = gateway._http_failure(resp, data)
+            status_code = failure.status if failure else resp.status_code
+            error = failure.text[:500] if failure else None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
             gateway._record(
-                key, ip, model, mapped or '', resp.status_code,
+                key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
-                latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
-                usage=usage, effort=effort, account=gateway._response_account(resp),
+                latency, ua, error, False,
+                usage=usage, effort=effort, protocol='responses', **gateway._account_fields(resp),
             )
             # 客户端视角：Responses 客户端实际收到的报文（翻译后的形态）。
             client_doc = None
-            if resp.status_code < 400 and isinstance(data, dict):
+            if status_code < 400 and isinstance(data, dict):
                 try:
                     client_doc = to_responses_object(
                         data, model, resp_id, custom_tool_names, bridge,
@@ -1836,15 +1849,14 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/responses', protocol='responses',
-                status=resp.status_code, latency_ms=latency, stream=False,
+                status=status_code, latency_ms=latency, stream=False,
                 payload=data, usage=usage,
-                error=None if resp.status_code < 400 else str(data)[:500],
+                error=error,
                 upstream_body=payload, upstream_headers=up_headers,
                 trace_id=trace_id, client_response=client_doc,
             )
-            if resp.status_code >= 400:
-                return _failed(_upstream_error_text(data, resp), resp.status_code,
-                               hint=gateway._error_hint(data))
+            if failure:
+                return _http_error_response(failure)
             if not isinstance(data, dict):
                 # 200 但响应体不是 JSON：不能当作「成功但空回答」返回——那正是
                 # 最难排查的一种表现（客户端不重试、不报错）。原样把上游的响应
@@ -1872,7 +1884,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         except Exception as exc:  # noqa: BLE001
             latency = int((time.time() - started) * 1000)
             gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
-                            account_expected=gateway._account_expected_after_error(exc))
+                            account_expected=gateway._account_expected_after_error(exc), protocol='responses')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/responses', protocol='responses', status=502,
@@ -1891,36 +1903,20 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         await client.aclose()
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
-                        account_expected=gateway._account_expected_after_error(exc))
+                        account_expected=gateway._account_expected_after_error(exc), protocol='responses')
         return _failed(f'上游不可用：{exc}', 502)
 
-    picked_account = gateway._response_account(resp)
+    account_fields = gateway._account_fields(resp)
 
     # 上游直接报错：**开流之前**用真实状态码回掉。
     # 若开始流式（HTTP 200 已定），状态码就没法再改了——错误只能裹进事件里，
     # 而客户端会把「流正常结束」当成成功，错误就显得像「空回答」。
     if resp.status_code >= 400:
-        raw = b''
-        try:
-            # send(..., stream=True) returns an HTTPX Response, which does not
-            # implement the async context-manager protocol. Read it directly.
-            raw = await resp.aread()
-        except Exception:  # noqa: BLE001
-            raw = b''
-        finally:
-            await resp.aclose()
-            await client.aclose()
-        text = raw.decode('utf-8', errors='replace')[:500]
-        parsed = None
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            pass
+        failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', resp.status_code, 0, 0, latency,
-                        ua, text, True, account=picked_account)
-        return _failed(_upstream_error_text(parsed, None, fallback=text),
-                       resp.status_code, hint=gateway._error_hint(parsed))
+        gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency, ua,
+                        failure.text[:500], True, effort=effort, protocol='responses', **account_fields)
+        return _http_error_response(failure)
 
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，拼不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
@@ -2062,7 +2058,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                    effort=effort, account=picked_account,
+                    effort=effort, protocol='responses', **account_fields,
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,

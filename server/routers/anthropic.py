@@ -34,7 +34,7 @@ import time
 import uuid
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
@@ -231,7 +231,7 @@ def _authorize(request: Request, model: str | None, *,
         if not iputil.evaluate(ip, rules, sec.get('mode', 'blacklist')):
             gateway._log_ip(ip, path, True, ua, 'ip_blocked')
             gateway._record(key, ip, model or '', _mapped_for_log or '', 403, 0, 0, 0, ua, 'IP 被拦截', False,
-                            account_expected=False)
+                            account_expected=False, protocol='anthropic')
             return None, ip, _err(f'来源 IP {ip} 被安全策略拦截', 403, 'permission_error')
 
     # 注意：`blocked=False` 的这一行现在默认**不写库**（审计日志只留拦截，
@@ -252,7 +252,7 @@ def _authorize(request: Request, model: str | None, *,
         # （403 会被客户端显示成「API 密钥无效」，掩盖真实原因）。
         status = getattr(reason, 'status', 403)
         gateway._record(key, ip, model or '', mapped or '', status, 0, 0, 0, ua, reason, False,
-                        account_expected=False)
+                        account_expected=False, protocol='anthropic')
         # 也记进安全页的入站日志：走 /v1/messages 的客户端被拒时，此前在
         # 「IP 访问日志」里**完全看不到**（只有 gateway 那条路记），两套协议
         # 的审计口径不一致。原因码复用 gateway 的归类，避免两处写法漂移。
@@ -263,7 +263,7 @@ def _authorize(request: Request, model: str | None, *,
     if limited:
         msg = f'请求过于频繁（{gateway.RATE_WINDOW}s 内超过 {gateway.RATE_MAX_PER_MIN} 次）'
         gateway._record(key, ip, model or '', mapped or '', 429, 0, 0, 0, ua, msg, False,
-                        account_expected=False)
+                        account_expected=False, protocol='anthropic')
         gateway._log_ip(ip, path, True, ua, 'rate_limited')
         return None, ip, _err(msg, 429, 'rate_limit_error')
 
@@ -1033,7 +1033,7 @@ async def messages(request: Request):
         payload = to_openai_request(body)
     except Exception as exc:  # noqa: BLE001
         gateway._record(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
-                        account_expected=False)
+                        account_expected=False, protocol='anthropic')
         return _err(f'请求转换失败：{exc}')
 
     # 思考档位（issue #319）：客户端选了档位，日志里却一直是「—」，因为只有
@@ -1056,7 +1056,7 @@ async def messages(request: Request):
         upstream = upstreamsvc.resolve_for_key(key)
     except upstreamsvc.UpstreamUnavailable as exc:
         gateway._record(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
-                        account_expected=False)
+                        account_expected=False, protocol='anthropic')
         # anthropic 的错误体没有 code 字段（只有 type），故第三参给 type
         return _err(str(exc), 503, 'api_error')
     url = f'{upstream["base_url"]}/v1/chat/completions'
@@ -1082,20 +1082,23 @@ async def messages(request: Request):
                 usage = data.get('usage') or {}
             except Exception:  # noqa: BLE001
                 data = None
+            failure = gateway._http_failure(resp, data)
+            status_code = failure.status if failure else resp.status_code
+            error = failure.text[:500] if failure else None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
             gateway._record(
-                key, ip, model, mapped or '', resp.status_code,
+                key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
-                latency, ua, None if resp.status_code < 400 else str(data)[:500], False,
-                usage=usage, effort=effort, account=gateway._response_account(resp),
+                latency, ua, error, False,
+                usage=usage, effort=effort, protocol='anthropic', **gateway._account_fields(resp),
             )
             # 抓包：body 是 Anthropic 原形（客户端意图），payload 是转换后真正
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
             # 客户端视角：Anthropic 客户端实际收到的报文（翻译后的形态）。
             # 与 `payload`（上游原文）是两份东西，抓包页要能对着看。
             client_doc = None
-            if resp.status_code < 400:
+            if status_code < 400:
                 try:
                     client_doc = to_anthropic_response(
                         data if isinstance(data, dict) else {}, model,
@@ -1105,21 +1108,19 @@ async def messages(request: Request):
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/messages', protocol='anthropic',
-                status=resp.status_code, latency_ms=latency, stream=False,
+                status=status_code, latency_ms=latency, stream=False,
                 payload=data, usage=usage,
-                error=None if resp.status_code < 400 else str(data)[:500],
+                error=error,
                 upstream_body=payload, upstream_headers=up_headers,
                 trace_id=trace_id, client_response=client_doc,
             )
-            if resp.status_code >= 400:
-                msg = ''
-                if isinstance(data, dict):
-                    err_obj = data.get('error')
-                    msg = str(err_obj.get('message') if isinstance(err_obj, dict) else err_obj) or str(data)[:300]
-                else:
-                    msg = resp.text[:300]
-                return _err(msg, resp.status_code, 'api_error',
-                            hint=gateway._error_hint(data))
+            if failure:
+                response = _err(
+                    responses._upstream_error_text(failure.body, fallback=failure.text[:500]),
+                    failure.status, 'not_found_error' if failure.missing_model else 'api_error',
+                    hint=gateway._error_hint(failure.body))
+                response.headers.update(failure.headers)
+                return response
             # 复用上面为抓包算好的那份：翻译一次就够，重复翻译既慢又可能
             # 因为两次取值不同（例如时间戳字段）而在界面上与实际的响应对不上。
             return JSONResponse(client_doc if client_doc is not None else
@@ -1129,7 +1130,7 @@ async def messages(request: Request):
         except Exception as exc:  # noqa: BLE001
             latency = int((time.time() - started) * 1000)
             gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
-                            account_expected=gateway._account_expected_after_error(exc))
+                            account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/messages', protocol='anthropic', status=502,
@@ -1148,11 +1149,35 @@ async def messages(request: Request):
         await client.aclose()
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
-                        account_expected=gateway._account_expected_after_error(exc))
+                        account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
         return _err(f'上游不可用：{exc}', 502, 'api_error')
 
     status_code = resp.status_code
-    picked_account = gateway._response_account(resp)
+    account_fields = gateway._account_fields(resp)
+
+    if status_code >= 400:
+        # 握手已经失败，不能再向客户端宣告 HTTP 200。仍保留兼容客户端期待的
+        # error → message_stop 事件顺序。真正开流后的错误由下方生成器处理。
+        failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
+        latency = int((time.time() - started) * 1000)
+        error = failure.text[:500]
+        translator = _StreamTranslator(model, thinking=want_thinking)
+        content = _event('error', {
+            'type': 'error',
+            'error': {'type': 'not_found_error' if failure.missing_model else 'api_error',
+                      'message': error},
+        }) + b''.join(translator.finish(None, force=True))
+        gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency,
+                        ua, error, True, effort=effort, protocol='anthropic', **account_fields)
+        tap_svc.capture(
+            body=client_body, headers=request.headers.items(), key=key, ua=ua,
+            path='/v1/messages', protocol='anthropic', status=failure.status,
+            latency_ms=latency, stream=True, text=failure.text, error=error,
+            upstream_body=payload, upstream_headers=up_headers,
+            trace_id=trace_id, client_response=content.decode('utf-8'),
+        )
+        return Response(content, status_code=failure.status, media_type='text/event-stream',
+                        headers=failure.headers)
 
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，存不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
@@ -1203,17 +1228,6 @@ async def messages(request: Request):
                     abort = True
                     break
                 pending += piece
-
-                if status_code >= 400:
-                    # 有数据就留一份：早先要等到 4000 字节才取，而常见的上游错误体
-                    # 只有几百字节 → error_text 恒为 None，错误被**静默丢弃**，
-                    # 客户端收到「正常但内容为空」的回答，连重试都不会触发。
-                    if error_text is None and pending.strip():
-                        error_text = pending[:500]
-                    # 上游报错时也可能持续吐数据，缓冲同样要设上限
-                    if len(pending) > MAX_SSE_BUFFER:
-                        break
-                    continue
 
                 if len(pending) > MAX_SSE_BUFFER:
                     logger.warning('SSE 缓冲超过 %d 字节仍未见换行，中止转发（上游响应形态异常）',
@@ -1277,12 +1291,7 @@ async def messages(request: Request):
             # 错误永远不会被客户端看到，客户端仍表现为「成功但空回复」，比报错
             # 更难排查。
             #
-            # 两种情况都会走到这里，所以只写一遍：
-            #   · 上游直接报错（status >= 400）—— error_text 是响应体；
-            #   · 状态码 200 但**过程中**出错（缓冲超限 / 上游中途回 error 帧）——
-            #     此时客户端拿到的 stop_reason 是 end_turn，即一个「完整但空/
-            #     残缺」的回答：不重试、不报错，排障时毫无线索；截断点若落在
-            #     input_json_delta 中间，还会拿半截 JSON 去执行工具调用。
+            # 这里是已经以 200 开流后的异常，客户端需要在结束前看到错误。
             if error_text:
                 err_event = _event('error', {
                     'type': 'error',
@@ -1316,7 +1325,7 @@ async def messages(request: Request):
                     _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                    effort=effort, account=picked_account,
+                    effort=effort, protocol='anthropic', **account_fields,
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
