@@ -1,6 +1,6 @@
 'use client';
 
-import {memo, useEffect} from 'react';
+import {memo, Suspense, useEffect} from 'react';
 import {useRouter} from 'next/navigation';
 import {ManagementBar} from '@/components/common/layout/ManagementBar';
 import {CommandPalette} from '@/components/common/layout/CommandPalette';
@@ -46,7 +46,10 @@ export default function MainLayout({
                   <LanguageToggle />
                   <RealmToggle />
                 </div>
-                {children}
+                {/* 页面代码可能比外壳晚到。将等待限制在内容区，避免重试时重复水合工具栏。 */}
+                <Suspense fallback={<div className="h-32 animate-pulse rounded-xl bg-muted/50" aria-busy="true" />}>
+                  {children}
+                </Suspense>
               </div>
             </div>
           </div>
