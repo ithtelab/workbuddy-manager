@@ -446,10 +446,8 @@ def update_user(username: str, body: UserPatch, request: Request,
             changed_role = True
 
         if changed_pwd or changed_role:
-            try:
-                target['sv'] = int(target.get('sv') or 0) + 1
-            except (TypeError, ValueError):
-                target['sv'] = 1
+            target['sv'] = security.session_version(cfg, username) + 1
+            target.pop('logged_out', None)
     if changed_pwd and username == 'admin':
         # 改掉初始密码后，把 issue #179 留的那份明文副本抹掉 ——
         # 这里只存了初始 admin 密码，改其他用户的密码不应让它失效。

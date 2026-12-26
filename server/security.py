@@ -357,7 +357,7 @@ def issue_token(username: str, role: str, *, orig: int | None = None,
     cfg = users if users is not None else load_users()
     sv = session_version(cfg, username)
     payload = json.dumps(
-        {'username': username, 'role': role, 'sv': sv,
+        {'username': username, 'role': role, 'sv': sv, 'sid': secrets.token_urlsafe(18),
          'iat': now, 'orig': started,
          'exp': started + config.SESSION_DAYS * 86400}
     )
@@ -371,9 +371,8 @@ def renew_session(token: str) -> str | None:
     if not obj or idle_expired(obj) or not needs_renewal(obj):
         return None
     username = obj.get('username')
-    if not username or not any(u.get('username') == username for u in cfg['users']):
-        return None
-    if obj.get('sv', 0) != session_version(cfg, username):
+    row = next((u for u in cfg['users'] if u.get('username') == username), None)
+    if not username or not row or _session_revoked(row, obj):
         return None
     now = int(time.time())
     started = obj.get('orig')
@@ -642,6 +641,36 @@ def session_version(cfg: dict, username: str) -> int:
     return 0
 
 
+def _session_id(obj: dict) -> str:
+    # 旧 cookie 没有独立标识。沿用首次签发时间，使同一会话续期前后的标识一致。
+    return obj.get('sid') or f"legacy:{obj.get('orig') or obj.get('exp')}"
+
+
+def _session_revoked(row: dict, obj: dict) -> bool:
+    return (obj.get('sv', 0) != int(row.get('sv') or 0)
+            or _session_id(obj) in row.get('logged_out', {}))
+
+
+def logout_session(token: str) -> None:
+    """让本次登录签发的所有续期副本一起失效，不影响其他设备。"""
+    if not token:
+        return
+    with _users_lock:
+        cfg = load_users()
+        obj = _unsign(token, cfg['secret'])
+        if not obj:
+            return
+        row = next((u for u in cfg['users'] if u.get('username') == obj.get('username')), None)
+        if not row or _session_revoked(row, obj):
+            return
+        # 仅保存随机会话标识和截止时间。超过绝对期限后旧 cookie 已无法使用。
+        now = time.time()
+        entries = {sid: end for sid, end in row.get('logged_out', {}).items() if end > now}
+        entries[_session_id(obj)] = obj['exp']
+        row['logged_out'] = entries
+        save_users(cfg)
+
+
 def revoke_sessions(username: str) -> int:
     """递增该用户的会话版本，返回新值。其全部既有 cookie 立即失效。"""
     with edit_users() as cfg:
@@ -649,6 +678,7 @@ def revoke_sessions(username: str) -> int:
             if u.get('username') == username:
                 new_sv = session_version(cfg, username) + 1
                 u['sv'] = new_sv
+                u.pop('logged_out', None)
                 return new_sv
     return 0
 
@@ -700,7 +730,7 @@ def _cookie_identity(request: Request, cfg: dict) -> dict:
     if not row:
         # 用户已被删除：其 token 不应继续有效
         raise HTTPException(status_code=401, detail='未登录')
-    if int(obj.get('sv') or 0) != session_version(cfg, username):
+    if _session_revoked(row, obj):
         # 改密码 / 改角色 / 手动吊销之后，旧 token 作废
         raise HTTPException(status_code=401, detail='登录状态已失效，请重新登录')
     if idle_expired(obj):

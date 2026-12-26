@@ -98,6 +98,7 @@ async def login(request: Request) -> JSONResponse:
 @router.post('/logout')
 def logout(request: Request) -> JSONResponse:
     security.check_browser_write(request)
+    security.logout_session(request.cookies.get(config.COOKIE_NAME, ''))
     resp = JSONResponse({'ok': True})
     resp.delete_cookie(config.COOKIE_NAME, path='/')
     return resp

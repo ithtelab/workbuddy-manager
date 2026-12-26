@@ -322,6 +322,33 @@ class RevokeEndpointTest(_UsersCase):
         self.assertIsNone(security.renew_session(old))
         self.assertEqual(self.client.get('/api/me').status_code, 401)
 
+    def test_sign_out_retires_this_login_including_its_renewals_only(self) -> None:
+        original = self._login_before_renewal()
+        other = security.issue_token('admin', 'admin')
+        self.assertEqual(self.client.get('/api/me').status_code, 200)
+        refreshed = self.client.cookies[config.COOKIE_NAME]
+        self.assertNotEqual(original, refreshed)
+        self.assertEqual(self.client.post('/api/logout').status_code, 200)
+        self.assertIsNone(security.renew_session(original))
+        for token, expected in ((refreshed, 401), (original, 401), (other, 200)):
+            self.client.cookies.clear()
+            self.client.cookies.set(config.COOKIE_NAME, token)
+            self.assertEqual(self.client.get('/api/me').status_code, expected)
+        row = security.load_users()['users'][0]
+        self.assertEqual(list(row['logged_out']), [self._payload(original)['sid']])
+
+    def test_logout_is_idempotent_and_prunes_expired_entries(self) -> None:
+        with security.edit_users() as cfg:
+            cfg['users'][0]['logged_out'] = {'old-session': time.time() - 60}
+        token = security.issue_token('admin', 'admin')
+        security.logout_session(token)
+        security.logout_session(token)
+        row = security.load_users()['users'][0]
+        self.assertEqual(len(row['logged_out']), 1)
+        self.assertNotIn('old-session', row['logged_out'])
+        security.revoke_sessions('admin')
+        self.assertNotIn('logged_out', security.load_users()['users'][0])
+
     def test_self_password_change_never_renews_old_session(self) -> None:
         self._login_before_renewal()
         r = self.client.patch('/api/users/admin', json={'password': 'changed-for-test-2026'})
