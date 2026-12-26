@@ -22,7 +22,7 @@ class UpstreamScheduleDraftTest(unittest.TestCase):
         self.assertTrue((root / _SCRIPT).is_file(), f'missing test script: {_SCRIPT}')
         result = subprocess.run(
             ['node', '--experimental-strip-types', str(_SCRIPT)],
-            cwd=root, capture_output=True, text=True, timeout=60,
+            cwd=root, capture_output=True, encoding='utf-8', timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('upstream schedule draft passed', result.stdout)
