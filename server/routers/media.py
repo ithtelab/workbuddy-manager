@@ -658,12 +658,12 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
                         account_expected=gateway._account_expected_after_error(exc), protocol='image')
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
-                        latency, request.headers.get('user-agent'), str(exc), False,
+                        latency, request.headers.get('user-agent'), diagnostic, False,
                         account_expected=gateway._account_expected_after_error(exc), protocol='image')
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+        return gateway._unavailable_response()
 
 
 def _release_submission(reservation_id: str, key_id: int, error: str) -> None:
@@ -789,13 +789,13 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
                         account_expected=gateway._account_expected_after_error(exc), protocol='video')
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
-        _release_submission(reservation_id, key['id'], str(exc))
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
+        _release_submission(reservation_id, key['id'], diagnostic)
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
-                        latency, request.headers.get('user-agent'), str(exc), False,
+                        latency, request.headers.get('user-agent'), diagnostic, False,
                         account_expected=gateway._account_expected_after_error(exc), protocol='video')
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+        return gateway._unavailable_response()
 
 
 async def _query_video_task(client: object, upstream: dict, key: dict | None, ip: str,
@@ -875,10 +875,10 @@ async def _proxy_video_task(request: Request, task_id: str) -> Response:
     except _UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         _note_video_error(key=key, ip=ip, ua=request.headers.get('user-agent'), task_id=task_id,
-                          status=502, latency=0, error=str(exc))
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+                          status=502, latency=0, error=diagnostic)
+        return gateway._unavailable_response()
     finally:
         _media_slots.release(key['id'])
 
@@ -938,8 +938,7 @@ async def _proxy_video_content(request: Request, task_id: str) -> Response:
         await client.aclose()
         if isinstance(exc, _VideoTaskMismatch):
             return exc.response()
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+        return gateway._unavailable_response()
 
     status_code = int(resp.status_code)
     try:
@@ -1099,10 +1098,10 @@ async def _videos_tasks_authorized(request: Request, key: dict, ip: str) -> Resp
     except _UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         _note_video_error(key=key, ip=ip, ua=request.headers.get('user-agent'), task_id=task_id,
-                          status=502, latency=int((time.time() - started) * 1000), error=str(exc))
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+                          status=502, latency=int((time.time() - started) * 1000), error=diagnostic)
+        return gateway._unavailable_response()
 
 
 @router.get('/v1/videos/{task_id}/content')

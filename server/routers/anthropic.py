@@ -1058,7 +1058,7 @@ async def messages(request: Request):
         gateway._record(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
                         account_expected=False, protocol='anthropic')
         # anthropic 的错误体没有 code 字段（只有 type），故第三参给 type
-        return _err(str(exc), 503, 'api_error')
+        return _err(exc.public_message, 503, 'api_error')
     url = f'{upstream["base_url"]}/v1/chat/completions'
     # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
     up_headers = gateway._upstream_headers(upstream)
@@ -1128,16 +1128,17 @@ async def messages(request: Request):
                                     data if isinstance(data, dict) else {},
                                     model, thinking=want_thinking))
         except Exception as exc:  # noqa: BLE001
+            diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
                             account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/messages', protocol='anthropic', status=502,
-                latency_ms=latency, stream=False, error=str(exc),
+                latency_ms=latency, stream=False, error=diagnostic,
                 upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
             )
-            return _err(f'上游不可用：{exc}', 502, 'api_error')
+            return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
     client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
@@ -1146,11 +1147,12 @@ async def messages(request: Request):
                                    headers=up_headers)
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
+        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
-        return _err(f'上游不可用：{exc}', 502, 'api_error')
+        return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     status_code = resp.status_code
     account_fields = gateway._account_fields(resp)

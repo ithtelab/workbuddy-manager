@@ -32,13 +32,13 @@ class AccountTransportTest(unittest.TestCase):
                 pass
 
             async def post(self, *args, **kwargs):
-                raise error_type('synthetic transport failure')
+                raise error_type('failure https://user:proxy-secret@proxy.invalid:8080/?token=auth-secret')
 
             def build_request(self, *args, **kwargs):
                 return httpx.Request('POST', 'http://example.invalid/v1/chat/completions')
 
             async def send(self, *args, **kwargs):
-                raise error_type('synthetic transport failure')
+                raise error_type('failure https://user:proxy-secret@proxy.invalid:8080/?token=auth-secret')
 
             async def aclose(self):
                 pass
@@ -69,6 +69,14 @@ class AccountTransportTest(unittest.TestCase):
                 response = asyncio.run(anthropic.messages(request))
         self.assertEqual(response.status_code, 502)
         self.assertEqual(add.call_count, 1)
+        message = response.body.decode('utf-8')
+        logged = add.call_args.kwargs['error']
+        self.assertIn(error_type.__name__, logged)
+        self.assertIn('example.invalid', logged)
+        for secret in ('proxy-secret', 'auth-secret', 'proxy.invalid'):
+            self.assertNotIn(secret, message)
+            self.assertNotIn(secret, logged)
+        self.assertNotIn('example.invalid', message)
         return add.call_args.kwargs['account_expected']
 
     def test_all_protocols_and_stream_modes_classify_actual_error_paths(self) -> None:

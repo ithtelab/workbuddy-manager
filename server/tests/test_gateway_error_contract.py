@@ -377,6 +377,26 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                             self.assertIn('event: error', r.text)
                             self.assertLess(r.text.index('event: error'), r.text.index('event: message_stop'))
 
+    def test_unavailable_bindings_keep_internal_identity_in_panel_only(self) -> None:
+        from server import db, upstreamsvc
+
+        for upstream, reason, private in (
+            (None, '不存在', '#7819'),
+            ({'enabled': False, 'name': 'private-tenant'}, '已停用', 'private-tenant'),
+        ):
+            with mock.patch.object(upstreamsvc, 'get_upstream', return_value=upstream):
+                with self.assertRaises(upstreamsvc.UpstreamUnavailable) as caught:
+                    upstreamsvc.resolve_for_key({'upstream_id': 7819})
+            with mock.patch.object(upstreamsvc, 'resolve_for_key', side_effect=caught.exception):
+                for path in ('/v1/messages', '/v1/responses', '/v1/chat/completions'):
+                    with self.subTest(reason=reason, path=path):
+                        result = self._post(self._body(stream=True), 500, 'should not be reached', path)
+                        self.assertEqual(result.status_code, 503)
+                        self.assertIn(reason, result.text)
+                        self.assertNotIn(private, result.text)
+                        row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
+                        self.assertIn(private, row['error'])
+
     def test_model_missing_without_specific_phrase_still_requires_a_code(self) -> None:
         for raw in (
             '{"error":{"code":"11102","message":"unknown service"}}',

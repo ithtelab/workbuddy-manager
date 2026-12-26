@@ -1802,7 +1802,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     except upstreamsvc.UpstreamUnavailable as exc:
         gateway._record(key, ip, model, mapped or '', 503, 0, 0, 0, ua, str(exc), False,
                         account_expected=False, protocol='responses')
-        return _failed(str(exc), 503, 'api_error', 'upstream_unavailable')
+        return _failed(exc.public_message, 503, 'api_error', 'upstream_unavailable')
     url = f'{upstream["base_url"]}/v1/chat/completions'
     # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
     up_headers = gateway._upstream_headers(upstream)
@@ -1882,16 +1882,17 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 'invalid_tool_search_arguments' if isinstance(exc, ToolSearchArgumentsError)
                 else 'invalid_custom_tool_arguments')
         except Exception as exc:  # noqa: BLE001
+            diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
                             account_expected=gateway._account_expected_after_error(exc), protocol='responses')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/responses', protocol='responses', status=502,
-                latency_ms=latency, stream=False, error=str(exc),
+                latency_ms=latency, stream=False, error=diagnostic,
                 upstream_body=payload, upstream_headers=up_headers, trace_id=trace_id,
             )
-            return _failed(f'上游不可用：{exc}', 502)
+            return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
     # ── 流式 ──
     client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
@@ -1900,11 +1901,12 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                                    headers=up_headers)
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, str(exc), True,
+        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=gateway._account_expected_after_error(exc), protocol='responses')
-        return _failed(f'上游不可用：{exc}', 502)
+        return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
     account_fields = gateway._account_fields(resp)
 

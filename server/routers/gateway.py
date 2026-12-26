@@ -18,7 +18,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import grouppool, modelcatalog, modelmap, proxyroutes, tap as tap_svc, tencent, upstreamtimeout
+from ..services import grouppool, modelcatalog, modelmap, tap as tap_svc, tencent, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -980,7 +980,7 @@ def _upstream_headers(upstream: dict | None = None) -> dict:
 
 
 def _upstream_hint(upstream: dict | None) -> str:
-    """502/503 时补一句「本次打的是哪个上游、这一跳会不会走出口代理」。
+    """只为面板日志补充上游主机、端口与是否经出口代理（不用于客户端响应）。
 
     为什么要有（issue #167：两位用户都报「直接 curl 上游是通的、经面板全 502」）：
     原来的报错只有异常文本，看不出面板往哪打的、中间有没有代理。而最常见的两种成因
@@ -1000,23 +1000,38 @@ def _upstream_hint(upstream: dict | None) -> str:
     try:
         parts = urlsplit(base)
         host = parts.hostname
-        if not host:
+        if parts.scheme not in ('http', 'https') or not host or not re.fullmatch(r'[a-zA-Z0-9._:-]+', host):
             return ''
-        # 报错只回显排障必需的 scheme/host/port/path；userinfo、query、fragment
-        # 可能带上游凭据或签名，绝不能出现在客户端响应与请求日志里。
+        # 路径、userinfo、query、fragment 均可能带上游凭据或签名。
         hostname = f'[{host}]' if ':' in host else host
         netloc = hostname + (f':{parts.port}' if parts.port else '')
-        safe_base = f'{parts.scheme}://{netloc}{parts.path}'
+        safe_base = f'{parts.scheme}://{netloc}'
     except ValueError:
         return ''
     proxy = config.effective_http_proxy()
     if proxy and host:
         if config._is_internal_host(host):       # noqa: SLF001 —— 与转发判断同一份实现
             return f'（本次请求的上游：{safe_base}；该地址属内网/本机，这一跳直连）'
-        masked = proxyroutes.mask_url(proxy)
-        return (f'（本次请求的上游：{safe_base}；这一跳会经出口代理 {masked} —— '
-                f'代理到不了这个地址就会 502）')
+        return f'（本次请求的上游：{safe_base}；这一跳经出口代理，代理无法连接上游时会返回 502）'
     return f'（本次请求的上游：{safe_base}）'
+
+
+_UPSTREAM_UNAVAILABLE = '上游暂不可用，请稍后重试或联系管理员'
+
+
+def _unavailable_response() -> JSONResponse:
+    return _oai_error(_UPSTREAM_UNAVAILABLE, 502, 'api_error', 'upstream_unavailable')
+
+
+def _upstream_diagnostic(exc: Exception, upstream: dict | None) -> str:
+    # httpx 的异常文本可能包含完整请求 URL、非法认证头或代理地址。
+    # 只记录异常类型，既不复制异常文本，也不尝试事后用正则猜测凭据边界。
+    kind = type(exc).__name__
+    try:
+        hint = _upstream_hint(upstream)
+    except Exception:  # noqa: BLE001 - 配置损坏时也不能把原来的 502 变成 500
+        hint = ''
+    return f'上游不可用（{kind}）{hint}'
 
 
 def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
@@ -1035,7 +1050,7 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
         # 这里不加 _upstream_hint：本函数讲的是「密钥绑定的上游不可用」，作用域里
         # 也没有那个上游对象 —— 报出默认上游的地址只会把人带偏（异常文本已经说清
         # 是哪个分组、该启用还是改绑）。
-        return None, _oai_error(str(exc), 503, 'api_error', 'upstream_unavailable')
+        return None, _oai_error(exc.public_message, 503, 'api_error', 'upstream_unavailable')
 
 
 def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
@@ -1225,9 +1240,11 @@ async def list_models(request: Request):
             payload = _as_anthropic_models(payload)
         return JSONResponse(payload, status_code=resp.status_code)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), str(exc), False)
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+        _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), diagnostic, False,
+                account_expected=False)
+        return _unavailable_response()
 
 
 def _as_anthropic_models(payload: object) -> object:
@@ -1606,16 +1623,17 @@ async def _chat(request: Request, upstream_path: str):
             return JSONResponse({'error': {'message': resp.text[:1000], 'type': 'api_error'}},
                                 status_code=resp.status_code)
         except Exception as exc:  # noqa: BLE001
+            diagnostic = _upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+            _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
                     account_expected=_account_expected_after_error(exc))
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path=upstream_path, protocol='chat', status=502, latency_ms=latency,
-                stream=False, error=str(exc), upstream_body=body,
+                stream=False, error=diagnostic, upstream_body=body,
                 upstream_headers=up_headers, trace_id=trace_id,
             )
-            return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+            return _unavailable_response()
 
     # 流式转发
     client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
@@ -1623,11 +1641,12 @@ async def _chat(request: Request, upstream_path: str):
         req = client.build_request('POST', url, json=body, headers=up_headers)
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), True, effort=effort,
+        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, effort=effort,
                 account_expected=_account_expected_after_error(exc))
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+        return _unavailable_response()
 
     status_code = resp.status_code
     content_type = resp.headers.get('content-type', 'text/event-stream')
@@ -1909,14 +1928,14 @@ async def tools_search(request: Request):
         return JSONResponse({'error': {'message': resp.text[:1000], 'type': 'api_error'}},
                             status_code=resp.status_code)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', 502, 0, 0, latency, ua, str(exc), False,
+        _record(key, ip, '', '', 502, 0, 0, latency, ua, diagnostic, False,
                 account_expected=False)
         tap_svc.capture(
             body=body, headers=request.headers.items(), key=key, ua=ua,
             path=SEARCH_UPSTREAM_PATH, protocol='chat', status=502,
-            latency_ms=latency, stream=False, error=str(exc),
+            latency_ms=latency, stream=False, error=diagnostic,
             upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
         )
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502,
-                          'api_error', 'upstream_unavailable')
+        return _unavailable_response()

@@ -188,9 +188,10 @@ async def optimize_prompt(request: Request,
                 parsed, response_raw = await media._read_response_payload(
                     resp, media.VIDEO_TASK_RESPONSE_MAX_BYTES)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         gateway._record(None, ip, model_sent, '', 502, 0, 0,
-                        int((time.time() - started) * 1000), ua, str(exc), False)
-        raise HTTPException(status_code=502, detail=f'上游不可用：{exc}') from exc
+                        int((time.time() - started) * 1000), ua, diagnostic, False)
+        raise HTTPException(status_code=502, detail=gateway._UPSTREAM_UNAVAILABLE) from exc
 
     latency = int((time.time() - started) * 1000)
     usage = parsed.get('usage') if isinstance(parsed, dict) and isinstance(parsed.get('usage'), dict) else {}
@@ -273,12 +274,12 @@ async def _studio_image_authorized(request: Request, edit: bool) -> Response:
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         gateway._record(None, ip, requested_model, mapped_model, 502, 0, 0,
-                        int((time.time() - started) * 1000), ua, str(exc), False,
+                        int((time.time() - started) * 1000), ua, diagnostic, False,
                         account_expected=gateway._account_expected_after_error(exc),
                         protocol='image')
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+        return gateway._unavailable_response()
 
 
 def _observe_studio_video(*, ip: str, ua: str | None, payload: object, status: int,
@@ -383,12 +384,12 @@ async def _studio_video_submit_authorized(request: Request) -> Response:
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         gateway._record(None, ip, requested_model, mapped_model, 502, 0, 0,
-                        int((time.time() - started) * 1000), ua, str(exc), False,
+                        int((time.time() - started) * 1000), ua, diagnostic, False,
                         account_expected=gateway._account_expected_after_error(exc),
                         protocol='video')
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+        return gateway._unavailable_response()
 
 
 @router.get('/videos/{task_id}')
@@ -429,10 +430,10 @@ async def studio_video_task(task_id: str, request: Request,
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         _note_studio_video_error(task_id, 502, int((time.time() - started) * 1000),
-                                 ip, ua, str(exc))
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+                                 ip, ua, diagnostic)
+        return gateway._unavailable_response()
     finally:
         media._media_slots.release(None)
 
@@ -476,8 +477,7 @@ async def studio_video_content(task_id: str, request: Request,
         await client.aclose()
         if isinstance(exc, media._VideoTaskMismatch):
             return exc.response()
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+        return gateway._unavailable_response()
 
     status_code = int(resp.status_code)
     try:

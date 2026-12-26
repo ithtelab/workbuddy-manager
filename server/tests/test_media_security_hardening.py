@@ -380,12 +380,17 @@ class MediaSecurityHardeningTest(unittest.TestCase):
 
     def test_submit_network_failure_releases_reservation(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError('boom', request=request)
+            raise httpx.ConnectError('failed https://user:proxy-private@proxy.internal', request=request)
 
         with self._upstream(handler):
             response = self.client.post('/v1/videos', headers=self.headers,
                                         json={'model': 'cn:minimax-video-h3', 'prompt': 'x'})
         self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(response.json()['error']['code'], 'upstream_unavailable')
+        self.assertNotIn('proxy-private', response.text)
+        row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
+        self.assertIn('ConnectError', row['error'])
+        self.assertNotIn('proxy-private', row['error'])
         self.assertEqual(db.query_one('SELECT COUNT(*) FROM video_task_reservations WHERE settled = 0')['COUNT(*)'], 0)
         self.assertEqual(db.query_one('SELECT reserved_video_tokens FROM api_keys')['reserved_video_tokens'], 0)
 
