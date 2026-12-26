@@ -96,7 +96,7 @@ import {ReloginQueueDialog} from '@/components/common/accounts/ReloginQueue';
 import {ModelProbeDialog} from '@/components/common/accounts/ModelProbeDialog';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
-import {useT} from '@/lib/i18n/provider';
+import {useI18n} from '@/lib/i18n/provider';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
 import {Input} from '@/components/ui/input';
@@ -131,6 +131,7 @@ import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip';
 const PAGE_SIZE_OPTIONS = [20, 25, 50, 100] as const;
 type PageSize = (typeof PAGE_SIZE_OPTIONS)[number];
 const DEFAULT_PAGE_SIZE: PageSize = PAGE_SIZE_OPTIONS[0];
+const EMPTY_GROUPS: UpstreamEndpoint[] = [];
 const PAGE_SIZE_STORAGE_KEY = 'wb.accounts.page-size';
 
 /**
@@ -168,7 +169,7 @@ function moveWithin(
 
 export default function AccountsPage() {
   const {realm, label: realmName} = useRealm();
-  const t = useT();
+  const {t, tp} = useI18n();
   const {isAdmin} = useAuth();
   const [addOpen, setAddOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -294,11 +295,13 @@ export default function AccountsPage() {
    * 打不开的分组里。同理它也单独承担自己的失败，不把账号列表拖成错误态。
    */
   const groupList = useAsyncAll({groups: () => upstreamsApi.list()}, []);
+  const {reload: reloadStatus} = poolStatus;
+  const {reload: reloadGroups} = groupList;
 
   /** 账号池；`undefined` = 还没取到（首屏加载中，或它自己失败了） */
   const accounts: Account[] | undefined = values.pool?.accounts;
   const upstream: UpstreamStatus | null = poolStatus.values.upstream ?? null;
-  const groups: UpstreamEndpoint[] = groupList.values.groups?.items || [];
+  const groups = groupList.values.groups?.items ?? EMPTY_GROUPS;
   /**
    * 当前分组的元信息：manageable = 该分组配了本地账号目录（可加 / 移 / 删账号）。
    * 与账号池同一次响应，所以直接从它派生，不再单独存一份（少一处会不同步的状态）。
@@ -319,9 +322,9 @@ export default function AccountsPage() {
    * 移分组…），它们要能区分「写失败」与「写成功但列表没刷上」，后者绝不能报成前者。
    */
   const reloadAll = useCallback(async () => {
-    const [a, b, c] = await Promise.all([reload(), poolStatus.reload(), groupList.reload()]);
+    const [a, b, c] = await Promise.all([reload(), reloadStatus(), reloadGroups()]);
     return a && b && c;
-  }, [reload, poolStatus.reload, groupList.reload]);
+  }, [reload, reloadStatus, reloadGroups]);
 
   // 桌面端登录态状态（切换功能）：是否挂载/可写、当前登录 uid、是否可切回。
   // 只读接口，打开页面与每次切换/切回后刷新一次。
@@ -388,8 +391,8 @@ export default function AccountsPage() {
   // 心跳同时刷**上游状态**（poolStatus）：只刷账号池的话，页头那组「可用 / 冷却」
   // 会停在进页面那一刻；账号行内的冷却来自 pool 的合并结果，本来就会刷。
   const heartbeatReload = useCallback(
-    () => { void reload(); void poolStatus.reload(); },
-    [reload, poolStatus.reload]);
+    () => { void reload(); void reloadStatus(); },
+    [reload, reloadStatus]);
   useHeartbeat(heartbeatReload, 30000);
 
   /** 刷新所有账号的实时积分（直接向腾讯查询，非上游缓存值） */
@@ -414,7 +417,7 @@ export default function AccountsPage() {
     } finally {
       setCreditsBusy(false);
     }
-  }, [groupId]);
+  }, [groupId, t]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
@@ -463,7 +466,7 @@ export default function AccountsPage() {
     } finally {
       setRefreshTokensBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, t]);
 
   /** 批量签到：逐账号记录结果 */
   const checkinAll = useCallback(async () => {
@@ -510,7 +513,7 @@ export default function AccountsPage() {
     } finally {
       setCheckinAllBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, t]);
 
   /**
    * 将本地 auths 文件与上游账号池状态按 uid 合并。
@@ -885,7 +888,8 @@ export default function AccountsPage() {
           [uid]: {...prev[uid], cached: false, cache_age: null, expiries: res.expiries},
         }));
       }
-      (ok ? notify.ok : notify.err)(ok && preferOkMsg ? okMsg : (res.message || okMsg));
+      const message = res.message && !(ok && preferOkMsg) ? tp(res.message) : okMsg;
+      (ok ? notify.ok : notify.err)(message);
       await reloadAll();
       void loadDesktopStatus();
       window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
@@ -984,7 +988,7 @@ export default function AccountsPage() {
       // 不需要再手工调一次（手工调反而会用**旧的** groupId 打一次废请求）。
       setGroupId(null);
       // 被删掉的那个分组得从切换条上消失——分组清单是另一个 hook，单独刷。
-      await groupList.reload();
+      await reloadGroups();
     } catch (e) {
       notify.err(errText(e));
     }
@@ -2006,7 +2010,7 @@ export default function AccountsPage() {
         <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reload} />
       )}
       {groupsFailed && (
-        <LoadError message={t('accounts.groupsFailed')} onRetry={groupList.reload} />
+        <LoadError message={t('accounts.groupsFailed')} onRetry={reloadGroups} />
       )}
       {creditsFailed && (
         <LoadError message={t('accounts.creditsAutoFailed')} onRetry={refreshCredits} />
@@ -2468,7 +2472,7 @@ export default function AccountsPage() {
           // 新分组建好就切过去看它（`groupId` 进主数据的 deps，一改自动重取）；
           // 分组清单要单独刷，否则新建的分组不会出现在切换条上。
           if (item && item.id != null) setGroupId(item.id);
-          void groupList.reload();
+          void reloadGroups();
         }}
       />
       <AccountNoteDialog
