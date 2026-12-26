@@ -22,32 +22,30 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server import config, db, security  # noqa: E402
+from server.routers import gateway  # noqa: E402
 
 
 class _Base(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        config.DB_PATH = Path(self._tmp.name) / 'm.db'
-        config.USERS_FILE = Path(self._tmp.name) / 'users.json'
-        config.AUTH_DIR = Path(self._tmp.name) / 'auths'
-        config.STATIC_DIR = Path(self._tmp.name) / 'no-static'
-        db._conn = None
-        db.connect()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.multiple(
+            config, DB_PATH=root / 'm.db', USERS_FILE=root / 'users.json',
+            AUTH_DIR=root / 'auths', STATIC_DIR=root / 'no-static',
+        ))
+        self.enterContext(mock.patch.object(db, '_conn', None))
+        self.addCleanup(db.connect().close)
+        # 新库不会重置进程内的匿名日志采样窗口。同一 TestClient IP 在别处已达到
+        # 采样上限时，当前测试的两次拒绝会被折叠，不能再断言逐条入库。
+        self.enterContext(mock.patch.object(gateway, '_auth_log_state', {}))
         security.save_users({'secret': 'S', 'users': [
             {'username': 'admin', 'role': 'admin',
              'pwd_hash': security.make_hash('p')}], 'api_keys': []})
-        self.addCleanup(self._cleanup)
-
-    def _cleanup(self) -> None:
-        if db._conn is not None:
-            db._conn.close()
-        db._conn = None
-        self._tmp.cleanup()
 
     def _client(self):
         from fastapi.testclient import TestClient
         from server.main import app
         c = TestClient(app)
+        self.addCleanup(c.close)
         assert c.post('/api/login', json={'username': 'admin',
                                           'password': 'p'}).status_code == 200
         return c
