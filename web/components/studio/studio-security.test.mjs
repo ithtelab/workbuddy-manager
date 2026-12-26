@@ -740,6 +740,11 @@ test('video result links are taken from the task response and only when they are
   assert.equal(videoResultUrl({data: [{url: ' https://example.com/a.mp4'}]}), '', '带空白的地址不要');
   assert.equal(videoResultUrl({data: []}), '');
   assert.equal(videoResultUrl(null), '');
+  assert.equal(videoResultUrl({data: {}, videos: [null, {url: link}]}), link);
+  assert.equal(videoResultUrl({data: {}, videos: {}}), '');
+  for (const url of ['https://', 'https:///example.test', 'https://user:pw@example.test/v', 'https://host\\path']) {
+    assert.equal(isSafeVideoUrl(url), false);
+  }
   assert.equal(isSafeVideoUrl('http://example.com/a.mp4'), true);
   assert.equal(isSafeVideoUrl('blob:https://panel/abc'), false);
 });

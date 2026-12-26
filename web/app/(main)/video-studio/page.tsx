@@ -126,7 +126,7 @@ function VideoStudio({historyKey}: {historyKey: string}) {
     if (!historyKey) return [];
     return limitHistory(parseJobs(session.pendingJobs ?? readJson(historyKey), now), MAX_JOBS);
   }, [historyKey, session, now]);
-  const setJobs = useCallback((update: (prev: Job[]) => Job[]) => {
+  const setJobs = useCallback((update: (prev: Job[]) => Job[], submittedId?: string) => {
     updateVideoHistory(
       historyKey,
       sessionId,
@@ -136,6 +136,7 @@ function VideoStudio({historyKey}: {historyKey: string}) {
         return limitHistory(cleaned, MAX_JOBS);
       },
       (next) => writeJson(historyKey, next),
+      submittedId,
     );
   }, [historyKey, sessionId]);
   useEffect(() => {
@@ -341,7 +342,7 @@ function VideoStudio({historyKey}: {historyKey: string}) {
         error: res.error?.message, ts: Date.now(), url: videoResultUrl(res),
       });
       if (!job) throw new Error(t('studio.noTaskId'));
-      setJobs((prev) => [job, ...prev.filter((item) => item.id !== job.id)]);
+      setJobs((prev) => [job, ...prev.filter((item) => item.id !== job.id)], job.id);
       notify.ok(t('studio.submitted'), t('studio.submittedHint'));
     } catch (e) {
       if (isCurrentGenerationSession(historyKey, sessionId)) notify.err(t('studio.submitFailed'), errText(e));

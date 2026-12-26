@@ -24,6 +24,8 @@ export type GenerationSession = {
   shots: GenerationShot[];
   /** 视频提交回执也可能在离页后到达。只有写入失败时保留内存副本。 */
   pendingJobs?: StoredJob[];
+  /** 本会话提交的任务和上一次已计入的积分，用于合并轮询返回的累计值。 */
+  videoCredits?: ReadonlyMap<string, number>;
 };
 
 const sessions = new Map<string, GenerationSession>();
@@ -99,11 +101,23 @@ export function updateVideoHistory(
   id: symbol,
   update: (pending: StoredJob[] | undefined) => StoredJob[],
   persist: (jobs: StoredJob[]) => boolean,
+  submittedId?: string,
 ): void {
   if (!isCurrentGenerationSession(scope, id)) return;
   const current = getGenerationSession(scope);
   const jobs = update(current.pendingJobs);
-  publish(scope, {...current, pendingJobs: persist(jobs) ? undefined : jobs});
+  let creditTotal = current.creditTotal;
+  const videoCredits = new Map<string, number>();
+  // 只跟踪本会话提交且尚在历史中的任务，跨标签页恢复的记录不计入。
+  for (const job of jobs) {
+    const previous = current.videoCredits?.get(job.id);
+    if (previous === undefined && job.id !== submittedId) continue;
+    const last = previous ?? 0;
+    const next = job.credit !== null && Number.isFinite(job.credit) && job.credit >= 0 ? job.credit : last;
+    creditTotal += next - last;
+    videoCredits.set(job.id, next);
+  }
+  publish(scope, {...current, creditTotal, videoCredits, pendingJobs: persist(jobs) ? undefined : jobs});
 }
 
 /** 追加一条结果（最新在前）并截断到 `limit` 条。 */

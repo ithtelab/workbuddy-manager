@@ -61,6 +61,28 @@ test('video submission after navigation stays in its original session, even with
   updateVideoHistory(cn, id, () => assert.fail('stale read'), () => assert.fail('stale write'));
 });
 
+test('video credits count only this session’s submissions and replace estimates exactly once', () => {
+  const scope = 'video-credit';
+  const {id} = getGenerationSession(scope);
+  const old = {id: 'restored', credit: 40};
+  const report = (credit, submittedId) =>
+    updateVideoHistory(scope, id, () => [old, {id: 'task', credit}], () => false, submittedId);
+  addGenerationCredit(scope, 0.5);
+  report(2, 'task');
+  assert.equal(getGenerationSession(scope).creditTotal, 2.5);
+  for (const value of [5, 5, null, -1, NaN]) {
+    report(value);
+    assert.equal(getGenerationSession(scope).creditTotal, 5.5);
+  }
+  updateVideoHistory(scope, id, () => [{id: 'delayed', credit: null}], () => true, 'delayed');
+  assert.equal(getGenerationSession(scope).videoCredits.size, 1);
+  updateVideoHistory(scope, id, () => [{id: 'delayed', credit: 3}], () => true);
+  assert.equal(getGenerationSession(scope).creditTotal, 8.5);
+  clearGenerationSessions();
+  report(60);
+  assert.equal(getGenerationSession(scope).creditTotal, 0);
+});
+
 function shot(overrides = {}) {
   return {
     id: 'shot-1',
