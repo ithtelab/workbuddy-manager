@@ -1197,6 +1197,7 @@
     "interval_minutes": "Check interval (minutes)",
     "range": "Whole numbers {min}–{max}",
     "pending": "Awaiting verification {n}",
+    "pendingHelp": "The upstream hasn’t confirmed the change. Check again later. Once the queue is off, retry the restore. A successful manual pause or resume on the Accounts page also clears the record.",
     "counts": "On standby {managed} · Protected {exempt}",
     "lastRun": "Last check {at}",
     "lastRestore": "Last restore {at}",
@@ -1211,7 +1212,7 @@
     "restore": "Restore standby accounts",
     "restoreTitle": "Restore standby accounts in all groups?",
     "restoreBody": "Only available accounts paused by this queue will resume, including those below the threshold. Manual pauses, restrictions, cooldowns and expired sessions are preserved.",
-    "remaining": "{n} standby records await restoration. If any remain, check the accounts and their upstream before retrying.",
+    "remaining": "{n} records await restoration or verification. Check the accounts and upstream before retrying.",
     "running": "Checking accounts…",
     "restoring": "Restoring accounts…",
     "reason": {

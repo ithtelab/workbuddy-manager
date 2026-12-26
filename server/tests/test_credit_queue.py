@@ -15,7 +15,7 @@ import httpx
 
 from server import config, db, security, upstreamsvc
 from server.routers import accounts
-from server.services import creditqueue as queue, credits, taskrun, updater, wb2api
+from server.services import creditqueue as queue, credits, taskrun, tencent, updater, wb2api
 
 
 class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
@@ -48,6 +48,7 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         self.patch(updater, 'is_running', mock.Mock(return_value=False))
         self.patch(queue.reload, 'state', lambda: {'running': False})
         self.patch(wb2api, 'get_status', mock.AsyncMock(side_effect=self.get_status))
+        self.admin_write = wb2api.set_manual_disabled
         self.patch(wb2api, 'set_manual_disabled', mock.AsyncMock(side_effect=self.write))
         self.patch(credits, 'get_credits', mock.AsyncMock(side_effect=self.credits))
         self.patch(wb2api, 'set_account_disabled', mock.Mock(side_effect=AssertionError('rename')))
@@ -91,7 +92,7 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api_key, g['api_key'])
         return {'connected': True, 'accounts': deepcopy(list(self.pool[base_url].values()))}
 
-    def write(self, uid, disable, reason='', *, base_url, api_key):
+    def write(self, uid, disable, reason='', *, base_url, api_key, report_rejection=False):
         self.writes.append((uid, disable, base_url, api_key))
         if uid in self.failures:
             return False, 'secret network failure', self.failures[uid]
@@ -441,7 +442,9 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         status = await self.run_once()
         self.assertEqual(status['last_round']['failed'], 1)
         self.assertFalse(b['manual_disabled'])
-        self.assertEqual(status['managed'], 1)
+        self.assertEqual(status['pending'], 1)
+        self.assertEqual(status['managed'], 0)
+        await self.run_once()
         self.assertEqual(wb2api.set_manual_disabled.await_count, 2)
 
     async def test_disabling_interrupts_long_pause_between_queries(self):
@@ -528,3 +531,264 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         self.save(enabled=False)
         await self.run_once(restore=True)
         self.assertTrue(a['manual_disabled'])
+
+    async def test_exempt_zero_never_replaces_last_positive_balance(self):
+        self.save(slots=1)
+        a = self.account('a', 0)
+        b = self.account('b', 350)
+        await self.run_once()
+        a.update(manual_disabled=False, manual_reason='')
+        queue.note_manual_change(self.default, 'a', False)
+        self.writes.clear()
+        for amount in (350, 49):
+            self.values['b'] = amount
+            result = await self.run_once()
+            self.assertEqual(result['last_round']['active'], 2)
+            self.assertFalse(self.writes)
+            self.assertFalse(b['manual_disabled'])
+
+    async def test_all_low_exempt_accounts_allow_temporary_extra_slot(self):
+        self.save(slots=1)
+        a = self.account('a', 1)
+        b = self.account('b', 2)
+        c = self.account('c', 350)
+        await self.run_once()
+        a.update(manual_disabled=False, manual_reason='')
+        queue.note_manual_change(self.default, 'a', False)
+        c.update(manual_disabled=True, manual_reason='人工停用')
+        self.values['b'] = 300
+        self.writes.clear()
+        await self.run_once()
+        await self.run_once()
+        self.assertEqual([w[:2] for w in self.writes], [('b', False)])
+        self.assertFalse(a['manual_disabled'])
+        self.assertFalse(b['manual_disabled'])
+        self.assertTrue(c['manual_disabled'])
+
+    async def test_restore_before_late_disable_echo_preserves_token_across_retries(self):
+        self.save(slots=1)
+        a = self.account('a', 1)
+        b = self.account('b', 300)
+        wb2api.set_manual_disabled.side_effect = TimeoutError()
+        self.assertEqual((await self.run_once())['pending'], 1)
+        old_reason = wb2api.set_manual_disabled.call_args.args[2]
+        self.data = json.loads(json.dumps(self.data))
+        wb2api.set_manual_disabled.side_effect = self.write
+        self.values.update(a=350, b=80)
+        self.assertEqual((await self.run_once())['pending'], 1)
+        self.assertFalse(b['manual_disabled'])
+        self.values.update(a=1, b=300)
+        await self.run_once()
+        self.assertEqual(wb2api.set_manual_disabled.await_count, 1)
+        self.save(enabled=False)
+        self.assertEqual((await self.run_once(restore=True))['pending'], 1)
+        a.update(manual_disabled=True, manual_reason=old_reason)
+        self.assertEqual((await self.run_once(restore=True))['pending'], 0)
+        self.assertEqual([w[:2] for w in self.writes], [('a', False)])
+
+    async def test_manual_disable_supersedes_pending_intent(self):
+        self.account('a', 1)
+        self.account('b', 300)
+        wb2api.set_manual_disabled.side_effect = TimeoutError()
+        self.assertEqual((await self.run_once())['pending'], 1)
+        wb2api.set_manual_disabled.side_effect = self.write
+        await accounts._apply_account_disabled(
+            'workbuddy-a.json', {'disabled': True}, self.default,
+            Path(self.default['auth_dir']), mock.Mock())
+        self.save(enabled=False)
+        self.assertEqual((await self.run_once(restore=True))['pending'], 0)
+        self.assertEqual([w[:2] for w in self.writes], [('a', True)])
+
+    async def test_auto_enable_status_offline_never_creates_exemption(self):
+        self.save(slots=1)
+        a = self.account('a', 1)
+        self.account('b', 300)
+        await self.run_once()
+        self.values.update(a=350, b=5)
+        self.writes.clear()
+
+        def enable_then_offline(*args, **kwargs):
+            result = self.write(*args, **kwargs)
+            wb2api.get_status.side_effect = lambda **_: {'connected': False}
+            return result
+
+        wb2api.set_manual_disabled.side_effect = enable_then_offline
+        self.assertEqual((await self.run_once())['last_round']['reason'], 'offline')
+        self.assertFalse(a['manual_disabled'])
+        self.data = json.loads(json.dumps(self.data))
+        wb2api.set_manual_disabled.side_effect = self.write
+        wb2api.get_status.side_effect = self.get_status
+        self.values.update(a=10, b=300)
+        self.assertEqual((await self.run_once())['exempt'], 0)
+        self.assertEqual([w[:2] for w in self.writes], [('a', False), ('a', True)])
+
+    async def test_manually_disabled_during_unconfirmed_auto_enable_never_restored(self):
+        self.save(slots=1)
+        a = self.account('a', 1)
+        self.account('b', 300)
+        await self.run_once()
+        self.values.update(a=350, b=5)
+        wb2api.set_manual_disabled.side_effect = TimeoutError()
+        self.assertEqual((await self.run_once())['pending'], 1)
+        a['manual_reason'] = '人工停用'
+        wb2api.set_manual_disabled.side_effect = self.write
+        self.save(enabled=False)
+        self.assertEqual((await self.run_once(restore=True))['pending'], 0)
+        self.assertTrue(a['manual_disabled'])
+        self.assertEqual([w[:2] for w in self.writes], [('a', True)])
+
+    async def test_duplicate_non_default_endpoints_and_directories_all_skipped(self):
+        first = self.group(1)
+        self.group(2)['base_url'] = first['base_url'].replace('127.0.0.1', 'localhost') + '/'
+        third = self.group(3)
+        self.group(4)['auth_dir'] = third['auth_dir']
+        self.account('a', 1, group=first)
+        self.account('b', 350, group=first)
+        self.account('c', 1, group=third)
+        self.account('d', 350, group=third)
+        await self.run_once()
+        self.assertEqual([g['reason'] for g in queue.status()['groups']], [''] + ['duplicate'] * 4)
+        self.assertFalse(self.queries)
+        self.assertFalse(self.writes)
+
+    async def test_cleared_directory_keeps_outstanding_managed_records_visible(self):
+        group = self.group(1)
+        path = group['auth_dir']
+        a = self.account('a', 1, group=group)
+        self.account('b', 350, group=group)
+        await self.run_once()
+        group['auth_dir'] = ''
+        self.save(enabled=False)
+        await self.run_once(restore=True)
+        summary = queue.status()['groups'][1]
+        self.assertEqual(summary['managed'], 1)
+        self.assertEqual(summary['reason'], 'missing_dir')
+        self.assertTrue(a['manual_disabled'])
+        group['auth_dir'] = path
+        await self.run_once(restore=True)
+        self.assertFalse(a['manual_disabled'])
+
+    def set_enterprise(self, uid, enterprise):
+        file = Path(self.default['auth_dir']) / f'workbuddy-{uid}.json'
+        data = json.loads(file.read_text('utf-8'))
+        data['account']['enterpriseId'] = enterprise
+        file.write_text(json.dumps(data), encoding='utf-8')
+
+    async def test_tenant_change_of_target_or_backup_invalidates_balance(self):
+        self.account('a', 1)
+        self.account('b', 350)
+        for uid in ('a', 'b'):
+            self.set_enterprise('a', '')
+            self.set_enterprise('b', '')
+
+            def changed(auth, **kwargs):
+                if auth['uid'] == 'b':
+                    self.set_enterprise(uid, 'new-enterprise')
+                return self.credits(auth, **kwargs)
+
+            credits.get_credits.side_effect = changed
+            self.assertEqual((await self.run_once())['last_round']['reason'], 'changed')
+            self.assertFalse(self.writes)
+
+    async def test_tenant_mismatch_prevents_enable_until_original_restored(self):
+        a = self.account('a', 1)
+        self.account('b', 350)
+        self.set_enterprise('a', 'old')
+        await self.run_once()
+        self.set_enterprise('a', 'new')
+        self.save(enabled=False)
+        self.assertEqual((await self.run_once(restore=True))['managed'], 1)
+        self.assertTrue(a['manual_disabled'])
+        self.set_enterprise('a', 'old')
+        await self.run_once(restore=True)
+        self.assertFalse(a['manual_disabled'])
+
+    async def test_incomplete_cooling_risk_and_manual_status_fail_closed(self):
+        a = self.account('a', 1)
+        b = self.account('b', 350, cool_remaining_sec=100)
+        del b['cooling']
+        self.assertEqual((await self.run_once())['last_round']['reason'], 'ambiguous')
+        b['cooling'] = False
+        await self.run_once()
+        b.update(cool_remaining_sec=0, refresh_risk={'needs_review': True})
+        await self.run_once()
+        b['refresh_risk'] = {'paused': True}
+        await self.run_once()
+        self.assertFalse(self.writes)
+        b['refresh_risk'] = None
+        await self.run_once()
+        self.assertTrue(a['manual_disabled'])
+        self.save(enabled=False)
+        reason = a.pop('manual_reason')
+        for missing in (None, 42, ''):
+            if missing is not None:
+                a['manual_reason'] = missing
+            result = await self.run_once(restore=True)
+            self.assertEqual(result['managed'], 1)
+            self.assertTrue(a['manual_disabled'])
+        a['manual_reason'] = reason
+        await self.run_once(restore=True)
+        self.assertFalse(a['manual_disabled'])
+
+    async def test_real_billing_parser_rejects_unverified_totals_for_automatic_decisions(self):
+        responses = [
+            {'Accounts': [{}]}, {'Accounts': [None]}, {'Accounts': [{'CapacityRemain': None}]},
+            {'Accounts': [{'CapacityRemain': '20'}]}, {'Accounts': [{'CycleCapacitySize': 500}]},
+            {'Accounts': [{'CapacityRemain': 12}, {'CapacityRemain': True}]},
+            {'Accounts': [{'CapacityRemain': float('nan')}]},
+            {'Accounts': [{'CapacityRemain': 0, 'CycleCapacitySize': '120'}]},
+            {'credit': 50}, {'limitNum': 500}, {'limitNum': 500, 'credit': None},
+        ]
+        bills = {}
+        self.save(slots=20)
+        for i, payload in enumerate(responses):
+            uid = str(i)
+            self.account(uid, 0)
+            bills[uid] = payload
+            if 'Accounts' not in payload:
+                self.set_enterprise(uid, 'enterprise')
+        for uid, payload in (
+                ('free', {'Accounts': [{'CapacityRemain': 0}]}),
+                ('healthy', {'Accounts': [{'CapacityUnit': 'point'}, {'CapacityRemain': 240}]}),
+                ('cycle', {'Accounts': [{'CycleCapacitySize': 300, 'CycleCapacityRemain': 120}]}),
+                ('business', {'limitNum': 400, 'credit': 0})):
+            self.account(uid, 0)
+            bills[uid] = payload
+        self.set_enterprise('business', 'enterprise')
+        client = mock.MagicMock()
+        client.__aenter__.return_value = client
+        self.patch(tencent, '_account_http_client', lambda auth: client)
+
+        async def parse(auth, **kwargs):
+            resp = mock.Mock(status_code=200)
+            resp.json.return_value = {'code': 0, 'data': bills[auth['uid']]}
+            client.post = mock.AsyncMock(return_value=resp)
+            ok, amount, message, expiries = await tencent.fetch_credits(auth)
+            return ok, amount, message, False, None, expiries
+
+        credits.get_credits.side_effect = parse
+        result = await self.run_once()
+        self.assertEqual(result['last_round']['unknown'], len(responses))
+        self.assertEqual([w[:2] for w in self.writes], [('free', True)])
+        # 普通余额显示沿用原本的兼容逻辑。
+        ok, amount, *_ = await parse({'uid': '0', 'access_token': 'fake-token', 'realm': 'cn'})
+        self.assertTrue(ok)
+        self.assertEqual(amount, 0)
+
+    async def test_explicit_rejection_drops_only_new_intent_while_ambiguous_errors_keep_it(self):
+        self.account('a', 0)
+        self.account('b', 350)
+        client = mock.MagicMock()
+        client.__aenter__.return_value = client
+        self.patch(config, 'http_client', lambda *a, **kw: client)
+        wb2api.set_manual_disabled.side_effect = self.admin_write
+        for code in (400, 401, 403, 405, 422, 429):
+            client.post = mock.AsyncMock(return_value=httpx.Response(code))
+            result = await self.run_once()
+            self.assertEqual(result['last_round']['failed'], 1)
+            self.assertEqual(result['pending'], 0)
+        client.post = mock.AsyncMock(return_value=httpx.Response(504))
+        result = await self.run_once()
+        self.assertEqual(result['pending'], 1)
+        await self.run_once()
+        self.assertEqual(client.post.await_count, 1)

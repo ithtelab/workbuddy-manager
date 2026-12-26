@@ -96,6 +96,8 @@ class _Pause(Exception):
 
 
 def _directory(group: dict) -> Path | None:
+    if not group.get('auth_dir'):
+        return None
     try:
         return Path(group['auth_dir']).resolve()
     except (OSError, RuntimeError, ValueError):
@@ -105,10 +107,13 @@ def _directory(group: dict) -> Path | None:
 def _groups() -> list[tuple[dict, str]]:
     """同址独立目录走本地 GroupPoolClient，向其共享地址写管理位会误伤默认组。"""
     groups = []
-    dirs, endpoints = set(), set()
+    dirs, endpoints = Counter(), Counter()
     for g in upstreamsvc.list_upstreams():
         if not g.get('auth_dir'):
-            continue
+            # 删除目录配置后仍要显示未处理记录。无本地目录的普通接入点不参与排队。
+            state = db.get_setting(_state_key(g))
+            if not isinstance(state, dict) or not state.get('managed'):
+                continue
         directory = _directory(g)
         endpoint = upstreamsvc._base_key(g['base_url'])
         if not g['enabled']:
@@ -117,14 +122,16 @@ def _groups() -> list[tuple[dict, str]]:
             reason = 'missing_dir'
         elif upstreamsvc.uses_local_group_pool(g):
             reason = 'local_pool'
-        elif not endpoint or directory in dirs or endpoint in endpoints:
-            reason = 'duplicate'
         else:
-            dirs.add(directory)
-            endpoints.add(endpoint)
+            dirs[directory] += 1
+            endpoints[endpoint] += 1
             reason = ''
-        groups.append((g, reason))
-    return groups
+        groups.append((g, reason, directory, endpoint))
+    # 不能按遍历顺序把有冲突的第一个分组当成唯一可信的写入目标。
+    return [
+        (g, reason or ('duplicate' if not ep or dirs[path] > 1 or endpoints[ep] > 1 else ''))
+        for g, reason, path, ep in groups
+    ]
 
 
 def _scope(group: dict) -> str:
@@ -178,7 +185,7 @@ def status() -> dict:
     for g, reason in _groups():
         state = _state(g, plan)
         last = state['last_round']
-        if state['scope'] != _scope(g):
+        if not reason and state['scope'] != _scope(g):
             reason = 'scope_changed'
         pending = sum(1 for v in state['managed'].values() if isinstance(v, dict) and v.get('pending'))
         groups.append({
@@ -222,7 +229,15 @@ def note_manual_change(group: dict, uid: str, disabled: bool) -> None:
 def _available(account: dict) -> bool:
     return (account['in_pool'] and not any(account.get(field) for field in (
         'disabled', 'disabled_by_panel', 'cooling', 'needs_relogin',
-        'is_expired', 'invalid_reason')) and not accountrisk.is_risk_pause(account))
+        'is_expired', 'invalid_reason', 'cool_remaining_sec'))
+        and not (account.get('refresh_risk') or {}).get('paused')
+        and not accountrisk.is_risk_pause(account))
+
+
+def _same_identity(account: dict, other: dict) -> bool:
+    # 同一 uid 可能在个人与企业之间切换，积分来源和账户额度都会改变。
+    return (account['realm'] == other.get('realm') and account['file'] == other.get('file')
+            and account['enterprise_id'] == other.get('enterprise_id', ''))
 
 
 def _owned(account: dict, entry: dict | None) -> bool:
@@ -230,8 +245,7 @@ def _owned(account: dict, entry: dict | None) -> bool:
     return bool(entry and account.get('manual_disabled')
                 and account['manual_reason'].startswith(_PREFIX)
                 and account['manual_reason'] == entry.get('reason')
-                and account['realm'] == entry.get('realm')
-                and account['file'] == entry.get('file'))
+                and _same_identity(account, entry))
 
 
 def _reconcile(accounts: dict, state: dict) -> None:
@@ -243,18 +257,22 @@ def _reconcile(accounts: dict, state: dict) -> None:
         if a['manual_disabled']:
             exempt.discard(uid)
         entry = managed.get(uid)
-        if not entry:
+        if not entry or not _same_identity(a, entry):
             continue
+        pending = entry.get('pending')
         if _owned(a, entry):
-            entry.pop('pending', None)
+            if pending != 'enable':
+                entry.pop('pending', None)
         elif a['manual_disabled']:
-            # 其它原因（包括强制冷却）已接管。
+            # 其它原因（包括强制冷却）已接管。缺少理由时 read() 已中止本组。
             if a['manual_reason'] != entry.get('reason'):
                 managed.pop(uid)
-        else:
+        elif not pending or pending == 'enable':
             managed.pop(uid)
-            if not entry.get('pending'):
+            if not pending:
                 exempt.add(uid)
+        # 停用请求可能还没到上游。仍显示启用时保留原意图，不能覆盖确认标识，
+        # 也不能用它为停掉另一个账号兜底。旧版本的 pending=True 同样按停用处理。
     state['exempt'] = sorted(exempt)
 
 
@@ -318,7 +336,15 @@ class _Round:
                     or (self.path / a['file']).is_symlink()
                     or (p.get('realm') and p['realm'] != a['realm'])
                     or type(p.get('manual_disabled')) is not bool
-                    or type(p.get('disabled')) is not bool):
+                    or type(p.get('disabled')) is not bool
+                    or type(p.get('cooling')) is not bool
+                    or ('cool_remaining_sec' in p and type(p['cool_remaining_sec']) is not int)
+                    or ('manual_reason' in p and not isinstance(p['manual_reason'], str))
+                    or (p['manual_disabled'] and uid in self.state['managed']
+                        and not a['manual_reason'].strip())):
+                raise _Pause('ambiguous')
+            a['enterprise_id'] = str(a['enterprise_id'])
+            if 'enterprise_id' in p and str(p['enterprise_id'] or '') != a['enterprise_id']:
                 raise _Pause('ambiguous')
             accounts[uid] = a
         return accounts
@@ -334,8 +360,10 @@ class _Round:
             raw = wb2api.read_account_file(account['file'], self.path)
             auth = globalinit.auth_dict_from_raw(raw, self.path)
             if (auth['uid'] != uid or realm_of(auth) != account['realm']
+                    or auth['enterprise_id'] != account['enterprise_id']
                     or auth['expires_at'] and auth['expires_at'] <= time.time()):
                 raise ValueError('changed')
+            auth['_strict_credits'] = True
             ok, value, _, cached, *_ = await credits.get_credits(
                 auth, force=True, nickname=auth['nickname'])
             if ok is True and not cached and _valid_balance(value):
@@ -351,6 +379,25 @@ class _Round:
         return {uid for uid, a in accounts.items() if a['realm'] == realm
                 and _available(a) and not a['manual_disabled']}
 
+    def known(self, active: set[str]) -> set[str]:
+        # 未决停用在 /status 里可能仍显示启用，不能把它算作可靠名额。
+        return active.intersection(self.balances).difference(self.state['managed'])
+
+    def qualified(self, uid: str) -> bool:
+        value = self.balances[uid]
+        return value > 0 and value >= self.plan['threshold']
+
+    def can_remove(self, uid: str, active: set[str]) -> bool:
+        known = self.known(active)
+        if uid not in known or uid in self.state['exempt'] or len(known) < 2:
+            return False
+        # 人工豁免的低分账号不能挤掉最后一个达标账号。即使全都低于阈值，
+        # 仍要保留最后一个已知为正的余额，不能只留下零余额或读取失败的账号。
+        others = known - {uid}
+        if self.qualified(uid):
+            return any(self.qualified(other) for other in others)
+        return self.balances[uid] == 0 or any(self.balances[other] > 0 for other in others)
+
     async def change(self, uid: str, disable: bool) -> bool:
         """每次写前重新读目录和上游状态。账号变了就交给下一轮，绝不改文件或 revive。"""
         original = self.accounts[uid]
@@ -360,43 +407,52 @@ class _Round:
             live = await self.read()
             current = live.get(uid)
             active = self.active(live, realm)
-            if (not current or not _available(current)
-                    or any(current[k] != original[k] for k in (
-                        'realm', 'file', 'manual_disabled', 'manual_reason'))
-                    or active != self.active(self.accounts, realm)):
+            if (not current or not _available(current) or not _same_identity(current, original)
+                    or any(current[k] != original[k] for k in ('manual_disabled', 'manual_reason'))
+                    or active != self.active(self.accounts, realm)
+                    or any(not _same_identity(live[k], self.accounts[k]) for k in active)):
                 raise _Pause('changed')
             reason = ''
+            previous = managed.get(uid)
             if disable:
-                # 一次查分失败的账号不能成为摘掉最后一个已知可用账号的依据。
-                if (uid not in active or uid not in self.balances or uid in self.state['exempt']
-                        or not (active.intersection(self.balances) - {uid})):
+                if not self.can_remove(uid, active):
                     return False
                 value = self.balances[uid]
                 reason = f'{_PREFIX}余额 {value:g} · {secrets.token_hex(6)}'
-                # 先持久化意图。写请求超时或进程重启后，下次只认完全匹配的回显。
-                managed[uid] = {'pending': True, 'reason': reason, 'disabled_at': int(time.time()),
-                                'credits_at_disable': value, 'realm': realm, 'file': current['file']}
-                self.save()
-            elif not _owned(current, managed.get(uid)):
+                managed[uid] = {'pending': 'disable', 'reason': reason, 'disabled_at': int(time.time()),
+                                'credits_at_disable': value, 'realm': realm, 'file': current['file'],
+                                'enterprise_id': current['enterprise_id']}
+            elif _owned(current, previous):
+                # 启用后的状态读取也可能失败，重启复核时不能将自动启用当作人工豁免。
+                managed[uid] = dict(previous, pending='enable')
+            else:
                 raise _Pause('changed')
+            # 先持久化意图。写请求超时或进程重启后，下次只认完全匹配的回显。
+            self.save()
             try:
-                ok, _, code = await wb2api.set_manual_disabled(uid, disable, reason, **self.endpoint)
+                ok, _, code = await wb2api.set_manual_disabled(
+                    uid, disable, reason, report_rejection=True, **self.endpoint)
             except Exception:
                 ok, code = False, 'error'
-            if not ok and code in ('no_route', 'not_found'):
-                if disable:
+            if not ok and code in ('no_route', 'not_found', 'rejected'):
+                # 明确拒绝，撤销本次意图。网络超时等不确定的结果不得走此分支。
+                if previous is None:
                     managed.pop(uid)
-                    self.save()
+                else:
+                    managed[uid] = previous
+                self.save()
                 self.balances.pop(uid, None)
                 self.last['failed'] += 1
                 if code == 'no_route':
                     raise _Pause('no_route')
+                if code == 'rejected':
+                    raise _Pause('error')
                 return False
             accountcache.invalidate(self.group['id'])
             # 不能把非标准网关的 2xx 当作已切换，更不能在未证实补位前停掉最后一号。
             after = await self.read()
             updated = after.get(uid)
-            if not updated or updated['file'] != current['file'] or updated['realm'] != realm:
+            if not updated or not _same_identity(updated, current):
                 raise _Pause('changed')
             confirmed = (_owned(updated, managed.get(uid)) if disable else
                          not updated['manual_disabled'])
@@ -416,7 +472,8 @@ class _Round:
             self.save()
             # 本轮之外的变动（人工接管、冷却、被系统禁用等）须重新选取目标。
             expected = active - {uid} if disable else active | {uid}
-            if self.active(after, realm) != expected:
+            if (self.active(after, realm) != expected
+                    or any(not _same_identity(after[k], live[k]) for k in expected)):
                 raise _Pause('changed')
             # 仅接纳自己的变更。写入期间其它账号（尤其另一版本）被手动启用，
             # 其新状态须从下一轮的所有权复核开始，不能被本轮直接纳入停用候选。
@@ -428,10 +485,13 @@ class _Round:
         active = self.active(self.accounts, realm)
         candidates = []
         for uid, a in self.accounts.items():
+            entry = self.state['managed'].get(uid)
+            if entry and entry.get('pending'):
+                # 自动巡检只复核在途变更。恢复按钮可以重试仍带原标记的启用请求。
+                continue
             if uid in active:
                 await self.balance(a)
-            elif (a['realm'] == realm and _available(a)
-                  and _owned(a, self.state['managed'].get(uid))):
+            elif a['realm'] == realm and _available(a) and _owned(a, entry):
                 candidates.append(uid)
 
         # 旧快照只用来决定先查谁，不作为任何启停依据。平分时保留文件顺序。
@@ -441,26 +501,31 @@ class _Round:
 
         waiting = iter(sorted(candidates, key=estimate, reverse=True))
 
-        async def add_one() -> bool:
+        async def add_one(*, positive: bool = False) -> bool:
             for uid in waiting:
                 if (await self.balance(self.accounts[uid]) and self.balances[uid] >= threshold
+                        and (not positive or self.balances[uid] > 0)
                         and await self.change(uid, False)):
                     active.add(uid)
                     return True
             return False
 
-        ranked = [uid for uid in self.accounts if uid in active and uid in self.balances
-                  and uid not in self.state['exempt']]
+        known = self.known(active)
+        ranked = [uid for uid in self.accounts if uid in known and uid not in self.state['exempt']]
         for uid in sorted(ranked, key=self.balances.get):
             low = self.balances[uid] < threshold
             if len(active) <= slots and not low:
                 break
-            if len(active.intersection(self.balances)) == 1:
+            if not self.can_remove(uid, active):
                 # N=1 也能轮换。先确认有合格候补回池；全部见底则保留现有账号。
-                if not low or not await add_one():
+                if not low or not await add_one(positive=True):
                     break
             if await self.change(uid, True):
                 active.remove(uid)
+        # 名额被低分人工豁免或未决账号占满时也要尝试补位，允许临时超额。
+        protected = active.intersection(self.state['exempt']) or active.intersection(self.state['managed'])
+        if protected and not any(self.qualified(uid) for uid in self.known(active)):
+            await add_one(positive=True)
         while len(active) < slots and await add_one():
             pass
 

@@ -212,6 +212,9 @@ export function CreditQueueSection() {
               {t('creditQueue.remaining', {n: managed})}
             </p>
           )}
+          {groups.some((g) => g.pending > 0) && (
+            <p className="text-xs leading-5 text-muted-foreground">{t('creditQueue.pendingHelp')}</p>
+          )}
           <ul className="divide-y divide-border/60 border-t border-border/60">
             {groups.map((g) => <GroupResult group={g} key={g.id} />)}
           </ul>

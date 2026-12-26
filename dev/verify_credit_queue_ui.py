@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 from server import security
 from server.routers import accounts
-from server.services import creditqueue
+from server.services import creditqueue, wb2api
 from server.tests.test_credit_queue import CreditQueueTest
 
 
@@ -133,7 +133,14 @@ class BrowserTest(CreditQueueTest):
             await section.get_by_role('button', name=restore).click()
             await expect(dialog).to_be_visible()
             self.assertEqual(len(self.writes), 1)
+            wb2api.set_manual_disabled.side_effect = TimeoutError()
             await dialog.get_by_role('button', name=restore).click()
+            await expect(section).to_contain_text(words['creditQueue']['pendingHelp'], timeout=10000)
+            self.assertEqual(len(self.writes), 1)
+            wb2api.set_manual_disabled.side_effect = self.write
+            await section.get_by_role('button', name=restore).click()
+            await dialog.get_by_role('button', name=restore).click()
+            await expect(section).not_to_contain_text(words['creditQueue']['pendingHelp'], timeout=10000)
             await expect(section.locator('li').first).to_contain_text('排队停用 0', timeout=10000)
             self.assertEqual([w[:2] for w in self.writes], [('a', True), ('a', False)])
             self.assertFalse(creditqueue.status()['plan']['enabled'])
