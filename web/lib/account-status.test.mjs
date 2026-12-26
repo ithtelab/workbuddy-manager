@@ -29,6 +29,7 @@ import {
   availabilityGroup,
   availabilityGroupLabelKey,
   availabilityOf,
+  canCheckin,
   degradedCount,
   interleave,
   isLongIdle,
@@ -98,6 +99,26 @@ check(
   availabilityOf(mergePoolStatus([acct('a.json', 'u1')], status([]))[0]),
   'notLoaded',
 );
+console.log('签到资格（#581）：手动单签可用，批量仍跳过停用和不参与任务的账号');
+for (const [label, flags, single, batch] of [
+  ['正常', {}, true, true],
+  ['积分冷却', {cooling: true}, true, true],
+  ['上游手动停用', {manual_disabled: true}, true, false],
+  ['面板改名停用', {disabled_by_panel: true, invalid_reason: '未入池', invalid_reason_code: 'panel_disabled'}, true, false],
+  ['不参与定时任务', {skip_tasks: true}, true, false],
+  ['同时停用和关闭自动任务', {skip_tasks: true, manual_disabled: true}, true, false],
+  ['企业账号', {checkin_supported: false}, false, false],
+  ['停用且被封禁', {manual_disabled: true, disabled: true}, false, false],
+  ['停用且需重登', {disabled_by_panel: true, needs_relogin: true}, false, false],
+  ['停用且凭证缺失', {disabled_by_panel: true, invalid_reason: '缺少 accessToken'}, false, false],
+  ['停用且已过期', {manual_disabled: true, is_expired: true}, false, false],
+  ['保护暂停', {refresh_risk: {until: Date.now() / 1000 + 600}}, false, false],
+  ['等待人工复核', {refresh_risk: {needs_review: true}}, false, false],
+]) {
+  const a = acct('a.json', 'u1', flags);
+  check(label, [canCheckin(a, 'single'), canCheckin(a, 'batch')], [single, batch]);
+}
+
 console.log('登录态失效标记（issue #490）：需重登优先于「在线」');
 check(
   '带 needs_relogin → 分档是「需重登」而不是「在线」',

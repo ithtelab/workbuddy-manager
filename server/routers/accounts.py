@@ -18,8 +18,8 @@ from fastapi.responses import StreamingResponse
 from .. import config, db, security, upstreamsvc
 from ..iputil import client_ip
 from ..services import (
-    accountcache, accountorder, credits as creditsvc, dailyplan, desktopswitch, globalinit, grouppool,
-    modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
+    accountcache, accountorder, accountrisk, credits as creditsvc, dailyplan, desktopswitch,
+    globalinit, grouppool, modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.realm import realm_of, supports_compensation
 from ..services import taskpacing
@@ -1652,29 +1652,24 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     group = _group(upstream_id)
     base_dir = _require_dir(group)
     raw = _load(filename, base_dir)
-    acct = raw.get('account') or {}
-    auth = raw.get('auth') or {}
-    token = auth.get('accessToken', '')
-    uid = str(acct.get('uid', ''))
-    nickname = str(acct.get('nickname', ''))
+    payload = _auth_dict(raw, base_dir)
+    uid = str(payload['uid'] or '')
+    nickname = payload['nickname']
+    payload['uid'] = uid
+    payload['realm'] = raw.get('realm') or payload['realm']
 
-    # 单号签到同样不向已禁用/失效账号发请求：它们需要的是重新登录或解除限制，
-    # 不是拿旧 Token 反复换一个 401。找不到状态元数据时保守放行，沿用旧行为。
-    try:
-        metas = await _checkin_account_metas(group, base_dir)
-        base_name = (filename[:-len(wb2api.DISABLED_SUFFIX)]
-                     if filename.endswith(wb2api.DISABLED_SUFFIX) else filename)
-        names = {filename, base_name, base_name + wb2api.DISABLED_SUFFIX}
-        meta = next((a for a in metas if a.get('file') in names), {})
-    except Exception:  # noqa: BLE001
-        meta = {}
-    blocked = _checkin_block_reason(meta)
+    # 只用点选的这份凭证核对资格。_load 已兼容 .disabled，不必再扫整池文件、
+    # 猜测改名前的文件名，更不能因为别的文件解析失败就跳过本号的状态检查。
+    if str(payload['enterprise_id'] or '').strip():
+        return {'ok': False, 'code': -2, 'message': '该账号不支持签到，已跳过', 'skipped': True}
+    if not uid.strip() or not str(payload['access_token'] or '').strip():
+        return {'ok': False, 'code': -2, 'message': '账号凭证不完整，请重新登录后再签到',
+                'skipped': True, 'inactive': True}
+    meta = {'uid': uid, 'is_expired': 0 < payload['expires_at'] <= time.time()}
+    await _merge_checkin_status(group, [meta])
+    blocked = _checkin_block_reason(meta, single=True)
     if blocked:
-        return {'code': -2, 'message': blocked, 'skipped': True, 'inactive': True}
-
-    if not token:
-        db.add_checkin_log(uid, nickname, 'manual', False, None, '该账号无有效 accessToken')
-        return {'code': -1, 'message': '该账号无有效 accessToken'}
+        return {'ok': False, 'code': -2, 'message': blocked, 'skipped': True, 'inactive': True}
 
     # 今天已经签过就不再打上游：腾讯对重复签到回 10001（幂等成功，不是错误），
     # 但每点一次都是一次真实 RPC，而且会在签到记录里堆出一串「今日已签到」，
@@ -1683,6 +1678,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     done_at = db.checkin_done_since(_today_start()).get(uid)
     if done_at is not None:
         return {
+            'ok': True,
             'code': 10001,
             'already': True,
             'message': '今日已签到，无需重复',
@@ -1691,17 +1687,8 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
             'expiries': [],
         }
 
-    # 传完整 auth dict：billing 域要带 X-User-Id 等身份头（对齐上游 BillingHeaders）
-    code, message = await tencent.checkin({
-        '_risk_auth_dir': str(base_dir),
-        'access_token': token,
-        'uid': uid,
-        'enterprise_id': str(acct.get('enterpriseId') or ''),
-        'domain': str(auth.get('domain') or ''),
-        'realm': auth.get('realm'),
-        'device_token': str(raw.get('device_token') or ''),
-        'proxy': str(raw.get('proxy') or ''),
-    }, realm_of(auth))
+    # 与后续积分查询共用账号线路、设备及保护暂停检查。
+    code, message = await tencent.checkin(payload, realm_of(payload))
     # 0 = 签到成功；10001 = 今日已签到，同样视为成功；
     # -2 = 该版本不支持签到（保留给未来未知 realm），不是失败
     ok = code in (0, 10001)
@@ -1717,10 +1704,11 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         # 列表里的「今日已签到」随之变化（issue #444 的缓存要立刻作废）。
         _invalidate_account_cache(group)
         _, credits, _, _, _, expiries = await creditsvc.get_credits(
-            _auth_dict(raw, base_dir), nickname=str(acct.get('nickname') or ''),
+            payload, nickname=nickname,
         )
 
     return {
+        'ok': ok,
         'code': code,
         'message': message,
         # 10001 = 腾讯说「今天已签过」：这也是成功，但和「本次刚签上」在提示语上
@@ -1959,34 +1947,37 @@ async def _checkin_with_retry(payload: dict, realm) -> tuple[int, str]:
     return code, message
 
 
-def _checkin_block_reason(acc: dict) -> str:
+def _checkin_block_reason(acc: dict, *, single: bool = False) -> str:
     """账号当前不可签到的本地原因；空串表示可以请求。
 
     这些状态来自账号池/上游状态，不是本次签到产生的失败，因此批量里按
     skipped 处理、不写入签到失败日志，更不能再拿失效 Token 去打上游。
+    #581 单号手动签到不改变转发和调度状态。批量与定时签到仍跳过停用账号。
     处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
     """
-    if acc.get('disabled_by_panel'):
+    if not single and acc.get('disabled_by_panel'):
         return '账号已在本面板临时禁用，已跳过签到'
-    if acc.get('manual_disabled'):
+    if not single and acc.get('manual_disabled'):
         return '账号已被手动停用，已跳过签到'
     if acc.get('disabled'):
         return '账号已被系统禁用或上游限制，已跳过签到'
-    if acc.get('needs_relogin') or acc.get('invalid_reason'):
+    if accountrisk.is_risk_pause(acc):
+        return '账号已保护性暂停，请先检查账号预警'
+    paused_only = acc.get('disabled_by_panel') and acc.get('invalid_reason_code') == 'panel_disabled'
+    if acc.get('needs_relogin') or (acc.get('invalid_reason') and not paused_only):
         return '账号登录态已失效，请重新登录后再签到'
     if acc.get('is_expired'):
         return '账号登录令牌已过期，已跳过签到'
     return ''
 
 
-async def _checkin_account_metas(group: dict, base_dir: Path) -> list[dict]:
-    """读账号列表并合并上游运行时状态（disabled/manual_disabled/needs_relogin）。
+async def _merge_checkin_status(group: dict, accounts: list[dict]) -> None:
+    """就地合并单号或整组账号的运行时状态（disabled/manual_disabled/needs_relogin）。
 
     list_auth_accounts 只读文件，不含 /status 的运行时字段；不合并的话
     _checkin_block_reason 在生产里看不到上游禁用/手动停用状态，会拿作废
     Token 继续打签到接口。状态查询失败不影响本地字段判断。
     """
-    accounts = wb2api.list_auth_accounts(base_dir)
     try:
         if upstreamsvc.uses_local_group_pool(group):
             status = grouppool.group_pool_status(group)
@@ -1995,10 +1986,10 @@ async def _checkin_account_metas(group: dict, base_dir: Path) -> list[dict]:
                 base_url=group['base_url'],
                 api_key=upstreamsvc.forward_api_key(group),
             )
-        wb2api.merge_pool_status(accounts, status)
     except Exception:  # noqa: BLE001
-        pass
-    return accounts
+        status = {}
+    # 无法查询上游时也要合并本地「需重登」标记。
+    wb2api.merge_pool_status(accounts, status)
 
 
 @router.post('/accounts/checkin-all')
@@ -2017,7 +2008,8 @@ async def checkin_all(upstream_id: int | None = Query(None),
     """
     group = _group(upstream_id)
     base_dir = _require_dir(group)
-    accounts = await _checkin_account_metas(group, base_dir)
+    accounts = wb2api.list_auth_accounts(base_dir)
+    await _merge_checkin_status(group, accounts)
     done_today = db.checkin_done_since(_today_start())
     sem = _checkin_semaphore()
 

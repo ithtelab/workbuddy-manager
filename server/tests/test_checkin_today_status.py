@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import time
@@ -206,6 +207,117 @@ class CheckinTodayStatusTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(checkin.call_count, 1)
         self.assertFalse(r.json().get('already'))
+
+    def test_single_checkin_while_paused_keeps_pause_and_batch_skip(self) -> None:
+        """#581 两种停用都可单签；不启用、不改文件，批量和定时签到仍跳过。"""
+        from server.services import tencent, wb2api
+
+        config.AUTH_DIR.mkdir(parents=True, exist_ok=True)
+        docs = {
+            'workbuddy-bit.json': _raw(CN_UID),
+            'workbuddy-renamed.json.disabled': _raw(CN2_UID),
+            'workbuddy-skip.json': {**_raw('skipped'), 'skip_tasks': True},
+        }
+        for name, doc in docs.items():
+            (config.AUTH_DIR / name).write_text(json.dumps(doc), encoding='utf-8')
+        status = {'connected': True, 'accounts': [
+            {'uid': CN_UID, 'manual_disabled': True},
+            {'uid': 'skipped'},
+        ]}
+        with mock.patch.object(wb2api, 'get_status', return_value=status), \
+             mock.patch.object(wb2api, '_session_dead_cached', return_value=set()), \
+             mock.patch.object(wb2api, 'set_manual_disabled') as toggle, \
+             mock.patch.object(tencent, 'checkin', return_value=(0, '签到成功')) as checkin, \
+             mock.patch('server.routers.accounts.creditsvc.get_credits',
+                        return_value=(True, 10, 'ok', False, None, [])):
+            accounts = {row['uid']: row for row in self.c.get('/api/accounts').json()['accounts']}
+            self.assertTrue(accounts[CN_UID]['manual_disabled'])
+            self.assertEqual(accounts[CN2_UID]['invalid_reason_code'], 'panel_disabled')
+            batch = self.c.post('/api/accounts/checkin-all').json()
+            self.assertEqual((batch['total'], batch['inactive'], batch['skip_tasks']), (0, 2, 1))
+            checkin.assert_not_awaited()
+            for name, doc in docs.items():
+                with self.subTest(file=name):
+                    r = self.c.post(f'/api/accounts/{name}/checkin')
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertTrue(r.json()['ok'], r.text)
+                    self.assertEqual(r.json()['code'], 0)
+                    payload = checkin.await_args.args[0]
+                    self.assertEqual(payload['uid'], doc['account']['uid'])
+                    self.assertEqual(payload['_risk_auth_dir'], str(config.AUTH_DIR))
+                    self.assertEqual((config.AUTH_DIR / name).read_text(encoding='utf-8'),
+                                     json.dumps(doc))
+            # 旧文件名仍能找到停用中的账号，重复请求不会再发。
+            again = self.c.post('/api/accounts/workbuddy-renamed.json/checkin').json()
+            self.assertTrue(again['already'])
+            self.assertTrue(again['ok'])
+            self.assertEqual(checkin.await_count, 3)
+            toggle.assert_not_awaited()
+        self.assertEqual(set(p.name for p in config.AUTH_DIR.iterdir()), set(docs))
+
+    def test_single_checkin_never_overrides_protection(self) -> None:
+        """单号例外只放开用户停用，不放开上游禁用、登录失效、保护暂停或企业账号。"""
+        from server.services import tencent, wb2api
+
+        config.AUTH_DIR.mkdir(parents=True, exist_ok=True)
+        path = config.AUTH_DIR / 'workbuddy-a.json.disabled'
+        for case, state in (
+            ('banned', {'disabled': True, 'disabled_reason': '11140 account banned'}),
+            ('review', {'refresh_risk': {'needs_review': True}}),
+            ('pause', {'refresh_risk': {'until': int(time.time()) + 600}}),
+            ('expired', {}), ('dead', {}), ('missing', {}), ('enterprise', {}),
+        ):
+            with self.subTest(case=case):
+                doc = _raw(CN_UID)
+                if case == 'expired':
+                    doc['auth']['expiresAt'] = int(time.time()) - 60
+                if case == 'missing':
+                    doc['auth']['accessToken'] = '   '
+                if case == 'enterprise':
+                    doc['account']['enterpriseId'] = 'team'
+                path.write_text(json.dumps(doc), encoding='utf-8')
+                status = {'accounts': [{'uid': CN_UID, 'manual_disabled': True, **state}]
+                          if state else []}
+                dead = {CN_UID} if case == 'dead' else set()
+                with mock.patch.object(wb2api, 'get_status', return_value=status), \
+                     mock.patch.object(wb2api, '_session_dead_cached', return_value=dead), \
+                     mock.patch.object(tencent, 'checkin', return_value=(0, 'ok')) as checkin, \
+                     mock.patch('server.routers.accounts.creditsvc.get_credits',
+                                return_value=(True, 10, 'ok', False, None, [])) as credits:
+                    r = self.c.post(f'/api/accounts/{path.name}/checkin')
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertFalse(r.json()['ok'], r.text)
+                    self.assertTrue(r.json()['skipped'], r.text)
+                    checkin.assert_not_awaited()
+                    credits.assert_not_awaited()
+        self.assertEqual(self._db.list_checkin_logs(limit=10), [])
+
+    def test_single_checkin_checks_actual_uid_despite_stale_or_broken_files(self) -> None:
+        """同名文件、目录中的损坏文件都不能导致错误放行。"""
+        from server.services import tencent, wb2api
+
+        config.AUTH_DIR.mkdir(parents=True, exist_ok=True)
+        for name, doc in [('workbuddy-a.json', _raw(CN_UID)),
+                          ('workbuddy-a.json.disabled', _raw(CN2_UID)),
+                          ('workbuddy-bad.json', {'auth': {'expiresAt': 'invalid'}})]:
+            (config.AUTH_DIR / name).write_text(json.dumps(doc), encoding='utf-8')
+        status = {'accounts': [{'uid': CN_UID}, {'uid': CN2_UID, 'disabled': True}]}
+        with mock.patch.object(wb2api, 'get_status', return_value=status), \
+             mock.patch.object(tencent, 'checkin', return_value=(-1, 'unexpected')) as checkin:
+            r = self.c.post('/api/accounts/workbuddy-a.json.disabled/checkin')
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertTrue(r.json()['inactive'])
+            checkin.assert_not_awaited()
+
+    def test_single_checkin_failure_is_not_success(self) -> None:
+        """HTTP 200 中的业务失败也要让操作提示显示失败。"""
+        from server.services import tencent, wb2api
+        with mock.patch.object(wb2api, 'read_account_file_any', return_value=_raw(CN_UID)), \
+             mock.patch.object(wb2api, 'get_status', return_value={}), \
+             mock.patch.object(tencent, 'checkin', return_value=(-3, '签到失败')):
+            out = self.c.post('/api/accounts/workbuddy-a.json/checkin').json()
+        self.assertEqual(out['code'], -3)
+        self.assertFalse(out['ok'])
 
     def test_checkin_all_skips_already_done(self) -> None:
         """批量：已签到的账号不发请求、计入 already，剩余账号照常签。"""

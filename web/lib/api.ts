@@ -413,7 +413,10 @@ export const accountApi = {
     }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
   checkin: (file: string, upstreamId?: number | null) =>
     post<{
+      ok: boolean;
       code: number;
+      skipped?: boolean;
+      inactive?: boolean;
       message: string;
       /** 今天已经签过：后端没打上游请求，直接就地返回。提示语要与「刚签上」分开 */
       already?: boolean;

@@ -455,6 +455,9 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
             # 反而要去查文件（实测会在界面上产生这种误导）。
             if a.get('disabled_by_panel') and not a.get('invalid_reason'):
                 a['invalid_reason'] = '已在本面板临时禁用（不会被上游加载）'
+                # #581 这条是未入池的展示说明，不代表凭证失效。单次签到不能
+                # 靠匹配上面的文案放行，也不能忽略已有的真实错误。
+                a['invalid_reason_code'] = 'panel_disabled'
             continue
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。

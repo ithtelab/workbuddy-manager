@@ -111,6 +111,8 @@ export interface Account {
   poolUnknown?: boolean;
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
+  /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
+  invalid_reason_code?: 'panel_disabled';
   /**
    * 登录态被上游作废（billing 连续返回 401，issue #490）。
    *
@@ -146,7 +148,7 @@ export interface Account {
   manual_reason?: string;
   /** 账号所属版本（cn / global）；存量账号按域名回退，无该字段时视为 cn */
   realm?: 'cn' | 'global';
-  /** 该版本是否支持签到体系（国际版没有） */
+  /** 国内版与国际版个人账号支持签到，企业账号不支持。 */
   checkin_supported?: boolean;
   /** auth 文件里的 domain，便于确认归属 */
   domain?: string;

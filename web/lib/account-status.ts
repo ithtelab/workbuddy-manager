@@ -234,6 +234,17 @@ export function availabilityGroupLabelKey(group: AvailabilityGroup): string {
   }
 }
 
+/** #581 单次签到与批量签到分开。停用转发或关闭自动任务不妨碍手动单签。 */
+export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
+  if (a.checkin_supported === false || a.disabled || a.needs_relogin || a.is_expired) return false;
+  if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
+  if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
+  if (a.invalid_reason && !(a.disabled_by_panel && a.invalid_reason_code === 'panel_disabled')) {
+    return false;
+  }
+  return mode === 'single' || !(a.skip_tasks || a.disabled_by_panel || a.manual_disabled);
+}
+
 /** 该账号的可用性分档（顺序即优先级，见模块注释）。 */
 export function availabilityOf(a: Account): AvailabilityTier {
   // 面板主动停用要**先于**其它判定：这类账号必然不在池里（上游不加载它），
