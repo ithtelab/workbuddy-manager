@@ -182,8 +182,8 @@ export function WhatsNewDialog() {
 
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!v) dismiss(); }}>
-      <DialogContent className="flex max-h-[min(600px,calc(100dvh-4rem))] max-w-[540px] flex-col gap-0 overflow-hidden p-0">
-        <DialogHeader className="gap-1.5 border-b px-5 py-3.5">
+      <DialogContent className="flex max-h-[min(600px,calc(100dvh-1.5rem))] max-w-[540px] flex-col gap-0 overflow-hidden p-0">
+        <DialogHeader className="shrink-0 gap-1.5 border-b px-4 py-3 sm:px-5 sm:py-3.5">
           <DialogTitle className="flex items-center gap-2 pr-7 text-[15px]">
             <span className="grid size-6 shrink-0 place-items-center rounded-full bg-primary/10">
               <Sparkles className="size-3.5 text-primary" />
@@ -202,7 +202,7 @@ export function WhatsNewDialog() {
               </span>
             )}
           </DialogTitle>
-          <DialogDescription className="text-[11.5px] leading-relaxed">
+          <DialogDescription className="text-xs leading-relaxed [@media(max-height:34rem)]:sr-only">
             {t('whatsNew.thanks')}
           </DialogDescription>
         </DialogHeader>
@@ -215,8 +215,13 @@ export function WhatsNewDialog() {
           <div className="relative flex min-h-0 flex-1 flex-col">
             {/* 用 flex 链而不是 h-full：百分比高度在 flex 子项上没有确定基准，
                 实测会退回内容高度（1357px），内容再次压到页脚上。 */}
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-width:thin]">
-              <div className="space-y-3.5 px-5 py-3.5">
+            <div
+              role="region"
+              aria-label={t('whatsNew.titlePlain')}
+              tabIndex={0}
+              className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-width:thin] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+            >
+              <div className="space-y-3.5 px-4 pt-3.5 pb-6 sm:px-5">
                 {sections.map((section) => (
                   <div key={section.title}>
                     <SectionHeader title={section.title} />
@@ -230,14 +235,16 @@ export function WhatsNewDialog() {
           </div>
         )}
 
-        {/* 固定区：Star 与使用边界各压成一行，不再各占一个色块 */}
-        <div className="space-y-2 border-t px-5 py-3">
-          <div className="flex flex-wrap items-center gap-2.5 rounded-lg bg-sky-500/[0.08] px-3 py-2">
+        {/* 窄屏收起重复的致谢长文。横屏等低高度视口只固定两个链接，给正文留出阅读空间。 */}
+        <div className="flex max-h-[40dvh] shrink-0 flex-col gap-2 overflow-y-auto border-t px-3 py-2 sm:px-5 sm:py-3 [@media(max-height:34rem)]:hidden">
+          <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg bg-sky-500/[0.08] px-3 py-2">
             <Star className="size-3.5 shrink-0 fill-sky-500 text-sky-500" />
             <p className="min-w-0 flex-1 text-[11px] leading-snug text-sky-800 dark:text-sky-200">
               <span className="font-medium">{t('whatsNew.starTitle')}</span>
-              <span className="mx-1 opacity-50">·</span>
-              {t('whatsNew.starBody')}
+              <span className="hidden sm:inline">
+                <span className="mx-1 opacity-50">·</span>
+                {t('whatsNew.starBody')}
+              </span>
             </p>
             {/* Star 落点是仓库主页，不是 stargazers 列表页：GitHub 已把该列表
                 收窄为管理员与协作者可见，其他人（含已登录的普通账号）打开一律 404。
@@ -259,7 +266,7 @@ export function WhatsNewDialog() {
 
               窄屏只显示一句摘要 + 全文链接：这段每次内容都一样，在 390px 宽的
               屏幕上展开会吃掉一半正文区，而正文才是用户这次真正要看的。 */}
-          <div className="flex items-start gap-2.5 rounded-lg bg-amber-500/[0.08] px-3 py-2">
+          <div className="flex shrink-0 items-start gap-2.5 rounded-lg bg-amber-500/[0.08] px-3 py-2">
             <Megaphone className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
             <p className="min-w-0 flex-1 text-[11px] leading-[1.5] text-amber-800 dark:text-amber-200">
               <span className="font-medium text-amber-700 dark:text-amber-300">
@@ -285,21 +292,31 @@ export function WhatsNewDialog() {
           </div>
         </div>
 
-        <DialogFooter className="items-center border-t px-5 py-3">
+        <div className="hidden shrink-0 items-center justify-between gap-3 border-t px-4 py-2 text-xs [@media(max-height:34rem)]:flex">
+          <a href={REPO_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-sky-700 hover:underline dark:text-sky-300">
+            <Star className="size-3.5 shrink-0" />
+            {t('whatsNew.starLink')}
+          </a>
+          <a href={`${REPO_URL}#使用边界与免责声明`} target="_blank" rel="noreferrer" className="text-end text-amber-800 underline underline-offset-2 dark:text-amber-200">
+            {t('whatsNew.disclaimerLink')}
+          </a>
+        </div>
+
+        <DialogFooter className="shrink-0 flex-wrap items-center border-t px-3 py-2.5 sm:px-5 sm:py-3">
           <a
             href={REPO_URL}
             target="_blank"
             rel="noreferrer"
-            className="mr-auto hidden items-center gap-1 font-mono text-[10px] text-muted-foreground underline-offset-2 hover:underline sm:inline-flex"
+            className="mr-auto hidden min-w-0 flex-1 items-center gap-1 font-mono text-[10px] text-muted-foreground underline-offset-2 hover:underline sm:inline-flex"
           >
-            {REPO_PATH}
+            <span className="truncate">{REPO_PATH}</span>
             <ArrowUpRight className="size-2.5" />
           </a>
           <Button variant="ghost" size="sm" className="rounded-full" onClick={dismiss}>
-            <X className="mr-1 size-3.5" />
-            {t('common.close')}
+            <X className="size-3.5" />
+            <span className="sr-only min-[380px]:not-sr-only">{t('common.close')}</span>
           </Button>
-          <Button size="sm" className="rounded-full" onClick={openFullChangelog}>
+          <Button size="sm" className="h-auto min-h-9 max-w-full rounded-full whitespace-normal" onClick={openFullChangelog}>
             {t('whatsNew.fullChangelog')}
           </Button>
         </DialogFooter>
