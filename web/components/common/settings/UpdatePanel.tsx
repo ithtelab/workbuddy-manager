@@ -726,9 +726,11 @@ export function UpdatePanel() {
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
           <div className="min-w-0 space-y-1 text-[11px] leading-4">
             <div className="font-medium">{t('updatePanel.checkFailed')}</div>
-            <div className="break-all text-muted-foreground">
-              {check.manager.error.slice(0, 200)}
-            </div>
+            {(isAdmin || /^HTTP [0-9]{3}$/.test(check.manager.error)) && (
+              <div className="break-all text-muted-foreground">
+                {check.manager.error.slice(0, 200)}
+              </div>
+            )}
             <div className="text-muted-foreground">
               {check.manager.stale
                 ? t('updatePanel.staleNote', {
