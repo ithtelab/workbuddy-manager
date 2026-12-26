@@ -6,6 +6,7 @@ import base64
 import copy
 import io
 import random
+import sqlite3
 import threading
 import unittest
 from types import SimpleNamespace
@@ -67,8 +68,8 @@ class BudgetPolicyTest(unittest.TestCase):
     def test_auto_thresholds_strictly_above_in_base64_bytes(self):
         def eligible(sizes, mode='auto'):
             # 已有 11 张历史图，令最早的一张满足压缩条件，不受最近十张保护。
-            refs = [budget._Ref([], 0, budget._Image('', size, 'PNG')) for size in sizes]
-            return bool(budget._eligible(refs, len(refs), mode))
+            images = tuple(budget._Image('', size, 'PNG') for size in sizes)
+            return bool(budget._eligible(images, len(images), mode))
 
         self.assertFalse(eligible([65536] * 20))
         self.assertTrue(eligible([65536] * 21))
@@ -92,13 +93,13 @@ class BudgetPolicyTest(unittest.TestCase):
         ])
         refs, split = budget._scan(messages)
         self.assertEqual((len(refs), split), (64, 42))
-        work = budget._eligible(refs, split, 'auto')
+        work = budget._eligible(tuple(ref.image for ref in refs), split, 'auto')
         self.assertEqual([i for i, _, omit in work if omit], [0, 1])
         self.assertEqual([i for i, _, omit in work if not omit], [*range(2, 32), 42, 43])
 
     def test_never_omit_current_without_a_turn_boundary(self):
         refs, split = budget._scan(_body(60)['messages'])
-        work = budget._eligible(refs, split, 'on')
+        work = budget._eligible(tuple(ref.image for ref in refs), split, 'on')
         self.assertEqual((split, len(work)), (0, 40))
         self.assertFalse(any(omit for _, _, omit in work))
 
@@ -124,8 +125,8 @@ class BudgetWorkerTest(unittest.IsolatedAsyncioTestCase):
             mode.assert_not_called()
             run.assert_not_called()
 
-    async def test_off_auto_below_trigger_and_protected_images_skip_thread(self):
-        with patch.object(budget, '_run') as run:
+    async def test_off_auto_below_trigger_and_protected_images_skip_codec(self):
+        with patch.object(budget, '_process') as process:
             for policy, body in (('off', _history(60)), ('auto', _history(11)),
                                  ('on', _body(20)), ('auto', _body(1, _PREFIX + 'A' * 2097156)),
                                  ('on', _history(22, _PREFIX + 'AQ=='))):
@@ -133,7 +134,7 @@ class BudgetWorkerTest(unittest.IsolatedAsyncioTestCase):
                 with patch.object(budget, 'mode', return_value=policy):
                     await budget.apply(body)
                 self.assertEqual(body, before)
-            run.assert_not_called()
+            process.assert_not_called()
 
     async def test_mixed_content_preserves_text_tools_details_and_order(self):
         body = _history(41)
@@ -150,7 +151,7 @@ class BudgetWorkerTest(unittest.IsolatedAsyncioTestCase):
         expected_parts[4]['image_url']['url'] = _NEW
 
         with (patch.object(budget, 'mode', return_value='auto'),
-              patch.object(budget, '_run', return_value=({0: None, 1: _NEW, 2: _NEW}, 0)),
+              patch.object(budget, '_process', return_value=({0: None, 1: _NEW, 2: _NEW}, 0)),
               self.assertLogs(budget.logger, 'INFO') as captured):
             await budget.apply(body)
         self.assertEqual(body, expected)
@@ -185,25 +186,96 @@ class BudgetWorkerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body, before)
 
     async def test_size_limits_before_decode(self):
-        with (patch.object(budget, 'mode', return_value='on'), patch.object(budget, '_run') as run):
+        with (patch.object(budget, 'mode', return_value='on'), patch.object(budget, '_process') as process):
             for limit in ('_MAX_IMAGES', '_MAX_TOTAL', '_MAX_SINGLE'):
                 with patch.object(budget, limit, 1):
                     await budget.apply(_history(42))
-            run.assert_not_called()
+            process.assert_not_called()
 
-    async def _exercise_slot(self, cancel):
-        entered, finish = threading.Event(), threading.Event()
+    async def test_locked_database_does_not_block_loop_or_queue_reads(self):
+        conn = sqlite3.connect(':memory:', check_same_thread=False)
+        self.addCleanup(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)')
+        self.enterContext(patch.object(budget.db, '_conn', conn))
+        self.enterContext(patch.object(budget.db, '_lock', threading.RLock()))
+        budget.db.set_setting(budget.SETTING_KEY, {'mode': 'on'})
+        held, release = threading.Event(), threading.Event()
 
-        def block(jobs, deadline):
-            entered.set()
-            finish.wait(timeout=3)
+        def lock_database():
+            with budget.db._lock:
+                held.set()
+                release.wait(timeout=3)
+                held.clear()
+
+        body = _body()
+        before = copy.deepcopy(body)
+        heartbeat = []
+        # 模拟事件循环在单调时钟截止之前就触发超时，解锁后仍然不能开始解码。
+        with (patch.object(budget, '_TIMEOUT', 0.1),
+              patch.object(budget, 'time', SimpleNamespace(monotonic=lambda: 100.0)),
+              patch.object(budget.db, 'get_setting', wraps=budget.db.get_setting) as read,
+              patch.object(budget, '_process') as decode,
+              self.assertLogs(budget.logger, 'INFO') as logs):
+            lock = asyncio.create_task(asyncio.to_thread(lock_database))
+            try:
+                self.assertTrue(await asyncio.to_thread(held.wait, 1))
+                asyncio.get_running_loop().call_soon(lambda: heartbeat.append(held.is_set()))
+                await budget.apply(body)
+                self.assertEqual(heartbeat, [True])
+                self.assertTrue(held.is_set(), '读配置必须在锁释放前超时旁路')
+                await budget.apply(body)
+                read.assert_called_once_with(budget.SETTING_KEY)
+                self.assertEqual(body, before)
+            finally:
+                release.set()
+                await lock
+                self.assertTrue(await asyncio.to_thread(budget._SLOT.acquire, timeout=3))
+                budget._SLOT.release()
+            decode.assert_not_called()
+            self.assertIn('skipped=timeout', ''.join(logs.output))
+            self.assertIn('skipped=busy', ''.join(logs.output))
+
+    async def test_late_result_discarded_using_deadline_before_setting_read(self):
+        now = 100.0
+        deadlines = []
+
+        def read():
+            nonlocal now
+            now += 0.5
+            return 'on'
+
+        def decode(jobs, deadline, stopped):
+            nonlocal now
+            deadlines.append(deadline)
+            now += 1.75  # 最后一张解码完成时总耗时已超限，但事件循环尚未执行超时回调。
             return {0: _NEW}, 0
 
         body = _body()
         before = copy.deepcopy(body)
+        with (patch.object(budget, 'time', SimpleNamespace(monotonic=lambda: now)),
+              patch.object(budget, '_TIMEOUT', 2), patch.object(budget, 'mode', side_effect=read),
+              patch.object(budget, '_process', side_effect=decode),
+              self.assertLogs(budget.logger, 'WARNING') as logs):
+            await budget.apply(body)
+        self.assertEqual(deadlines, [102.0])
+        self.assertEqual(body, before)
+        self.assertIn('skipped=timeout', ''.join(logs.output))
+
+    async def _exercise_slot(self, cancel):
+        entered, finish = threading.Event(), threading.Event()
+
+        def block(pillow, image, omit):
+            entered.set()
+            finish.wait(timeout=3)
+            return _NEW
+
+        body = _body(22)  # 有两张候选图，第一张完成时若已取消就不应再解第二张。
+        before = copy.deepcopy(body)
         with (patch.object(budget, 'mode', return_value='on'),
               patch.object(budget, '_TIMEOUT', 2 if cancel else 0.1),
-              patch.object(budget, '_process', side_effect=block) as worker):
+              patch.object(budget, '_pillow', return_value=object()),
+              patch.object(budget, '_convert', side_effect=block) as worker):
             try:
                 task = asyncio.create_task(budget.apply(body))
                 self.assertTrue(await asyncio.to_thread(entered.wait, 1))
@@ -225,9 +297,10 @@ class BudgetWorkerTest(unittest.IsolatedAsyncioTestCase):
                 budget._SLOT.release()
             # 即使后台线程返回了改动，超时或已取消的请求体也不能再被它改写。
             self.assertEqual(body, before)
+            self.assertEqual(worker.call_count, 1)
             await budget.apply(body)
-            self.assertEqual(worker.call_count, 2)
-            self.assertEqual(body['messages'][0]['content'][0], _part(_NEW))
+            self.assertEqual(worker.call_count, 3)
+            self.assertEqual(body['messages'][0]['content'][:2], [_part(_NEW), _part(_NEW)])
 
     async def test_timeout_holds_slot_until_thread_finishes(self):
         await self._exercise_slot(cancel=False)

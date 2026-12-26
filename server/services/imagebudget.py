@@ -126,20 +126,20 @@ def _scan(messages: list) -> tuple[list[_Ref], int]:
     return refs, history
 
 
-def _eligible(refs: list[_Ref], history: int, policy: str) -> list[tuple[int, _Image, bool]]:
-    """返回 (位置, 不可变的图片数据, 是否省略)，不把可写的请求体交给工作线程。"""
-    if (policy == 'off' or (policy == 'auto' and len(refs) <= AUTO_COUNT
-                            and sum(ref.image.size for ref in refs) <= AUTO_TOTAL
-                            and all(ref.image.size <= AUTO_SINGLE for ref in refs))):
+def _eligible(images: tuple[_Image, ...], history: int, policy: str) -> list[tuple[int, _Image, bool]]:
+    """返回 (位置, 不可变的图片数据, 是否省略)。"""
+    if (policy == 'off' or (policy == 'auto' and len(images) <= AUTO_COUNT
+                            and sum(image.size for image in images) <= AUTO_TOTAL
+                            and all(image.size <= AUTO_SINGLE for image in images))):
         return []
     jobs = []
-    for i, ref in enumerate(refs):
-        keep = history - i <= KEEP_HISTORY if i < history else len(refs) - i <= KEEP_CURRENT
-        if keep or ref.image.size > _MAX_SINGLE:
+    for i, image in enumerate(images):
+        keep = history - i <= KEEP_HISTORY if i < history else len(images) - i <= KEEP_CURRENT
+        if keep or image.size > _MAX_SINGLE:
             continue
         omit = history - i > MAX_HISTORY
-        if omit or ref.image.size * 3 // 4 >= _MIN_COMPRESS:
-            jobs.append((i, ref.image, omit))
+        if omit or image.size * 3 // 4 >= _MIN_COMPRESS:
+            jobs.append((i, image, omit))
     return jobs
 
 
@@ -195,7 +195,14 @@ def _warn_unavailable() -> None:
     logger.warning('image_budget skipped=pillow_unavailable (requires Pillow>=13 with JPEG and PNG)')
 
 
-def _process(jobs: list[tuple[int, _Image, bool]], deadline: float) -> tuple[dict, int] | None:
+def _check_active(deadline: float, stopped: threading.Event) -> None:
+    if stopped.is_set() or time.monotonic() >= deadline:
+        raise TimeoutError
+
+
+def _process(jobs: list[tuple[int, _Image, bool]], deadline: float,
+             stopped: threading.Event) -> tuple[dict[int, str | None], int] | None:
+    _check_active(deadline, stopped)
     pillow = _pillow()
     if pillow is None:
         _warn_unavailable()
@@ -203,8 +210,7 @@ def _process(jobs: list[tuple[int, _Image, bool]], deadline: float) -> tuple[dic
     changes = {}
     failed = 0
     for index, image, omit in jobs:
-        if time.monotonic() >= deadline:
-            raise TimeoutError
+        _check_active(deadline, stopped)
         try:
             url = _convert(pillow, image, omit)
         except (ValueError, OSError, pillow.DecompressionBombError):
@@ -216,19 +222,49 @@ def _process(jobs: list[tuple[int, _Image, bool]], deadline: float) -> tuple[dic
     return changes, failed
 
 
-async def _run(jobs: list[tuple[int, _Image, bool]]) -> tuple[dict, int] | None:
+class _Result(NamedTuple):
+    policy: str
+    changes: dict[int, str | None]
+    failed: int
+    status: str
+
+
+def _worker(images: tuple[_Image, ...], history: int, deadline: float,
+            stopped: threading.Event) -> _Result | None:
+    # 读配置也可能等待 SQLite 锁。与解码共用同一个独占线程和截止时间。
+    _check_active(deadline, stopped)
+    policy = mode()
+    _check_active(deadline, stopped)
+    if policy == 'off':
+        return None
+    jobs = _eligible(images, history, policy)
+    if not jobs:
+        return _Result(policy, {}, 0, 'no_candidates')
+    result = _process(jobs, deadline, stopped)
+    if result is None:
+        return _Result(policy, {}, 0, 'pillow_unavailable')
+    return _Result(policy, *result, 'done')
+
+
+async def _run(images: tuple[_Image, ...], history: int, deadline: float) -> _Result | None:
     # ThreadPoolExecutor 自带无界队列。忙时直接旁路，避免积压多份大请求。
     if not _SLOT.acquire(blocking=False):
         raise BlockingIOError
     try:
-        future = _POOL.submit(_process, jobs, time.monotonic() + _TIMEOUT)
+        stopped = threading.Event()
+        future = _POOL.submit(_worker, images, history, deadline, stopped)
     except BaseException:
         _SLOT.release()
         raise
-    # wait_for 超时或请求被取消都不能中断已经运行的原生解码。必须等线程真正
+    # wait_for 超时或请求被取消都不能中断已经运行的数据库读取或解码。等线程真正
     # 完成才放行下一份请求，不能在这个协程的 finally 里提前释放名额。
     future.add_done_callback(lambda _: _SLOT.release())
-    return await asyncio.wait_for(asyncio.wrap_future(future), timeout=_TIMEOUT)
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(future), timeout=deadline - time.monotonic())
+    finally:
+        # 事件循环的定时器可能略早于单调时钟的截止点触发。超时或取消时显式
+        # 通知后台线程，防止它在数据库解锁或当前图片完成后继续解码。
+        stopped.set()
 
 
 def _apply(refs: list[_Ref], changes: dict[int, str | None]) -> None:
@@ -257,24 +293,21 @@ async def apply(payload: dict) -> None:
         refs, history = _scan(messages)
         if not refs:
             return  # 无图时不读库、不导入 Pillow、不调度线程
-        policy = mode()
-        if policy == 'off':
-            return
-        total = sum(ref.image.size for ref in refs)
+        # 工作线程只持有不可变的图片及位置，超时后也不会触碰请求体。
+        images = tuple(ref.image for ref in refs)
+        total = sum(image.size for image in images)
         if total > _MAX_TOTAL:
             raise OverflowError
-        jobs = _eligible(refs, history, policy)
-        changes = {}
-        failed = 0
-        status = 'no_candidates'
-        if jobs:
-            result = await _run(jobs)
-            if result is None:
-                status = 'pillow_unavailable'
-            else:
-                changes, failed = result
-                _apply(refs, changes)
-                status = 'done'
+        deadline = started + _TIMEOUT
+        result = await _run(images, history, deadline)
+        # 最后一张图片可能在截止后才完成，不能依赖事件循环先执行超时回调。
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        if result is None:
+            return
+        policy, changes, failed, status = result
+        if changes:
+            _apply(refs, changes)
     except OverflowError:
         logger.info('image_budget skipped=size_limit')
         return
