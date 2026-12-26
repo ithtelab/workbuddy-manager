@@ -21,6 +21,7 @@ def healthz() -> dict:
 
 @router.post('/login')
 async def login(request: Request) -> JSONResponse:
+    security.check_browser_write(request)
     ip = client_ip(request)
 
     # 先解析用户名，以便同时做「按 IP」与「按用户名」的锁定判断
@@ -79,7 +80,7 @@ async def login(request: Request) -> JSONResponse:
     if warn:
         logger.warning(warn)
     # orig 缺省 = 现在（首次登录）：这次是会话的**起点**，后续续期不会推后它。
-    token = security.issue_token(username, user.get('role', 'viewer'))
+    token = security.issue_token(username, user.get('role', 'viewer'), users=cfg)
     security.audit(user, 'login', username, f'来源 {ip}', ip=ip)
     resp = JSONResponse({'ok': True, 'username': username, 'role': user.get('role', 'viewer')})
     resp.set_cookie(
@@ -95,7 +96,9 @@ async def login(request: Request) -> JSONResponse:
 
 
 @router.post('/logout')
-def logout() -> JSONResponse:
+def logout(request: Request) -> JSONResponse:
+    security.check_browser_write(request)
+    security.logout_session(request.cookies.get(config.COOKIE_NAME, ''))
     resp = JSONResponse({'ok': True})
     resp.delete_cookie(config.COOKIE_NAME, path='/')
     return resp

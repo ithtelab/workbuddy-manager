@@ -18,8 +18,8 @@ from fastapi.responses import StreamingResponse
 from .. import config, db, security, upstreamsvc
 from ..iputil import client_ip
 from ..services import (
-    accountcache, accountorder, credits as creditsvc, dailyplan, desktopswitch, globalinit, grouppool,
-    modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
+    accountcache, accountorder, accountrisk, credits as creditsvc, dailyplan, desktopswitch,
+    globalinit, grouppool, modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.realm import realm_of, supports_compensation
 from ..services import taskpacing
@@ -861,7 +861,8 @@ async def list_accounts(upstream_id: int | None = Query(None),
     # 分组的账号——与「移动时落错目录」是同一类串组错误。列表给空，由
     # manageable 标记让界面说明「该分组未配置本地账号目录」。
     accounts = wb2api.list_auth_accounts(base_dir) if base_dir else []
-    if upstreamsvc.uses_local_group_pool(group):
+    local_group_pool = upstreamsvc.uses_local_group_pool(group)
+    if local_group_pool:
         status = grouppool.group_pool_status(group)
     else:
         status = await wb2api.get_status(base_url=group['base_url'],
@@ -888,6 +889,7 @@ async def list_accounts(upstream_id: int | None = Query(None),
         'accounts': accounts,
         'pool_synced': synced,
         'pool_available': bool(status.get('connected')),
+        'local_group_pool': local_group_pool,
         # 分组上下文：前端据此标注「本列表来自哪个分组」，并决定能否在这里
         # 管理账号（没有本地目录的分组只能看，不能加 / 移 / 删）。
         'upstream': {
@@ -1366,6 +1368,8 @@ async def _revive_after_login(uid: str, group: dict) -> None:
     新凭证可修复会话失效，但不能解除腾讯侧账号封禁。统一交给 revive_account
     再次核对当前状态：拒绝封禁账号，只恢复仍可通过登录修复的系统禁用。
     """
+    if upstreamsvc.uses_local_group_pool(group):
+        return
     base_url = group.get('base_url')
     api_key = upstreamsvc.forward_api_key(group)
     deadline = time.monotonic() + _REVIVE_WAIT_SECONDS
@@ -1489,6 +1493,20 @@ async def _revive_inline(uid: str, group: dict) -> dict:
       · `pending`       还没等到账号入池，已转后台继续；
       · `message`       给用户的一句话（成功时为空）。
     """
+    if upstreamsvc.uses_local_group_pool(group):
+        # 登录只更新本地凭证。保留本组的手动停用和系统禁用，不能恢复共享上游的同名账号。
+        if grouppool.local_account_disabled(group, uid):
+            return {'attempted': False, 'ok': False, 'still_disabled': True,
+                    'message': '该账号仍被系统禁用，重新登录无法解除'}
+        path = tencent.find_auth_file_for_uid(uid, _require_dir(group))
+        if path is None or path.is_symlink():
+            return {'attempted': False, 'ok': False, 'still_disabled': None,
+                    'message': '无法确认本地分组的账号文件，请检查账号目录'}
+        if path.name.endswith(wb2api.DISABLED_SUFFIX):
+            return {'attempted': False, 'ok': False, 'still_disabled': True,
+                    'message': '该账号已手动停用，需在本地分组单独启用'}
+        return {'attempted': False, 'ok': True, 'still_disabled': False, 'message': ''}
+
     base_url = group.get('base_url')
     api_key = upstreamsvc.forward_api_key(group)
     deadline = time.monotonic() + _REVIVE_INLINE_WAIT_SECONDS
@@ -1584,13 +1602,12 @@ def _save_and_finish(result: dict, realm_of_result: str, region_msg: str,
     # 不阻塞本次响应）。此前无脑重启，而重启期间上游 /status 不可用 —— 前端
     # 收到成功立刻刷新账号列表，那一刷会一直挂到容器起来，用户看到的是
     # 「登录成功却要等 20-30 秒」。详见 reload.request_reload_or_restart。
-    reload.request_reload_or_restart(str(result.get('uid') or ''),
-                                     upstream=_reload_target(group))
-    # 登录后尝试恢复会话失效导致的系统禁用；revive_account 会拒绝上游封禁账号。
-    # 重登（`targeted`）不走这里：那条路要**当场**把结果回给界面，由 auth_poll
-    # 调 `_revive_inline` 完成；两条同时跑会对着同一个账号重复 revive。
-    if not targeted:
-        _schedule_revive_after_login(str(result.get('uid') or ''), group)
+    if not upstreamsvc.uses_local_group_pool(group):
+        reload.request_reload_or_restart(str(result.get('uid') or ''),
+                                         upstream=_reload_target(group))
+        # 重登由 _revive_inline 当场反馈，避免同时在后台重复恢复。
+        if not targeted:
+            _schedule_revive_after_login(str(result.get('uid') or ''), group)
 
     return {
         'status': 'success',
@@ -1616,10 +1633,7 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
     """
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
-    try:
-        expires_at = int(auth.get('expiresAt') or 0)
-    except (TypeError, ValueError):
-        expires_at = 0
+    expires_at = wb2api.account_expiry(auth.get('expiresAt'))
     return {
         '_risk_auth_dir': str(directory or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
@@ -1627,7 +1641,7 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
         'nickname': str(acct.get('nickname') or ''),
         'enterprise_id': acct.get('enterpriseId', ''),
         'domain': auth.get('domain', ''),
-        'realm': auth.get('realm'),
+        'realm': raw.get('realm') or auth.get('realm'),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
         'proxy_session': str(raw.get('proxy_session') or ''),
@@ -1652,29 +1666,24 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     group = _group(upstream_id)
     base_dir = _require_dir(group)
     raw = _load(filename, base_dir)
-    acct = raw.get('account') or {}
-    auth = raw.get('auth') or {}
-    token = auth.get('accessToken', '')
-    uid = str(acct.get('uid', ''))
-    nickname = str(acct.get('nickname', ''))
+    payload = _auth_dict(raw, base_dir)
+    uid = str(payload['uid'] or '')
+    nickname = payload['nickname']
+    payload['uid'] = uid
+    payload['realm'] = raw.get('realm') or payload['realm']
 
-    # 单号签到同样不向已禁用/失效账号发请求：它们需要的是重新登录或解除限制，
-    # 不是拿旧 Token 反复换一个 401。找不到状态元数据时保守放行，沿用旧行为。
-    try:
-        metas = await _checkin_account_metas(group, base_dir)
-        base_name = (filename[:-len(wb2api.DISABLED_SUFFIX)]
-                     if filename.endswith(wb2api.DISABLED_SUFFIX) else filename)
-        names = {filename, base_name, base_name + wb2api.DISABLED_SUFFIX}
-        meta = next((a for a in metas if a.get('file') in names), {})
-    except Exception:  # noqa: BLE001
-        meta = {}
-    blocked = _checkin_block_reason(meta)
+    # 只用点选的这份凭证核对资格。_load 已兼容 .disabled，不必再扫整池文件、
+    # 猜测改名前的文件名，更不能因为别的文件解析失败就跳过本号的状态检查。
+    if str(payload['enterprise_id'] or '').strip():
+        return {'ok': False, 'code': -2, 'message': '该账号不支持签到，已跳过', 'skipped': True}
+    if not uid.strip() or not str(payload['access_token'] or '').strip():
+        return {'ok': False, 'code': -2, 'message': '账号凭证不完整，请重新登录后再签到',
+                'skipped': True, 'inactive': True}
+    meta = {'uid': uid, 'is_expired': 0 < payload['expires_at'] <= time.time()}
+    await _merge_checkin_status(group, [meta])
+    blocked = _checkin_block_reason(meta, single=True)
     if blocked:
-        return {'code': -2, 'message': blocked, 'skipped': True, 'inactive': True}
-
-    if not token:
-        db.add_checkin_log(uid, nickname, 'manual', False, None, '该账号无有效 accessToken')
-        return {'code': -1, 'message': '该账号无有效 accessToken'}
+        return {'ok': False, 'code': -2, 'message': blocked, 'skipped': True, 'inactive': True}
 
     # 今天已经签过就不再打上游：腾讯对重复签到回 10001（幂等成功，不是错误），
     # 但每点一次都是一次真实 RPC，而且会在签到记录里堆出一串「今日已签到」，
@@ -1683,6 +1692,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     done_at = db.checkin_done_since(_today_start()).get(uid)
     if done_at is not None:
         return {
+            'ok': True,
             'code': 10001,
             'already': True,
             'message': '今日已签到，无需重复',
@@ -1691,17 +1701,8 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
             'expiries': [],
         }
 
-    # 传完整 auth dict：billing 域要带 X-User-Id 等身份头（对齐上游 BillingHeaders）
-    code, message = await tencent.checkin({
-        '_risk_auth_dir': str(base_dir),
-        'access_token': token,
-        'uid': uid,
-        'enterprise_id': str(acct.get('enterpriseId') or ''),
-        'domain': str(auth.get('domain') or ''),
-        'realm': auth.get('realm'),
-        'device_token': str(raw.get('device_token') or ''),
-        'proxy': str(raw.get('proxy') or ''),
-    }, realm_of(auth))
+    # 与后续积分查询共用账号线路、设备及保护暂停检查。
+    code, message = await tencent.checkin(payload, realm_of(payload))
     # 0 = 签到成功；10001 = 今日已签到，同样视为成功；
     # -2 = 该版本不支持签到（保留给未来未知 realm），不是失败
     ok = code in (0, 10001)
@@ -1717,10 +1718,11 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         # 列表里的「今日已签到」随之变化（issue #444 的缓存要立刻作废）。
         _invalidate_account_cache(group)
         _, credits, _, _, _, expiries = await creditsvc.get_credits(
-            _auth_dict(raw, base_dir), nickname=str(acct.get('nickname') or ''),
+            payload, nickname=nickname,
         )
 
     return {
+        'ok': ok,
         'code': code,
         'message': message,
         # 10001 = 腾讯说「今天已签过」：这也是成功，但和「本次刚签上」在提示语上
@@ -1899,25 +1901,29 @@ async def refresh_all_credits(
 
     async def one(
         acc: dict,
-    ) -> tuple[str, int | float | None, str, bool, int | None, list[dict]]:
-        try:
-            raw = wb2api.read_account_file(acc['file'], base_dir)
-        except Exception as exc:  # noqa: BLE001
-            return acc['uid'], None, f'读取失败: {exc}', False, None, []
+    ) -> tuple[str, bool, int | float | None, str, bool, int | None, list[dict]]:
         # 信号量包住**整次取数**而不是只包网络那一段：缓存命中时它几乎瞬时，
-        # 冷启动时这才是真正要限流的窗口。
+        # 等到有空位才读凭证，避免排队期间账号已经重登或续期。
         async with sem:
+            try:
+                raw = wb2api.read_account_file(acc['file'], base_dir)
+            except Exception:  # 一个文件损坏不应打断整批，也不回传宿主机目录
+                return acc['uid'], False, None, '读取账号文件失败，请检查文件或刷新列表', False, None, []
+            auth = _auth_dict(raw, base_dir)
+            if not auth['uid'] or str(auth['uid']) != acc['uid']:
+                # 排队期间文件可能已替换，不能把新账号的余额返回给旧的列表项。
+                return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, []
             ok, value, message, cached, age, expiries = await creditsvc.get_credits(
-                _auth_dict(raw, base_dir), force=force, nickname=str(acc.get('nickname') or ''),
+                auth, force=force, nickname=str(acc.get('nickname') or ''),
             )
-        return acc['uid'], value if ok else None, message, cached, age, expiries
+        return acc['uid'], ok, value if ok else None, message, cached, age, expiries
 
     results = await asyncio.gather(*(one(a) for a in accounts)) if accounts else []
 
     credits_map: dict[str, int | float | None] = {}
     meta: dict[str, dict] = {}
     failed: list[str] = []
-    for uid, credits, message, cached, age, expiries in results:
+    for uid, ok, credits, message, cached, age, expiries in results:
         credits_map[uid] = credits
         meta[uid] = {
             'cached': cached,
@@ -1925,7 +1931,8 @@ async def refresh_all_credits(
             'message': message,
             'expiries': expiries,
         }
-        if credits is None:
+        # 企业额度不限量时，查询成功但没有可相加的数值。
+        if not ok:
             failed.append(f'{uid[:12]}: {message}')
 
     return {
@@ -1959,34 +1966,37 @@ async def _checkin_with_retry(payload: dict, realm) -> tuple[int, str]:
     return code, message
 
 
-def _checkin_block_reason(acc: dict) -> str:
+def _checkin_block_reason(acc: dict, *, single: bool = False) -> str:
     """账号当前不可签到的本地原因；空串表示可以请求。
 
     这些状态来自账号池/上游状态，不是本次签到产生的失败，因此批量里按
     skipped 处理、不写入签到失败日志，更不能再拿失效 Token 去打上游。
+    #581 单号手动签到不改变转发和调度状态。批量与定时签到仍跳过停用账号。
     处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
     """
-    if acc.get('disabled_by_panel'):
+    if not single and acc.get('disabled_by_panel'):
         return '账号已在本面板临时禁用，已跳过签到'
-    if acc.get('manual_disabled'):
+    if not single and acc.get('manual_disabled'):
         return '账号已被手动停用，已跳过签到'
     if acc.get('disabled'):
         return '账号已被系统禁用或上游限制，已跳过签到'
-    if acc.get('needs_relogin') or acc.get('invalid_reason'):
+    if accountrisk.is_risk_pause(acc):
+        return '账号已保护性暂停，请先检查账号预警'
+    paused_only = acc.get('disabled_by_panel') and acc.get('invalid_reason_code') == 'panel_disabled'
+    if acc.get('needs_relogin') or (acc.get('invalid_reason') and not paused_only):
         return '账号登录态已失效，请重新登录后再签到'
     if acc.get('is_expired'):
         return '账号登录令牌已过期，已跳过签到'
     return ''
 
 
-async def _checkin_account_metas(group: dict, base_dir: Path) -> list[dict]:
-    """读账号列表并合并上游运行时状态（disabled/manual_disabled/needs_relogin）。
+async def _merge_checkin_status(group: dict, accounts: list[dict]) -> None:
+    """就地合并单号或整组账号的运行时状态（disabled/manual_disabled/needs_relogin）。
 
     list_auth_accounts 只读文件，不含 /status 的运行时字段；不合并的话
     _checkin_block_reason 在生产里看不到上游禁用/手动停用状态，会拿作废
     Token 继续打签到接口。状态查询失败不影响本地字段判断。
     """
-    accounts = wb2api.list_auth_accounts(base_dir)
     try:
         if upstreamsvc.uses_local_group_pool(group):
             status = grouppool.group_pool_status(group)
@@ -1995,10 +2005,10 @@ async def _checkin_account_metas(group: dict, base_dir: Path) -> list[dict]:
                 base_url=group['base_url'],
                 api_key=upstreamsvc.forward_api_key(group),
             )
-        wb2api.merge_pool_status(accounts, status)
     except Exception:  # noqa: BLE001
-        pass
-    return accounts
+        status = {}
+    # 无法查询上游时也要合并本地「需重登」标记。
+    wb2api.merge_pool_status(accounts, status)
 
 
 @router.post('/accounts/checkin-all')
@@ -2017,7 +2027,8 @@ async def checkin_all(upstream_id: int | None = Query(None),
     """
     group = _group(upstream_id)
     base_dir = _require_dir(group)
-    accounts = await _checkin_account_metas(group, base_dir)
+    accounts = wb2api.list_auth_accounts(base_dir)
+    await _merge_checkin_status(group, accounts)
     done_today = db.checkin_done_since(_today_start())
     sem = _checkin_semaphore()
 
@@ -2732,57 +2743,39 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
     """
     try:
         raw = _load(filename, base_dir)
-    except HTTPException as exc:
-        return {'ok': False, 'message': str(exc.detail), 'nickname': '',
+    except (HTTPException, OSError) as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else '账号文件读取失败'
+        return {'ok': False, 'message': str(detail), 'nickname': '',
                 'uid': '', 'expires_at': None}
-    acct = raw.get('account') or {}
-    auth = raw.get('auth') or {}
-    nickname = str(acct.get('nickname') or '')
-    uid = str(acct.get('uid') or '')
-    if not auth.get('accessToken'):
+    payload = renew._account_payload(raw, base_dir)
+    nickname = payload['nickname']
+    uid = str(payload['uid'] or '')
+    if not payload['access_token']:
         return {'ok': False, 'message': '该账号无有效 accessToken', 'nickname': nickname,
                 'uid': uid, 'expires_at': None}
-    if not str(auth.get('refreshToken') or '').strip():
+    if not str(payload['refresh_token'] or '').strip():
         return {'ok': False, 'message': '该账号没有 refreshToken —— 只能重新扫码或登录',
                 'nickname': nickname, 'uid': uid, 'expires_at': None}
 
-    ok, message, fields = await tencent.refresh_token({
-        '_risk_auth_dir': str(base_dir),
-        'access_token': auth.get('accessToken', ''),
-        'refresh_token': auth.get('refreshToken', ''),
-        'uid': uid,
-        'enterprise_id': acct.get('enterpriseId', ''),
-        'domain': auth.get('domain', ''),
-        'realm': auth.get('realm'),
-        'device_token': str(raw.get('device_token') or ''),
-        # v1.0.78 起：刷新要带上该账号的线路（proxy），否则走默认出口，
-        # 与账号绑定的线路不一致可能被风控当成异常来源。
-        'proxy': str(raw.get('proxy') or ''),
-    })
+    # _load 允许沿用停用/启用前的文件名，写回也必须落到实际读到的文件。
+    if not (base_dir / filename).exists():
+        alternate = (filename.removesuffix('.disabled') if filename.endswith('.disabled')
+                     else filename + '.disabled')
+        if (base_dir / alternate).exists():
+            filename = alternate
+    ok, message, fields = await renew.refresh_and_save(filename, base_dir, payload)
     if not ok:
         return {'ok': False, 'message': message, 'nickname': nickname,
                 'uid': uid, 'expires_at': None}
 
-    try:
-        tencent.update_auth_tokens(filename, fields, base_dir)
-    except (ValueError, FileNotFoundError, OSError) as exc:
-        # 刷新成功但写不进去：如实说清。**不能报成功**——用户以为续期了，
-        # 而磁盘上还是旧 token，重启后又变回过期状态，比直接失败更难查。
-        return {'ok': False,
-                'message': f'{message}，但写入账号文件失败：{exc}（有效期未保存）',
-                'nickname': nickname, 'uid': uid, 'expires_at': None}
-    # 刷新成功证明 refreshToken 仍有效、会话已恢复：清掉「登录态失效（需重登）」
-    # 标记（issue #546），否则账号已经能用、列表却还挂着旧徽章。
-    try:
-        creditsvc.clear_session_dead(uid)
-    except Exception:  # noqa: BLE001
-        pass
     return {'ok': True, 'message': message, 'nickname': nickname,
             'uid': uid, 'expires_at': fields.get('expires_at')}
 
 
 def _refresh_reload_tail(group: dict, reloaded: bool, reload_error: str) -> str:
     """重载结果 → 追在成功文案后面的那句话（单账号 / 批量共用）。"""
+    if upstreamsvc.uses_local_group_pool(group):
+        return '，本地分组将在下次请求时读取新凭证'
     if reloaded:
         return '，上游已重载生效'
     if group['is_default'] or str(group.get('container') or '').strip():
@@ -2816,7 +2809,9 @@ async def account_refresh(filename: str, upstream_id: int | None = Query(None),
     # restart_now() 返回 (ok, message) 二元组，必须解包：直接当布尔用会因为
     # 非空元组恒为真，从而在重载失败时仍报「已重载生效」（且 reload_triggered
     # 会变成数组、与前端声明的 boolean 不符）。
-    reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
+    reloaded, reload_error = False, ''
+    if not upstreamsvc.uses_local_group_pool(group):
+        reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
     # 令牌已换发：列表里的有效期 / 签发时间都变了，缓存立刻作废。
     _invalidate_account_cache(group)
     return {
@@ -2869,8 +2864,10 @@ async def refresh_all_tokens(upstream_id: int | None = Query(None),
 
     # 一个都没成功就不重载：重载既不续期，也治不了 refreshToken 失效。
     reloaded, reload_error = False, ''
+    reload_required = not upstreamsvc.uses_local_group_pool(group)
     if succeeded > 0:
-        reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
+        if reload_required:
+            reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
         # 有账号换发了令牌：列表缓存作废（issue #444）。
         _invalidate_account_cache(group)
 
@@ -2879,6 +2876,7 @@ async def refresh_all_tokens(upstream_id: int | None = Query(None),
         'succeeded': succeeded,
         'failed': failed,
         'results': results,
+        'reload_required': reload_required,
         'reload_triggered': reloaded,
         'reload_error': '' if (not succeeded or reloaded) else reload_error,
     }
@@ -3603,6 +3601,31 @@ async def _apply_account_disabled(
     disabled = bool(body['disabled'])
     reason = str(body.get('reason') or '').strip() or '面板手动停用'
     reload_allowed = body.get('reload', True) is not False
+
+    if upstreamsvc.uses_local_group_pool(group):
+        # 同址独立目录只由本地账号池读取。共享上游的状态位属于默认组，
+        # 即使 uid 相同也不能向它发 disable / enable / revive 或请求重载。
+        try:
+            if not disabled:
+                raw = wb2api.read_account_file_any(filename, base_dir)
+                uid = str((raw.get('account') or {}).get('uid') or raw.get('uid') or '').strip()
+                if not uid:
+                    raise ValueError('账号文件缺少 uid，无法确认启用状态')
+                if grouppool.local_account_disabled(group, uid):
+                    raise HTTPException(status_code=409, detail='该账号仍被系统禁用，无法启用')
+            result = wb2api.set_account_disabled(filename, disabled, base_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail='账号文件不存在') from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail='无法修改本地分组的账号文件，请检查目录权限和文件状态') from exc
+        _invalidate_account_cache(group)
+        return {
+            **result, 'ok': True, 'via': 'rename', 'bit_code': 'skipped', 'reload_triggered': False,
+            'message': ('已在本地分组停用该账号，自动任务也会暂停' if disabled
+                        else '已在本地分组启用该账号'),
+        }
 
     # uid 用于调上游的状态位接口。用 any 版本读：用户手里的文件名可能与磁盘
     # 形态不一致（刚停用/刚启用时界面仍持旧名），只按一个名字读会解析不出 uid，

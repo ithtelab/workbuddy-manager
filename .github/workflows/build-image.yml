@@ -67,21 +67,23 @@ jobs:
     runs-on: ubuntu-latest
     # 只在默认分支上构建。其余分支会进到这里但被跳过 —— 跳过不消耗构建时间，
     # 也不会让滚动标签被 feature 分支覆盖。
-    if: github.ref_name == github.event.repository.default_branch
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
     steps:
       - name: 检出代码
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # 先把前端构建好再交给 Dockerfile 复用（Dockerfile 的逻辑是「有 web/out
       # 就直接用，没有才在容器里现场构建」）。好处有两个：
       #   · arm64 靠 QEMU 交叉构建，若让 npm 安装与编译也跑在模拟环境里，
       #     会成为整个构建最慢的一段；
       #   · 前端构建失败会在**构建镜像之前**报出来，不必等几分钟才发现。
-      # Node 版本与 Dockerfile 里的 node:20-alpine 对齐。
+      # Node 版本与 Dockerfile 里的 node:22-alpine 对齐。
       - name: 安装 Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
 
@@ -118,6 +120,7 @@ jobs:
 
           {
             echo "name=${IMAGE}"
+            echo "branch_tag=${IMAGE}:${SAFE_BRANCH}"
             echo "tags<<__TAGS__"
             printf '%s\n' "$TAGS"
             echo "__TAGS__"
@@ -164,12 +167,13 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: 输出结果
+        env:
+          BRANCH_TAG: ${{ steps.image.outputs.branch_tag }}
         run: |
           # 摘要是给人看的，所以直接给出**可原样粘贴**的命令。真实镜像名只有
           # 跑到这一步才知道，文档里只能写占位符。
           IMAGE="${{ steps.image.outputs.name }}"
           SHA_TAG="${IMAGE}:sha-${GITHUB_SHA::7}"
-          BRANCH_TAG="${IMAGE}:${{ github.ref_name }}"
           {
             echo "## 镜像已推送"
             echo ""

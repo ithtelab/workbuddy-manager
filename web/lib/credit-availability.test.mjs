@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {availabilityLabelKey, availabilityOf, disabledReasonText, isAccountBanned, needsRelogin, partitionCredits} from './account-status.ts';
+import {accountBalance, availabilityLabelKey, availabilityOf, disabledReasonText, isAccountBanned, needsRelogin, partitionCredits} from './account-status.ts';
 import {collectScopedExpiries} from './dashboard-credits.ts';
 
 const online = {uid: 'ok', in_pool: true, healthy: true, credits: 50};
@@ -8,6 +8,21 @@ const banned = {uid: 'ban', disabled: true, credits: 96066,
 assert.equal(isAccountBanned(banned), true);
 assert.equal(availabilityLabelKey('disabled', banned), 'accounts.badgeBanned');
 assert.equal(needsRelogin(banned), false);
+for (const flags of [{manual_disabled: true}, {needs_relogin: true}, {manual_disabled: true, needs_relogin: true}]) {
+  const restricted = {...banned, ...flags};
+  assert.equal(availabilityOf(restricted), 'disabled');
+  assert.equal(availabilityLabelKey(availabilityOf(restricted), restricted), 'accounts.badgeBanned');
+  assert.equal(needsRelogin(restricted), false, 'A new login cannot lift an upstream restriction');
+}
+assert.equal(availabilityOf({...online, manual_disabled: true, disabled: true}), 'manualDisabled');
+assert.equal(needsRelogin({...online, disabled_by_panel: true, needs_relogin: true}), false);
+const rejected = {...online, needs_relogin: true};
+assert.equal(needsRelogin(rejected), true);
+assert.equal(accountBalance(rejected, {ok: 950}), null);
+assert.equal(accountBalance(rejected, {}), null);
+assert.equal(accountBalance(online, {ok: 0}), 0);
+const stale = partitionCredits([rejected], {ok: 950});
+assert.deepEqual([stale.known, stale.unknown, stale.available, stale.unavailable], [0, 1, 0, 0]);
 assert.equal(disabledReasonText(banned).includes('re-login'), false);
 assert.equal(needsRelogin({...banned, disabled_reason: '12153 session dead'}), true);
 assert.equal(isAccountBanned({...banned, disabled_reason: '11140 The model provider is rate-limiting requests'}), false);

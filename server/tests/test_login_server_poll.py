@@ -205,7 +205,7 @@ class BackgroundPollerTest(LoginPollTestCase):
         self.assertNotIn('s-old', self.accounts._login_regions)
 
 
-class SaveFailureRetryTest(LoginPollTestCase):
+class BackgroundSaveFailureRetryTest(LoginPollTestCase):
     def test_save_failure_is_not_cached_so_retry_still_saves(self) -> None:
         """落盘失败：不存终态，state 不丢，用户重试**只补落盘**。
 

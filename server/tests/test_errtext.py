@@ -85,6 +85,12 @@ class RefreshErrorMessageTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('connection reset by peer', msg)
 
+    def test_header_error_never_echoes_credentials(self) -> None:
+        import httpx
+        ok, msg, _ = self._refresh_with(httpx.LocalProtocolError("Illegal header value b'private'"))
+        self.assertFalse(ok)
+        self.assertNotIn('private', msg)
+
 
 class NoRawExcInUserFacingMessagesTest(unittest.TestCase):
     """源码级守卫：用户可见提示里不许再裸插 `{exc}`。

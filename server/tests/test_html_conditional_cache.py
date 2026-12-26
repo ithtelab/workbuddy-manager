@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +11,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from server import config
+from server.tests.static_app import load_static_app
 
 
 class HtmlConditionalCacheTest(unittest.TestCase):
@@ -24,14 +23,7 @@ class HtmlConditionalCacheTest(unittest.TestCase):
         cls.addClassCleanup(cls.mount_tmp.cleanup)
         mount_root = Path(cls.mount_tmp.name)
         (mount_root / '_next').mkdir()
-        spec = importlib.util.spec_from_file_location(
-            'server._html_cache_test_app', Path(__file__).resolve().parents[1] / 'main.py')
-        assert spec is not None and spec.loader is not None
-        cls.main = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = cls.main
-        cls.addClassCleanup(sys.modules.pop, spec.name, None)
-        with mock.patch.object(config, 'STATIC_DIR', mount_root):
-            spec.loader.exec_module(cls.main)
+        cls.app = load_static_app(cls, mount_root)
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -47,7 +39,7 @@ class HtmlConditionalCacheTest(unittest.TestCase):
         patch = mock.patch.object(config, 'STATIC_DIR', self.static)
         patch.start()
         self.addCleanup(patch.stop)
-        self.client = TestClient(self.main.app)
+        self.client = TestClient(self.app)
         self.addCleanup(self.client.close)
 
     def test_html_paths_revalidate_without_body(self) -> None:

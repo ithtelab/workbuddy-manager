@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from unittest import mock
 
@@ -252,6 +253,10 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
     """完整复现并验证 Issue #510 的全链路行为。"""
 
     def setUp(self) -> None:
+        from server.routers import gateway
+        window = mock.patch.object(gateway, '_rate', OrderedDict())
+        window.start()
+        self.addCleanup(window.stop)
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self._orig = (
@@ -573,6 +578,110 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(seen_other_model, {UID_IN_1, UID_IN_2})
         self.assertEqual(self.harness.default_upstream_hits, [])
 
+    def test_request_errors_in_first_event_do_not_cool_down_group(self) -> None:
+        """HTTP 200 的首帧也会报参数错误。换号不能修复请求，更不该使全组 503。"""
+        from server.services import grouppool
+
+        gid = self._create_same_instance_group('请求校验', self.group_a_dir)
+        for uid in (UID_IN_1, UID_IN_2):
+            self._write_account(self.group_a_dir, uid)
+        key = self._create_key('invalid-body', upstream_id=gid, realm='cn')
+        auth = {'Authorization': f"Bearer {key['key']}"}
+        body = {'model': 'glm-5.2', 'messages': [{'role': 'user', 'content': 'hi'}]}
+
+        for stream in (False, True):
+            for code, event in (
+                ('11101', {'code': 11101, 'msg': 'unsupported content type'}),
+                ('11133', {'error': {'code': '11133', 'message': 'invalid tool schema'}}),
+                ('11148', {'error': {'message': json.dumps({'code': 11148, 'msg': 'invalid history'})}}),
+            ):
+                with self.subTest(stream=stream, code=code):
+                    grouppool.reset_state()
+                    raw = ('data: ' + json.dumps(event) + '\n\n').encode()
+                    self.harness.tencent_hits.clear()
+                    for uid in (UID_IN_1, UID_IN_2):
+                        self.harness.account_behaviors[uid] = lambda *_: httpx.Response(200, content=raw)
+                    result = self.client.post('/v1/chat/completions', headers=auth,
+                                              json={**body, 'stream': stream})
+                    self.assertEqual(result.status_code, 400, result.text)
+                    self.assertEqual(result.json()['error']['code'], code)
+                    self.assertEqual(len(self.harness.tencent_hits), 1)
+                    self.harness.account_behaviors.clear()
+                    self.assertEqual(self.client.post('/v1/chat/completions', headers=auth,
+                                                      json=body).status_code, 200)
+                    status = self.client.get('/api/upstream/status', params={'upstream_id': gid}).json()
+                    self.assertEqual(status['healthy'], 2)
+                    self.assertTrue(all(a['err_total'] == 0 for a in status['accounts']))
+        self.assertEqual(self.harness.default_upstream_hits, [])
+
+    def test_model_cooldown_preserves_other_models_and_error_code(self) -> None:
+        """命中过期前的模型台账时，仍须区分模型缺失、限流及全组不可用。"""
+        import datetime
+
+        gid = self._create_same_instance_group('模型限制', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1)
+        key = self._create_key('blocked-model', upstream_id=gid, realm='cn')
+        auth = {'Authorization': f"Bearer {key['key']}"}
+
+        def chat(model):
+            return self.client.post('/v1/chat/completions', headers=auth, json={
+                'model': model, 'messages': [{'role': 'user', 'content': 'hi'}]})
+
+        for model, upstream_status, code, want in (
+            ('model-a', 429, 6004, 429),
+            ('model-b', 400, 11102, 404),
+        ):
+            with self.subTest(model=model):
+                self.harness.account_behaviors[UID_IN_1] = lambda *_: httpx.Response(
+                    upstream_status, json={'code': code, 'msg': 'model unavailable'})
+                self.harness.tencent_hits.clear()
+                for _ in range(2):
+                    response = chat(model)
+                    self.assertEqual(response.status_code, want, response.text)
+                    if want == 429:
+                        self.assertGreater(int(response.headers['retry-after']), 0)
+                    else:
+                        self.assertNotIn('retry-after', response.headers)
+                self.assertEqual(len(self.harness.tencent_hits), 1, '冷却中的模型不应重发')
+                status = self.client.get('/api/upstream/status', params={'upstream_id': gid}).json()
+                self.assertEqual(status['healthy'], 1)
+                self.assertEqual(status['cooling'], 0)
+                self.assertEqual(status['realm_totals']['cn']['healthy'], 1)
+                account = status['accounts'][0]
+                self.assertFalse(account['cooling'])
+                block = next(b for b in account['rate_limited_models'] if b['model'] == model)
+                self.assertGreater(datetime.datetime.fromisoformat(block['until']).timestamp(), time.time())
+                self.assertIn(str(code), block['reason'])
+        self.harness.account_behaviors.clear()
+        self.assertEqual(chat('model-c').status_code, 200)
+        self.assertEqual(self.harness.default_upstream_hits, [])
+
+    def test_full_group_cooldown_is_not_reported_as_a_missing_model(self) -> None:
+        """真实账号级冷却优先于残留的模型级台账，不能编造 404。"""
+        gid = self._create_same_instance_group('全号冷却', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1)
+        key = self._create_key('account-cooling', upstream_id=gid, realm='cn')
+        auth = {'Authorization': f"Bearer {key['key']}"}
+
+        def chat(model):
+            return self.client.post('/v1/chat/completions', headers=auth, json={
+                'model': model, 'messages': [{'role': 'user', 'content': 'hi'}]})
+
+        self.harness.account_behaviors[UID_IN_1] = lambda *_: httpx.Response(
+            400, json={'code': 11102, 'msg': 'service info not found'})
+        self.assertEqual(chat('model-a').status_code, 404)
+        self.harness.account_behaviors[UID_IN_1] = lambda *_: httpx.Response(
+            402, json={'code': 14018, 'msg': 'insufficient credit'})
+        self.assertEqual(chat('model-b').status_code, 503)
+        result = chat('model-a')
+        self.assertEqual(result.status_code, 503)
+        self.assertEqual(result.json()['error']['code'], 'no_healthy_account')
+        status = self.client.get('/api/upstream/status', params={'upstream_id': gid}).json()
+        self.assertEqual(status['cooling'], 1)
+        self.assertEqual(status['healthy'], 0)
+        self.assertEqual(len(self.harness.tencent_hits), 2)
+        self.assertEqual(self.harness.default_upstream_hits, [])
+
     def test_channel_check_falls_back_to_console_path_and_401_refreshes_token(self) -> None:
         """单号在 /v2 遇 11-128 渠道校验时自动切 /console；遇 401 自动用 refreshToken 续期重试。"""
         gid = self._create_same_instance_group('自愈组', self.group_a_dir)
@@ -641,6 +750,57 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(self.harness.default_upstream_hits, [])
 
     # ── 5) 组内无可用账号时绝不越界泄漏到组外 ────────────────────────
+    def test_empty_group_has_no_account_to_backfill(self) -> None:
+        """本地直接拒绝的请求不会出现在默认上游日志中，不能等到超时后误报警。"""
+        gid = self._create_same_instance_group('空分组', self.group_a_dir)
+        key = self._create_key('local-no-account', upstream_id=gid)
+        auth = {'Authorization': f"Bearer {key['key']}"}
+        for path in ('/v1/chat/completions', '/v1/messages', '/v1/responses'):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    body = {'model': 'glm-5.2', 'stream': stream, 'max_tokens': 20,
+                            'messages': [{'role': 'user', 'content': 'hi'}]}
+                    if path == '/v1/responses':
+                        body = {'model': 'glm-5.2', 'stream': stream, 'input': 'hi'}
+                    response = self.client.post(path, headers=auth, json=body)
+                    self.assertEqual(response.status_code, 503)
+                    self.assertNotIn('空分组', response.text)
+                    row = self.client.get('/api/logs').json()['items'][0]
+                    self.assertIsNone(row['account'])
+                    self.assertIs(row['account_expected'], False)
+        self.assertEqual(self.client.get('/api/logs', params={'account': 'none'}).json()['total'], 0)
+        self.assertEqual(self.harness.default_upstream_hits, [])
+        self.assertEqual(self.harness.tencent_hits, [])
+
+    def test_group_diagnostics_keep_account_and_transport_secrets_private(self) -> None:
+        from server.services import grouppool
+
+        gid = self._create_same_instance_group('private-team', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1, nickname='private-user')
+        key = self._create_key('private-test', upstream_id=gid)
+        headers = {'Authorization': f"Bearer {key['key']}"}
+
+        def disconnected(*_):
+            raise httpx.ConnectError('cannot connect to https://user:secret@proxy.internal:8080')
+
+        self.harness.account_behaviors[UID_IN_1] = disconnected
+        for paused in (True, False):
+            for stream in (True, False):
+                with self.subTest(paused=paused, stream=stream):
+                    grouppool.reset_state()
+                    with mock.patch.object(grouppool, '_account_paused', return_value=paused):
+                        response = self.client.post('/v1/chat/completions', headers=headers, json={
+                            'model': 'glm-5.2', 'stream': stream,
+                            'messages': [{'role': 'user', 'content': 'hi'}]})
+                    self.assertEqual(response.status_code, 503)
+                    self.assertNotIn(grouppool.GROUP_ACCOUNT_HEADER, response.headers)
+                    for private in ('private-team', 'private-user', UID_IN_1[:8], 'secret', 'proxy.internal'):
+                        self.assertNotIn(private, response.text)
+                    row = self.client.get('/api/logs').json()['items'][0]
+                    self.assertIn('private-user', row['account'])
+                    self.assertNotIn('secret', row['error'])
+                    self.assertIn('保护性暂停' if paused else '上游连接失败', row['error'])
+
     def test_never_leaks_to_outside_accounts_when_group_has_no_available_account(self) -> None:
         """空分组、全部停用、无对应版本账号、或组内全部故障时，一律报错拒绝，绝不回落默认池。"""
         gid = self._create_same_instance_group('空与故障组', self.group_a_dir)
@@ -888,6 +1048,7 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(r_accts.status_code, 200, r_accts.text)
         accts_data = r_accts.json()
         self.assertTrue(accts_data['pool_available'])
+        self.assertTrue(accts_data['local_group_pool'])
         self.assertEqual({a['uid'] for a in accts_data['accounts']}, {UID_IN_1, UID_IN_2})
         self.assertTrue(all(a['in_pool'] for a in accts_data['accounts']))
 

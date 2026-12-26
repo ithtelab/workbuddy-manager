@@ -52,6 +52,7 @@ import {
   availabilityGroupLabelKey,
   availabilityLabelKey,
   availabilityOf,
+  canCheckin,
   isAccountBanned,
   isLongIdle,
   needsRelogin,
@@ -95,7 +96,7 @@ import {ReloginQueueDialog} from '@/components/common/accounts/ReloginQueue';
 import {ModelProbeDialog} from '@/components/common/accounts/ModelProbeDialog';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
-import {useT} from '@/lib/i18n/provider';
+import {useI18n} from '@/lib/i18n/provider';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
 import {Input} from '@/components/ui/input';
@@ -130,6 +131,7 @@ import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip';
 const PAGE_SIZE_OPTIONS = [20, 25, 50, 100] as const;
 type PageSize = (typeof PAGE_SIZE_OPTIONS)[number];
 const DEFAULT_PAGE_SIZE: PageSize = PAGE_SIZE_OPTIONS[0];
+const EMPTY_GROUPS: UpstreamEndpoint[] = [];
 const PAGE_SIZE_STORAGE_KEY = 'wb.accounts.page-size';
 
 /**
@@ -167,7 +169,7 @@ function moveWithin(
 
 export default function AccountsPage() {
   const {realm, label: realmName} = useRealm();
-  const t = useT();
+  const {t, tp} = useI18n();
   const {isAdmin} = useAuth();
   const [addOpen, setAddOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -257,6 +259,9 @@ export default function AccountsPage() {
    * 所以这里如实记下，并在积分列旁给一句说明（原实现是裸 `catch {}` 吞掉）。
    */
   const [creditsFailed, setCreditsFailed] = useState(false);
+  const [creditsBusy, setCreditsBusy] = useState(false);
+  // 分组切换或整组刷新后，忽略上一轮的响应，避免旧积分和错误提示串组。
+  const creditsGeneration = useRef(0);
 
   /**
    * 账号池 = 这一页的**主数据**，单独一个 hook。
@@ -293,11 +298,13 @@ export default function AccountsPage() {
    * 打不开的分组里。同理它也单独承担自己的失败，不把账号列表拖成错误态。
    */
   const groupList = useAsyncAll({groups: () => upstreamsApi.list()}, []);
+  const {reload: reloadStatus} = poolStatus;
+  const {reload: reloadGroups} = groupList;
 
   /** 账号池；`undefined` = 还没取到（首屏加载中，或它自己失败了） */
   const accounts: Account[] | undefined = values.pool?.accounts;
   const upstream: UpstreamStatus | null = poolStatus.values.upstream ?? null;
-  const groups: UpstreamEndpoint[] = groupList.values.groups?.items || [];
+  const groups = groupList.values.groups?.items ?? EMPTY_GROUPS;
   /**
    * 当前分组的元信息：manageable = 该分组配了本地账号目录（可加 / 移 / 删账号）。
    * 与账号池同一次响应，所以直接从它派生，不再单独存一份（少一处会不同步的状态）。
@@ -318,9 +325,9 @@ export default function AccountsPage() {
    * 移分组…），它们要能区分「写失败」与「写成功但列表没刷上」，后者绝不能报成前者。
    */
   const reloadAll = useCallback(async () => {
-    const [a, b, c] = await Promise.all([reload(), poolStatus.reload(), groupList.reload()]);
+    const [a, b, c] = await Promise.all([reload(), reloadStatus(), reloadGroups()]);
     return a && b && c;
-  }, [reload, poolStatus.reload, groupList.reload]);
+  }, [reload, reloadStatus, reloadGroups]);
 
   // 桌面端登录态状态（切换功能）：是否挂载/可写、当前登录 uid、是否可切回。
   // 只读接口，打开页面与每次切换/切回后刷新一次。
@@ -348,7 +355,8 @@ export default function AccountsPage() {
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
   useEffect(() => {
-    let alive = true;
+    const generation = ++creditsGeneration.current;
+    setCreditsBusy(false);
     // 换分组就换了一套账号，上一组的实时积分/缓存元信息不再适用，先清掉；
     // 否则同一个 uid 在两组的账目会串味。
     setLiveCredits({});
@@ -359,7 +367,7 @@ export default function AccountsPage() {
         // force=false：60 秒内重复打开页面直接命中服务端缓存，
         // 不再每次都全量请求腾讯；命中时界面会明确标注「缓存」
         const r = await accountApi.refreshCredits(false, groupId);
-        if (!alive) return;
+        if (generation !== creditsGeneration.current) return;
         setLiveCredits(
           Object.fromEntries(
             Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
@@ -370,11 +378,11 @@ export default function AccountsPage() {
         // 这次没取到**不是**致命的：上游 /status 自带快照值，界面会照常显示并标注
         // 「上游快照」。但不能像原来那样裸吞——用户会以为快照就是当前余额。
         // 记下来，由积分列旁的一句说明如实交代（见 creditsFailed）。
-        if (alive) setCreditsFailed(true);
+        if (generation === creditsGeneration.current) setCreditsFailed(true);
       }
     })();
     return () => {
-      alive = false;
+      creditsGeneration.current += 1;
     };
   }, [groupId]);
 
@@ -387,16 +395,18 @@ export default function AccountsPage() {
   // 心跳同时刷**上游状态**（poolStatus）：只刷账号池的话，页头那组「可用 / 冷却」
   // 会停在进页面那一刻；账号行内的冷却来自 pool 的合并结果，本来就会刷。
   const heartbeatReload = useCallback(
-    () => { void reload(); void poolStatus.reload(); },
-    [reload, poolStatus.reload]);
+    () => { void reload(); void reloadStatus(); },
+    [reload, reloadStatus]);
   useHeartbeat(heartbeatReload, 30000);
 
-  /** 刷新所有账号的实时积分（直接向腾讯查询，非上游缓存值） */
-  const [creditsBusy, setCreditsBusy] = useState(false);
-  const refreshCredits = useCallback(async () => {
+  /** 自动查询失败时按原权限重试，只有管理员主动刷新才强制查询上游。 */
+  const refreshCredits = useCallback(async (force: boolean) => {
+    const generation = ++creditsGeneration.current;
     setCreditsBusy(true);
     try {
-      const r = await accountApi.refreshCredits(true, groupId);
+      const r = await accountApi.refreshCredits(force, groupId);
+      if (generation !== creditsGeneration.current) return;
+      setCreditsFailed(false);
       setLiveCredits(
         Object.fromEntries(
           Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
@@ -409,17 +419,19 @@ export default function AccountsPage() {
         notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail', {ok: r.succeeded, total: r.total}));
       }
     } catch (e) {
-      notify.err(errText(e));
+      if (generation === creditsGeneration.current) notify.err(errText(e));
     } finally {
-      setCreditsBusy(false);
+      if (generation === creditsGeneration.current) setCreditsBusy(false);
     }
-  }, [groupId]);
+  }, [groupId, t]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
+    const generation = creditsGeneration.current;
     setCreditsBusy(true);
     try {
       const r = await accountApi.refreshCredits(true, groupId, file);
+      if (generation !== creditsGeneration.current) return;
       const num = Object.fromEntries(
         Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
       );
@@ -433,9 +445,9 @@ export default function AccountsPage() {
           {ok: r.succeeded, total: r.total}));
       }
     } catch (e) {
-      notify.err(errText(e));
+      if (generation === creditsGeneration.current) notify.err(errText(e));
     } finally {
-      setCreditsBusy(false);
+      if (generation === creditsGeneration.current) setCreditsBusy(false);
     }
   }, [groupId, t]);
 
@@ -445,15 +457,27 @@ export default function AccountsPage() {
     setRefreshTokensBusy(true);
     try {
       const r = await accountApi.refreshAllTokens(groupId);
-      if (r.succeeded === r.total) {
+      const counts = {ok: r.succeeded, total: r.total};
+      const pending = r.succeeded > 0 && r.reload_required !== false && !r.reload_triggered;
+      if (!r.total) {
+        notify.info(t('dashboard.noAccounts'));
+      } else if (r.succeeded === r.total && !pending) {
         notify.ok(
           t('accounts.refreshTokensDone'),
-          t('accounts.refreshTokensDoneDetail', {ok: r.succeeded, total: r.total}),
+          r.reload_triggered ? t('accounts.refreshTokensDoneDetail', counts)
+            : t('accounts.refreshTokensPartialDetail', counts),
         );
       } else {
+        // 写入新凭证与上游重载是两步。网络或限流也会造成部分失败，
+        // 不能一律提示重新登录。这里只展示首条失败原因，不展开整个账号清单。
+        const failed = r.total - r.succeeded;
         notify.warn(
-          t('accounts.refreshTokensPartial', {failed: r.total - r.succeeded}),
-          t('accounts.refreshTokensPartialDetail', {ok: r.succeeded, total: r.total}),
+          failed ? t('accounts.refreshTokensPartial', {failed}) : t('accounts.refreshTokensDone'),
+          [
+            t('accounts.refreshTokensPartialDetail', counts),
+            pending && t('accounts.refreshTokensReloadPending'),
+            r.results?.find((result) => !result.ok)?.message,
+          ].filter(Boolean).join(' '),
         );
       }
       await reloadAll();
@@ -462,7 +486,7 @@ export default function AccountsPage() {
     } finally {
       setRefreshTokensBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, t]);
 
   /** 批量签到：逐账号记录结果 */
   const checkinAll = useCallback(async () => {
@@ -509,7 +533,7 @@ export default function AccountsPage() {
     } finally {
       setCheckinAllBusy(false);
     }
-  }, [reloadAll, groupId]);
+  }, [reloadAll, groupId, t]);
 
   /**
    * 将本地 auths 文件与上游账号池状态按 uid 合并。
@@ -520,27 +544,17 @@ export default function AccountsPage() {
    */
   const merged = useMemo(() => mergePoolStatus(accounts ?? [], upstream), [accounts, upstream]);
 
-  /**
-   * 当前分组是不是和默认分组**共用同一套上游实例**（地址相同）。
-   *
-   * 用户反馈（issue #94）：把账号「移动到分组」之后，切到那一组看，账号一律显示
-   * 「未加载」——在那组里新扫码加的号也一样。这不是加载失败，而是这种分组的必然
-   * 结果：面板把账号文件放进了这一组的目录，而**上游只读默认分组的账号目录**，
-   * 所以那些号根本不在池子里：转发选不中、签到也不行。
-   *
-   * 判定只看地址：地址相同 = 同一套实例（api_key 留空时后端本就沿用默认那把，
-   * 见 upstreamsvc.forward_api_key）。要真正分开账号池得在服务器上再部署一套
-   * workbuddy2api —— 面板不替用户改部署，但必须**在这里把原因说清楚**，
-   * 否则「未加载」看起来像坏了，用户会一直重扫码、重试。
-   */
+  // 以实际执行选号的后端为准，包括 localhost 与回环地址、目录别名。
+  // 旧版本未返回该字段时，仅在同址且目录明确独立时说明本地组的启停规则。
   const sharedInstance = useMemo(() => {
     if (groupId == null) return false;             // 默认分组自己不算
+    if (typeof values.pool?.local_group_pool === 'boolean') return values.pool.local_group_pool;
     const cur = groups.find((g) => g.id === groupId);
     const def = groups.find((g) => g.is_default);
-    if (!cur || !def) return false;
+    if (!cur?.auth_dir || !def || cur.auth_dir === def.auth_dir) return false;
     const addr = String(cur.base_url || '').trim();
     return addr !== '' && addr === String(def.base_url || '').trim();
-  }, [groupId, groups]);
+  }, [groupId, groups, values.pool?.local_group_pool]);
 
   /**
    * 按当前版本过滤。
@@ -813,22 +827,11 @@ export default function AccountsPage() {
     setPage(1);
   }
 
-  /**
-   * 今天还没签到的账号数 —— 「全部签到」按钮据此显示与禁用。
-   *
-   * 判据与签到按钮的**可见条件**保持一致（支持签到、且未被面板停用）。CN 与
-   * global 个人账号都支持签到；企业账号不支持。面板停用的账号已完全退出账号池、
-   * 签到也跟着停了，把它算进「待签到」会让按钮牌子上永远留着一个点不掉、也签不了的数字。
-   */
+  // 「全部签到」覆盖当前分组的两个版本，不受页面筛选影响。手动停用和
+  // 不参与定时任务的账号可逐个签，但批量会跳过，不计入按钮上的待签数。
   const pendingCheckin = useMemo(
-    () =>
-      visible.filter(
-        (a) =>
-          a.checkin_supported !== false &&
-          a.disabled_by_panel !== true &&
-          a.checkin_today == null,
-      ).length,
-    [visible],
+    () => merged.filter((a) => canCheckin(a, 'batch') && a.checkin_today == null).length,
+    [merged],
   );
 
   /** 可尝试重登修复的账号数，不含上游封禁。 */
@@ -895,7 +898,8 @@ export default function AccountsPage() {
           [uid]: {...prev[uid], cached: false, cache_age: null, expiries: res.expiries},
         }));
       }
-      (ok ? notify.ok : notify.err)(ok && preferOkMsg ? okMsg : (res.message || okMsg));
+      const message = res.message && !(ok && preferOkMsg) ? tp(res.message) : okMsg;
+      (ok ? notify.ok : notify.err)(message);
       await reloadAll();
       void loadDesktopStatus();
       window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
@@ -994,7 +998,7 @@ export default function AccountsPage() {
       // 不需要再手工调一次（手工调反而会用**旧的** groupId 打一次废请求）。
       setGroupId(null);
       // 被删掉的那个分组得从切换条上消失——分组清单是另一个 hook，单独刷。
-      await groupList.reload();
+      await reloadGroups();
     } catch (e) {
       notify.err(errText(e));
     }
@@ -1085,8 +1089,7 @@ export default function AccountsPage() {
       );
     }
     if (tier === 'needsRelogin') {
-      // 登录态被上游作废（billing 连续 401）。这是**能直接修**的状态：
-      // 重新扫码即可。用玫红而不是中性灰——它确实需要用户动手。
+      // 先刷新令牌，确认授权失效再重新扫码。明确的账号限制另有提示。
       return (
         <Badge
           variant="secondary"
@@ -1273,6 +1276,9 @@ export default function AccountsPage() {
     // 「需重登」优先于任何余额：实时值可能是失效前查到的旧数，单账号刷新失败
     // 时也不会被删掉；继续展示数字会让人以为账号还能用（2026-11-28 审查）。
     if (a.needs_relogin) {
+      if (availabilityOf(a) !== 'needsRelogin') {
+        return <span className="text-xs text-muted-foreground">—</span>;
+      }
       return (
         <span
           className="text-xs text-rose-600 dark:text-rose-400"
@@ -1286,16 +1292,9 @@ export default function AccountsPage() {
     const live = liveCredits[a.uid];
     const value = live ?? a.credits;
     if (value === null || value === undefined) {
-      // 登录态失效时余额本来就不可信：别用「上游尚未返回积分」那套说法，
-      // 它会把人引向「上游不可达」，而真正要做的动作是重新登录。
       return (
-        <span
-          className={`text-xs ${a.needs_relogin ? 'text-rose-600 dark:text-rose-400' : 'text-muted-foreground'}`}
-          title={a.needs_relogin
-            ? t('accounts.badgeNeedsReloginTitle')
-            : t('accounts.creditsNoneTitle')}
-        >
-          {a.needs_relogin ? t('accounts.badgeNeedsRelogin') : '—'}
+        <span className="text-xs text-muted-foreground" title={t('accounts.creditsNoneTitle')}>
+          —
         </span>
       );
     }
@@ -1431,8 +1430,8 @@ export default function AccountsPage() {
   /** 单账号操作按钮组 */
   function renderActions(a: Account) {
     const busy = busyFile === a.file;
-    // 个人账号（CN 与 global）都支持签到；企业账号的 checkin_supported=false。
-    const canCheckin = a.checkin_supported !== false;
+    // 单签不要求重新启用转发，仍检查系统禁用、会话失效与保护暂停。
+    const checkinAllowed = canCheckin(a, 'single');
     // 活动任务仍是国内版专属；不能跟着签到一起对国际版放开。
     const canRunTasks = (a.realm ?? 'cn') === 'cn';
     // 今天已经签过：按钮转为「已签到」并禁用。
@@ -1441,8 +1440,10 @@ export default function AccountsPage() {
     // 把真正的失败记录挤下去。后端另有一道拦截（不发请求），这里是让用户
     // 一眼看出「不用再点了」，而不是点了之后才知道。
     const checkinDone = a.checkin_today != null;
-    // 本面板改名停用（issue #21）：账号已完全退出账号池，签到等任务也随之停掉，
-    // 所以隐藏其它操作（它们对这个号已无意义）。
+    const checkinTitle = checkinDone
+      ? t('accounts.checkinDoneTitle', {at: fmtDateTime(a.checkin_today as number)})
+      : checkinAllowed ? t('accounts.checkin') : t('accounts.checkinUnavailable');
+    // 本面板改名停用（issue #21）：账号退出上游账号池，仍可由面板手动单签。
     const paused = a.disabled_by_panel === true;
     // 上游状态位停用（issue #45）：**任务照常执行**是这条路的重点，所以签到 /
     // 测试 / 刷新 Token 这些操作仍然可用、也必须仍然可见——否则用户会以为
@@ -1451,7 +1452,7 @@ export default function AccountsPage() {
     // 上游**系统自动禁用**（12153 连败 / 11140 被封）：也不在选号池里
     // （`healthy()` 直接 false），但 `manual_disabled` 是 false。
     const autoDisabled = a.disabled === true;
-    // `off` = **完全退出账号池**：隐藏签到 / 测试 / 刷新这些操作（对这个号已无意义）。
+    // 改名停用仍隐藏测试 / 刷新等操作。
     // 注意自动禁用**不算**——它的账号文件仍被上游加载、凭证仍然有效，测试/刷新
     // 恰恰是排查它为什么坏的手段（用户就是靠「连通性测试通过」确认凭证没问题的）。
     const off = paused || viaBit;
@@ -1522,10 +1523,7 @@ export default function AccountsPage() {
             }
           />
         </Button>
-        {/* 临时停用 / 启用（issue #21、#45）。放在最前：它是最轻的「止血」动作——
-            某个号在拖后腿（一直失败、触发风控）时，先停用它比删掉更合适
-            （删除会丢凭证、只能重新扫码；停用是可逆的）。 */}
-        {(!off || viaBit) && canCheckin && (
+        {a.checkin_supported !== false && (
           <Button
             variant="ghost"
             size="icon"
@@ -1535,12 +1533,9 @@ export default function AccountsPage() {
                 ? 'text-emerald-600 hover:text-emerald-600 disabled:opacity-100 dark:text-emerald-400'
                 : '')
             }
-            title={
-              checkinDone
-                ? t('accounts.checkinDoneTitle', {at: fmtDateTime(a.checkin_today as number)})
-                : t('accounts.checkin')
-            }
-            disabled={busy || checkinDone}
+            title={checkinTitle}
+            aria-label={checkinTitle}
+            disabled={busy || checkinDone || !checkinAllowed}
             onClick={() => run(a.file, () => accountApi.checkin(a.file, groupId),
                                t('accounts.opDone'))}
           >
@@ -1815,7 +1810,7 @@ export default function AccountsPage() {
                 size="sm"
                 variant="outline"
                 className="rounded-full"
-                onClick={refreshCredits}
+                onClick={() => void refreshCredits(true)}
                 disabled={creditsBusy || !visible.length}
                 title={t('accounts.refreshCreditsTitle')}
               >
@@ -1855,14 +1850,6 @@ export default function AccountsPage() {
                 <span className="sm:hidden">{t('accounts.probeShort')}</span>
               </Button>
             )}
-            {/* 「全部签到」对 CN 与 global 都显示：两边个人账号都支持每日签到；
-                企业账号由后端 checkin_supported 标记跳过，不进待签数。 */}
-            {/* 「全部签到」反映当天状态：
-                · 还有待签的 → 文案回到「全部签到」，并带上待签数（不用点进去数）
-                · 今天都签过了 → 文案变「今日已签」并禁用。禁用比「点了提示已签到」
-                  更好：重复点击本来就不该发生，让按钮自己说出原因，比点完再报错省一次往返。
-                判据 pendingCheckin 与每行签到按钮的可见条件一致，不会出现
-                「按钮说还有 1 个、列表里却找不到那个号」的矛盾。 */}
             {isAdmin && (
               <Button
                 size="sm"
@@ -1999,8 +1986,7 @@ export default function AccountsPage() {
         </p>
       )}
 
-      {/* 分组和默认分组共用一套上游实例 → 这一组的账号不会被加载。不解释的话，
-          「未加载」看起来像坏了：用户会反复重扫码、重试（issue #94）。 */}
+      {/* 同址独立目录的停用方式与上游管理接口不同。 */}
       {sharedInstance && (
         <div className="flex items-start gap-2.5 rounded-2xl bg-amber-500/10 px-3.5 py-3 ring-1 ring-amber-500/20">
           <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
@@ -2025,13 +2011,16 @@ export default function AccountsPage() {
         <LoadError message={t('accounts.refreshFailed')} onRetry={reload} />
       )}
       {upstreamFailed && (
-        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reload} />
+        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reloadStatus} />
       )}
       {groupsFailed && (
-        <LoadError message={t('accounts.groupsFailed')} onRetry={groupList.reload} />
+        <LoadError message={t('accounts.groupsFailed')} onRetry={reloadGroups} />
       )}
       {creditsFailed && (
-        <LoadError message={t('accounts.creditsAutoFailed')} onRetry={refreshCredits} />
+        <LoadError
+          message={t('accounts.creditsAutoFailed')}
+          onRetry={creditsBusy ? undefined : () => void refreshCredits(false)}
+        />
       )}
 
       {/* 账号池：首屏还没取到就渲染骨架，取不到就给错误态 + 重试。
@@ -2490,7 +2479,7 @@ export default function AccountsPage() {
           // 新分组建好就切过去看它（`groupId` 进主数据的 deps，一改自动重取）；
           // 分组清单要单独刷，否则新建的分组不会出现在切换条上。
           if (item && item.id != null) setGroupId(item.id);
-          void groupList.reload();
+          void reloadGroups();
         }}
       />
       <AccountNoteDialog

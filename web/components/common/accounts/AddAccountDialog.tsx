@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useLayoutEffect, useRef, useState} from 'react';
 import {QRCodeSVG} from 'qrcode.react';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
@@ -109,7 +109,7 @@ export function AddAccountDialog({
   onOpenChange,
   onSuccess,
   upstreamId,
-  target,
+  target: requestedTarget,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
@@ -121,6 +121,18 @@ export function AddAccountDialog({
 }) {
   const t = useT();
   const [phase, setPhase] = useState<Phase>('loading');
+  // 成功后账号列表会立刻刷新，刚恢复的账号可能离开重登队列。当前弹窗应保留
+  // 本次结果，不能因为队列自动前移就替下一人（或空队列下的新增流程）再发一张码。
+  const [completed, setCompleted] = useState<{
+    target: ReloginTarget;
+    upstreamId?: number | null;
+  } | null>(null);
+  const lockedTarget = completed && completed.upstreamId === upstreamId ? completed.target : null;
+  const target = lockedTarget ?? requestedTarget;
+  useLayoutEffect(() => {
+    setCompleted(null);
+  }, [open, upstreamId]);
+
   /** 版本：重登时跟目标账号，添加时跟全站切换（国际版要选地区） */
   const {realm: uiRealm, label: uiRealmName} = useRealm();
   const realm: Realm = target?.realm ?? uiRealm;
@@ -146,174 +158,177 @@ export function AddAccountDialog({
    * 那本来就该是同一个号，所以不计入。
    */
   const [reuseNotice, setReuseNotice] = useState(false);
-  const stateRef = useRef('');
-  const timerRef = useRef<number | null>(null);
-  /** 上一次 poll 是否还在飞：单次超过 2 秒时避免请求叠加 */
-  const pollingRef = useRef(false);
-  /** 连续轮询失败次数：偶发抖动不该打断用户，持续失败才报出来 */
-  const failsRef = useRef(0);
-  /**
-   * 当前这轮轮询的 tick 函数。
-   *
-   * 存成 ref 是为了让 `visibilitychange` 监听器能拿到最新那份 —— 与 timer
-   * 同生共死，避免「切回来时调用了一个已被 stopPoll 作废的闭包」。
-   */
-  const tickRef = useRef<(() => void) | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const targetUid = target?.uid;
+  const regionCode = realm === 'global' ? region || undefined : undefined;
+  // 用户改昵称、界面语言或父组件重渲染时只更新显示与回调，不重新申请二维码。
+  const latest = useRef({onOpenChange, onSuccess, t, target});
+  useLayoutEffect(() => {
+    latest.current = {onOpenChange, onSuccess, t, target};
+  });
 
-  const stopPoll = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-    // 一并摘掉唤醒监听：否则弹窗关掉后，切标签页/点页面仍会去调用已作废的
-    // tick（轻则白发请求，重则对着已关闭的弹窗 setState）。
-    // 与 start() 里用的是同一个列表，漏摘一个就是内存泄漏 + 白发请求。
-    if (tickRef.current !== null) {
-      wakeEvents().forEach(([target, event]) =>
-        target.removeEventListener(event, tickRef.current!),
-      );
-      tickRef.current = null;
-    }
-    pollingRef.current = false;
-  }, []);
-
-  useEffect(() => {
-    if (!open) { setRoutesReady(false); return; }
-    let active = true;
+  useLayoutEffect(() => {
     setRoutesReady(false);
+    if (!open) return;
+    let active = true;
+    setProxyRoutes([]);
     setRouteError('');
-    accountApi.proxies().then((data) => {
+    async function loadRoutes() {
+      // 严格模式会在首次挂载时立即清理再运行，只让仍有效的那次查询线路。
+      await Promise.resolve();
       if (!active) return;
-      setProxyRoutes(data.routes);
-      setProxy(data.default || '');
+      try {
+        const data = await accountApi.proxies();
+        if (!active) return;
+        setProxyRoutes(data.routes);
+        setProxy(data.default || '');
+      } catch (error) {
+        if (!active) return;
+        // 线路拉取失败时允许直连扫码，错误仍留在上方。
+        setRouteError(errText(error));
+        setProxy('');
+      }
       setRoutesReady(true);
-    }).catch((error) => {
-      if (!active) return;
-      setRouteError(errText(error));
-      // 线路表只是一个可选出口：拉取失败不该把「加账号」卡死，否则二维码
-      // 永远不出现、弹窗看起来像在无限加载。退回直连继续扫码，错误仍留在上方。
-      setProxy('');
-      setRoutesReady(true);
-    });
+    }
+    void loadRoutes();
     return () => { active = false; };
   }, [open]);
 
-  const start = useCallback(async () => {
-    stopPoll();
-    failsRef.current = 0;
+  // 每轮扫码独占 state、计时器与并发锁。新参数提交时先作废上一轮，
+  // 迟回的 start/poll（包括异常和 finally）都不能干预新弹窗。
+  useLayoutEffect(() => {
+    if (!open) return;
     setPhase('loading');
-    setMessage(t('addAccount.requesting'));
+    setMessage(latest.current.t('addAccount.requesting'));
     setAuthUrl('');
     setReuseNotice(false);
-    try {
-      // region 一起发：服务端要替这张码盯着（前端被节流也不影响），而地区
-      // 登记必须在落盘前完成，它那条路径读不到弹窗里的 state，只能在这里给。
-      const data = await accountApi.start(realm, upstreamId, region || undefined, proxy,
-                                          target?.uid);
-      stateRef.current = data.state;
-      setAuthUrl(data.authUrl);
-      setPhase('waiting');
-      setMessage(t('addAccount.waiting'));
+    if (!routesReady) return;
 
-      const tick = async () => {
-        // 标签页在后台就不查：浏览器本来也会把定时器节流到约 1 次/分钟，
-        // 与其让它零星触发，不如等用户切回来时补一次（与 useHeartbeat 同口径）。
-        // 判断放在 tick 内部而不是调用处 —— 因为 visibilitychange 在**隐藏与
-        // 显示时都会触发**，放外面的话「切走」那一下也会白发一次请求。
-        if (document.hidden) return;
-        if (pollingRef.current) return;  // 上一次还没回来，跳过本轮
-        pollingRef.current = true;
-        try {
-          const res = await accountApi.poll(stateRef.current, realm, region || undefined,
-                                            upstreamId);
-          // 拿到任何一次正常响应就清零：计数要表达的是「**连续**失败」，
-          // 而不是「累计失败了几次」。不清零的话，几分钟内零散抖三次
-          // （每次之间都恢复正常）也会触发中断，把一次正常的扫码打断。
-          failsRef.current = 0;
-          if (res.status === 'success') {
-            stopPoll();
-            // 重登：凭证写进去了，但上游的「系统禁用」位只有 revive 能清。
-            // 这一步失败（管理接口没开 / api_key 不对 / 账号被封禁）时以前只写
-            // 一行日志，界面上什么也没有 —— 用户看到的就是「重登成功了，可它还
-            // 在重登队列里」。现在把原因原样摆出来，并保留重试入口。
-            const revive = res.revive;
-            if (revive && !revive.ok) {
-              setPhase('reviveFailed');
-              setMessage(revive.pending
-                ? t('addAccount.revivePending')
-                : t('addAccount.reviveStillDisabled', {reason: revive.message || ''}));
-              // 账号本身已落盘，列表必须刷新（凭证确实是新的）
-              window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
-              onSuccess?.();
-              return;
-            }
-            setPhase('success');
-            const accountName = res.nickname || res.uid || '';
-            // 「添加账号」却拿回了池子里已有的号 → 几乎只可能是授权页复用了
-            // 浏览器里的登录态（issue #480）。重登本来就该是同一个号，不算。
-            const reused = !!res.updated && !target?.uid;
-            setReuseNotice(reused);
-            setMessage(
-              res.updated
-                ? t('addAccount.successUpdated', {name: accountName})
-                : t('addAccount.success', {name: accountName}),
-            );
-            notify.ok(
-              t('addAccount.success', {name: accountName}),
-              res.realm === 'global'
-                ? t('addAccount.successGlobal')
-                : res.updated
-                  ? t('addAccount.successToken')
-                  : t('addAccount.successCheckin'),
-            );
+    let active = true;
+    let state: string;
+    let polling = false;
+    let failures = 0;
+    let timer: number | undefined;
+    let closeTimer: number | undefined;
+    const stopPoll = () => {
+      if (timer === undefined) return;
+      window.clearInterval(timer);
+      timer = undefined;
+      wakeEvents().forEach(([target, event]) => target.removeEventListener(event, tick));
+    };
+
+    const tick = async () => {
+      // 标签页在后台就不查：浏览器本来也会把定时器节流到约 1 次/分钟，
+      // 与其让它零星触发，不如等用户切回来时补一次（与 useHeartbeat 同口径）。
+      // 判断放在 tick 内部而不是调用处 —— 因为 visibilitychange 在**隐藏与
+      // 显示时都会触发**，放外面的话「切走」那一下也会白发一次请求。
+      if (!active || timer === undefined || document.hidden) return;
+      if (polling) return;  // 上一次还没回来，跳过本轮
+      polling = true;
+      try {
+        const res = await accountApi.poll(state, realm, regionCode, upstreamId);
+        if (!active) return;
+        const {t, target, onSuccess} = latest.current;
+        // 拿到任何一次正常响应就清零：计数要表达的是「**连续**失败」，
+        // 而不是「累计失败了几次」。不清零的话，几分钟内零散抖三次
+        // （每次之间都恢复正常）也会触发中断，把一次正常的扫码打断。
+        failures = 0;
+        if (res.status === 'success') {
+          stopPoll();
+          if (target) setCompleted({target, upstreamId});
+          // 重登：凭证写进去了，但上游的「系统禁用」位只有 revive 能清。
+          // 这一步失败（管理接口没开 / api_key 不对 / 账号被封禁）时以前只写
+          // 一行日志，界面上什么也没有 —— 用户看到的就是「重登成功了，可它还
+          // 在重登队列里」。现在把原因原样摆出来，并保留重试入口。
+          const revive = res.revive;
+          if (revive && !revive.ok) {
+            setPhase('reviveFailed');
+            setMessage(revive.pending
+              ? t('addAccount.revivePending')
+              : t('addAccount.reviveStillDisabled', {reason: revive.message || ''}));
+            // 账号本身已落盘，列表必须刷新（凭证确实是新的）
             window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
             onSuccess?.();
-            // 复用了旧登录态时不自动关窗：那句「请换新链接 + 无痕窗口」只显示
-            // 1.6 秒等于没写，用户下次照样看到「导入的还是原来那个号」。
-            if (!reused) window.setTimeout(() => onOpenChange(false), 1600);
-          } else if (res.status === 'expired') {
-            // 真过了有效期（5 分钟）：重新取一张码才是对的
-            stopPoll();
-            setPhase('error');
-            setMessage(t('addAccount.qrExpired'));
-          } else if (res.status === 'invalid') {
-            // 与「过期」分开报：state 不在缓存里意味着**服务端重启过**
-            // （或部署成多进程），二维码本身没问题。以前两者共用一句
-            // 「二维码已失效」，用户会一直重扫却怎么都不成功（issue #26）。
-            stopPoll();
-            setPhase('error');
-            setMessage(t('addAccount.stateLost'));
-          } else if (res.status === 'realm_mismatch') {
-            stopPoll();
-            setPhase('error');
-            setMessage(t('addAccount.realmMismatch'));
-          } else if (res.status === 'account_mismatch') {
-            // 扫的是另一个账号：服务端没落盘（也不该落），目标账号原封不动。
-            // 直接说清「扫到的是谁、要的是谁」，否则用户只会重复同一个动作。
-            stopPoll();
-            setPhase('error');
-            setMessage(t('addAccount.accountMismatch', {
-              got: res.nickname || res.uid || '?',
-              want: target?.nickname || res.expected_name || res.expected_uid || '?',
-            }));
+            return;
           }
-        } catch (e) {
-          // 不再静默吞掉：轮询出错（落盘失败 / 网络抖动 / 上游超时）以前会被
-          // 丢弃并继续轮询，最后必然走到「二维码已失效」——把真实原因藏了起来。
-          // 现在连续失败到阈值就报出来，并保留重试入口。
-          failsRef.current += 1;
-          if (failsRef.current >= POLL_FAIL_LIMIT) {
-            stopPoll();
-            setPhase('error');
-            setMessage(errText(e));
+          setPhase('success');
+          const accountName = res.nickname || res.uid || '';
+          // 「添加账号」却拿回了池子里已有的号 → 几乎只可能是授权页复用了
+          // 浏览器里的登录态（issue #480）。重登本来就该是同一个号，不算。
+          const reused = !!res.updated && !target?.uid;
+          setReuseNotice(reused);
+          setMessage(
+            res.updated
+              ? t('addAccount.successUpdated', {name: accountName})
+              : t('addAccount.success', {name: accountName}),
+          );
+          notify.ok(
+            t('addAccount.success', {name: accountName}),
+            res.realm === 'global'
+              ? t('addAccount.successGlobal')
+              : res.updated
+                ? t('addAccount.successToken')
+                : t('addAccount.successCheckin'),
+          );
+          // 复用了旧登录态时不自动关窗：那句「请换新链接 + 无痕窗口」只显示
+          // 1.6 秒等于没写，用户下次照样看到「导入的还是原来那个号」。
+          if (!reused) {
+            closeTimer = window.setTimeout(() => {
+              if (active) latest.current.onOpenChange(false);
+            }, 1600);
           }
-        } finally {
-          pollingRef.current = false;
+          window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
+          onSuccess?.();
+        } else if (res.status === 'expired') {
+          // 真过了有效期（5 分钟）：重新取一张码才是对的
+          stopPoll();
+          setPhase('error');
+          setMessage(t('addAccount.qrExpired'));
+        } else if (res.status === 'invalid') {
+          // 与「过期」分开报：state 不在缓存里意味着**服务端重启过**
+          // （或部署成多进程），二维码本身没问题。以前两者共用一句
+          // 「二维码已失效」，用户会一直重扫却怎么都不成功（issue #26）。
+          stopPoll();
+          setPhase('error');
+          setMessage(t('addAccount.stateLost'));
+        } else if (res.status === 'realm_mismatch') {
+          stopPoll();
+          setPhase('error');
+          setMessage(t('addAccount.realmMismatch'));
+        } else if (res.status === 'account_mismatch') {
+          // 扫的是另一个账号：服务端没落盘（也不该落），目标账号原封不动。
+          // 直接说清「扫到的是谁、要的是谁」，否则用户只会重复同一个动作。
+          stopPoll();
+          setPhase('error');
+          setMessage(t('addAccount.accountMismatch', {
+            got: res.nickname || res.uid || '?',
+            want: target?.nickname || res.expected_name || res.expected_uid || '?',
+          }));
         }
-      };
+      } catch (e) {
+        if (!active) return;
+        // 不再静默吞掉：轮询出错（落盘失败 / 网络抖动 / 上游超时）以前会被
+        // 丢弃并继续轮询，最后必然走到「二维码已失效」——把真实原因藏了起来。
+        // 现在连续失败到阈值就报出来，并保留重试入口。
+        failures += 1;
+        if (failures >= POLL_FAIL_LIMIT) {
+          stopPoll();
+          setPhase('error');
+          setMessage(errText(e));
+        }
+      } finally {
+        polling = false;
+      }
+    };
 
-      tickRef.current = tick;
-      timerRef.current = window.setInterval(tick, 2000);
+    // 仅国际版传地区。服务端也会轮询这张码，地区登记必须在落盘前完成。
+    accountApi.start(realm, upstreamId, regionCode, proxy, targetUid).then((data) => {
+      if (!active) return;
+      state = data.state;
+      setAuthUrl(data.authUrl);
+      setPhase('waiting');
+      setMessage(latest.current.t('addAccount.waiting'));
+      timer = window.setInterval(tick, 2000);
       // **兜底不能只挂可见性**：「切回标签页立即补一次」挂在 visibilitychange 上，
       // 但 Chrome 对**被遮挡**的窗口（授权页盖住面板就是这样）会节流定时器——
       // 实测 2 秒降到约 1 分钟一次——而 document.hidden 仍是 false、
@@ -324,23 +339,17 @@ export function AddAccountDialog({
       // 检测本身已经在服务端跑了（见 server/routers/accounts.py 的说明），
       // 这里只是去读结果，所以补得越勤也只是读一次内存。
       wakeEvents().forEach(([target, event]) => target.addEventListener(event, tick));
-    } catch (e) {
+    }).catch((e) => {
+      if (!active) return;
       setPhase('error');
       setMessage(errText(e));
-    }
-  }, [onOpenChange, onSuccess, stopPoll, realm, region, proxy, t, upstreamId,
-      target?.uid]);
-
-  useEffect(() => {
-    if (open && routesReady) {
-      start();
-    } else {
+    });
+    return () => {
+      active = false;
       stopPoll();
-    }
-    return stopPoll;
-    // 版本或地区变化时重新申请：扫码码是绑定端点的，旧码不能跨版本用
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, realm, region, upstreamId, proxy, routesReady, target?.uid]);
+      if (closeTimer !== undefined) window.clearTimeout(closeTimer);
+    };
+  }, [open, realm, regionCode, upstreamId, proxy, routesReady, targetUid, attempt]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -389,7 +398,7 @@ export function AddAccountDialog({
           {proxyRoutes.length > 0 && (
             <div className="w-full space-y-1.5">
               <div className="text-[11px] font-medium">{t('accounts.proxyLine')}</div>
-              <Select value={proxy ? `route:${proxy}` : 'default'} disabled={!routesReady}
+              <Select value={proxy ? `route:${proxy}` : 'default'} disabled={!routesReady || !!lockedTarget}
                       onValueChange={(value) => setProxy(value === 'default' ? '' : value.slice(6))}>
                 <SelectTrigger className="h-9 w-full rounded-full text-xs" aria-label={t('accounts.proxyLine')}>
                 <SelectValue />
@@ -408,7 +417,7 @@ export function AddAccountDialog({
           {realm === 'global' && (
             <div className="w-full space-y-1.5">
               <div className="text-[11px] font-medium">{t('addAccount.regionLabel')}</div>
-              <Select value={region} onValueChange={setRegion}>
+              <Select value={region} disabled={!!lockedTarget} onValueChange={setRegion}>
                 <SelectTrigger className="h-9 w-full rounded-full text-xs" aria-label={t('addAccount.regionLabel')}>
                   <SelectValue placeholder={t('addAccount.regionPlaceholder')} />
                 </SelectTrigger>
@@ -513,7 +522,7 @@ export function AddAccountDialog({
               {t('common.cancel')}
             </Button>
             {(phase === 'error' || reuseNotice) && (
-              <Button className="flex-1 rounded-full" onClick={start}>
+              <Button className="flex-1 rounded-full" onClick={() => setAttempt(attempt + 1)}>
                 {t('addAccount.retry')}
               </Button>
             )}

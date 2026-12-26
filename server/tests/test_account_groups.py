@@ -148,6 +148,7 @@ class GroupScopeTest(_GroupCase):
         self.assertEqual(out['upstream']['id'], self.g1)
         self.assertFalse(out['upstream']['is_default'])
         self.assertFalse(out['pool_available'])
+        self.assertFalse(out['local_group_pool'])
         # 状态也必须是**问该分组**的上游实例（而不是默认那个）
         self.assertEqual(st.await_args.kwargs['base_url'], 'http://127.0.0.1:7991')
 
@@ -518,16 +519,7 @@ class MoveFilenameTraversalTest(_GroupCase):
 
 
 class SharedInstanceHintTest(unittest.TestCase):
-    """与默认分组同址的分组，界面必须**就地说明**账号为什么一直「未加载」。
-
-    用户反馈（issue #94 问题 1）：把账号移动到新分组后，切过去看见的状态是
-    「未加载」，在该组里重新扫码加的号也一样。这不是故障，而是这种分组的必然
-    结果 —— 上游只读它自己那份账号目录，面板把文件放进这一组，上游根本不会加载。
-    界面若不解释，用户只会反复扫码、反复重试（报告者就是这么做的）。
-
-    这里用源码级断言钉住「解释确实存在」，因为要真浏览器才跑得出的行为测试
-    成本高：横幅本身在验收脚本里看得到（dev/verify_account_groups.mjs）。
-    """
+    """#510 后，同址独立目录由面板提供组选路。横幅说明本地启停方式。"""
 
     PAGE = (Path(__file__).resolve().parents[2] / 'web' / 'app' / '(main)'
             / 'accounts' / 'page.tsx')
@@ -535,8 +527,8 @@ class SharedInstanceHintTest(unittest.TestCase):
     def test_page_detects_a_shared_instance(self) -> None:
         src = self.PAGE.read_text(encoding='utf-8')
         self.assertIn('sharedInstance', src, '账号页没有检测「与默认分组同址」')
-        # 只看地址：api_key 留空时后端本就沿用默认那把（见 upstreamsvc.forward_api_key），
-        # 所以「地址相同」= 同一套实例，判据不能更宽也不能更窄。
+        self.assertIn('values.pool?.local_group_pool', src, '没有按后端实际选路显示分组提示')
+        # 兼容尚未带 local_group_pool 的旧接口。
         self.assertRegex(src, r'base_url[^\n]*===|=== [^\n]*base_url',
                          '判据没有比较 base_url —— 同址才是同一套实例')
         self.assertIn("g.is_default", src, '没有拿默认分组的地址做基准')

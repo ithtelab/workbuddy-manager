@@ -47,6 +47,7 @@ import {
   fmtRemain,
 } from '@/lib/format';
 import {
+  accountBalance,
   accountGroups,
   accountKey,
   availabilityLabelKey,
@@ -376,15 +377,34 @@ export default function DashboardPage() {
    */
   const snapshot = useMemo(() => interleave(scopedSlices).slice(0, 9), [scopedSlices]);
 
-  /** 可用性分档的汇总（只统计「能正常调用」的，与账号页说法一致） */
-  const availability = useMemo(() => {
+  /** 同档可能有不同处理办法，例如「账号被封禁」和「已禁用」不能共用一条提示。 */
+  const {availability, statusBadges} = useMemo(() => {
     const counts: Record<AvailabilityTier, number> = {
       disabled: 0, disabledByPanel: 0, manualDisabled: 0, needsRelogin: 0, riskPaused: 0,
       expired: 0, unknown: 0, cooling: 0,
       neverSucceeded: 0, notLoaded: 0, online: 0,
     };
-    for (const a of scoped) counts[availabilityOf(a)] += 1;
-    return counts;
+    const order: AvailabilityTier[] = [
+      'online', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled',
+      'riskPaused', 'expired', 'unknown', 'manualDisabled', 'disabledByPanel',
+    ];
+    const badges = new Map<string, {tier: AvailabilityTier; label: string; title: string | null; count: number}>();
+    for (const a of scoped) {
+      const tier = availabilityOf(a);
+      counts[tier] += 1;
+      const label = availabilityLabelKey(tier, a);
+      const badge = badges.get(label);
+      if (badge) badge.count += 1;
+      else badges.set(label, {
+        tier, label, count: 1,
+        // 从未成功的解释需要单个账号的失败次数，只在下方该账号的卡片上显示。
+        title: tier === 'neverSucceeded' ? null : availabilityTitleKey(tier, a),
+      });
+    }
+    const statusBadges = Array.from(badges.values()).sort(
+      (a, b) => order.indexOf(a.tier) - order.indexOf(b.tier),
+    );
+    return {availability: counts, statusBadges};
   }, [scoped]);
 
   /**
@@ -400,20 +420,23 @@ export default function DashboardPage() {
    */
   const unusable = availability.notLoaded + availability.disabled
     + availability.neverSucceeded + availability.cooling
-    + availability.needsRelogin;
+    + availability.needsRelogin + availability.riskPaused;
 
   // 「需重登」的 JWT 往往还没过期，但账号实际已不可用：不能算进有效账号，
   // 否则卡片会显示「全部正常」而同一页快照标着「需重登」。
   const valid = scoped.filter(
-    (a) => !a.is_expired && availabilityOf(a) !== 'needsRelogin',
+    (a) => a.expires_at > 0 && !a.is_expired && !a.needs_relogin,
   ).length;
+  const unknownExpiry = scoped.filter((a) => !(a.expires_at > 0) && !a.needs_relogin).length;
+  const abnormal = scoped.length - valid - unknownExpiry;
+  const validTone = unusable || abnormal ? 'warning' : unknownExpiry || availability.unknown ? 'neutral' : 'success';
   const expiring = scoped.filter((a) => a.remain_seconds > 0 && a.remain_seconds < 3600).length;
   // 积分余额合计（仅统计已同步到的账号）
-  // 优先用实时查询到的积分，其次上游 /status 的（可能滞后的）值
-  const credOf = (a: {uid: string; credits?: number | null}) => liveCredits[a.uid] ?? a.credits;
-  const creditsKnown = scoped.filter((a) => typeof credOf(a) === 'number');
   const creditTotals = useMemo(() => partitionCredits(scoped, liveCredits), [scoped, liveCredits]);
-  const creditsLow = creditTotals.usableAccounts.filter((a) => typeof credOf(a) === 'number' && (credOf(a) || 0) < 200).length;
+  const creditsLow = creditTotals.usableAccounts.filter((a) => {
+    const balance = accountBalance(a, liveCredits);
+    return typeof balance === 'number' && balance < 200;
+  }).length;
   /**
    * 当前版本账号的到期明细（按时刻升序）。
    *
@@ -565,20 +588,16 @@ export default function DashboardPage() {
           label={t('dashboard.valid')}
           {...acctCard(
             fmtNumber(valid),
-            // 提示优先级：先说**不可用**（能真用的少了一个，需要处理），
-            // 再说令牌快过期，最后才是「全部正常」。
-            //
-            // 此前只看 `valid === scoped.length`（令牌都在有效期内）就说
-            // 「全部正常」——于是出现「卡片说全部正常、快照里却有账号未加载」的
-            // 矛盾。令牌有效不等于账号可用：它可能没进上游池、被禁用或一直在
-            // 失败。口径与快照卡片、账号页完全一致（同一套 availabilityOf）。
+            // 优先提示已知故障。缺少过期时间或上游状态时保留未知，避免误报正常。
             unusable > 0
               ? t('dashboard.unusable', {count: unusable, n: unusable})
-              : valid === scoped.length
-                ? t('dashboard.allOk')
-                : t('dashboard.abnormal', {count: scoped.length - valid, n: scoped.length - valid}),
-            unusable > 0 ? 'warning' : 'success',
-            unusable > 0 ? 'warning' : (valid === scoped.length ? 'success' : 'warning'),
+              : abnormal > 0
+                ? t('dashboard.abnormal', {count: abnormal, n: abnormal})
+                : unknownExpiry > 0
+                  ? t('dashboard.expiryUnknown', {count: unknownExpiry, n: unknownExpiry})
+                  : availability.unknown ? t('dashboard.waitingUpstream') : t('dashboard.allOk'),
+            validTone,
+            validTone,
           )}
           icon={CircleCheck}
           delay={0.05}
@@ -628,7 +647,7 @@ export default function DashboardPage() {
             // 最后才是「N 个账号余额已知」这种平淡的状态说明。
             creditsPending
               ? t('dashboard.creditsLoading')
-              : !creditsKnown.length
+              : !creditTotals.known
                 ? t('dashboard.waitingUpstream')
                 : creditsLow > 0
                   ? t('dashboard.creditsLow', {count: creditsLow, n: creditsLow})
@@ -640,7 +659,7 @@ export default function DashboardPage() {
                     : t('dashboard.creditsCovered', {count: creditTotals.known, n: creditTotals.known}),
             creditsPending
               ? 'neutral'
-              : !creditsKnown.length ? 'neutral' : creditsLow > 0 || expiryUrgent ? 'warning' : 'accent',
+              : !creditTotals.known ? 'neutral' : creditsLow > 0 || expiryUrgent ? 'warning' : 'accent',
             creditsPending ? undefined : creditsLow > 0 || expiryUrgent ? 'warning' : undefined,
           )}
           icon={Coins}
@@ -954,19 +973,15 @@ export default function DashboardPage() {
           <span className="text-sm font-medium">{t('dashboard.healthSnapshot')}</span>
           {/* 各档汇总：一眼看清「有几个能真用」。文案与账号页共用同一套键，
               两页不会出现「一个叫在线、一个叫正常」这种漂移。 */}
-          {(['online', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled', 'expired', 'unknown'] as AvailabilityTier[])
-            .filter((tier) => availability[tier] > 0)
-            .map((tier) => (
-              <span
-                key={tier}
-                className={`text-[11px] tabular-nums ${availabilityClass(tier)}`}
-                title={availabilityTitleKey(tier) ? t(availabilityTitleKey(tier)!) : undefined}
-              >
-                {t(availabilityLabelKey(tier, scoped.find((a) => availabilityOf(a) === tier)))}
-                {' '}
-                {availability[tier]}
-              </span>
-            ))}
+          {statusBadges.map(({tier, label, title, count}) => (
+            <span
+              key={label}
+              className={`text-[11px] tabular-nums ${availabilityClass(tier)}`}
+              title={title ? t(title) : undefined}
+            >
+              {t(label)} {count}
+            </span>
+          ))}
           {scoped.length > 9 && (
             <Button asChild variant="ghost" size="sm" className="ml-auto rounded-full">
               <Link href="/accounts">
@@ -979,8 +994,8 @@ export default function DashboardPage() {
         {snapshot.length ? (
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {snapshot.map((a) => {
-              const pct = expiryBarPercent(a.remain_seconds, a.ttl_seconds);
-              const vis = expiryVisual(a.remain_seconds);
+              const vis = a.expires_at > 0 ? expiryVisual(a.remain_seconds) : null;
+              const balance = accountBalance(a, liveCredits);
               // 状态标签用**可用性**分档，而不是 Token 有效期分档：
               // 后者只有「有效期内」这一个概念，会把不在池里/被禁用的账号
               // 也写成「在线」（与账号页冲突）。有效期信息仍由下面的进度条
@@ -1010,7 +1025,7 @@ export default function DashboardPage() {
                     )}
                     <span
                       className={'shrink-0 text-[10px] font-medium ' + availabilityClass(tier)}
-                      title={titleKey ? t(titleKey) : undefined}
+                      title={titleKey ? t(titleKey, {errs: a.err_total ?? 0}) : undefined}
                     >
                       {statusLabel}
                     </span>
@@ -1023,33 +1038,34 @@ export default function DashboardPage() {
                   >
                     ({a.note || t('accounts.noNote')})
                   </div>
-                  <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-border">
-                    <div
-                      className="h-full rounded-full transition-all"
-                      style={{width: `${pct}%`, background: vis.barColor}}
-                    />
+                  <div className={cn('mt-2 h-1.5 overflow-hidden rounded-full bg-border', !vis && 'invisible')}>
+                    {vis && (
+                      <div
+                        className="h-full rounded-full motion-safe:transition-[width,background-color]"
+                        style={{width: `${expiryBarPercent(a.remain_seconds, a.ttl_seconds)}%`, background: vis.barColor}}
+                      />
+                    )}
                   </div>
                   <div className="mt-1.5 flex items-center justify-between gap-2">
-                    <span className={'text-[11px] tabular-nums ' + vis.textClass} title={t('accounts.colExpiry')}>
-                      {fmtRemain(a.remain_seconds)}
+                    <span className={cn('text-[11px] tabular-nums', vis?.textClass ?? 'text-muted-foreground')} title={t('accounts.colExpiry')}>
+                      {vis ? fmtRemain(a.remain_seconds) : t('metric.unknown')}
                     </span>
                     <span
                       className={
                         'text-[11px] font-medium tabular-nums ' +
-                        (typeof credOf(a) !== 'number'
+                        (typeof balance !== 'number'
                           ? 'text-muted-foreground'
-                          : (credOf(a) as number) <= 0
+                          : balance <= 0
                             ? 'text-red-600 dark:text-red-400'
-                            : (credOf(a) as number) < 200
+                            : balance < 200
                               ? 'text-amber-600 dark:text-amber-400'
                               : 'text-foreground')
                       }
                       title={t('metric.credits')}
                     >
-                      {typeof credOf(a) === 'number'
+                      {typeof balance === 'number'
                         ? t('metric.creditAmount',
-                            {n: fmtNumber(credOf(a)),
-                             count: Math.round(credOf(a) as number)})
+                            {n: fmtNumber(balance), count: Math.round(balance)})
                         : ''}
                     </span>
                   </div>

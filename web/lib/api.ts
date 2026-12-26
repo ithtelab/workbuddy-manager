@@ -99,6 +99,8 @@ import type {
   StudioVideoTask,
 } from './types';
 
+export const ME_CACHE_KEY = BASE_PATH ? `wb-me:${BASE_PATH}` : 'wb-me';
+
 export const http = axios.create({
   // 子路径部署时接口也挂在前缀下（反向代理剥掉前缀再转发给本服务）。
   // 这里必须用 basePath，否则所有请求都会打到域名根路径的 /api 上。
@@ -106,6 +108,17 @@ export const http = axios.create({
   withCredentials: true,
   timeout: 60000,
 });
+
+// FastAPI 校验失败时 detail 是数组，网关的 error 也可能是对象。
+// 只向 UI 交付文案，避免把对象当成 React 子元素或将原始 input（可能是密码）拼进提示。
+function errorMessage(value: unknown): string {
+  if (typeof value === 'string') return value;
+  const item = Array.isArray(value) ? value[0] : value;
+  if (!item || typeof item !== 'object') return '';
+  if ('msg' in item && typeof item.msg === 'string') return item.msg;
+  if ('message' in item && typeof item.message === 'string') return item.message;
+  return '';
+}
 
 /**
  * 统一抽取后端错误信息。
@@ -125,12 +138,12 @@ export const http = axios.create({
  * 偏偏在这条路径上漏出英文，而且对用户没有任何指导意义。
  */
 export function errText(e: unknown): string {
-  const ax = e as AxiosError<{detail?: string; error?: string}>;
+  const ax = e as AxiosError<string | {detail?: unknown; error?: unknown}>;
   const d = ax?.response?.data;
-  const raw = (typeof d === 'string' ? d : d?.detail || d?.error) || '';
+  const raw = typeof d === 'string' ? d : errorMessage(d?.detail) || errorMessage(d?.error);
   if (raw) return tp(raw);
   if (ax?.response?.status === 403) return t('error.forbidden');
-  const fallback = ax?.message || '';
+  const fallback = errorMessage(ax?.message);
   return fallback ? tp(fallback) : tp('请求失败');
 }
 
@@ -141,8 +154,13 @@ http.interceptors.response.use(
       // 会话失效：清掉缓存的登录态，避免仍显示管理员入口。
       // `hadSession` 决定要不要说「会话已过期」：首次访问本来就没有会话，
       // 那是「请登录」而不是「过期了」（用户会以为面板坏了）。
-      const hadSession = !!window.sessionStorage.getItem('wb-me');
-      window.sessionStorage.removeItem('wb-me');
+      let hadSession = false;
+      try {
+        hadSession = !!window.sessionStorage.getItem(ME_CACHE_KEY);
+        window.sessionStorage.removeItem(ME_CACHE_KEY);
+      } catch {
+        // 禁用存储时仍要处理 401，并将原始错误交还登录页或公开页。
+      }
       const path = window.location.pathname;
       // **公开页不跳登录页**：红包抽奖页就是给没账号的人看的（同事朋友收到链接
       // 直接打开），而它自己也会加载 /api/me（根 layout 的 AuthProvider 一挂载
@@ -180,7 +198,7 @@ const del = async <T>(url: string): Promise<T> => (await http.delete<T>(url)).da
 
 /* ── 鉴权 ───────────────────────────────────────────── */
 export const authApi = {
-  me: () => get<Me>('/api/me'),
+  me: async (signal?: AbortSignal) => (await http.get<Me>('/api/me', {signal})).data,
   login: (username: string, password: string) =>
     post<{ok: boolean; username: string; role: string}>('/api/login', {username, password}),
   logout: () => post<{ok: boolean}>('/api/logout'),
@@ -413,7 +431,10 @@ export const accountApi = {
     }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
   checkin: (file: string, upstreamId?: number | null) =>
     post<{
+      ok: boolean;
       code: number;
+      skipped?: boolean;
+      inactive?: boolean;
       message: string;
       /** 今天已经签过：后端没打上游请求，直接就地返回。提示语要与「刚签上」分开 */
       already?: boolean;
@@ -520,6 +541,7 @@ export const accountApi = {
       succeeded: number;
       failed: string[];
       results: {file: string; nickname: string; uid: string; ok: boolean; message: string}[];
+      reload_required?: boolean;
       reload_triggered: boolean;
     }>(`/api/accounts/refresh-tokens${groupQs(upstreamId)}`),
   /** 令牌刷新计划（计划任务：每 N 天自动全量刷新一次） */
@@ -657,8 +679,8 @@ export const studioApi = {
     (await http.post<StudioVideoTask>('/api/studio/videos', body,
       {timeout: STUDIO_TIMEOUT})).data,
   /** 查询视频任务进度 */
-  videoTask: (taskId: string) =>
-    get<StudioVideoTask>(`/api/studio/videos/${encodeURIComponent(taskId)}`),
+  videoTask: async (taskId: string, signal?: AbortSignal) =>
+    (await http.get<StudioVideoTask>(`/api/studio/videos/${encodeURIComponent(taskId)}`, {signal})).data,
   /**
    * 由面板转发成品字节的地址。生视频台**不再用它**：播放与下载走任务回执里的签名
    * 直链，由浏览器直连成品所在的存储；这里保留给确实需要经过面板的场景。

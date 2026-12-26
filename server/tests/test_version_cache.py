@@ -255,7 +255,6 @@ class DeployDiffClassificationTest(unittest.TestCase):
     """分类逻辑本身：新增 vs 修改要分得准（决定提示走向）。"""
 
     def test_classification_by_content_diff(self) -> None:
-        import tempfile
         tmp = Path(tempfile.mkdtemp())
         inst = tmp / 'deploy'
         inst.mkdir()

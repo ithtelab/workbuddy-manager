@@ -503,7 +503,8 @@ test('studio pages wire the hardened helpers and do not retain unsafe fallbacks'
   assert.doesNotMatch(videoPage, /setInterval/);
   assert.match(imagePage, /checkUploadSize\(/);
   assert.match(videoPage, /checkUploadSize\(/);
-  assert.match(imagePage, /limitHistory\([\s\S]*MAX_SHOTS/);
+  assert.match(imagePage, /mergeGenerationShots\([\s\S]*MAX_SHOTS\)/);
+  assert.match(imagePage, /addGenerationShot\(historyKey, shot, MAX_SHOTS\)/);
   assert.match(videoPage, /limitHistory\([\s\S]*MAX_JOBS/);
   assert.match(videoPage, /poller\.start\(\)[\s\S]*poller\.stop\(\)/);
   assert.match(filePicker, /MAX_FILE_BYTES/);
@@ -690,8 +691,12 @@ test('studio pages persist history and the optimizer choice through the storage 
   const promptField = readFileSync(new URL('./PromptField.tsx', import.meta.url), 'utf8');
   const filePicker = readFileSync(new URL('./FilePicker.tsx', import.meta.url), 'utf8');
 
-  assert.match(imagePage, /useStoredHistory<Shot>\(\s*imageHistoryKey\(realm\)/);
-  assert.match(videoPage, /useStoredHistory<Job>\(\s*videoHistoryKey\(realm\)/);
+  assert.match(imagePage, /scopedHistoryKey\(imageHistoryKey\(realm\), isAdmin \? verifiedUsername/);
+  assert.match(imagePage, /persistImageShot\(historyKey, shot, MAX_SHOTS\)/);
+  assert.match(videoPage, /scopedHistoryKey\(videoHistoryKey\(realm\), isAdmin \? verifiedUsername/);
+  assert.match(videoPage, /updateVideoHistory\(\s*historyKey,\s*sessionId,/);
+  assert.match(videoPage, /fetchTask: studioApi\.videoTask/);
+  assert.doesNotMatch(videoPage, /BASE_PATH\}\/api\/studio\/videos/);
   assert.match(promptField, /optimizerKey\(kind, realm\)/);
   assert.match(promptField, /writeJson\(storageKey, \{model: next\}\)/);
   assert.match(filePicker, /fitPickedImage\(raw, minSide\)/);
@@ -735,6 +740,11 @@ test('video result links are taken from the task response and only when they are
   assert.equal(videoResultUrl({data: [{url: ' https://example.com/a.mp4'}]}), '', '带空白的地址不要');
   assert.equal(videoResultUrl({data: []}), '');
   assert.equal(videoResultUrl(null), '');
+  assert.equal(videoResultUrl({data: {}, videos: [null, {url: link}]}), link);
+  assert.equal(videoResultUrl({data: {}, videos: {}}), '');
+  for (const url of ['https://', 'https:///example.test', 'https://user:pw@example.test/v', 'https://host\\path']) {
+    assert.equal(isSafeVideoUrl(url), false);
+  }
   assert.equal(isSafeVideoUrl('http://example.com/a.mp4'), true);
   assert.equal(isSafeVideoUrl('blob:https://panel/abc'), false);
 });

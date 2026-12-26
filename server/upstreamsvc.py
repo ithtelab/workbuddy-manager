@@ -44,6 +44,11 @@ class UpstreamUnavailable(Exception):
     不小心走到「拿不到就回落默认上游」那条**隔离失效**的路径（见模块 docstring）。
     """
 
+    def __init__(self, message: str, *, public_message: str = '密钥绑定的上游暂不可用，请联系管理员'):
+        super().__init__(message)
+        # 分组名和内部 ID 仅供已登录的面板用户排查，API 调用方只需知道绑定状态。
+        self.public_message = public_message
+
 
 def _clean(value: object, limit: int) -> str:
     return str(value or '').strip()[:limit]
@@ -276,10 +281,12 @@ def resolve_for_key(key: dict | None) -> dict:
     if row is None:
         raise UpstreamUnavailable(
             f'密钥绑定的上游 #{uid} 不存在（可能已被删除）——'
-            '请到「设置 → 上游」重新绑定，或改用未绑定上游的密钥')
+            '请到「设置 → 上游」重新绑定，或改用未绑定上游的密钥',
+            public_message='密钥绑定的上游不存在，请联系管理员检查绑定')
     if not row['enabled']:
         raise UpstreamUnavailable(
-            f'密钥绑定的上游「{row["name"]}」已停用 —— 启用它，或把密钥改绑到其它上游')
+            f'密钥绑定的上游「{row["name"]}」已停用 —— 启用它，或把密钥改绑到其它上游',
+            public_message='密钥绑定的上游已停用，请联系管理员检查绑定')
     return row
 
 

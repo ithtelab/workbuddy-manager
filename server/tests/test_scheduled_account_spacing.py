@@ -233,7 +233,9 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
                     for name, expires, disabled in [('one', 1, False), ('skip', 1, True),
                                                      ('later', 9999999999, False), ('two', 1, False)]]
         self.patch(renew, '_iter_accounts', return_value=fixtures)
-        self.patch(renew.wb2api, 'read_account_file_any', side_effect=self.raw)
+        self.patch(renew.wb2api, 'read_account_file', side_effect=lambda name, *_: {
+            'account': {'uid': name}, 'auth': {'refreshToken': 'test', 'expiresAt': 1},
+        })
         async def refresh(payload):
             self.events.append(('refresh', payload['uid']))
             return True, '', {}
@@ -280,13 +282,14 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(taskrun._state['exit_code'], 0)
 
     async def test_forced_token_plan_also_uses_scheduled_context(self):
-        self.patch(renew, 'renew_once', new=mock.AsyncMock(return_value={'renewed': 0, 'failed': 0}))
+        ordinary = mock.AsyncMock(return_value={'renewed': 0, 'failed': 0})
+        self.patch(renew, 'renew_once', new=ordinary)
         self.patch(renew, 'get_plan', return_value={'interval_days': 3, 'hour': 9})
         self.patch(renew, 'plan_is_due', return_value=True)
         self.patch(renew, 'mark_plan_ran')
         self.patch(renew, '_record_plan')
         self.patch(renew, '_iter_accounts', return_value=[(None, self.fixture(n)) for n in ('one', 'two')])
-        self.patch(renew.wb2api, 'read_account_file_any', side_effect=self.raw)
+        self.patch(renew.wb2api, 'read_account_file', side_effect=self.raw)
         async def refresh(payload):
             self.events.append(('refresh', payload['uid']))
             return True, '', {}
@@ -300,4 +303,5 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         self.patch(taskpacing.asyncio, 'sleep', side_effect=sleep)
         self.patch(taskpacing.random, 'randint', return_value=42)
         with self.assertRaises(asyncio.CancelledError): await renew._loop()
+        ordinary.assert_not_awaited()  # 到点全量刷新已经包含临近过期的账号。
         self.assertEqual(self.events, [('refresh', 'one'), ('wait', 42), ('refresh', 'two')])

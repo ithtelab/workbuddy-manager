@@ -264,6 +264,94 @@ class MediaProxyTest(unittest.TestCase):
             (other['id'], 'task-owned'),
         ))
 
+    def test_mismatched_video_receipt_never_transfers_data_or_usage(self) -> None:
+        hits = []
+        receipt = {'id': 'other', 'object': 'video', 'status': 'completed',
+                   'data': [{'url': 'https://example.invalid/other-result'}],
+                   'usage': {'credit': 3, 'output_tokens': 40}}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            hits.append(request.url.path)
+            if request.url.path == '/v1/videos':
+                return httpx.Response(200, json={'id': 'mine', 'status': 'queued'})
+            if request.url.path.endswith('/tasks'):
+                return httpx.Response(200, json={'data': {**receipt, 'task_id': 'other'}})
+            if request.url.path.endswith('/content'):
+                return httpx.Response(200, content=b'other-result', headers={'content-type': 'video/mp4'})
+            return httpx.Response(200, json=receipt)
+
+        with self._upstream(handler):
+            self.assertEqual(self._submit_review_video().status_code, 200)
+            for response in (
+                self.client.get('/v1/videos/mine', headers=self.headers),
+                self.client.post('/v1/videos/tasks', headers=self.headers, json={'task_id': 'mine'}),
+                self.client.get('/v1/videos/mine/content', headers=self.headers),
+            ):
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(response.json()['error']['code'], 'video_task_mismatch')
+                self.assertNotIn('other', response.text)
+            self.assertNotIn('/v1/videos/mine/content', hits)
+            self.assertEqual(media._media_slots.total, 0)
+            with self.assertLogs(media.logger, level='WARNING'):
+                asyncio.run(media.reconcile_video_tasks_once())
+            self.assertEqual([(r['task_id'], r['settled']) for r in db.query(
+                "SELECT task_id, settled FROM request_logs WHERE protocol = 'video'")], [('mine', 0)])
+            self.assertIsNone(db.query_one('SELECT 1 FROM usage_daily'))
+            self.assertEqual(tuple(db.query_one(
+                'SELECT used_tokens, used_credit, reserved_video_tokens FROM api_keys')), (0, 0, 1))
+            # 正常回执仍能结算原任务。
+            receipt['id'] = 'mine'
+            self.assertEqual(self.client.get('/v1/videos/mine', headers=self.headers).status_code, 200)
+            self.assertEqual(tuple(db.query_one(
+                'SELECT used_tokens, used_credit, reserved_video_tokens FROM api_keys')), (40, 3, 0))
+
+    def test_video_receipt_accepts_missing_id_and_unrelated_envelope_ids(self) -> None:
+        responses = [
+            {'id': 'submit-trace', 'data': {'task_id': 'mine', 'status': 'queued'}},
+            {'id': 'query-trace', 'task_id': 'mine', 'status': 'in_progress'},
+            {'id': 'envelope', 'data': {'id': 'mine', 'status': 'running'}},
+            {'id': 'request-123', 'request_id': 'request-123', 'trace_id': 'trace-abc',
+             'status': 'in_progress'},
+            {'data': {'id': 'file-123', 'object': 'file', 'status': 'completed',
+                      'url': 'https://example.invalid/file'},
+             'status': 'completed', 'usage': {'credit': 5}},
+        ]
+        sent = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(200, json=responses.pop(0))
+
+        with self._upstream(handler):
+            self.assertEqual(self._submit_review_video().status_code, 200)
+            response = self.client.post('/v1/videos/tasks', headers=self.headers, json={'id': 'mine'})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(json.loads(sent[-1].content), {'task_id': 'mine'})
+            for _ in range(3):
+                response = self.client.get('/v1/videos/mine', headers=self.headers)
+                self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([(r['task_id'], r['settled'], r['credit']) for r in db.query(
+            'SELECT task_id, settled, credit FROM request_logs')], [('mine', 1, 5)])
+
+    def test_explicit_wrong_task_id_is_not_returned_in_error_receipt(self) -> None:
+        with self._upstream(lambda r: httpx.Response(200, json={'id': 'mine', 'status': 'queued'})):
+            self.assertEqual(self._submit_review_video().status_code, 200)
+        bad = {'task_id': 'other', 'error': {'message': 'other task failed'}}
+        with self._upstream(lambda r: httpx.Response(404, json=bad)):
+            for path in ('/v1/videos/mine', '/v1/videos/mine/content'):
+                response = self.client.get(path, headers=self.headers)
+                self.assertEqual(response.status_code, 502)
+                self.assertNotIn('other', response.text)
+        self.assertFalse(db.video_task_settled(self.key['id'], 'mine'))
+        with self._upstream(lambda r: httpx.Response(200, json={'id': 'mine', 'status': 'completed'})):
+            self.assertEqual(self.client.get('/v1/videos/mine', headers=self.headers).status_code, 200)
+        # 已结算时不再做下载前查询，成品端点自己的错误回执也要核对。
+        with self._upstream(lambda r: httpx.Response(404, json=bad)):
+            response = self.client.get('/v1/videos/mine/content', headers=self.headers)
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn('other', response.text)
+        self.assertEqual(media._media_slots.total, 0)
+
     def test_per_key_rate_limit_applies_to_media(self) -> None:
         hits: list[httpx.Request] = []
 

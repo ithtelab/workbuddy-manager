@@ -156,6 +156,8 @@ class StudioTest(unittest.TestCase):
         self.assertIsNone(row['key_id'], '测试台没有密钥，日志按无密钥落库')
         self.assertEqual(row['protocol'], 'image')
         self.assertEqual(row['model'], 'hy-image-3.5')
+        self.assertEqual(row['mapped_model'], 'global:hy-image-3.5')
+        self.assertEqual(row['realm'], 'global')
         self.assertAlmostEqual(float(row['credit']), 5.71, places=2)
 
     def test_image_edit_goes_to_edits_endpoint(self) -> None:
@@ -283,6 +285,50 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(rows[0]['task_status'], 'completed')
         self.assertAlmostEqual(float(rows[0]['credit']), 57.14, places=2)
 
+    def test_global_video_keeps_submitted_model_and_realm_through_settlement(self) -> None:
+        for i, requested in enumerate(('minimax-video-h3', 'global:minimax-video-h3')):
+            task_id = f'task-global-{i}'
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.method == 'POST':
+                    return httpx.Response(200, json={'id': task_id, 'status': 'queued'})
+                return httpx.Response(200, json={
+                    'id': task_id, 'status': 'completed', 'model': 'minimax-video-h3',
+                })
+
+            with self.subTest(requested=requested), self._upstream(handler):
+                submitted = self.client.post('/api/studio/videos', json={
+                    'model': requested, 'realm': 'global', 'prompt': '一只猫',
+                })
+                self.assertEqual(submitted.status_code, 200, submitted.text)
+                self.assertEqual(self._log(task_id)['realm'], 'global')
+                response = self.client.get('/api/studio/videos/' + task_id)
+                self.assertEqual(response.status_code, 200, response.text)
+                row = self._log(task_id)
+                self.assertEqual(row['settled'], 1)
+                self.assertEqual(row['realm'], 'global')
+                self.assertEqual(row['model'], requested)
+                self.assertEqual(row['mapped_model'] or row['model'], 'global:minimax-video-h3')
+
+    def test_global_video_recovered_by_task_id_uses_receipt_realm(self) -> None:
+        # 没有本地提交记录时，也可能先遇到一次查询失败，再拿到带模型的终态回执。
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith('retry') and not self._log('retry'):
+                return httpx.Response(404, json={'error': {'message': 'not found'}})
+            return httpx.Response(200, json={
+                'id': request.url.path.split('/')[-1], 'status': 'completed',
+                'model': 'global:minimax-video-h3',
+            })
+
+        with self._upstream(handler):
+            self.assertEqual(self.client.get('/api/studio/videos/retry').status_code, 404)
+            for task_id in ('retry', 'first'):
+                response = self.client.get('/api/studio/videos/' + task_id)
+                self.assertEqual(response.status_code, 200, response.text)
+                row = self._log(task_id)
+                self.assertEqual(row['realm'], 'global')
+                self.assertEqual(row['account_expected'], 1)
+
     def test_video_content_streams_and_settles(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             if request.method == 'POST':
@@ -302,6 +348,29 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(int(settled['settled']), 1, '下载成功即说明任务完成，要补记')
         self.assertEqual(settled['task_status'], 'completed')
 
+    def test_studio_rejects_mismatched_video_receipt_before_settlement_and_download(self) -> None:
+        hits = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            hits.append(request.url.path)
+            if request.method == 'POST':
+                return httpx.Response(200, json={'id': 'mine', 'status': 'queued'})
+            return httpx.Response(200, json={
+                'id': 'mine', 'task_id': 'other', 'status': 'completed', 'usage': {'credit': 2},
+            })
+
+        with self._upstream(handler):
+            self.client.post('/api/studio/videos', json={'model': 'minimax-video-h3', 'prompt': 'x'})
+            for path in ('/api/studio/videos/mine', '/api/studio/videos/mine/content'):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(response.json()['error']['code'], 'video_task_mismatch')
+                self.assertNotIn('other', response.text)
+        self.assertNotIn('/v1/videos/mine/content', hits)
+        self.assertIsNone(self._log('other'))
+        self.assertEqual(self._log('mine')['settled'], 0)
+        self.assertEqual(media._media_slots.total, 0)
+
     def test_video_task_rejects_unsafe_id(self) -> None:
         hits: list[httpx.Request] = []
 
@@ -320,11 +389,12 @@ class StudioTest(unittest.TestCase):
 
         with self._upstream(handler):
             response = self.client.post('/api/studio/videos', json={
-                'model': 'minimax-video-h3',
+                'model': 'minimax-video-h3', 'realm': 'global',
             })
         self.assertEqual(response.status_code, 400, response.text)
         row = db.query_one('SELECT * FROM request_logs ORDER BY id DESC LIMIT 1')
         self.assertEqual(row['protocol'], 'video')
+        self.assertEqual(row['realm'], 'global')
         self.assertIn('prompt is required', row['error'] or '')
 
     # ── 回执清洗的边界 ──────────────────────────────────────────────────

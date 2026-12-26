@@ -52,7 +52,7 @@ class DisplayPrefsTest(unittest.TestCase):
         self.assertTrue(_SCRIPT.is_file(), f'缺少测试脚本: {_SCRIPT}')
         proc = subprocess.run(
             [_NODE, '--experimental-strip-types', str(_SCRIPT)],
-            capture_output=True, text=True, timeout=120, cwd=str(_ROOT),
+            capture_output=True, encoding='utf-8', timeout=120, cwd=str(_ROOT),
         )
         out = (proc.stdout or '') + (proc.stderr or '')
         self.assertEqual(proc.returncode, 0, f'按天归并的行为不符合预期：\n{out}')

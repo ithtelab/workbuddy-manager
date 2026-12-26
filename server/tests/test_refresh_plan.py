@@ -150,6 +150,12 @@ class PlanNextRunTest(unittest.TestCase):
         got = renew.plan_next_run(plan, now=_ts(2026, 1, 12, 0))
         self.assertEqual(got, _ts(2026, 1, 15, 3))
 
+    def test_eligible_minute_within_configured_hour_is_not_skipped(self) -> None:
+        plan = self._plan(last_run=_ts(2026, 1, 10, 3) + 1200)
+        got = renew.plan_next_run(plan, now=_ts(2026, 1, 12, 0))
+        self.assertEqual(got, _ts(2026, 1, 15, 3) + 1200)
+        self.assertTrue(renew.plan_is_due(plan, now=got))
+
 
 class RefreshAllForceTest(unittest.TestCase):
     """`force=True` 无条件刷新；默认仍只刷快过期的。"""

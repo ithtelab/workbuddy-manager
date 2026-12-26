@@ -24,12 +24,14 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from server.routers import gateway  # noqa: E402
+from server.tests.static_app import load_static_app  # noqa: E402
 
 
 class RetryAfterParseTest(unittest.TestCase):
@@ -138,6 +140,36 @@ class ModelMissingRewriteTest(unittest.TestCase):
         self.assertEqual(body['error']['code'], 'model_not_found')
 
 
+class StreamHttpFailureTest(unittest.IsolatedAsyncioTestCase):
+    async def _read(self, chunks, limit=1024):
+        async def aiter_bytes():
+            for chunk in chunks:
+                if isinstance(chunk, Exception):
+                    raise chunk
+                yield chunk
+
+        client = mock.Mock(aclose=mock.AsyncMock())
+        resp = mock.Mock(status_code=503, aiter_bytes=aiter_bytes, aclose=mock.AsyncMock())
+        failure = await gateway._read_http_failure(resp, client, limit=limit)
+        resp.aclose.assert_awaited_once()
+        client.aclose.assert_awaited_once()
+        return failure
+
+    async def test_limit_and_incomplete_body_preserve_the_status(self) -> None:
+        failure = await self._read([b'12', b'3456', b'78'], limit=5)
+        self.assertEqual((failure.status, failure.text), (503, '12345'))
+        failure = await self._read([b'busy', OSError('read failed')])
+        self.assertEqual((failure.status, failure.text), (503, 'busy'))
+
+    async def test_split_unicode_and_json_over_log_cutoff(self) -> None:
+        payload = {'error': {'message': '服务' * 300, 'code': 11102}}
+        raw = json.dumps(payload, ensure_ascii=False).encode()
+        split = raw.index('服'.encode()) + 1
+        failure = await self._read([raw[:split], raw[split:]], limit=4096)
+        self.assertEqual(failure.status, 404)
+        self.assertEqual(failure.body['error']['message'], payload['error']['message'])
+
+
 class OaiErrorHeaderTest(unittest.TestCase):
     def test_retry_after_lands_on_response(self) -> None:
         resp = gateway._oai_error('配额已用尽', 429, 'insufficient_quota', 'quota_exhausted',
@@ -180,6 +212,10 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
 
         from server import config, db, keysvc
 
+        # 测试库均从密钥 1 开始，不能共用进程内的滑动窗口。
+        window = mock.patch.object(gateway, '_rate', OrderedDict())
+        window.start()
+        cls.addClassCleanup(window.stop)
         cls._tmp = tempfile.TemporaryDirectory()
         cls._dir = Path(cls._tmp.name)
         cls._orig = (config.DB_PATH, config.USERS_FILE, config.STATIC_DIR)
@@ -199,9 +235,9 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
 
         db._conn = None
         db.connect()
-        from server.main import app
         cls.key = keysvc.create_key(name='gateway-contract-test')['key']
-        cls.c = TestClient(app)
+        cls.c = TestClient(load_static_app(cls, static))
+        cls.addClassCleanup(cls.c.close)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -216,12 +252,13 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
             pass
 
     # ── 假上游 ────────────────────────────────────────────
-    def _post(self, body: dict, upstream_status: int, upstream_body: str):
+    def _post(self, body: dict, upstream_status: int, upstream_body: str,
+              path: str = '/v1/chat/completions', retry_after: str = ''):
         from server import config
 
         class _Resp:
             status_code = upstream_status
-            headers = {'content-type': 'application/json'}
+            headers = {'content-type': 'application/json', 'retry-after': retry_after}
             text = upstream_body
 
             def json(self):
@@ -256,7 +293,9 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                 return None
 
         with mock.patch.object(config, 'http_client', lambda *a, **k: _Client()):
-            return self.c.post('/v1/chat/completions', json=body,
+            if path == '/v1/responses':
+                body = {'model': body['model'], 'input': 'hi', 'stream': body['stream']}
+            return self.c.post(path, json=body,
                                headers={'Authorization': 'Bearer ' + self.key})
 
     def _body(self, **kw) -> dict:
@@ -304,6 +343,71 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
         r = self._post(self._body(stream=True), 429, self._BODY_6004)
         self.assertEqual(r.status_code, 429)
         self.assertGreater(int(r.headers['retry-after']), 7000)
+
+    def test_error_status_and_diagnostics_agree_across_protocols(self) -> None:
+        """不能把上游 503 包成 200，也不能把请求 ID 中的 11102 当成业务码。"""
+        from server import db
+
+        unavailable = json.dumps({'error': {'code': 'no_healthy_account', 'message': 'pool busy',
+                                            'requestId': 'req-11102'}})
+        for path, protocol in (('/v1/chat/completions', 'chat'), ('/v1/responses', 'responses'),
+                               ('/v1/messages', 'anthropic')):
+            for stream in (True, False):
+                for raw, status, want, detail in (
+                    (unavailable, 503, 503, 'pool busy'),
+                    (self._BODY_11102, 503, 404, '11102'),
+                    ('maintenance in progress', 503, 503, 'maintenance in progress'),
+                    ('{"error":{"message":"too many requests"}}', 429, 429, 'too many requests'),
+                ):
+                    with self.subTest(path=path, stream=stream, detail=detail):
+                        r = self._post(self._body(stream=stream), status, raw, path, retry_after='41')
+                        self.assertEqual(r.status_code, want, r.text)
+                        self.assertIn(detail, r.text)
+                        row = db.query_one('SELECT status, error, account_expected, protocol FROM request_logs '
+                                           'ORDER BY id DESC LIMIT 1')
+                        self.assertEqual(row['status'], want)
+                        self.assertIn(detail, row['error'])
+                        self.assertEqual(row['protocol'], protocol)
+                        self.assertEqual(row['account_expected'], 1, '远端请求仍应由对应上游日志回填')
+                        if want == 429:
+                            self.assertEqual(r.headers.get('retry-after'), '41')
+                        else:
+                            self.assertNotIn('retry-after', r.headers)
+                        if path == '/v1/messages' and stream:
+                            self.assertIn('event: error', r.text)
+                            self.assertLess(r.text.index('event: error'), r.text.index('event: message_stop'))
+
+    def test_unavailable_bindings_keep_internal_identity_in_panel_only(self) -> None:
+        from server import db, upstreamsvc
+
+        for upstream, reason, private in (
+            (None, '不存在', '#7819'),
+            ({'enabled': False, 'name': 'private-tenant'}, '已停用', 'private-tenant'),
+        ):
+            with mock.patch.object(upstreamsvc, 'get_upstream', return_value=upstream):
+                with self.assertRaises(upstreamsvc.UpstreamUnavailable) as caught:
+                    upstreamsvc.resolve_for_key({'upstream_id': 7819})
+            with mock.patch.object(upstreamsvc, 'resolve_for_key', side_effect=caught.exception):
+                for path in ('/v1/messages', '/v1/responses', '/v1/chat/completions'):
+                    with self.subTest(reason=reason, path=path):
+                        result = self._post(self._body(stream=True), 500, 'should not be reached', path)
+                        self.assertEqual(result.status_code, 503)
+                        self.assertIn(reason, result.text)
+                        self.assertNotIn(private, result.text)
+                        row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
+                        self.assertIn(private, row['error'])
+
+    def test_model_missing_without_specific_phrase_still_requires_a_code(self) -> None:
+        for raw in (
+            '{"error":{"code":"11102","message":"unknown service"}}',
+            '{"error":{"message":"11102: unknown service"}}',
+            '{"error":{"message":"code=11102 unknown service"}}',
+            '{"error":"11102: unknown service"}',
+            json.dumps({'error': {'message': json.dumps({'code': 11102, 'msg': 'unknown service'})}}),
+        ):
+            with self.subTest(raw=raw):
+                result = self._post(self._body(), 503, raw)
+                self.assertEqual(result.status_code, 404, result.text)
 
     def test_upstream_500_stream_stays_json(self) -> None:
         """普通 5xx 不该被 11102 的改判规则误伤。"""

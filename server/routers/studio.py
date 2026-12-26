@@ -26,7 +26,7 @@ import time
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db, security, upstreamsvc
@@ -89,6 +89,20 @@ def _qualified_model(model: str, realm: str) -> str:
     if realm == 'global':
         return f'global:{m}'
     return m
+
+
+def _prepare_media_model(body: dict) -> tuple[str, str]:
+    """改写转发请求，同时保留日志所需的原请求名和实际转发名。
+
+    只转发补了 global: 的名字却用裸名记账，会把国际版请求记到国内版。
+    """
+    requested = str(body.get('model') or '').strip()
+    realm = str(body.pop('realm', '') or '').strip().lower()
+    if not requested:
+        return '', ''
+    sent = _qualified_model(requested, realm)
+    body['model'] = sent
+    return requested, sent if sent != requested else ''
 
 
 def _clean_optimized(text: str) -> str:
@@ -174,9 +188,10 @@ async def optimize_prompt(request: Request,
                 parsed, response_raw = await media._read_response_payload(
                     resp, media.VIDEO_TASK_RESPONSE_MAX_BYTES)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         gateway._record(None, ip, model_sent, '', 502, 0, 0,
-                        int((time.time() - started) * 1000), ua, str(exc), False)
-        raise HTTPException(status_code=502, detail=f'上游不可用：{exc}') from exc
+                        int((time.time() - started) * 1000), ua, diagnostic, False)
+        raise HTTPException(status_code=502, detail=gateway._UPSTREAM_UNAVAILABLE) from exc
 
     latency = int((time.time() - started) * 1000)
     usage = parsed.get('usage') if isinstance(parsed, dict) and isinstance(parsed.get('usage'), dict) else {}
@@ -230,11 +245,7 @@ async def _studio_image_authorized(request: Request, edit: bool) -> Response:
     if err:
         return err
     assert body is not None
-    requested_model = str(body.get('model') or '').strip()
-    realm = 'global' if str(body.get('realm') or '').strip().lower() == 'global' else 'cn'
-    if requested_model:
-        body['model'] = _qualified_model(requested_model, realm)
-    body.pop('realm', None)
+    requested_model, mapped_model = _prepare_media_model(body)
 
     upstream = _upstream()
     path = '/v1/images/edits' if edit else '/v1/images/generations'
@@ -252,7 +263,7 @@ async def _studio_image_authorized(request: Request, edit: bool) -> Response:
         usage, pt, ct, _credit = media._media_usage(
             payload.get('usage') if isinstance(payload, dict) else None)
         error = None if resp.status_code < 400 else media._error_text(payload, response_raw)
-        gateway._record(None, ip, requested_model, '', resp.status_code, pt, ct, latency, ua,
+        gateway._record(None, ip, requested_model, mapped_model, resp.status_code, pt, ct, latency, ua,
                         error, False, usage=usage, account=gateway._response_account(resp),
                         protocol='image', count_usage=resp.status_code < 400)
         if resp.status_code >= 400:
@@ -263,12 +274,12 @@ async def _studio_image_authorized(request: Request, edit: bool) -> Response:
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
-        gateway._record(None, ip, requested_model, '', 502, 0, 0,
-                        int((time.time() - started) * 1000), ua, str(exc), False,
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
+        gateway._record(None, ip, requested_model, mapped_model, 502, 0, 0,
+                        int((time.time() - started) * 1000), ua, diagnostic, False,
                         account_expected=gateway._account_expected_after_error(exc),
                         protocol='image')
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+        return gateway._unavailable_response()
 
 
 def _observe_studio_video(*, ip: str, ua: str | None, payload: object, status: int,
@@ -338,11 +349,7 @@ async def _studio_video_submit_authorized(request: Request) -> Response:
     if err:
         return err
     assert body is not None
-    requested_model = str(body.get('model') or '').strip()
-    realm = 'global' if str(body.get('realm') or '').strip().lower() == 'global' else 'cn'
-    if requested_model:
-        body['model'] = _qualified_model(requested_model, realm)
-    body.pop('realm', None)
+    requested_model, mapped_model = _prepare_media_model(body)
 
     upstream = _upstream()
     url = f'{upstream["base_url"]}/v1/videos/generations'
@@ -360,7 +367,7 @@ async def _studio_video_submit_authorized(request: Request) -> Response:
         if not task_status:
             task_status = 'queued' if task_id else ''
         error = None if resp.status_code < 400 else media._error_text(payload, response_raw)
-        gateway._record(None, ip, requested_model, '', resp.status_code, 0, 0, latency, ua,
+        gateway._record(None, ip, requested_model, mapped_model, resp.status_code, 0, 0, latency, ua,
                         error or task_error, False, account=gateway._response_account(resp),
                         protocol='video', task_id=task_id or None,
                         task_status=task_status or None, settled=not bool(task_id))
@@ -377,12 +384,12 @@ async def _studio_video_submit_authorized(request: Request) -> Response:
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
-        gateway._record(None, ip, requested_model, '', 502, 0, 0,
-                        int((time.time() - started) * 1000), ua, str(exc), False,
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
+        gateway._record(None, ip, requested_model, mapped_model, 502, 0, 0,
+                        int((time.time() - started) * 1000), ua, diagnostic, False,
                         account_expected=gateway._account_expected_after_error(exc),
                         protocol='video')
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+        return gateway._unavailable_response()
 
 
 @router.get('/videos/{task_id}')
@@ -405,8 +412,7 @@ async def studio_video_task(task_id: str, request: Request,
     try:
         async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
             async with client.stream('GET', url, headers=headers) as resp:
-                payload, response_raw = await media._read_response_payload(
-                    resp, media.VIDEO_TASK_RESPONSE_MAX_BYTES)
+                payload, response_raw = await media._read_video_receipt(resp, task_id)
         latency = int((time.time() - started) * 1000)
         if resp.status_code < 400:
             if payload is None:
@@ -419,13 +425,15 @@ async def studio_video_task(task_id: str, request: Request,
         _note_studio_video_error(task_id, resp.status_code, latency, ip, ua,
                                  media._error_text(payload, response_raw))
         return media._error_response(resp, payload, response_raw)
+    except media._VideoTaskMismatch as exc:
+        return exc.response()
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
         _note_studio_video_error(task_id, 502, int((time.time() - started) * 1000),
-                                 ip, ua, str(exc))
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+                                 ip, ua, diagnostic)
+        return gateway._unavailable_response()
     finally:
         media._media_slots.release(None)
 
@@ -444,115 +452,25 @@ async def studio_video_content(task_id: str, request: Request,
         return err
     assert task_id is not None
     upstream = _upstream()
-    url = f'{upstream["base_url"]}/v1/videos/{quote(task_id, safe="")}/content'
-    headers = gateway._upstream_headers(upstream)
-    headers['Accept-Encoding'] = 'identity'
     ip = client_ip(request)
     ua = request.headers.get('user-agent')
-    slot_err = media._acquire_media_slot(None)
-    if slot_err:
-        return slot_err
-    started = time.time()
-    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
-    resp = None
-    try:
-        settled_before = db.studio_video_log_settled(task_id)
-        if not settled_before:
-            # 与公共 content 路由一致：先查任务拿 completed/failed 与 usage，
-            # 查询失败不阻断内容转发，成功下载仍可自愈补记 completed。
+
+    async def preflight(client: object) -> bool:
+        if not db.studio_video_log_settled(task_id):
             await media._query_video_task(client, upstream, None, ip, ua, task_id, studio=True)
-            settled_before = db.studio_video_log_settled(task_id)
-        req = client.build_request('GET', url, headers=headers)
-        resp = await client.send(req, stream=True)
-    except Exception as exc:  # noqa: BLE001
-        media._media_slots.release(None)
-        await client.aclose()
-        return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
-                                  502, 'api_error', 'upstream_unavailable')
+            return db.studio_video_log_settled(task_id)
+        return True
 
-    status_code = int(resp.status_code)
-    try:
-        declared = int(resp.headers.get('content-length') or 0)
-    except (TypeError, ValueError):
-        declared = 0
-    if status_code >= 400:
-        try:
-            payload, response_raw = await media._read_response_payload(
-                resp, media.VIDEO_TASK_RESPONSE_MAX_BYTES)
-            _note_studio_video_error(task_id, status_code,
-                                     int((time.time() - started) * 1000), ip, ua,
-                                     media._error_text(payload, response_raw))
-            response = media._error_response(resp, payload, response_raw)
-        except media._UpstreamPayloadTooLarge:
-            response = gateway._oai_error('上游视频错误响应过大', 502, 'api_error', 'upstream_response_too_large')
-        finally:
-            await resp.aclose()
-            await client.aclose()
-            media._media_slots.release(None)
-        return response
-    if declared > 0 and media.VIDEO_CONTENT_MAX_BYTES and declared > media.VIDEO_CONTENT_MAX_BYTES:
-        await resp.aclose()
-        await client.aclose()
-        media._media_slots.release(None)
-        return gateway._oai_error(
-            f'视频成品超过 {media.VIDEO_CONTENT_MAX_BYTES // 1024 // 1024} MB 转发上限',
-            502, 'api_error', 'video_too_large',
-        )
-    response_headers = media._video_content_headers(resp, task_id, declared)
-    if response_headers is None:
-        await resp.aclose()
-        await client.aclose()
-        media._media_slots.release(None)
-        return gateway._oai_error('上游视频内容类型不受支持', 502, 'api_error', 'invalid_video_content')
+    def note_error(status: int, latency: int, error: str | None) -> None:
+        _note_studio_video_error(task_id, status, latency, ip, ua, error)
 
-    error_text: str | None = None
+    def settle(latency: int) -> None:
+        _observe_studio_video(ip=ip, ua=ua, payload={'status': 'completed'},
+                              fallback_id=task_id, status=200, latency=latency)
 
-    async def generator():
-        nonlocal error_text
-        streamed = 0
-        too_large = False
-        clean_complete = False
-        try:
-            async for chunk in resp.aiter_bytes():
-                if await request.is_disconnected():
-                    error_text = 'client disconnected'
-                    break
-                if media.VIDEO_CONTENT_MAX_BYTES:
-                    streamed += len(chunk)
-                    if streamed > media.VIDEO_CONTENT_MAX_BYTES:
-                        too_large = True
-                        error_text = (
-                            f'视频成品实际字节超过 '
-                            f'{media.VIDEO_CONTENT_MAX_BYTES // 1024 // 1024} MB 转发上限'
-                        )
-                        _note_studio_video_error(task_id, 502,
-                                                 int((time.time() - started) * 1000),
-                                                 ip, ua, error_text)
-                        raise media._VideoContentTooLarge(error_text)
-                if status_code >= 400 and error_text is None:
-                    error_text = chunk.decode('utf-8', errors='replace')[:500]
-                yield chunk
-            clean_complete = not too_large and error_text is None
-        finally:
-            await resp.aclose()
-            await client.aclose()
-            media._media_slots.release(None)
-            if status_code == 200 and clean_complete and not settled_before:
-                # 内容口只回字节、不回 usage；能取到字节至少说明任务已完成。
-                try:
-                    db.settle_studio_video_log(
-                        ts=int(time.time()), key_id=None, ip=db._clean(ip, 64),
-                        model='', mapped_model='', task_id=task_id,
-                        task_status='completed', status=200,
-                        latency_ms=int((time.time() - started) * 1000),
-                        ua=db._clean(ua, 512), error=None,
-                        prompt_tokens=0, completion_tokens=0, credit=None,
-                        account=None, account_expected=0,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning('结算测试台视频下载失败（不影响响应）: %s', exc)
-
-    return StreamingResponse(generator(), status_code=status_code, headers=response_headers)
+    return await media._download_video_content(request, task_id, upstream, key_id=None,
+                                               preflight=preflight, note_error=note_error,
+                                               settle=settle)
 
 
 @router.post('/images')

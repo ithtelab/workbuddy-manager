@@ -65,5 +65,6 @@ export function PageSectionTabs() {
     icon: ICONS[item.iconKey],
   }));
 
-  return <SectionTabs items={items} active={here.item.href} />;
+  // 模型中心有四个入口。窄屏允许换行，保留每项的完整名称和焦点框。
+  return <SectionTabs items={items} active={here.item.href} className="max-w-full flex-wrap rounded-2xl sm:rounded-full" />;
 }

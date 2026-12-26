@@ -81,7 +81,7 @@
  *                失败时明确说「重载失败」、给出宿主机重启命令、把上游原样输出带出来、
  *                且**不说**「保存失败」（配置已经写入）；切到别的 Tab 后提示仍在
  *                （它挂在设置页外壳上）。最后一类的判据是**请求次数**。
- *   ⑧ ⌘K      → 按钮点得开、快捷键也按得开；空查询列全部 19 项；搜「红包」只剩红包
+ *   ⑧ ⌘K      → 按钮点得开、快捷键也按得开；空查询列全部 24 项；搜「红包」只剩红包
  *                那一页（筛的是「命中的留下」）；多词是 AND 且归属提示也参与匹配；
  *                搜不到时给出空状态；回车跳到搜出来的那一页并把面板关掉；
  *                ↓ 换高亮后回车打开的是**高亮的那一条**（不是永远第一条）。
@@ -141,16 +141,12 @@ const ctx = await browser.newContext({viewport: {width: 1400, height: 1000}, loc
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
+// 独立验收不请求外部更新，也不让新版本公告遮挡需要点击的导航。
+await page.route('**/api/system/changelog*', (r) => r.fulfill({json: {available: false}}));
+await page.route('**/api/system/check-update*', (r) => r.fulfill({json: {has_any: false}}));
 
 await page.goto(`${BASE}/login`, {waitUntil: 'domcontentloaded'});
-// 等表单真的被 React 接管再填。dev 冷编译时 hydration 会晚于首次输入：那时 fill
-// 只改了 DOM，React 的受控 state 仍是空的，提交上去就是**空密码**。这个坑的表现
-// 特别误导——登录失败后每一页都被弹回登录页，于是正向断言全红、负向断言全绿。
-// React 会给它接管过的 DOM 节点挂一个 `__react*` 内部键，可当作 hydration 信号。
-await page.waitForFunction(() => {
-  const el = document.querySelector('#password');
-  return !!el && Object.keys(el).some((k) => k.startsWith('__react'));
-}, null, {timeout: 20000}).catch(() => {});
+await page.locator('button[type=submit]:enabled').waitFor({state: 'visible', timeout: 20000});
 await page.fill('#username', 'admin');
 await page.fill('#password', PASS);
 await Promise.all([page.waitForURL(/dashboard/).catch(() => {}),
@@ -170,6 +166,7 @@ if (!/dashboard/.test(page.url())) {
 //              8=设置页配置挂（主数据） 9=只设置页用户列表挂
 //             10=账号池挂 11=只上游状态挂 12=模型目录挂 13=红包列表挂 14=三页都延迟
 //             15=上游重载中 16=上游重载失败 17=上游重载已生效 18=上游重载空闲（强制）
+//             19=自动查询实时积分失败
 const MODE = {value: 0};
 
 /**
@@ -210,6 +207,7 @@ await page.route('**/api/**', async (route) => {
   // 账号页：主数据是账号池（`/api/accounts`）；上游状态是另一个 hook（`/api/upstream/status`）
   if (MODE.value === 10 && is('accounts')) return fail();
   if (MODE.value === 11 && is('upstream/status')) return fail();
+  if (MODE.value === 19 && is('accounts/refresh-credits')) return fail();
   if (MODE.value === 12 && is('model-catalog')) return fail();
   if (MODE.value === 13 && is('red-packets')) return fail();
   if (MODE.value === 14 && (is('accounts') || is('model-catalog') || is('red-packets'))) {
@@ -234,7 +232,7 @@ await page.route('**/api/**', async (route) => {
       status: 200, contentType: 'application/json',
       body: JSON.stringify(bodies[MODE.value])});
   }
-  return route.continue();
+  return route.fallback();
 });
 
 const bodyText = () => page.locator('body').innerText();
@@ -498,9 +496,30 @@ step(/状态未知/.test(text), '账号状态标成「未知」而不是「未�
 step(!/暂无账号/.test(text), '也不落进「暂无账号」');
 await page.screenshot({path: `${OUT}/15-accounts-status-failed.png`, fullPage: true});
 
+// 恢复后点故障旁的重试，无需整页重载，也不能等 30 秒心跳碰巧把提示清掉。
 MODE.value = 0;
+const statusWarning = page.getByRole('status').filter({hasText: '上游状态没取到'});
+const statusHits = hits['upstream/status'];
+await statusWarning.getByRole('button').click();
+await statusWarning.waitFor({state: 'hidden', timeout: 5000}).catch(() => {});
+step(hits['upstream/status'] === statusHits + 1 && !await statusWarning.isVisible(),
+     '上游状态重试只补查一次上游状态，成功后收起提示');
+
+// 自动查询的重试仍要走只读路径，不能变成需要管理员权限的强制刷新。
+MODE.value = 19;
 await page.reload({waitUntil: 'load'});
-await page.waitForTimeout(3000);
+const creditWarning = page.getByRole('status').filter({hasText: '实时积分这次没取到'});
+await creditWarning.waitFor({state: 'visible'});
+MODE.value = 0;
+const creditHits = hits['accounts/refresh-credits'];
+const [creditRetry] = await Promise.all([
+  page.waitForRequest(/\/api\/accounts\/refresh-credits\?/),
+  creditWarning.getByRole('button').click(),
+]);
+await creditWarning.waitFor({state: 'hidden', timeout: 5000}).catch(() => {});
+step(new URL(creditRetry.url()).searchParams.get('force') === 'false' &&
+     hits['accounts/refresh-credits'] === creditHits + 1 && !await creditWarning.isVisible(),
+     '积分重试保留只读权限，成功后收起提示');
 text = await bodyText();
 step(!/数据加载失败/.test(text) && !/上游状态没取到/.test(text) && !/暂无账号/.test(text),
      '恢复后账号页正常');
@@ -719,7 +738,7 @@ await page.waitForTimeout(900);
 step((await visibleCount('[data-slot=dock-group-separator]')) === 3,
      '手机端抽屉里有 3 条分组分隔线（原来手机上是 11 项平铺，看不出哪几项是一类）',
      `可见分隔线数：${await visibleCount('[data-slot=dock-group-separator]')}`);
-step(/运营/.test(await page.locator('[data-slot=dock-root]').innerText()),
+step(/运营/.test(await page.locator('[data-slot=dock-mobile-menu]').innerText()),
      '手机端的分隔线上**直接写着组名**（手机没有 hover，藏起来就等于没有）');
 await page.screenshot({path: `${OUT}/19-dock-groups-mobile.png`, fullPage: false});
 await page.setViewportSize({width: 1400, height: 1000});
@@ -783,7 +802,7 @@ const dragDock = async () => {
   const y = box.y + 3;
   await page.mouse.move(x, y);
   await page.mouse.down();                       // 紧接着按下，不给图标放大的时间
-  await page.waitForTimeout(400);                // DOCK_LONG_PRESS_MS = 180
+  await page.waitForTimeout(600);                // DOCK_LONG_PRESS_MS = 500
   await page.mouse.move(x - 150, y - 170, {steps: 12});
   await page.waitForTimeout(200);
   await page.mouse.up();
@@ -865,9 +884,9 @@ const activeTabText = async () => {
 
 await page.goto(`${BASE}/settings`, {waitUntil: 'load'});
 await page.waitForTimeout(3000);
-// 7 → 8：PostgreSQL 备份页（#114）在「系统」之后加了一个设置 Tab。
+// 设置共 10 项，包含代理与页面监控。
 // 数字写死是有意的——Tab 增删必须有人过一眼这条断言。
-step((await sectionTabs.count()) === 8, '二级导航有 8 项',
+step((await sectionTabs.count()) === 10, '二级导航有 10 项',
      `实际 ${await sectionTabs.count()}`);
 step(/\/settings\/upstream\/?$/.test(page.url()),
      '/settings 把地址换成第一个 Tab 的规范路径', page.url());
@@ -913,15 +932,15 @@ step((hits['settings/upstream'] ?? 0) > cfgHitsBeforeReload,
 step(/\/settings\/models\/?$/.test(page.url()),
      '刷新后仍停在同一个 Tab（地址就是状态，不需要额外记忆）', page.url());
 
-// ══ 底栏收敛到 8 项 + 页内二级导航（批次 4 ②）══════════════════════
+// ══ 底栏入口 + 页内二级导航（批次 4 ②）══════════════════════
 //
 // 这一批把底栏**目的地从 11 项收敛到 8 项**：任务记录 / 红包 / 聊天测试台不再各占
 // 一个入口，改成在「账号」/「密钥」/「模型」页里用页内二级导航切换（路径没变）。
 //
 // 判据必须**成对**出现：「底栏里没有」+「一步可达」。只断言前者的话，一个被误删的
 // 页面同样通过——在用户眼里「入口少了一个」和「这一页没了」长得一模一样，都只是
-// 「找不到了」。所以先证明底栏真的只剩 8 个，再逐个证明这三页都还在、都点得到。
-console.log('\n底栏收敛与页内二级导航（批次 4：11 → 8）');
+// 「找不到了」。所以先证明底栏入口齐全（新增了轨迹），再逐个证明这三页都还在、都点得到。
+console.log('\n底栏入口与页内二级导航');
 MODE.value = 0;
 
 await page.goto(`${BASE}/dashboard`, {waitUntil: 'load'});
@@ -933,7 +952,7 @@ const dockHrefs = await page.locator('[data-slot=dock-root] a[href]:visible').ev
     (els) => els.map((el) => new URL(el.href).pathname.replace(/\/+$/, '')));
 const absorbed = ['/tasks', '/red-packets', '/playground'];
 
-step(dockHrefs.length === 8, '底栏只剩 8 个页面入口（原来是 11 个）',
+step(dockHrefs.length === 9 && dockHrefs.includes('/traces'), '含轨迹在内的 9 个页面入口',
      `实际 ${dockHrefs.length} 个：${dockHrefs.join(' ')}`);
 step(absorbed.every((h) => !dockHrefs.includes(h)),
      '被吸收的三页不再挂在底栏上',
@@ -942,14 +961,15 @@ step(['/accounts', '/keys', '/models'].every((h) => dockHrefs.includes(h)),
      '三节的落点（账号 / 密钥 / 模型）都还在底栏上 —— 收敛不能把入口一起收掉',
      `底栏：${dockHrefs.join(' ')}`);
 
-// 六页各自都要有二级导航，且高亮的是**自己**。高亮算错的表现是「地址是任务记录、
+// 每页各自都要有二级导航，且高亮的是**自己**。高亮算错的表现是「地址是任务记录、
 // 高亮在账号」——页面完全正常，只有把两页并排看才发现。
-for (const [path_, label] of [['/accounts', '账号'], ['/tasks', '任务'],
-                              ['/keys', '密钥'], ['/red-packets', '红包'],
-                              ['/models', '模型'], ['/playground', '测试台']]) {
+for (const [path_, label, count] of [['/accounts', '账号', 2], ['/tasks', '任务', 2],
+                                     ['/keys', '密钥', 2], ['/red-packets', '红包', 2],
+                                     ['/models', '模型', 4], ['/playground', '测试台', 4],
+                                     ['/image-studio', '生图台', 4], ['/video-studio', '生视频台', 4]]) {
   await page.goto(`${BASE}${path_}`, {waitUntil: 'load'});
   await page.waitForTimeout(2200);
-  step((await sectionTabs.count()) === 2, `${path_} 顶部有 2 项二级导航`,
+  step((await sectionTabs.count()) === count, `${path_} 顶部有 ${count} 项二级导航`,
        `实际 ${await sectionTabs.count()} 项`);
   step((await activeTabText()) === label, `${path_} 高亮的是「${label}」`,
        await activeTabText());
@@ -976,7 +996,7 @@ step(/\/accounts\/?$/.test(page.url()), '后退回到「账号」', page.url());
 //
 //   1. **能打开**：按钮点得开、快捷键按得开。只测其中一个的话，另一个可能早就
 //      坏了而没人知道（快捷键尤其——它没有可见的失败面）。
-//   2. **搜得准**：空查询是全部 19 项；搜「红包」只剩一条，而且**就是**红包那一页。
+//   2. **搜得准**：空查询是全部 24 项；搜「红包」只剩一条，而且**就是**红包那一页。
 //      只数条数是不够的：筛选逻辑写反（命中留下没命中的）时条数照样对。
 //   3. **跳得对**：回车真的换路由，而且面板自己关掉（不关的话它会一直盖着新页面）。
 //
@@ -1002,8 +1022,8 @@ step(await paletteInput.isVisible(), '打开后输入框就在，可以直接打
 
 // —— 2. 搜得准 ——
 // 空查询给全部：打开面板不该是一片空白（用户得先知道有什么才搜得动）。
-step((await paletteItems.count()) === 19,
-     '空查询列出全部 19 项（8 个底栏目的地 + 3 个被吸收的页面 + 8 个设置 Tab）',
+step((await paletteItems.count()) === 24,
+     '空查询列出全部 24 项（9 个底栏目的地 + 5 个二级页面 + 10 个设置 Tab）',
      `实际 ${await paletteItems.count()} 项`);
 
 // 快捷键。macOS 上是 ⌘K，其它平台是 Ctrl+K —— 与组件里的渲染判据同一套。

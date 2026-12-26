@@ -124,7 +124,9 @@ export function t(key: string, params?: TParams): string {
 /** 查短语表；当前语言没有该条时原样返回中文源文（不显示键、也不留空）。 */
 export function translatePhrase(locale: Locale, source: string): string {
   const table = (DICTS[locale] as {phrases?: PhraseTable}).phrases;
-  return table?.[source] ?? source;
+  const translated = table?.[source];
+  // 动态报错文字也可能恰好是对象原型上的属性名。
+  return typeof translated === 'string' ? translated : source;
 }
 
 /** 组件侧：把中文源文翻译成当前语言。 */

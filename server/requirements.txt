@@ -1,7 +1,16 @@
-fastapi>=0.115.0
-python-multipart>=0.0.9
+# pip 安装升级包时会保留已满足约束的旧依赖。显式列出请求解析和 TLS 等
+# 组件的安全下限，让现有安装也能获得修复。FastAPI 从 0.133.0 起支持 Starlette 1.x。
+fastapi>=0.133.0
+starlette>=1.3.1
+python-multipart>=0.0.31
 uvicorn[standard]>=0.30.0
+h11>=0.16.0
+python-dotenv>=1.2.2
+PyYAML>=5.4
 httpx>=0.27.0
+anyio>=4.14.2
+certifi>=2026.10.19
+idna>=3.15
 # SOCKS5 代理支持（httpx 的 socks extra 就是它）。代理线路与 WB_HTTP_PROXY
 # 都可以填 socks5://，而住宅代理服务商给的凭据常常就是 socks5 写法（实测
 # ProxyLane 直接给的是 socks5://）。缺了它 httpx 会抛

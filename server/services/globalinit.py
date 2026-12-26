@@ -37,10 +37,7 @@ def auth_dict_from_raw(
     """从落盘的账号 JSON 构造 `tencent.*` / `creditsvc.get_credits` 所需的 auth dict。"""
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
-    try:
-        expires_at = int(auth.get('expiresAt') or 0)
-    except (TypeError, ValueError):
-        expires_at = 0
+    expires_at = wb2api.account_expiry(auth.get('expiresAt'))
     out: dict = {
         'access_token': str(auth.get('accessToken') or ''),
         'uid': str(acct.get('uid') or ''),

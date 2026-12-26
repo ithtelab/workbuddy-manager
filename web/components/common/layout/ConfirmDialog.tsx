@@ -1,6 +1,6 @@
 'use client';
 
-import {useState, type ReactNode} from 'react';
+import {useRef, useState, type ReactNode} from 'react';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -57,15 +57,17 @@ export function ConfirmDialog({
   const t = useT();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const opening = useRef<symbol | null>(null);
+
+  function changeOpen(next: boolean) {
+    if (next === (opening.current !== null)) return;
+    opening.current = next ? Symbol() : null;
+    setOpen(next);
+    onOpenChange?.(next);
+  }
 
   return (
-    <AlertDialog
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        onOpenChange?.(next);
-      }}
-    >
+    <AlertDialog open={open} onOpenChange={changeOpen}>
       <AlertDialogTrigger asChild>{trigger}</AlertDialogTrigger>
       <AlertDialogContent className={cn(contentClassName)}>
         <AlertDialogHeader>
@@ -80,10 +82,13 @@ export function ConfirmDialog({
             className={destructive ? 'bg-destructive text-white hover:bg-destructive/90' : ''}
             onClick={async (e) => {
               e.preventDefault();
+              const submitted = opening.current;
+              if (!submitted || busy || confirmDisabled) return;
               setBusy(true);
               try {
                 await onConfirm();
-                setOpen(false);
+                // 等待期间可能按 Esc 关闭再打开，旧回执不能清掉新输入。
+                if (opening.current === submitted) changeOpen(false);
               } catch (err) {
                 // 以前只有 finally：业务失败会变成未处理的 rejection，弹窗不关、
                 // 界面毫无反应 —— 用户以为没点上，反复点。这里当场说清原因并

@@ -44,13 +44,16 @@ class CreditsConcurrencyTest(unittest.TestCase):
         self.peak = 0
         self.inflight = 0
         self.calls = 0
+        listed = _fake_accounts(24)
+        self.files = {a['file']: {'account': {'uid': a['uid']}, 'auth': {'accessToken': 't'}}
+                      for a in listed}
         self._patches = [
             mock.patch.object(accounts, '_require_dir', return_value=Path('.')),
             mock.patch.object(accounts, '_group', return_value=None),
             mock.patch.object(accounts.wb2api, 'list_auth_accounts',
-                              return_value=_fake_accounts(24)),
+                              return_value=listed),
             mock.patch.object(accounts.wb2api, 'read_account_file',
-                              return_value={'auth': {'accessToken': 't'}}),
+                              side_effect=lambda filename, _: self.files[filename]),
             mock.patch.object(accounts.creditsvc, 'get_credits', side_effect=self._slow),
         ]
         for p in self._patches:
@@ -80,6 +83,34 @@ class CreditsConcurrencyTest(unittest.TestCase):
         self.assertLessEqual(self.peak, config.CREDITS_CONCURRENCY,
                             '刷新积分必须受 WB_CREDITS_CONCURRENCY 约束')
         self.assertGreater(self.peak, 1, '限流不能退化成串行（慢到前端超时）')
+
+    def test_account_replaced_while_queued_cannot_credit_old_uid(self) -> None:
+        self.files['workbuddy_0.json']['account']['uid'] = 'another'
+        result = asyncio.run(accounts.refresh_all_credits(
+            force=True, upstream_id=None, file='workbuddy_0.json', user={'role': 'admin'}))
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(result['credits'], {'uid0000': None})
+        self.assertEqual(result['succeeded'], 0)
+        self.assertNotIn('another', str(result))
+
+    def test_read_error_does_not_disclose_directory(self) -> None:
+        with mock.patch.object(accounts.wb2api, 'read_account_file',
+                               side_effect=PermissionError('/private/auths/workbuddy_0.json')):
+            result = asyncio.run(accounts.refresh_all_credits(
+                force=False, upstream_id=None, file='workbuddy_0.json', user={'role': 'viewer'}))
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(result['succeeded'], 0)
+        self.assertNotIn('/private/auths', str(result))
+
+    def test_unlimited_enterprise_balance_is_a_successful_query(self) -> None:
+        with mock.patch.object(accounts.creditsvc, 'get_credits',
+                               return_value=(True, None, '企业额度不限量', False, None, [])):
+            result = asyncio.run(accounts.refresh_all_credits(
+                force=True, upstream_id=None, file='workbuddy_0.json', user={'role': 'admin'}))
+        self.assertEqual(result['credits'], {'uid0000': None})
+        self.assertEqual(result['succeeded'], 1)
+        self.assertEqual(result['failed'], [])
+        self.assertEqual(result['meta']['uid0000']['message'], '企业额度不限量')
 
     def test_env_knob_is_read(self) -> None:
         """上限来自环境变量（部署方可调），默认 8。"""

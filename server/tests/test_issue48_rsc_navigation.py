@@ -37,12 +37,9 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from server import config  # noqa: E402
 from server import main as app_main  # noqa: E402
+from server.tests.static_app import load_static_app  # noqa: E402
 
 FLIGHT = '1:"$Sreact.fragment"\n2:I[30679,["210","static/chunks/210.js"]]\n'
-
-
-def _spa_mounted() -> bool:
-    return any(getattr(r, 'path', '') == '/{full_path:path}' for r in app_main.app.routes)
 
 
 class _Fixture:
@@ -127,17 +124,15 @@ class RscPageForTest(unittest.TestCase):
             _Req({'accept': 'text/html', 'rsc': '1'})))
 
 
-@unittest.skipUnless(_spa_mounted(), '静态前端未挂载（本地没跑过前端构建）')
 class RscNavigationHttpTest(unittest.TestCase):
     """走一次真实请求：用户在地址栏里访问那个 .txt 会看到什么。"""
 
-    def setUp(self) -> None:
-        self._fx = _Fixture()
-        self._fx.__enter__()
-        self.client = TestClient(app_main.app)
-
-    def tearDown(self) -> None:
-        self._fx.__exit__()
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = cls.enterClassContext(_Fixture())
+        (root / '_next').mkdir()
+        cls.client = TestClient(load_static_app(cls, root))
+        cls.addClassCleanup(cls.client.close)
 
     def test_document_navigation_gets_the_page(self) -> None:
         r = self.client.get('/dashboard/index.txt',

@@ -82,7 +82,7 @@ class ReloadStateBehaviourTest(unittest.TestCase):
         def run_once() -> subprocess.CompletedProcess:
             return subprocess.run(
                 [_NODE, '--experimental-strip-types', str(_SCRIPT)],
-                capture_output=True, text=True, timeout=120, cwd=str(_ROOT),
+                capture_output=True, encoding='utf-8', timeout=120, cwd=str(_ROOT),
             )
 
         proc = run_once()

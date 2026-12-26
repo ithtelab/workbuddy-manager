@@ -1,6 +1,6 @@
 """登录态失效标记（issue #490）。
 
-判定要克制：只认**明确的 401**、连续两次才置位、非 401 的临时失败不动标记、
+判定要克制：只认明确的 401 / 12153、连续两次才置位、临时失败不动标记、
 查询成功或重登成功立即清除。列表侧把它变成布尔字段 `needs_relogin` 并把积分
 快照置空 —— 旧快照会让用户以为账号还能用。
 """
@@ -89,6 +89,72 @@ class SessionDeadTest(_IsolatedDb):
         credits._save_session_dead(marks)
         self.assertEqual(set(), credits.session_dead_uids())
 
+    def test_expired_warning_can_be_confirmed_again(self) -> None:
+        now = time.time()
+        credits._save_session_dead({'u1': {'n': 99, 'at': now - credits._SESSION_DEAD_TTL - 1}})
+        credits.note_session_failure('u1')
+        self.assertEqual({}, credits.session_dead_since())
+        with mock.patch.object(credits.time, 'time', return_value=now + 10):
+            credits.note_session_failure('u1')
+        with mock.patch.object(credits.time, 'time', return_value=now + 30):
+            credits.note_session_failure('u1')
+            self.assertEqual({'u1': now + 10}, credits.session_dead_since())
+
+    def test_old_unconfirmed_failure_not_combined_with_fresh_failure(self) -> None:
+        with mock.patch.object(credits.time, 'time', return_value=time.time() - 8 * 86400):
+            credits.note_session_failure('u1')
+        credits.note_session_failure('u1')
+        self.assertEqual(set(), credits.session_dead_uids())
+
+    def test_bad_timestamps_do_not_report_permanent_failure(self) -> None:
+        now = time.time()
+        credits._save_session_dead({'future': now + 8 * 86400, 'bad': 'inf', 'legacy': now})
+        self.assertEqual({'legacy': now}, credits.session_dead_since())
+
+    def test_billing_session_error_code_also_requires_two_confirmations(self) -> None:
+        # 上游的 HTTP 401 响应带业务信封时，fetch_credits 返回业务码。
+        for msg in ('查询失败 code=12153', '企业额度查询失败 code=12153'):
+            self.assertTrue(credits._is_upstream_401(msg))
+        for msg in ('查询失败 code=121530', '查询失败 code=429', '查询异常: code=12153'):
+            self.assertFalse(credits._is_upstream_401(msg))
+
+    def test_billing_http_errors_take_precedence_over_stale_body(self) -> None:
+        for enterprise in ('', 'group'):
+            for status in (407, 429, 502, 503, 401):
+                resp = mock.Mock(status_code=status)
+                resp.json.return_value = {'code': 12153}
+                client = mock.AsyncMock()
+                client.__aenter__.return_value = client
+                client.post.return_value = resp
+                auth = {'uid': f'u-{enterprise}-{status}', 'access_token': 'at',
+                        'enterprise_id': enterprise}
+                with mock.patch.object(credits.tencent, '_account_http_client', return_value=client):
+                    for _ in range(2):
+                        asyncio.run(credits.get_credits(auth, force=True))
+                self.assertEqual(status == 401, auth['uid'] in credits.session_dead_uids())
+
+    def test_billing_http_rejection_cannot_clear_warning_with_cached_success(self) -> None:
+        for enterprise in ('', 'group'):
+            uid = 'stale-body-' + enterprise
+            auth = {'uid': uid, 'access_token': 'at', 'enterprise_id': enterprise}
+            credits.note_session_failure(uid)
+            credits.note_session_failure(uid)
+            data = {'Accounts': [{'CapacityRemain': 200}], 'limitNum': 200, 'credit': 0}
+            for status in (401, 403, 429, 502):
+                with self.subTest(enterprise=enterprise, status=status):
+                    resp = mock.Mock(status_code=status)
+                    resp.json.return_value = {'code': 0, 'data': data}
+                    client = mock.AsyncMock()
+                    client.__aenter__.return_value = client
+                    client.post.return_value = resp
+                    with mock.patch.object(credits.tencent, '_account_http_client', return_value=client):
+                        ok, value, message, *_ = asyncio.run(credits.get_credits(auth, force=True))
+                    self.assertFalse(ok)
+                    self.assertIsNone(value)
+                    self.assertIn(f'code={status}', message)
+                    self.assertIn(uid, credits.session_dead_uids())
+                    self.assertIsNone(credits.cached_credits(uid))
+
     # ── 本地过期令牌不算「被上游作废」（issue #546）──────────
     def _fetch_401(self, auth: dict) -> tuple:
         async def fake_fetch(_auth: dict):
@@ -142,6 +208,41 @@ class SessionDeadTest(_IsolatedDb):
         with mock.patch.object(credits.tencent, 'fetch_credits', fake_ok):
             asyncio.run(credits.get_credits({'uid': 'u-ok'}, record=False))
         self.assertEqual(set(), credits.session_dead_uids())
+
+    def test_late_rejection_from_old_login_cannot_rearm_warning(self) -> None:
+        async def scenario():
+            sent = asyncio.Event()
+            finish = asyncio.Event()
+
+            async def delayed(_auth):
+                sent.set()
+                await finish.wait()
+                return False, None, '查询失败 code=401', []
+
+            with mock.patch.object(credits.tencent, 'fetch_credits', delayed):
+                pending = asyncio.create_task(credits.get_credits({'uid': 'rotated'}, force=True))
+                await sent.wait()
+                credits.clear_session_dead('rotated')  # 重新登录或刷新成功
+                finish.set()
+                await pending
+
+        asyncio.run(scenario())
+        self.assertNotIn('rotated', credits._session_dead_raw())
+
+    def test_overlapping_requests_do_not_confirm_a_single_incident_twice(self) -> None:
+        async def delayed(_auth):
+            await asyncio.sleep(0)
+            return False, None, '查询失败 code=401', []
+
+        async def scenario():
+            await asyncio.gather(*(credits.get_credits({'uid': 'busy'}, force=True)
+                                   for _ in range(3)))
+
+        with mock.patch.object(credits.tencent, 'fetch_credits', delayed):
+            asyncio.run(scenario())
+        self.assertEqual(set(), credits.session_dead_uids())
+        credits.note_session_failure('busy')
+        self.assertEqual({'busy'}, credits.session_dead_uids())
 
     def test_mark_changes_invalidate_list_cache(self) -> None:
         """标记置位/清除后，列表侧 30 秒缓存必须立刻失效。"""

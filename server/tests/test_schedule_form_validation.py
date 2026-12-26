@@ -12,5 +12,5 @@ class ScheduleFormValidationTest(unittest.TestCase):
         if version.returncode or len(parts) < 2 or tuple(map(int, parts[:2])) < (22, 6):
             self.skipTest('node >= 22.6 is required for TypeScript stripping')
         root = Path(__file__).resolve().parents[2]
-        result = subprocess.run(['node', '--experimental-strip-types', 'web/lib/schedule-validation.test.mjs'], cwd=root, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(['node', '--experimental-strip-types', 'web/lib/schedule-validation.test.mjs'], cwd=root, capture_output=True, encoding='utf-8', timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

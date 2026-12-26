@@ -39,7 +39,7 @@ export type AvailabilityTier =
   | 'disabledByPanel'
   /** 上游手动停用位（issue #45）：还在池里、任务照常，只是不被选中转发 */
   | 'manualDisabled'
-  /** 登录态被上游作废（billing 连续 401）：积分快照不可信，需要重新登录 */
+  /** 积分查询或刷新令牌连续收到认证拒绝，积分快照不可信 */
   | 'needsRelogin'
   | 'riskPaused'
   | 'expired'
@@ -234,25 +234,34 @@ export function availabilityGroupLabelKey(group: AvailabilityGroup): string {
   }
 }
 
+/** #581 单次签到与批量签到分开。停用转发或关闭自动任务不妨碍手动单签。 */
+export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
+  if (a.checkin_supported === false || a.disabled || a.needs_relogin || a.is_expired) return false;
+  if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
+  if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
+  if (a.invalid_reason && !(a.disabled_by_panel && a.invalid_reason_code === 'panel_disabled')) {
+    return false;
+  }
+  return mode === 'single' || !(a.skip_tasks || a.disabled_by_panel || a.manual_disabled);
+}
+
 /** 该账号的可用性分档（顺序即优先级，见模块注释）。 */
 export function availabilityOf(a: Account): AvailabilityTier {
   // 面板主动停用要**先于**其它判定：这类账号必然不在池里（上游不加载它），
   // 若不先判就会落到 notLoaded，显示成「未加载 / 账号文件可能有问题」——
   // 而它其实是用户自己刚点的「停用」，看着像故障（实测会在界面上造成这种误导）。
   if (a.disabled_by_panel) return 'disabledByPanel';
-  // 登录态被上游作废：这是**能直接修**的故障（重新扫码），比「上游手动停用」
-  // 更该优先提示。积分快照也不可信，后端已经把它置空并写了 invalid_reason。
-  if (a.needs_relogin === true) return 'needsRelogin';
-  // 上游的手动停用位（issue #45）。也先于 disabled/cooling 判定：它是运维的
-  // 明确意图，与上面那条同源（都是「我主动摘的」），只是机制不同——这条账号
-  // **还在池里**，签到与保活照常，所以文案必须与改名那条区分开。
-  if (a.manual_disabled === true) return 'manualDisabled';
+  // 明确被上游限制使用时，重新扫码和手动启用都无法恢复。旧登录标记和手动
+  // 停用位可能同时存在，不能让它们遮住限制原因或把该账号送进重登队列。
+  if (!isAccountBanned(a)) {
+    if (a.needs_relogin === true) return 'needsRelogin';
+    if (a.manual_disabled === true) return 'manualDisabled';
+  }
   if (a.disabled === true) return 'disabled';
+  // 「看不到上游」必须早于「不在池里」，以免误报账号文件损坏。
   if (a.poolUnknown) return 'unknown';
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return 'riskPaused';
   if (a.is_expired) return 'expired';
-  // 「看不到上游」必须早于「不在池里」：否则会把正常账号说成文件损坏
-  if (a.poolUnknown) return 'unknown';
   if (a.cooling) return 'cooling';
   // 判据用 success_count 而不是 last_success：后者是 Go 的 time.Time 配
   // omitempty，而 omitempty 对结构体类型**不生效**——从未成功过的账号会序列化成
@@ -301,15 +310,21 @@ export function isLongIdle(a: Account): boolean {
 }
 
 export function needsRelogin(a: Account): boolean {
-  // 两种来源：① 上游已判定禁用且不是封禁（历史口径）；
-  // ② 后端新加的 billing 连续 401 标记（issue #490）。
-  return a.needs_relogin === true
-    || (availabilityOf(a) === 'disabled' && !isAccountBanned(a));
+  const tier = availabilityOf(a);
+  return tier === 'needsRelogin' || (tier === 'disabled' && !isAccountBanned(a));
 }
 
 export function disabledReasonText(a: Account): string {
   const reason = String(a.disabled_reason || '');
   return isAccountBanned(a) ? reason.replace(/,?\s*re-login required\.?/gi, '') : reason;
+}
+
+/** 账号状态和积分独立刷新。认证失效后，之前成功查到的余额也必须作废。 */
+export function accountBalance(
+  a: Pick<Account, 'uid' | 'credits' | 'needs_relogin'>,
+  live: Record<string, number>,
+) {
+  return a.needs_relogin ? null : live[a.uid] ?? a.credits;
 }
 
 /** 同一 uid 跨组只算一次；任一组可用时，其余额归入可用部分。 */
@@ -329,7 +344,7 @@ export function partitionCredits(accounts: readonly Account[], live: Record<stri
   for (const a of unique.values()) {
     const usable = isUsable(a);
     if (usable) usableAccounts.push(a);
-    const balance = live[a.uid] ?? a.credits;
+    const balance = accountBalance(a, live);
     if (typeof balance !== 'number' || !Number.isFinite(balance)) { unknown += 1; continue; }
     known += 1;
     if (usable) available += balance;

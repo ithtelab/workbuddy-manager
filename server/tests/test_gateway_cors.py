@@ -220,7 +220,7 @@ class PreflightTest(unittest.TestCase):
         """三条协议都要能用：chat / anthropic messages / responses。"""
         gc.save_settings({'enabled': True, 'origins': [_OK_ORIGIN]})
         for path in ('/v1/chat/completions', '/v2/chat/completions',
-                     '/v1/messages', '/v1/responses', '/v1/models'):
+                     '/v1/messages', '/v1/responses', '/responses', '/v1/models'):
             r = self._preflight(path, _OK_ORIGIN, method='GET' if path == '/v1/models' else 'POST')
             self.assertEqual(r.status_code, 204, path)
 
@@ -292,7 +292,7 @@ class PreflightTest(unittest.TestCase):
     def test_non_surface_prefixes_get_no_headers(self) -> None:
         """/v1foo、/v10/x 不属于数据面（曾因 startswith 误命中）。"""
         gc.save_settings({'enabled': True, 'origins': ['*']})
-        for path in ('/v1foo', '/v10/x', '/v2abc'):
+        for path in ('/v1foo', '/v10/x', '/v2abc', '/responses-admin', '/responses/logs'):
             r = self._preflight(path, _OK_ORIGIN, method='GET')
             self.assertNotIn('access-control-allow-origin', r.headers, path)
 
@@ -316,6 +316,7 @@ class ActualRequestTest(unittest.TestCase):
         self.assertEqual(r.status_code, 401)
         self.assertEqual(r.headers['access-control-allow-origin'], _OK_ORIGIN)
         self.assertIn('x-trace-id', r.headers['access-control-expose-headers'])
+        self.assertIn('retry-after', r.headers['access-control-expose-headers'])
 
     def test_non_allowed_origin_gets_no_headers(self) -> None:
         gc.save_settings({'enabled': True, 'origins': [_OK_ORIGIN]})

@@ -17,13 +17,16 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from server import config, db, keysvc, security  # noqa: E402
+from server import config, db, keysvc, security, upstreamsvc  # noqa: E402
 from server.routers import balance  # noqa: E402
 
 
 class _Base(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        for name in ('DB_PATH', 'USERS_FILE', 'AUTH_DIR', 'STATIC_DIR'):
+            self.addCleanup(setattr, config, name, getattr(config, name))
+        self.addCleanup(balance._pool_cache.clear)
         config.DB_PATH = Path(self._tmp.name) / 'm.db'
         config.USERS_FILE = Path(self._tmp.name) / 'users.json'
         config.AUTH_DIR = Path(self._tmp.name) / 'auths'
@@ -228,8 +231,10 @@ class EndpointTest(_Base):
             return {'connected': False, 'error': 'connection refused'}
 
         with mock.patch('server.services.wb2api.get_status', offline), \
+                mock.patch('server.services.wb2api.list_auth_accounts', return_value=[{'uid': 'a'}]), \
                 mock.patch('server.services.credits.snapshot_entries',
-                           lambda: {'accounts': [{'uid': 'a', 'credits': 6.4}]}):
+                           lambda: {'accounts': [{'uid': 'a', 'credits': 6.4},
+                                                 {'uid': 'outside', 'credits': 900}]}):
             data = self._usage(token)['body']['data']
         self.assertEqual(data['total_available'], 6.4)
 
@@ -248,12 +253,92 @@ class EndpointTest(_Base):
         self.assertEqual(got['status'], 200)
         self.assertEqual(got['body']['data']['total_available'], 0.0)
 
-    def test_bound_upstream_missing_does_not_break(self) -> None:
-        """绑定的上游被删了也一样给数：这时更该看得到池里还剩多少。"""
+    def test_unavailable_binding_does_not_expose_global_snapshot(self) -> None:
+        """绑定删除或停用时保留客户端响应结构，但不能拿全局快照凑数。"""
+        group = upstreamsvc.create_upstream('test', 'https://test.invalid', enabled=False)
         token, created = self._make_key()
-        db.execute('UPDATE api_keys SET upstream_id = 999 WHERE id = ?', (created['id'],))
-        with mock.patch('server.services.credits.snapshot_entries',
-                        lambda: {'accounts': [{'uid': 'a', 'credits': 3}]}):
-            got = self._usage(token)
-        self.assertEqual(got['status'], 200)
-        self.assertEqual(got['body']['data']['total_available'], 3.0)
+        for uid in (999, group['id']):
+            db.execute('UPDATE api_keys SET upstream_id = ? WHERE id = ?', (uid, created['id']))
+            for path in ('/api/usage/token/', '/v1/credits'):
+                with self.subTest(uid=uid, path=path), \
+                        mock.patch('server.services.credits.snapshot_entries') as snap:
+                    snap.return_value = {'accounts': [{'uid': 'outside', 'credits': 300}]}
+                    r = self._client().get(path, headers={'Authorization': f'Bearer {token}'})
+                    self.assertEqual(r.status_code, 200)
+                    data = r.json()['data']
+                    self.assertEqual(data['total_available'], 0)
+                    self.assertIs(data['pool_available'], False)
+                    snap.assert_not_called()
+
+    def test_offline_remote_only_binding_has_no_fallback_pool(self) -> None:
+        group = upstreamsvc.create_upstream('remote', 'https://test.invalid')
+        token, _ = self._make_key(upstream_id=group['id'])
+        with mock.patch('server.services.wb2api.get_status', return_value={'connected': False}), \
+                mock.patch('server.services.wb2api.list_auth_accounts') as local, \
+                mock.patch('server.services.credits.snapshot_entries') as snap:
+            data = self._usage(token)['body']['data']
+            self.assertEqual(data['total_available'], 0)
+            self.assertIs(data['pool_available'], False)
+            local.assert_not_called()
+            snap.assert_not_called()
+
+    def test_remote_zero_balance_cannot_select_an_unrelated_local_snapshot(self) -> None:
+        group = upstreamsvc.create_upstream('remote', 'https://test.invalid')
+        token, _ = self._make_key(upstream_id=group['id'])
+        status = {'connected': True, 'accounts': [{'uid': 'outside', 'credits': 0}]}
+        with mock.patch('server.services.wb2api.get_status', return_value=status), \
+                mock.patch('server.services.credits.snapshot_entries') as snap:
+            snap.return_value = {'accounts': [{'uid': 'outside', 'credits': 900}]}
+            data = self._usage(token)['body']['data']
+            self.assertEqual(data['total_available'], 0)
+            self.assertIs(data['pool_available'], True)
+            snap.assert_not_called()
+
+    def test_offline_group_snapshot_requires_membership_and_realm(self) -> None:
+        directory = Path(self._tmp.name) / 'other'
+        group = upstreamsvc.create_upstream('other', 'https://test.invalid', auth_dir=str(directory))
+        token, _ = self._make_key(upstream_id=group['id'], realm='global')
+        rows = [{'uid': 'in', 'realm': 'global'}, {'uid': 'cn', 'realm': 'cn'},
+                {'uid': 'off', 'realm': 'global', 'disabled_by_panel': True}]
+        snap = {'accounts': [{'uid': uid, 'credits': value}
+                             for uid, value in [('in', 9), ('cn', 40), ('off', 50), ('outside', 900)]]}
+        with mock.patch('server.services.wb2api.get_status', return_value={'connected': False}), \
+                mock.patch('server.services.wb2api.list_auth_accounts', return_value=rows) as local, \
+                mock.patch('server.services.credits.snapshot_entries', return_value=snap):
+            data = self._usage(token)['body']['data']
+            self.assertEqual(data['total_available'], 9)
+            self.assertEqual(data['scope'], 'global')
+            local.assert_called_once_with(directory)
+
+    def test_scope_can_narrow_but_not_expand_the_key_realm(self) -> None:
+        status = {'connected': True, 'accounts': [
+            {'uid': 'a', 'realm': 'cn', 'credits': 8},
+            {'uid': 'b', 'realm': 'global', 'credits': 90}]}
+        token, _ = self._make_key(realm='cn')
+        with mock.patch('server.services.wb2api.get_status', return_value=status) as get_status:
+            for requested in ('auto', 'global', 'merged'):
+                result = self._client().get('/v1/credits', params={'scope': requested},
+                                            headers={'Authorization': f'Bearer {token}'})
+                data = result.json()['data']
+                self.assertEqual(data['scope'], 'cn')
+                self.assertEqual(data['total_usage'], 8)
+            self.assertEqual(get_status.await_count, 1)
+        global_token, _ = self._make_key(realm='global')
+        with mock.patch('server.services.wb2api.get_status',
+                        return_value={'connected': True, 'accounts': status['accounts'][:1]}):
+            data = self._usage(global_token)['body']['data']
+            self.assertEqual(data['total_available'], 0, '当前版本没有账号时不能回退合并口径')
+            self.assertEqual(data['scope'], 'global')
+
+    def test_upstream_change_does_not_reuse_old_group_balance(self) -> None:
+        group = upstreamsvc.create_upstream('remote', 'https://a.invalid')
+        token, _ = self._make_key(upstream_id=group['id'])
+
+        async def get_status(**kwargs):
+            value = 1 if kwargs['base_url'] == 'https://a.invalid' else 2
+            return {'connected': True, 'accounts': [{'uid': 'x', 'credits': value}]}
+
+        with mock.patch('server.services.wb2api.get_status', get_status):
+            self.assertEqual(self._usage(token)['body']['data']['total_available'], 1)
+            upstreamsvc.update_upstream(group['id'], {'base_url': 'https://b.invalid'})
+            self.assertEqual(self._usage(token)['body']['data']['total_available'], 2)

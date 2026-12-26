@@ -56,6 +56,7 @@ def _as_bool(value: object, default: bool) -> bool:
 # `/api/status`、`/api/usage/token/` 是给客户端读余额的、同样用 Bearer 鉴权，
 # 但它们挂在 `/api/*` 下 —— 不在这里放开，避免与 Cookie 管理面的边界混淆。
 DATA_API_PREFIXES = ('/v1', '/v2')
+BARE_API_PATHS = ('/responses',)
 
 
 def is_data_api_path(path: str) -> bool:
@@ -63,9 +64,11 @@ def is_data_api_path(path: str) -> bool:
 
     **按路径段匹配**，不是 `startswith`：后者会把 `/v1foo`、`/v10/x`、`/v2abc`
     也算进来（实测确认过），给这些本不属于数据面的路径加上 CORS 头。
-    将来若真挂了 `/v1beta/x` 这类路由，那也是**同一个数据面**，按段匹配仍能覆盖。
+    无版本前缀的 Responses 别名仅按完整路径匹配。
     """
     p = path or ''
+    if p in BARE_API_PATHS:
+        return True
     for prefix in DATA_API_PREFIXES:
         if p == prefix or p.startswith(prefix + '/'):
             return True

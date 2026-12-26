@@ -35,24 +35,32 @@ import {
   ImageDownloadError,
   MAX_IMAGE_DOWNLOAD_BYTES,
 } from '@/components/studio/download-image';
-import {
-  isObjectUrl,
-  limitHistory,
-  MAX_SHOTS,
-  releaseHistoryObjectUrls,
-} from '@/components/studio/history-limits';
+import {MAX_SHOTS} from '@/components/studio/history-limits';
 import {checkUploadSize, formatBytes} from '@/components/studio/upload-limits';
 import {
   imageHistoryKey,
+  imageResultUrl,
+  isHttpUrl,
   parseShots,
   readJson,
-  shotToStored,
-  writeJson,
+  persistImageShot,
+  RESULT_TTL_MS,
+  scopedHistoryKey,
 } from '@/components/studio/studio-storage';
-import {useStoredHistory} from '@/components/studio/use-stored-history';
+import {
+  addGenerationCredit,
+  addGenerationShot,
+  isCurrentGenerationSession,
+  mergeGenerationShots,
+  setGenerationBusy,
+  tryStartGeneration,
+  useGenerationSession,
+  type GenerationShot as Shot,
+} from '@/components/studio/generation-session';
 import {errText, modelApi, studioApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useAuth} from '@/lib/auth-context';
+import {BASE_PATH} from '@/lib/base-path';
 import {useRealm} from '@/lib/realm-context';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
@@ -60,33 +68,10 @@ import {fmtCredit} from '@/lib/format';
 import {cn} from '@/lib/utils';
 import type {CatalogModel} from '@/lib/types';
 
-/**
- * 一次出图的结果。记录存在浏览器本地（按版本分开），重新打开页面还在；
- * 图片本身是上游的签名直链，约 12 小时后失效（`expired`）。
- */
-type Shot = {
-  id: string;
-  url: string;
-  prompt: string;
-  model: string;
-  size: string;
-  credit: number | null;
-  ts: number;
-  edit: boolean;
-  /** 直链已过期：记录留着，图片显示不了。 */
-  expired?: boolean;
-};
-
 /** 常见尺寸；留空 = 不指定，交给上游默认。 */
 const SIZES = ['', '1024x1024', '1024x1536', '1536x1024', '1280x720', '720x1280'];
 /** 画质档位取官方客户端的文案取值（low / medium / high）。 */
 const QUALITIES = ['', 'low', 'medium', 'high'];
-
-/**
- * 目标存储如果一律不允许跨页读取，就不再每张图都先试一遍直接保存。
- * 只记在本页面的生命周期里。
- */
-let directSaveBlocked = false;
 
 /**
  * 这个模型官方客户端会不会发 `quality`。
@@ -110,6 +95,16 @@ function isChatModel(m: CatalogModel): boolean {
 }
 
 export default function ImageStudioPage() {
+  const {isAdmin, verifiedUsername, verifyingIdentity, refresh} = useAuth();
+  const {realm} = useRealm();
+  const historyKey = scopedHistoryKey(imageHistoryKey(realm), isAdmin ? verifiedUsername : '', BASE_PATH);
+  if (!historyKey && verifyingIdentity) return <StudioSkeleton />;
+  if (isAdmin && !historyKey) return <LoadError variant="page" onRetry={refresh} />;
+  // 账号或版本变更时，连同输入、预览和下载状态一起隔离，旧请求仍归原来的键。
+  return <ImageStudio key={historyKey} historyKey={historyKey} />;
+}
+
+function ImageStudio({historyKey}: {historyKey: string}) {
   const t = useT();
   const {isAdmin} = useAuth();
   const {realm, label: realmName} = useRealm();
@@ -132,40 +127,47 @@ export default function ImageStudioPage() {
   const [quality, setQuality] = useState('');
   const [reference, setReference] = useState<PickedImage | null>(null);
   const [mask, setMask] = useState<PickedImage | null>(null);
-  const [busy, setBusy] = useState(false);
-  // 生成记录存在浏览器本地（按版本分开）；只有带外链的记录能在重新打开后恢复。
-  const [shots, setShots] = useStoredHistory<Shot>(
-    imageHistoryKey(realm),
-    (key) => parseShots(readJson(key)),
-    (key, items) =>
-      writeJson(
-        key,
-        items.map((shot) => shotToStored(shot)).filter((shot) => shot !== null),
-      ),
-  );
-  const [sessionCredit, setSessionCredit] = useState(0);
-  const [preview, setPreview] = useState<Shot | null>(null);
-  const downloadControllersRef = useRef(new Map<string, AbortController>());
-  const shotObjectUrlsRef = useRef(new Set<string>());
+  const session = useGenerationSession(historyKey);
+  const {id: sessionId, busy, creditTotal: sessionCredit} = session;
+  const [now, setNow] = useState(Date.now);
+  // 内存保留内联图片和未能落盘的结果，已经持久化的直链每次按当前有效期恢复。
+  const shots = useMemo(() => {
+    if (!historyKey) return [];
+    const inMemory = session.shots.map((shot) =>
+      isHttpUrl(shot.url) && now - shot.ts >= RESULT_TTL_MS ? {...shot, expired: true} : shot,
+    );
+    return mergeGenerationShots(inMemory, parseShots(readJson(historyKey), now), MAX_SHOTS);
+  }, [historyKey, session, now]);
 
-  // 历史淘汰或离页时释放仍由本页持有的 Object URL。
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const preview = shots.find((shot) => shot.id === previewId && !shot.expired);
+  const downloadControllersRef = useRef(new Map<string, AbortController>());
+
+  // 别的标签页写入或清空记录、当前直链到期时，同步画廊与大图预览。
   useEffect(() => {
-    const current = new Set(shots.map((shot) => shot.url).filter(isObjectUrl));
-    const removed = [...shotObjectUrlsRef.current].filter((url) => !current.has(url));
-    releaseHistoryObjectUrls(removed.map((url) => ({url})), (item) => item.url);
-    shotObjectUrlsRef.current = current;
-  }, [shots]);
+    if (!historyKey) return;
+    const refresh = () => setNow(Date.now());
+    const changed = (event: StorageEvent) => {
+      if (!event.key || event.key === historyKey) refresh();
+    };
+    window.addEventListener('storage', changed);
+    const next = Math.min(
+      ...shots.filter((s) => !s.expired && isHttpUrl(s.url)).map((s) => s.ts + RESULT_TTL_MS),
+    );
+    const timer = Number.isFinite(next)
+      ? window.setTimeout(refresh, Math.max(0, Math.min(RESULT_TTL_MS, next - Date.now())))
+      : undefined;
+    return () => {
+      window.removeEventListener('storage', changed);
+      window.clearTimeout(timer);
+    };
+  }, [historyKey, shots]);
 
   useEffect(() => {
     const controllers = downloadControllersRef.current;
     return () => {
       for (const controller of controllers.values()) controller.abort();
       controllers.clear();
-      releaseHistoryObjectUrls(
-        [...shotObjectUrlsRef.current].map((url) => ({url})),
-        (item) => item.url,
-      );
-      shotObjectUrlsRef.current.clear();
     };
   }, []);
 
@@ -220,7 +222,7 @@ export default function ImageStudioPage() {
       );
       return;
     }
-    setBusy(true);
+    if (!tryStartGeneration(historyKey, sessionId)) return;
     const pending = notify.info(t('studio.generating'));
     try {
       const body: Record<string, unknown> = {model, realm, prompt: text};
@@ -231,41 +233,34 @@ export default function ImageStudioPage() {
       const res = reference
         ? await studioApi.editImage(body)
         : await studioApi.generateImage(body);
-      const item = res.data?.[0];
-      const url = item?.url || (item?.b64_json ? `data:image/png;base64,${item.b64_json}` : '');
+      if (!isCurrentGenerationSession(historyKey, sessionId)) return;
+      const url = imageResultUrl(res.data?.[0]);
       if (!url) throw new Error(t('studio.noImageReturned'));
       const credit = typeof res.usage?.credit === 'number' ? res.usage.credit : null;
-      setShots((prev) =>
-        limitHistory(
-          [
-            {
-              id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-              url,
-              prompt: text,
-              model,
-              size,
-              credit,
-              ts: Date.now(),
-              edit: !!reference,
-            },
-            ...prev,
-          ],
-          MAX_SHOTS,
-        ),
-      );
-      if (credit !== null) setSessionCredit((v) => v + credit);
-      notify.dismiss(pending);
+      const shot: Shot = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        url,
+        prompt: text,
+        model,
+        size,
+        credit,
+        ts: Date.now(),
+        edit: !!reference,
+      };
+      // 即便本页已经卸载，也按请求开始时的账号与版本保存直链。
+      if (!persistImageShot(historyKey, shot, MAX_SHOTS)) addGenerationShot(historyKey, shot, MAX_SHOTS);
+      addGenerationCredit(historyKey, credit);
       notify.ok(
         t('studio.imageDone'),
         credit !== null ? t('studio.creditCost', {v: fmtCredit(credit)}) : undefined,
       );
     } catch (e) {
-      notify.dismiss(pending);
-      notify.err(t('studio.imageFailed'), errText(e));
+      if (isCurrentGenerationSession(historyKey, sessionId)) notify.err(t('studio.imageFailed'), errText(e));
     } finally {
-      setBusy(false);
+      notify.dismiss(pending);
+      if (isCurrentGenerationSession(historyKey, sessionId)) setGenerationBusy(historyKey, false);
     }
-  }, [busy, current, mask, model, prompt, quality, realm, reference, setShots, size, t]);
+  }, [busy, current, historyKey, mask, model, prompt, quality, realm, reference, sessionId, size, t]);
 
   /**
    * 目标存储不允许跨页读取时，浏览器只会报一个笼统的网络错误 —— 这时把这张图的
@@ -279,15 +274,13 @@ export default function ImageStudioPage() {
       const controller = new AbortController();
       downloadControllersRef.current.set(shot.id, controller);
       try {
-        if (directSaveBlocked) throw new ImageDownloadError('network', 'blocked');
         await downloadImage(shot.url, `image-${shot.id}.png`, {
           signal: controller.signal,
           baseUrl: window.location.href,
         });
       } catch (e) {
         if (controller.signal.aborted) return;
-        if (e instanceof ImageDownloadError && e.code === 'network') {
-          directSaveBlocked = true;
+        if (e instanceof ImageDownloadError && e.code === 'network' && isHttpUrl(shot.url)) {
           setOpenInTab((prev) => new Set(prev).add(shot.id));
           notify.info(t('studio.videoOpen'), t('studio.imageOpenHint'));
           return;
@@ -330,7 +323,7 @@ export default function ImageStudioPage() {
     </>
   );
 
-  if (isInitialLoading || isInitialFailed) {
+  if ((isInitialLoading || isInitialFailed) && !busy && !shots.length) {
     return (
       <div className="flex flex-col gap-4 md:gap-6">
         {header}
@@ -357,7 +350,11 @@ export default function ImageStudioPage() {
           <section className="space-y-3 rounded-[20px] bg-muted p-3.5">
             <div className="space-y-1.5">
               <Label className="text-xs">{t('studio.model')}</Label>
-              {modeModels.length === 0 ? (
+              {isInitialFailed ? (
+                <LoadError onRetry={reload} />
+              ) : isInitialLoading ? (
+                <Skeleton className="h-8 w-full" />
+              ) : modeModels.length === 0 ? (
                 <p className="text-[11px] text-muted-foreground">{t('studio.noImageModelDesc')}</p>
               ) : (
                 <Select value={model} onValueChange={setModel} disabled={busy}>
@@ -387,7 +384,9 @@ export default function ImageStudioPage() {
               realm={realm}
               chatModels={chatModels}
               disabled={busy}
-              onCredit={(c) => setSessionCredit((v) => v + c)}
+              onCredit={(c) => {
+                if (isCurrentGenerationSession(historyKey, sessionId)) addGenerationCredit(historyKey, c);
+              }}
             />
 
             <div className="grid grid-cols-2 gap-2">
@@ -471,12 +470,20 @@ export default function ImageStudioPage() {
 
           {/* 结果区 */}
           <section className="min-w-0">
+            {busy && (
+              <p role="status" className="mb-3 flex items-center gap-2 rounded-2xl bg-muted p-3 text-sm">
+                <Loader2 aria-hidden="true" className="size-4 shrink-0 motion-safe:animate-spin" />
+                {t('studio.generating')}
+              </p>
+            )}
             {shots.length === 0 ? (
-              <EmptyState
-                icon={ImageIcon}
-                title={t('studio.noShots')}
-                description={t('studio.noShotsDesc')}
-              />
+              !busy && (
+                <EmptyState
+                  icon={ImageIcon}
+                  title={t('studio.noShots')}
+                  description={t('studio.noShotsDesc')}
+                />
+              )
             ) : (
               <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {shots.map((s) => (
@@ -494,7 +501,7 @@ export default function ImageStudioPage() {
                         src={s.url}
                         alt={s.prompt}
                         className="aspect-square w-full cursor-zoom-in object-cover"
-                        onClick={() => setPreview(s)}
+                        onClick={() => setPreviewId(s.id)}
                       />
                     )}
                     <figcaption className="space-y-1.5 p-3">
@@ -513,7 +520,7 @@ export default function ImageStudioPage() {
                         )}
                       </div>
                       {!s.expired &&
-                        (directSaveBlocked || openInTab.has(s.id) ? (
+                        (openInTab.has(s.id) && isHttpUrl(s.url) ? (
                           <Button asChild variant="outline" size="sm" className="h-7 w-full text-[11px]">
                             <a href={s.url} target="_blank" rel="noopener noreferrer">
                               <Download className="h-3.5 w-3.5" />
@@ -544,13 +551,13 @@ export default function ImageStudioPage() {
       {preview && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
-          onClick={() => setPreview(null)}
+          onClick={() => setPreviewId(null)}
         >
           <Button
             variant="secondary"
             size="icon"
             className="absolute right-4 top-4 h-8 w-8"
-            onClick={() => setPreview(null)}
+            onClick={() => setPreviewId(null)}
             title={t('common.close')}
           >
             <X className="h-4 w-4" />

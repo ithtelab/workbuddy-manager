@@ -3,6 +3,7 @@
 import {useCallback, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
+import {requestLogHint} from '@/lib/request-log-hint';
 import {notify} from '@/lib/toast';
 import {keyApi, logApi, accountApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -216,6 +217,7 @@ export default function LogsPage() {
   const {realm} = useRealm();
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<RequestLog | null>(null);
+  const hint = detail && requestLogHint(detail.status, detail.error);
 
   const [keyId, setKeyId] = useState('all');
   const [status, setStatus] = useState('all');
@@ -822,12 +824,25 @@ export default function LogsPage() {
           </DrawerHeader>
           {detail && (
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-8 text-xs">
+              {hint && (
+                <aside className="flex gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-900 dark:text-amber-100">
+                  <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+                  <div className="min-w-0 break-words">
+                    <h3 className="font-medium">{t('logs.troubleshooting')}</h3>
+                    <p>{t(hint)}</p>
+                  </div>
+                </aside>
+              )}
               {([
                 ['ip', t('logs.rowIp'), detail.ip],
                 ['key', t('logs.rowKey'), detail.key_name || '—'],
-                // 账号来自上游日志回填，可能比请求本身晚几秒；这里只能说
-                // “尚未采集”，不能写成“非流式请求”——那是在猜原因。
-                ['account', t('logs.rowAccount'), detail.account || t('logs.accountPending')],
+                [
+                  'account',
+                  t('logs.rowAccount'),
+                  detail.account || (detail.account_expected === false
+                    ? t('logs.accountNotAssigned')
+                    : t('logs.accountPending')),
+                ],
                 ['model', t('logs.rowModel'), detail.model || '—'],
                 ['mapped', t('logs.rowMappedModel'), detail.mapped_model || '—'],
                 ['status', t('logs.rowStatus'), String(detail.status)],

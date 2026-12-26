@@ -3,7 +3,7 @@
 import {useState, type ReactNode} from 'react';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {Input} from '@/components/ui/input';
-import {errText, settingsApi} from '@/lib/api';
+import {settingsApi} from '@/lib/api';
 import {BASE_PATH} from '@/lib/base-path';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
@@ -55,22 +55,16 @@ export function ResetPasswordDialog({
         if (!open) setPwd('');
       }}
       onConfirm={async () => {
-        try {
-          const r = await settingsApi.updateUser(username, {password: pwd});
-          // 改密码会吊销该用户的既有会话。若改的是自己，当前登录态也随之失效
-          // ——必须明确告知要去重新登录，否则用户会以为「界面卡住了」
-          // （下一次请求就是 401，会被拦截器直接踢去登录页）。
-          if (r?.relogin_required) {
-            notify.ok(t('settings.passwordUpdated'), t('settings.passwordRelogin'));
-            window.setTimeout(() => {
-              window.location.href = `${BASE_PATH}/login`;
-            }, 1800);
-            return;
-          }
-          notify.ok(t('settings.passwordUpdated'), t('settings.passwordOthersRevoked'));
-        } catch (e) {
-          notify.err(errText(e));
+        // 失败交给 ConfirmDialog 展示错误并允许修改后重试。
+        const r = await settingsApi.updateUser(username, {password: pwd});
+        if (r?.relogin_required) {
+          notify.ok(t('settings.passwordUpdated'), t('settings.passwordRelogin'));
+          window.setTimeout(() => {
+            window.location.href = `${BASE_PATH}/login`;
+          }, 1800);
+          return;
         }
+        notify.ok(t('settings.passwordUpdated'), t('settings.passwordOthersRevoked'));
       }}
       trigger={trigger}
     />

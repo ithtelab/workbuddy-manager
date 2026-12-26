@@ -1,6 +1,6 @@
 'use client';
 
-import {memo, useEffect} from 'react';
+import {Fragment, memo, useEffect} from 'react';
 import {useRouter} from 'next/navigation';
 import {ManagementBar} from '@/components/common/layout/ManagementBar';
 import {CommandPalette} from '@/components/common/layout/CommandPalette';
@@ -46,7 +46,9 @@ export default function MainLayout({
                   <LanguageToggle />
                   <RealmToggle />
                 </div>
-                {children}
+                {/* 分块尚未就绪时让 React 在 Fragment 处重试，而非重复水合外层容器。
+                    保持与语言上下文在同一水合边界，避免切到浏览器语言后再接管中文首屏。 */}
+                <Fragment>{children}</Fragment>
               </div>
             </div>
           </div>

@@ -39,7 +39,6 @@ import {
   DialogHeader,
   DialogDescription,
   DialogTitle,
-  DialogTrigger,
 } from '@/components/animate-ui/radix/dialog';
 import {Avatar, AvatarFallback} from '@/components/ui/avatar';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
@@ -86,11 +85,6 @@ type StoredDockPosition = DockPosition & {
 
 type DockPositions = Partial<Record<DockViewport, StoredDockPosition>>;
 
-const SystemTheme = {
-  LIGHT: 'light',
-  DARK: 'dark',
-} as const;
-
 export function ManagementBar() {
   const themeUtils = useThemeUtils();
   const {me, isAdmin, logout} = useAuth();
@@ -115,6 +109,7 @@ export function ManagementBar() {
    */
   const [runtimeVersion, setRuntimeVersion] = useState<string | null>(null);
   const dockRef = useRef<HTMLDivElement>(null);
+  const dialogTrigger = useRef<string | null>(null);
   const dockViewportRef = useRef<DockViewport>('desktop');
   /**
    * 位置解析要读模式，但模式在 `syncDockPosition` 的依赖里会带来无谓的重建
@@ -136,7 +131,16 @@ export function ManagementBar() {
 
     try {
       const raw = window.localStorage.getItem(DOCK_STORAGE_KEY);
-      return raw ? JSON.parse(raw) as DockPositions : {};
+      const saved = raw ? JSON.parse(raw) as DockPositions | null : null;
+      const valid: DockPositions = {};
+      for (const key of ['desktop', 'mobile'] as const) {
+        const p = saved?.[key];
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+        if (p.viewportWidth !== undefined && !Number.isFinite(p.viewportWidth)) continue;
+        if (p.viewportHeight !== undefined && !Number.isFinite(p.viewportHeight)) continue;
+        valid[key] = p;
+      }
+      return valid;
     } catch {
       return {};
     }
@@ -154,7 +158,11 @@ export function ManagementBar() {
       },
     };
 
-    window.localStorage.setItem(DOCK_STORAGE_KEY, JSON.stringify(nextPositions));
+    try {
+      window.localStorage.setItem(DOCK_STORAGE_KEY, JSON.stringify(nextPositions));
+    } catch {
+      // 存储被禁用或已满不影响本次拖动和监听器清理。
+    }
   }, [readDockPositions]);
 
   const getDockRect = useCallback(() => {
@@ -254,8 +262,10 @@ export function ManagementBar() {
   const changeDockMode = useCallback((mode: DockMode) => {
     dockModeRef.current = mode;
     setDockMode(mode);
-    if (typeof window !== 'undefined') {
+    try {
       window.localStorage.setItem(DOCK_MODE_STORAGE_KEY, mode);
+    } catch {
+      // 仅在当前页面生效。
     }
     syncDockPosition();
   }, [syncDockPosition]);
@@ -263,9 +273,13 @@ export function ManagementBar() {
   useEffect(() => {
     setMounted(true);
     if (typeof window === 'undefined') return;
-    const stored = window.localStorage.getItem(DOCK_MODE_STORAGE_KEY) === 'pinned' ? 'pinned' : 'floating';
-    dockModeRef.current = stored;
-    setDockMode(stored);
+    try {
+      const stored = window.localStorage.getItem(DOCK_MODE_STORAGE_KEY) === 'pinned' ? 'pinned' : 'floating';
+      dockModeRef.current = stored;
+      setDockMode(stored);
+    } catch {
+      // 保留默认悬浮模式。
+    }
   }, []);
 
   // 取真实运行版本（后端为准）。失败就退回 package.json，不让面板空白。
@@ -286,19 +300,22 @@ export function ManagementBar() {
 
   // 拉取受管账号数量；账号页增删后通过自定义事件刷新
   useEffect(() => {
-    let alive = true;
+    let revision = 0;
     const fetchCount = async () => {
+      const request = ++revision;
       try {
         const data = await accountApi.list();
-        if (alive) setAccountCount(data.total);
+        if (revision === request) {
+          setAccountCount(Number.isSafeInteger(data.total) && data.total >= 0 ? data.total : null);
+        }
       } catch {
-        if (alive) setAccountCount(null);
+        if (revision === request) setAccountCount(null);
       }
     };
     fetchCount();
     window.addEventListener('workbuddy-manager:accounts-changed', fetchCount);
     return () => {
-      alive = false;
+      revision++;
       window.removeEventListener('workbuddy-manager:accounts-changed', fetchCount);
     };
   }, []);
@@ -307,8 +324,13 @@ export function ManagementBar() {
   useEffect(() => {
     if (!mounted || typeof window === 'undefined') return;
     const KEY = 'workbuddy-manager:update-notified';
-    if (window.sessionStorage.getItem(KEY) === '1') return;
-    window.sessionStorage.setItem(KEY, '1');
+    try {
+      if (window.sessionStorage.getItem(KEY) === '1') return;
+      window.sessionStorage.setItem(KEY, '1');
+    } catch {
+      // 无法记住通知状态时跳过自动提示，手动检查更新仍可用。
+      return;
+    }
 
     (async () => {
       try {
@@ -327,27 +349,22 @@ export function ManagementBar() {
   useEffect(() => {
     if (!mounted || typeof window === 'undefined') return;
 
-    const dismissed = window.localStorage.getItem(DOCK_TIP_STORAGE_KEY) === 'true';
-    if (!dismissed) {
-      setShowDockTip(true);
+    try {
+      const dismissed = window.localStorage.getItem(DOCK_TIP_STORAGE_KEY) === 'true';
+      if (!dismissed) setShowDockTip(true);
+    } catch {
+      // 不重复弹出无法保存已读状态的引导。
     }
   }, [mounted]);
 
   useEffect(() => {
     if (!mounted) return;
 
-    const frameId = window.requestAnimationFrame(() => {
-      syncDockPosition();
-    });
+    let frameId = window.requestAnimationFrame(() => syncDockPosition());
 
     const handleResize = () => {
-      window.requestAnimationFrame(() => {
-        const viewport = getViewport();
-
-        dockViewportRef.current = viewport;
-        setDockViewport(viewport);
-        setDockPosition(resolveDockPosition(viewport));
-      });
+      window.cancelAnimationFrame(frameId);
+      frameId = window.requestAnimationFrame(() => syncDockPosition());
     };
 
     window.addEventListener('resize', handleResize);
@@ -356,9 +373,10 @@ export function ManagementBar() {
       window.cancelAnimationFrame(frameId);
       window.removeEventListener('resize', handleResize);
     };
-  }, [getViewport, mounted, resolveDockPosition, syncDockPosition]);
+  }, [mounted, syncDockPosition]);
 
   useEffect(() => {
+    if (!isAdmin) return;
     const openAdd = () => {
       setProfileOpen(false);
       setAddOpen(true);
@@ -367,17 +385,25 @@ export function ManagementBar() {
     return () => {
       window.removeEventListener('workbuddy-manager:open-add-account', openAdd);
     };
-  }, []);
+  }, [isAdmin]);
 
-  const handleLogout = () => {
-    logout();
-  };
+  // 动作所属的手机菜单会在弹窗打开时卸载，关闭后焦点应回到菜单按钮。
+  useEffect(() => {
+    if (profileOpen || addOpen || !dialogTrigger.current) return;
+    const slot = getViewport() === 'mobile' ? 'dock-mobile-toggle' : dialogTrigger.current;
+    dialogTrigger.current = null;
+    dockRef.current?.querySelector<HTMLButtonElement>('[data-slot=' + slot + ']')?.focus({preventScroll: true});
+  }, [profileOpen, addOpen, getViewport]);
+
+  const handleLogout = () => logout();
 
   const handleDismissDockTip = useCallback(() => {
     setShowDockTip(false);
     setDockTipStep(0);
-    if (typeof window !== 'undefined') {
+    try {
       window.localStorage.setItem(DOCK_TIP_STORAGE_KEY, 'true');
+    } catch {
+      // 当前页面仍可关闭引导。
     }
   }, []);
 
@@ -387,24 +413,22 @@ export function ManagementBar() {
       // 「长按空白区域可拖动」这一条在固定底部模式下是**假的**（那时拖动被禁用）。
       // 引导里留一句做不到的话，比不写更糟 —— 用户会反复长按然后怀疑是自己手法不对。
       ...(dockMode === 'floating' ? [t('dock.mobile2')] : []),
-      t('dock.mobile3'),
+      ...(isAdmin ? [t('dock.mobile3')] : []),
       t('dock.mobile4'),
     ] :
     [
       ...(dockMode === 'floating' ? [t('dock.desktop1')] : []),
-      t('dock.desktop2'),
+      ...(isAdmin ? [t('dock.desktop2')] : []),
       t('dock.desktop3'),
     ];
 
   const handleNextDockTip = useCallback(() => {
-    setDockTipStep((current) => {
-      if (current >= dockTipSteps.length - 1) {
-        handleDismissDockTip();
-        return current;
-      }
-      return current + 1;
-    });
-  }, [dockTipSteps.length, handleDismissDockTip]);
+    if (dockTipStep >= dockTipSteps.length - 1) {
+      handleDismissDockTip();
+      return;
+    }
+    setDockTipStep(dockTipStep + 1);
+  }, [dockTipStep, dockTipSteps.length, handleDismissDockTip]);
 
   // 点底栏以外的任何地方就把引导收起来。原实现只能靠**把几条都点完**才关得掉，
   // 于是它会在页面上一直挂着（用户反馈「反复出现在页面中部」）—— 它挂在底栏正上方，
@@ -473,22 +497,31 @@ export function ManagementBar() {
         suppressClickUntilRef.current = Date.now() + DOCK_CLICK_SUPPRESS_MS;
       }
       dragMovedRef.current = false;
+      cleanupDragListeners();
+    };
+
+    function cleanupDragListeners() {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
-    };
+      pressCleanupRef.current = null;
+    }
 
+    pressCleanupRef.current = cleanupDragListeners;
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
   }, [clampDockPosition, dockPosition, getViewport, writeDockPosition]);
 
   const handleDockPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (!dockPosition || event.button !== 0) return;
+    if (!dockPosition || event.button !== 0 || !event.isPrimary) return;
     // 固定底部时**彻底关掉拖动**，而不只是「拖完再弹回来」：后者会先跟手走一段、
     // 松手才归位，看起来像拖动坏了。
     if (dockMode !== 'floating') return;
-    if ((event.target as HTMLElement).closest(DOCK_INTERACTIVE_SELECTOR)) return;
+    const target = event.target as HTMLElement;
+    // 手机上整个悬浮按钮都是交互区，没有可供长按的外围空白。
+    if (target.closest(DOCK_INTERACTIVE_SELECTOR) &&
+        !target.closest('[data-slot=dock-mobile-toggle][aria-expanded=false]')) return;
 
     pressStartRef.current = {x: event.clientX, y: event.clientY};
     clearDockPressTimer();
@@ -632,274 +665,23 @@ export function ManagementBar() {
       icon: <PlusCircle {...IconOptions} />,
       // 动作组：不带组名，只跟前面的目的地分开
       groupKey: 'actions',
-      customComponent: (
-        <div
-          data-slot="dock-quick-add"
-          data-dock-no-drag="true"
-          onClick={() => {
-            if (isAdmin) setAddOpen(true);
-          }}
-          className="w-full h-full flex items-center justify-center cursor-pointer rounded transition-colors"
-        >
-          <PlusCircle className="h-4 w-4" />
-        </div>
-      ),
+      hidden: !isAdmin,
+      slot: 'dock-quick-add',
+      onClick: () => {
+        if (!isAdmin) return;
+        dialogTrigger.current = 'dock-quick-add';
+        setAddOpen(true);
+      },
     },
     {
       title: t('nav.profile'),
       icon: <User {...IconOptions} />,
       groupKey: 'actions',
-      customComponent: (
-        <>
-          <Dialog open={profileOpen} onOpenChange={setProfileOpen}>
-            <DialogTrigger asChild>
-              <div
-                data-slot="dock-profile-trigger"
-                data-dock-no-drag="true"
-                className="w-full h-full flex items-center justify-center cursor-pointer rounded transition-colors"
-              >
-                <User className="h-4 w-4" />
-              </div>
-            </DialogTrigger>
-            <DialogContent
-              showCloseButton
-              className="max-w-[520px]"
-              onOpenAutoFocus={(event) => {
-                // 阻止自动聚焦到「退出登录」，否则按钮会出现焦点圈，易被误触
-                event.preventDefault();
-              }}
-            >
-              <DialogHeader>
-                <DialogTitle>{t('profile.title')}</DialogTitle>
-                <DialogDescription>
-                  {t('profile.desc')}
-                </DialogDescription>
-              </DialogHeader>
-              <DialogBody className="max-h-[min(72vh,560px)]">
-                <div className="space-y-5 px-5 pb-4">
-                  {me && (
-                    <>
-                      <div className="space-y-4">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex min-w-0 items-center gap-3">
-                            <Avatar className="size-12 rounded-full">
-                              <AvatarFallback className="bg-muted text-sm font-semibold text-foreground">
-                                {me.username?.slice(0, 2).toUpperCase() || 'U'}
-                              </AvatarFallback>
-                            </Avatar>
-                            <div className="min-w-0">
-                              <div className="truncate text-[15px] font-semibold text-foreground">
-                                {me.username}
-                              </div>
-                              <div className="truncate text-xs text-muted-foreground">
-                                WorkBuddy Manager
-                              </div>
-                              <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                                <Badge variant="secondary" className="h-5 rounded-full px-2 text-[10px]">
-                                  {me.role === 'admin' ? t('profile.roleAdmin') : t('profile.roleViewer')}
-                                </Badge>
-                              </div>
-                            </div>
-                          </div>
-                          <ConfirmDialog
-                            title={t('profile.logoutTitle')}
-                            description={t('profile.logoutDesc')}
-                            confirmText={t('profile.logout')}
-                            destructive
-                            onConfirm={handleLogout}
-                            trigger={
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-8 shrink-0 rounded-full text-muted-foreground hover:text-red-600"
-                              >
-                                <LogOutIcon className="size-3.5" />
-                                {t('profile.logout')}
-                              </Button>
-                            }
-                          />
-                        </div>
-
-                        {/* 吊销全部会话：与「退出登录」的区别是它**让服务端所有已签发的
-                            cookie 立即失效**，而不只是清掉本机这一个。用于怀疑会话被人
-                            拿到（在别人电脑上登过、旧设备没退、备份里有 cookie）——
-                            不必改密码（那会连带影响下游配置）。 */}
-                        <div className="mt-2 flex justify-end">
-                          <ConfirmDialog
-                            title={t('profile.revokeTitle')}
-                            description={t('profile.revokeDesc')}
-                            confirmText={t('profile.revoke')}
-                            destructive
-                            onConfirm={async () => {
-                              try {
-                                await authApi.revokeSessions();
-                                notify.ok(t('profile.revoked'));
-                                // 服务端已失效所有会话（含本机），必须回登录页
-                                setProfileOpen(false);
-                                logout();
-                              } catch (e) {
-                                notify.err(errText(e));
-                              }
-                            }}
-                            trigger={
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-8 shrink-0 rounded-full text-muted-foreground hover:text-amber-600"
-                                title={t('profile.revokeHint')}
-                              >
-                                <ShieldAlertIcon className="size-3.5" />
-                                {t('profile.revoke')}
-                              </Button>
-                            }
-                          />
-                        </div>
-
-                        <Separator />
-
-                        <div className="space-y-2">
-                          <div className="text-[11px] font-medium text-muted-foreground">{t('profile.poolOverview')}</div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <div className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2">
-                              <Users className="size-3.5 text-foreground/60" />
-                              <span className="text-xs font-medium text-foreground">{t('profile.managedAccounts')}</span>
-                              <span className="text-xs font-semibold tabular-nums text-foreground">
-                                {accountCount === null ? (
-                                  '—'
-                                ) : (
-                                  // 不用 inView：弹窗以缩放动画挂载时，
-                                  // useInView(once) 可能判定为不可见而停在初始值 0
-                                  <CountingNumber
-                                    number={accountCount}
-                                    fromNumber={0}
-                                    transition={{stiffness: 200, damping: 25}}
-                                  />
-                                )}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        {mounted && (
-                          <div className="space-y-2">
-                            <div className="text-[11px] font-medium text-muted-foreground">{t('profile.systemSettings')}</div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={themeUtils.toggle}
-                                className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
-                              >
-                                <div className="flex items-center gap-2">
-                                  {themeUtils.getIcon('size-3.5 text-foreground/60')}
-                                  <span className="text-xs font-medium text-foreground">
-                                    {themeUtils.getSystemTheme() === SystemTheme.LIGHT ? t('theme.light') : t('theme.dark')}
-                                  </span>
-                                </div>
-                              </button>
-
-                              {/* 底栏位置：底栏是浮动的，拖到页面中部就会压住正文。
-                                  形态按既定决策保留，但给一个「别再挡我」的确定性选项。
-                                  做成 toggle 而不是两个按钮：它是二选一的状态，
-                                  两个按钮会让人以为可以同时开。 */}
-                              <button
-                                type="button"
-                                data-slot="dock-mode-toggle"
-                                aria-label={t('profile.dockLabel')}
-                                title={t('profile.dockLabel')}
-                                onClick={() => changeDockMode(dockMode === 'floating' ? 'pinned' : 'floating')}
-                                className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
-                              >
-                                <div className="flex items-center gap-2">
-                                  {dockMode === 'pinned' ? (
-                                    <PinIcon className="size-3.5 text-foreground/60" />
-                                  ) : (
-                                    <MoveIcon className="size-3.5 text-foreground/60" />
-                                  )}
-                                  <span className="text-xs font-medium text-foreground">
-                                    {dockMode === 'pinned' ? t('profile.dockPinned') : t('profile.dockFloating')}
-                                  </span>
-                                </div>
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </>
-                  )}
-
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-medium text-muted-foreground">{t('profile.quickLinks')}</div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Link
-                        href="https://linux.do"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
-                        title={t('profile.communityTitle')}
-                      >
-                        <div className="flex items-center gap-2">
-                          <Users className="size-3.5 text-foreground/60" />
-                          <span className="text-xs font-medium text-foreground">{t('profile.community')}</span>
-                        </div>
-                      </Link>
-                      <Link
-                        href="https://github.com/Sliverkiss/workbuddy2api"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
-                      >
-                        <div className="flex items-center gap-2">
-                          <FolderGit2 className="size-3.5 text-foreground/60" />
-                          <span className="text-xs font-medium text-foreground">workbuddy2api</span>
-                        </div>
-                      </Link>
-                      <Link
-                        href="https://github.com/linux-do/cdk"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
-                      >
-                        <div className="flex items-center gap-2">
-                          <Link2 className="size-3.5 text-foreground/60" />
-                          <span className="text-xs font-medium text-foreground">{t('profile.uiReference')}</span>
-                        </div>
-                      </Link>
-                      <Link
-                        href="/settings"
-                        className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
-                      >
-                        <div className="flex items-center gap-2">
-                          <MessageCircleIcon className="size-3.5 text-foreground/60" />
-                          <span className="text-xs font-medium text-foreground">{t('profile.help')}</span>
-                        </div>
-                      </Link>
-                    </div>
-                  </div>
-
-                  <Separator />
-
-                  <div className="space-y-2">
-                    <div className="text-xs font-medium">{t('profile.about')}</div>
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-light text-muted-foreground">
-                        {/* 版本以后端为准（package.json 里那个没人维护，停在 1.0.0）；
-                            构建时间由 next.config 在构建时注入，不再用手写的死值。 */}
-                        {runtimeVersion
-                          ? `Version ${runtimeVersion}`
-                          : `Version ${packageJson.version}${t('profile.versionFallback')}`}
-                        {BUILD_TIME ? `, Build At ${BUILD_TIME}` : ''}
-                      </div>
-                      <div className="text-[11px] font-light leading-5 text-muted-foreground">
-                        {t('profile.aboutDesc')}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </DialogBody>
-            </DialogContent>
-          </Dialog>
-        </>
-      ),
+      slot: 'dock-profile-trigger',
+      onClick: () => {
+        dialogTrigger.current = 'dock-profile-trigger';
+        setProfileOpen(true);
+      },
     },
   ];
 
@@ -950,7 +732,7 @@ export function ManagementBar() {
                   {dockTipSteps.map((_, index) => (
                     <span
                       key={index}
-                      className={`h-1.5 rounded-full transition-all ${index === dockTipStep ? 'w-4 bg-foreground/75' : 'w-1.5 bg-muted-foreground/25'}`}
+                      className={`h-1.5 rounded-full motion-safe:transition-[width,background-color] ${index === Math.min(dockTipStep, dockTipSteps.length - 1) ? 'w-4 bg-foreground/75' : 'w-1.5 bg-muted-foreground/25'}`}
                     />
                   ))}
                 </div>
@@ -984,11 +766,256 @@ export function ManagementBar() {
           </div>
         )}
         <FloatingDock
-          items={dockItems}
+          items={dockItems.filter((item) => !item.hidden)}
           desktopClassName="bg-background/70 backdrop-blur-md border border-border/40 shadow-lg shadow-black/10 dark:shadow-white/5 h-16 pb-3 px-4 gap-2"
           mobileButtonClassName="bg-background/70 backdrop-blur-md border border-border/40 shadow-lg shadow-black/10 dark:shadow-white/5 h-12 w-12"
         />
       </div>
+
+      {/* 弹窗只挂一份，桌面和手机按钮共用，避免两个 Portal 争抢焦点。 */}
+      <Dialog open={profileOpen} onOpenChange={setProfileOpen}>
+        <DialogContent
+          showCloseButton
+          className="max-w-[520px] grid-cols-1"
+          onOpenAutoFocus={(event) => {
+            // 阻止自动聚焦到「退出登录」，否则按钮会出现焦点圈，易被误触
+            event.preventDefault();
+            (event.currentTarget as HTMLElement).focus({preventScroll: true});
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{t('profile.title')}</DialogTitle>
+            <DialogDescription>
+              {t('profile.desc')}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody className="min-w-0 max-h-[min(72dvh,560px)] [&_[data-slot=scroll-area-viewport]>div]:!block">
+            <div className="space-y-5 px-5 pb-4 [overflow-wrap:anywhere]">
+              {me && (
+                <>
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 basis-36 items-center gap-3">
+                        <Avatar className="size-12 rounded-full">
+                          <AvatarFallback className="bg-muted text-sm font-semibold text-foreground">
+                            {me.username?.slice(0, 2).toUpperCase() || 'U'}
+                          </AvatarFallback>
+                        </Avatar>
+                        <div className="min-w-0">
+                          <div className="truncate text-[15px] font-semibold text-foreground">
+                            {me.username}
+                          </div>
+                          <div className="truncate text-xs text-muted-foreground">
+                            WorkBuddy Manager
+                          </div>
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                            <Badge variant="secondary" className="h-5 rounded-full px-2 text-[10px]">
+                              {me.role === 'admin' ? t('profile.roleAdmin') : t('profile.roleViewer')}
+                            </Badge>
+                          </div>
+                        </div>
+                      </div>
+                      <ConfirmDialog
+                        title={t('profile.logoutTitle')}
+                        description={t('profile.logoutDesc')}
+                        confirmText={t('profile.logout')}
+                        destructive
+                        onConfirm={handleLogout}
+                        trigger={
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="ml-auto h-8 shrink-0 rounded-full text-muted-foreground hover:text-red-600"
+                          >
+                            <LogOutIcon className="size-3.5" />
+                            {t('profile.logout')}
+                          </Button>
+                        }
+                      />
+                    </div>
+
+                    {/* 吊销全部会话：与「退出登录」的区别是它**让服务端所有已签发的
+                        cookie 立即失效**，而不只是清掉本机这一个。用于怀疑会话被人
+                        拿到（在别人电脑上登过、旧设备没退、备份里有 cookie）——
+                        不必改密码（那会连带影响下游配置）。 */}
+                    {isAdmin && (
+                      <div className="mt-2 flex justify-end">
+                        <ConfirmDialog
+                          title={t('profile.revokeTitle')}
+                          description={t('profile.revokeDesc')}
+                          confirmText={t('profile.revoke')}
+                          destructive
+                          onConfirm={async () => {
+                            try {
+                              await authApi.revokeSessions();
+                              notify.ok(t('profile.revoked'));
+                              // 服务端已失效所有会话（含本机），必须回登录页
+                              setProfileOpen(false);
+                              await logout(true);
+                            } catch (e) {
+                              notify.err(errText(e));
+                            }
+                          }}
+                          trigger={
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-8 shrink-0 rounded-full text-muted-foreground hover:text-amber-600"
+                              title={t('profile.revokeHint')}
+                            >
+                              <ShieldAlertIcon className="size-3.5" />
+                              {t('profile.revoke')}
+                            </Button>
+                          }
+                        />
+                      </div>
+                    )}
+
+                    <Separator />
+
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-medium text-muted-foreground">{t('profile.poolOverview')}</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2">
+                          <Users className="size-3.5 text-foreground/60" />
+                          <span className="text-xs font-medium text-foreground">{t('profile.managedAccounts')}</span>
+                          <span className="text-xs font-semibold tabular-nums text-foreground">
+                            {accountCount === null ? (
+                              '—'
+                            ) : (
+                              // 不用 inView：弹窗以缩放动画挂载时，
+                              // useInView(once) 可能判定为不可见而停在初始值 0
+                              <CountingNumber
+                                number={accountCount}
+                                fromNumber={0}
+                                transition={{stiffness: 200, damping: 25}}
+                              />
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {mounted && (
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-medium text-muted-foreground">{t('profile.systemSettings')}</div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={themeUtils.toggle}
+                            className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
+                          >
+                            <div className="flex items-center gap-2">
+                              {themeUtils.getIcon('size-3.5 text-foreground/60')}
+                              <span className="text-xs font-medium text-foreground">
+                                {themeUtils.getAction()}
+                              </span>
+                            </div>
+                          </button>
+
+                          {/* 底栏位置：底栏是浮动的，拖到页面中部就会压住正文。
+                              形态按既定决策保留，但给一个「别再挡我」的确定性选项。
+                              做成 toggle 而不是两个按钮：它是二选一的状态，
+                              两个按钮会让人以为可以同时开。 */}
+                          <button
+                            type="button"
+                            data-slot="dock-mode-toggle"
+                            aria-label={t('profile.dockLabel')}
+                            aria-pressed={dockMode === 'pinned'}
+                            title={t('profile.dockLabel')}
+                            onClick={() => changeDockMode(dockMode === 'floating' ? 'pinned' : 'floating')}
+                            className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
+                          >
+                            <div className="flex items-center gap-2">
+                              {dockMode === 'pinned' ? (
+                                <PinIcon className="size-3.5 text-foreground/60" />
+                              ) : (
+                                <MoveIcon className="size-3.5 text-foreground/60" />
+                              )}
+                              <span className="text-xs font-medium text-foreground">
+                                {dockMode === 'pinned' ? t('profile.dockPinned') : t('profile.dockFloating')}
+                              </span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              <div className="space-y-2">
+                <div className="text-[11px] font-medium text-muted-foreground">{t('profile.quickLinks')}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Link
+                    href="https://linux.do"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
+                    title={t('profile.communityTitle')}
+                  >
+                    <div className="flex items-center gap-2">
+                      <Users className="size-3.5 text-foreground/60" />
+                      <span className="text-xs font-medium text-foreground">{t('profile.community')}</span>
+                    </div>
+                  </Link>
+                  <Link
+                    href="https://github.com/Sliverkiss/workbuddy2api"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
+                  >
+                    <div className="flex items-center gap-2">
+                      <FolderGit2 className="size-3.5 text-foreground/60" />
+                      <span className="text-xs font-medium text-foreground">workbuddy2api</span>
+                    </div>
+                  </Link>
+                  <Link
+                    href="https://github.com/linux-do/cdk"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
+                  >
+                    <div className="flex items-center gap-2">
+                      <Link2 className="size-3.5 text-foreground/60" />
+                      <span className="text-xs font-medium text-foreground">{t('profile.uiReference')}</span>
+                    </div>
+                  </Link>
+                  <Link
+                    href="/settings"
+                    onNavigate={() => setProfileOpen(false)}
+                    className="inline-flex items-center gap-2 rounded-full bg-muted px-3 py-2 transition-colors hover:bg-muted/80"
+                  >
+                    <div className="flex items-center gap-2">
+                      <MessageCircleIcon className="size-3.5 text-foreground/60" />
+                      <span className="text-xs font-medium text-foreground">{t('profile.help')}</span>
+                    </div>
+                  </Link>
+                </div>
+              </div>
+
+              <Separator />
+
+              <div className="space-y-2">
+                <div className="text-xs font-medium">{t('profile.about')}</div>
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-light text-muted-foreground">
+                    {/* 版本以后端为准（package.json 里那个没人维护，停在 1.0.0）；
+                        构建时间由 next.config 在构建时注入，不再用手写的死值。 */}
+                    {runtimeVersion
+                      ? `Version ${runtimeVersion}`
+                      : `Version ${packageJson.version}${t('profile.versionFallback')}`}
+                    {BUILD_TIME ? `, Build At ${BUILD_TIME}` : ''}
+                  </div>
+                  <div className="text-[11px] font-light leading-5 text-muted-foreground">
+                    {t('profile.aboutDesc')}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
 
       <AddAccountDialog
         open={addOpen}

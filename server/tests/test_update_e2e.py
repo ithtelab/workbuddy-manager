@@ -31,10 +31,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 _ROOT = Path(__file__).resolve().parents[2]
 
 
-def _ssh_keygen_available() -> bool:
-    return shutil.which('ssh-keygen') is not None
-
-
 class _Rep:
     def __init__(self) -> None:
         self.lines: list[tuple[str, str]] = []
@@ -63,7 +59,6 @@ class _Rep:
         return any(lvl == 'warn' for lvl, _ in self.lines)
 
 
-@unittest.skipUnless(_ssh_keygen_available(), '需要 ssh-keygen（OpenSSH 8.0+）')
 def _digest_of(path: Path) -> str:
     """发布页会给的那种摘要串（GitHub 的 assets[].digest 就是 `sha256:…`）。"""
     return 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
@@ -283,22 +278,8 @@ class UpdateEndToEndTest(unittest.TestCase):
         inst = self._make_install('pipfail')
         pkg, digest = self._make_release('pipfail')
         mod = self._load(inst)
-        pip_calls: list[list[str]] = []
-
-        def fake_run(cmd, *a, **kw):
-            if cmd[1:3] == ['-m', 'pip']:
-                pip_calls.append(cmd)
-                return 1, 'ERROR: Could not install packages'
-            return 0, ''
-
-        orig_update = mod.update_manager
-
-        def update_with_failing_pip(rep):
-            mod.run = fake_run
-            return orig_update(rep)
-
-        mod.update_manager = update_with_failing_pip
-        ok, rep = self._run_update(mod, pkg, digest)
+        ok, rep, pip_calls = self._run_with_pip(
+            mod, pkg, digest, writable=True, results=[(1, 'ERROR: Could not install packages')])
         self.assertFalse(ok, 'pip 失败竟然判定为更新成功')
         self.assertNotIn('ok', rep.state, '失败的更新不应写终态 ok')
         self.assertIn('依赖安装失败', rep.text())
@@ -321,7 +302,7 @@ class UpdateEndToEndTest(unittest.TestCase):
 
     def _run_with_pip(self, mod, pkg, digest, *, writable: bool,
                       results: list[tuple[int, str]]):
-        """驱动真实 update_manager，只接管 pip 的调用与"系统站点是否可写"的判定。
+        """用系统 Python 的安装规则运行更新流程，独立于测试解释器是否在 venv 内。
 
         results: 按调用序号取第 n 次 pip 的 (code, out)，越界则重复最后一项。
         """
@@ -337,6 +318,7 @@ class UpdateEndToEndTest(unittest.TestCase):
 
         def update_with_fake_pip(rep):
             mod.run = fake_run
+            mod._in_venv = lambda: False
             mod._system_site_writable = lambda: writable
             return orig_update(rep)
 

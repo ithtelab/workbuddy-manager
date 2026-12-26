@@ -32,13 +32,23 @@ import {FilePicker, type PickedImage} from '@/components/studio/FilePicker';
 import {PromptField} from '@/components/studio/PromptField';
 import {limitHistory, MAX_JOBS} from '@/components/studio/history-limits';
 import {
+  jobToStored,
   parseJobs,
   readJson,
-  jobToStored,
+  RESULT_TTL_MS,
+  scopedHistoryKey,
   videoHistoryKey,
   writeJson,
+  type StoredJob as Job,
 } from '@/components/studio/studio-storage';
-import {useStoredHistory} from '@/components/studio/use-stored-history';
+import {
+  addGenerationCredit,
+  isCurrentGenerationSession,
+  setGenerationBusy,
+  tryStartGeneration,
+  updateVideoHistory,
+  useGenerationSession,
+} from '@/components/studio/generation-session';
 import {checkUploadSize, formatBytes} from '@/components/studio/upload-limits';
 import {MIN_IMAGE_SIDE} from '@/components/studio/image-input';
 import {resolveVideoOptions} from '@/components/studio/video-options';
@@ -49,7 +59,7 @@ import {
   videoResultUrl,
 } from '@/components/studio/video-polling';
 import {downloadVideo, VideoDownloadError} from '@/components/studio/video-download';
-import {errText, http, modelApi, studioApi} from '@/lib/api';
+import {errText, modelApi, studioApi} from '@/lib/api';
 import {BASE_PATH} from '@/lib/base-path';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useAuth} from '@/lib/auth-context';
@@ -58,25 +68,7 @@ import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
 import {fmtCredit} from '@/lib/format';
 import {cn} from '@/lib/utils';
-import type {CatalogModel, StudioVideoTask} from '@/lib/types';
-
-/**
- * 一个视频任务。记录存在浏览器本地（按版本分开），重新打开页面还在，没跑完的
- * 会接着查进度；上游的任务记录本身只保留 12 小时，过期后标成 `expired`。
- * 成品用 `url`（上游的签名直链）播放与下载，由浏览器直连，不经过面板转发。
- */
-type Job = {
-  id: string;
-  prompt: string;
-  model: string;
-  status: string;
-  progress: number;
-  credit: number | null;
-  seconds: string;
-  error: string;
-  ts: number;
-  url?: string;
-};
+import type {CatalogModel} from '@/lib/types';
 
 /**
  * 目标存储如果一律不允许跨页读取，就不再每次都先试一遍直接保存。
@@ -93,6 +85,15 @@ function isChatModel(m: CatalogModel): boolean {
 }
 
 export default function VideoStudioPage() {
+  const {isAdmin, verifiedUsername, verifyingIdentity, refresh} = useAuth();
+  const {realm} = useRealm();
+  const historyKey = scopedHistoryKey(videoHistoryKey(realm), isAdmin ? verifiedUsername : '', BASE_PATH);
+  if (!historyKey && verifyingIdentity) return <StudioSkeleton />;
+  if (isAdmin && !historyKey) return <LoadError variant="page" onRetry={refresh} />;
+  return <VideoStudio key={historyKey} historyKey={historyKey} />;
+}
+
+function VideoStudio({historyKey}: {historyKey: string}) {
   const t = useT();
   const {isAdmin} = useAuth();
   const {realm, label: realmName} = useRealm();
@@ -118,29 +119,50 @@ export default function VideoStudioPage() {
   const [firstFrame, setFirstFrame] = useState<PickedImage | null>(null);
   const [lastFrame, setLastFrame] = useState<PickedImage | null>(null);
   const [reference, setReference] = useState<PickedImage | null>(null);
-  const [busy, setBusy] = useState(false);
-  // 任务记录存在浏览器本地（按版本分开）；重新打开时没跑完的任务接着轮询。
-  const [jobs, setJobs] = useStoredHistory<Job>(
-    videoHistoryKey(realm),
-    (key) => parseJobs(readJson(key)),
-    (key, items) =>
-      writeJson(
-        key,
-        items.map((job) => jobToStored(job)).filter((job) => job !== null),
-      ),
-  );
-  const [sessionCredit, setSessionCredit] = useState(0);
+  const session = useGenerationSession(historyKey);
+  const {id: sessionId, busy, creditTotal: sessionCredit} = session;
+  const [now, setNow] = useState(Date.now);
+  const jobs = useMemo(() => {
+    if (!historyKey) return [];
+    return limitHistory(parseJobs(session.pendingJobs ?? readJson(historyKey), now), MAX_JOBS);
+  }, [historyKey, session, now]);
+  const setJobs = useCallback((update: (prev: Job[]) => Job[], submittedId?: string) => {
+    updateVideoHistory(
+      historyKey,
+      sessionId,
+      (pending) => {
+        const latest = parseJobs(pending ?? readJson(historyKey));
+        const cleaned = update(latest).map(jobToStored).filter((job) => job !== null);
+        return limitHistory(cleaned, MAX_JOBS);
+      },
+      (next) => writeJson(historyKey, next),
+      submittedId,
+    );
+  }, [historyKey, sessionId]);
+  useEffect(() => {
+    if (!historyKey) return;
+    const changed = (event: StorageEvent) => {
+      if (!event.key || event.key === historyKey) setNow(Date.now());
+    };
+    window.addEventListener('storage', changed);
+    const next = Math.min(...jobs
+      .filter((j) => isDoneVideoStatus(j.status) || !isFinalVideoStatus(j.status))
+      .map((j) => j.ts + RESULT_TTL_MS));
+    const timer = Number.isFinite(next)
+      ? window.setTimeout(() => setNow(Date.now()), Math.max(0, Math.min(RESULT_TTL_MS, next - Date.now())))
+      : undefined;
+    return () => {
+      window.removeEventListener('storage', changed);
+      window.clearTimeout(timer);
+    };
+  }, [historyKey, jobs]);
   const tRef = useRef(t);
   tRef.current = t;
   const pollerRef = useRef<ReturnType<typeof createVideoPoller> | null>(null);
   if (!pollerRef.current) {
     pollerRef.current = createVideoPoller({
-      fetchTask: (taskId, signal) =>
-        http
-          .get<StudioVideoTask>(`${BASE_PATH}/api/studio/videos/${encodeURIComponent(taskId)}`, {
-            signal,
-          })
-          .then((response) => response.data),
+      // Axios 已经加过部署前缀。轮询和补查直链必须使用同一个地址。
+      fetchTask: studioApi.videoTask,
       onUpdate: (taskId, patch) => {
         setJobs((prev) => prev.map((job) => (job.id === taskId ? {...job, ...patch} : job)));
       },
@@ -169,16 +191,28 @@ export default function VideoStudioPage() {
   // 重新打开页面时，已完成任务可能没有成品直链（旧记录没存、或当时回执里没带）：
   // 各补查一次任务把直链补上。查任务只回一小段 JSON，不转发成品本身。
   const urlFetchedFor = useRef<Set<string>>(new Set());
+  const urlLookup = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    urlLookup.current = controller;
+    const fetched = urlFetchedFor.current;
+    return () => {
+      controller.abort();
+      fetched.clear();
+    };
+  }, []);
   useEffect(() => {
     const missing = jobs.filter((job) => isDoneVideoStatus(job.status) && !job.url);
-    if (!missing.length) return;
+    const controller = urlLookup.current;
+    if (!controller || !missing.length) return;
     void (async () => {
       for (const job of missing) {
+        if (controller.signal.aborted) return;
         if (urlFetchedFor.current.has(job.id)) continue;
         urlFetchedFor.current.add(job.id);
         try {
-          const url = videoResultUrl(await studioApi.videoTask(job.id));
-          if (url) {
+          const url = videoResultUrl(await studioApi.videoTask(job.id, controller.signal));
+          if (url && !controller.signal.aborted) {
             setJobs((prev) => prev.map((item) => (item.id === job.id ? {...item, url} : item)));
           }
         } catch {
@@ -281,7 +315,7 @@ export default function VideoStudioPage() {
       );
       return;
     }
-    setBusy(true);
+    if (!tryStartGeneration(historyKey, sessionId)) return;
     const pending = notify.info(t('studio.submitting'));
     try {
       const body: Record<string, unknown> = {
@@ -300,40 +334,25 @@ export default function VideoStudioPage() {
       if (lastFrame) body.last_image = lastFrame.dataUrl;
       if (reference) body.reference_images = [reference.dataUrl];
       const res = await studioApi.submitVideo(body);
+      if (!isCurrentGenerationSession(historyKey, sessionId)) return;
       const id = res.task_id || res.id || '';
-      if (!id) throw new Error(t('studio.noTaskId'));
-      setJobs((prev) =>
-        limitHistory(
-          [
-            {
-              id,
-              prompt: text,
-              model,
-              status: res.status || 'queued',
-              progress: typeof res.progress === 'number' ? res.progress : 0,
-              credit: typeof res.usage?.credit === 'number' ? res.usage.credit : null,
-              seconds,
-              error:
-                typeof res.error === 'object' && res.error ? res.error.message || '' : '',
-              ts: Date.now(),
-              url: videoResultUrl(res) || undefined,
-            },
-            ...prev,
-          ],
-          MAX_JOBS,
-        ),
-      );
-      notify.dismiss(pending);
+      const job = jobToStored({
+        id, prompt: text, model, seconds, status: res.status || 'queued',
+        progress: res.progress, credit: res.usage?.credit,
+        error: res.error?.message, ts: Date.now(), url: videoResultUrl(res),
+      });
+      if (!job) throw new Error(t('studio.noTaskId'));
+      setJobs((prev) => [job, ...prev.filter((item) => item.id !== job.id)], job.id);
       notify.ok(t('studio.submitted'), t('studio.submittedHint'));
     } catch (e) {
-      notify.dismiss(pending);
-      notify.err(t('studio.submitFailed'), errText(e));
+      if (isCurrentGenerationSession(historyKey, sessionId)) notify.err(t('studio.submitFailed'), errText(e));
     } finally {
-      setBusy(false);
+      notify.dismiss(pending);
+      if (isCurrentGenerationSession(historyKey, sessionId)) setGenerationBusy(historyKey, false);
     }
   }, [
     audio, busy, firstFrame, hasImageInput, lastFrame, model, negativePrompt, prompt, ratio,
-    realm, reference, resolution, setJobs,
+    realm, reference, resolution, setJobs, historyKey, sessionId,
     seconds, t, watermark,
   ]);
 
@@ -411,7 +430,9 @@ export default function VideoStudioPage() {
               realm={realm}
               chatModels={chatModels}
               disabled={busy}
-              onCredit={(c) => setSessionCredit((v) => v + c)}
+              onCredit={(c) => {
+                if (isCurrentGenerationSession(historyKey, sessionId)) addGenerationCredit(historyKey, c);
+              }}
             />
 
             <div className="space-y-1.5">
@@ -659,9 +680,14 @@ export default function VideoStudioPage() {
 
                       {/* 进度条：只有进行中才画，避免终态留一条没意义的满格条 */}
                       {!isFinalVideoStatus(j.status) && (
-                        <div className="h-1 w-full overflow-hidden rounded-full bg-background">
+                        <div
+                          role="progressbar"
+                          aria-label={j.prompt || j.model}
+                          aria-valuenow={j.progress}
+                          className="h-1 w-full overflow-hidden rounded-full bg-background"
+                        >
                           <div
-                            className="h-full bg-foreground/60 transition-all"
+                            className="h-full bg-foreground/60 transition-[width] motion-reduce:transition-none"
                             style={{width: `${Math.max(2, Math.min(100, j.progress))}%`}}
                           />
                         </div>

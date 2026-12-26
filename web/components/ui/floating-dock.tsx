@@ -5,7 +5,9 @@
  **/
 
 import {cn} from '@/lib/utils';
-import {withBasePath} from '@/lib/base-path';
+import Link from 'next/link';
+import {Popover, PopoverContent, PopoverTrigger} from '@/components/ui/popover';
+import {useT} from '@/lib/i18n/provider';
 import {splitByGroup} from '@/lib/dock-groups';
 import {IconLayoutNavbarCollapse} from '@tabler/icons-react';
 import {
@@ -17,7 +19,7 @@ import {
   useTransform,
 } from 'motion/react';
 
-import {Fragment, useRef, useState, memo, useCallback} from 'react';
+import {Fragment, useEffect, useRef, useState, memo, useCallback} from 'react';
 
 export type FloatingDockItem = {
   title: string;
@@ -25,7 +27,7 @@ export type FloatingDockItem = {
   href?: string;
   onClick?: () => void;
   tooltip?: string;
-  customComponent?: React.ReactNode;
+  slot?: string;
   external?: boolean;
   /** 分组键：相邻两项不同时，两组之间画一条分隔线（见 `@/lib/dock-groups`）。 */
   groupKey?: string;
@@ -56,143 +58,116 @@ export const FloatingDock = ({
   );
 };
 
-const FloatingDockMobile = memo(
-    ({
-      items,
-      className,
-      buttonClassName,
-    }: {
-    items: FloatingDockItem[];
-    className?: string;
-    buttonClassName?: string;
-  }) => {
-      const [open, setOpen] = useState(false);
+const FloatingDockMobile = memo(({
+  items,
+  className,
+  buttonClassName,
+}: {
+  items: FloatingDockItem[];
+  className?: string;
+  buttonClassName?: string;
+}) => {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const groups = splitByGroup(items);
+  const actionSelected = useRef(false);
 
-      const toggleOpen = useCallback(() => {
-        setOpen((prev) => !prev);
-      }, []);
+  // 浮层通过 Portal 挂在 body 上。转到桌面布局时也要收起，不能只隐藏触发按钮。
+  useEffect(() => {
+    if (!open) return;
+    const desktop = window.matchMedia('(min-width: 48rem)');
+    const closeOnDesktop = () => {
+      if (desktop.matches) setOpen(false);
+    };
+    desktop.addEventListener('change', closeOnDesktop);
+    return () => desktop.removeEventListener('change', closeOnDesktop);
+  }, [open]);
 
-      return (
-        <div className={cn('relative block md:hidden', className)}>
-          <AnimatePresence>
-            {open && (
-              <motion.div
-                layoutId="nav"
-                className="absolute inset-x-0 bottom-full mb-2 flex max-h-[min(70dvh,420px)] flex-col gap-1 overflow-y-auto"
-              >
-                {/*
-                  手机端也要分组。原来这里是 `if (item.title === 'divider') return null`
-                  —— 分隔线被跳过后，手机上 11 项平铺，分组语义完全消失（P1-1）。
-                  现在改成按 groupKey 切，并在交界处画一条**带组名**的横线。
-                */}
-                {(() => {
-                  const groups = splitByGroup(items);
-                  const total = items.length;
-                  let flatIndex = -1;
-                  return groups.map((group, groupIndex) => (
-                    <Fragment key={group.key || `group-${groupIndex}`}>
-                      {groupIndex > 0 && (
-                        <div
-                          data-slot="dock-group-separator"
-                          className="flex flex-col items-center gap-1 pt-1"
-                        >
-                          <span className="h-px w-5 bg-border" />
-                          {group.label ? (
-                            <span className="text-[9px] leading-none text-muted-foreground">
-                              {group.label}
-                            </span>
-                          ) : null}
-                        </div>
-                      )}
-                      {group.items.map((item) => {
-                        flatIndex += 1;
-                        const idx = flatIndex;
-                        return (
-                          <motion.div
-                            key={item.title}
-                            initial={{opacity: 0, y: 10}}
-                            animate={{
-                              opacity: 1,
-                              y: 0,
-                            }}
-                            exit={{
-                              opacity: 0,
-                              y: 10,
-                              transition: {
-                                delay: idx * 0.05,
-                              },
-                            }}
-                            transition={{delay: (total - 1 - idx) * 0.05}}
-                          >
-                            {item.customComponent ? (
-                              <div
-                                className={cn(
-                                    'flex h-8 w-8 items-center justify-center rounded-full bg-gray-50 dark:bg-neutral-900',
-                                    buttonClassName,
-                                )}
-                              >
-                                {item.customComponent}
-                              </div>
-                            ) : item.href ? (
-                            <a
-                              href={withBasePath(item.href)}
-                              aria-label={item.title}
-                              className={cn(
-                                  'flex h-8 w-8 items-center justify-center rounded-full bg-gray-50 dark:bg-neutral-900',
-                                  buttonClassName,
-                              )}
-                              {...((item.external || item.href.startsWith('https://')) ?
-                                {target: '_blank', rel: 'noopener noreferrer'} :
-                                {})}
-                            >
-                              <div className="flex items-center justify-center">
-                                {item.icon}
-                              </div>
-                            </a>
-                          ) : (
-                            <button
-                              onClick={item.onClick}
-                              aria-label={item.title}
-                              className={cn(
-                                  'flex h-8 w-8 items-center justify-center rounded-full bg-gray-50 dark:bg-neutral-900',
-                                  buttonClassName,
-                              )}
-                            >
-                              <div className="flex items-center justify-center">
-                                {item.icon}
-                              </div>
-                            </button>
-                          )}
-                          </motion.div>
-                        );
-                      })}
-                    </Fragment>
-                  ));
-                })()}
-              </motion.div>
-            )}
-          </AnimatePresence>
+  const itemClass = 'flex min-h-10 w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm hover:bg-muted focus-visible:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring';
+
+  return (
+    <div className={cn('relative block md:hidden', className)}>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
           <button
+            type="button"
             data-slot="dock-mobile-toggle"
-            aria-label={open ? 'collapse navigation' : 'expand navigation'}
-            aria-expanded={open}
-            onClick={toggleOpen}
+            aria-label={t('dock.navigation')}
             className={cn(
-                'flex h-8 w-8 items-center justify-center rounded-full bg-gray-50 dark:bg-neutral-800',
-                buttonClassName,
+              'flex h-8 w-8 items-center justify-center rounded-full bg-muted focus-visible:ring-2 focus-visible:ring-ring',
+              buttonClassName,
             )}
           >
-            <motion.div
-              animate={{rotate: open ? 180 : 0}}
-              transition={{duration: 0.3, ease: 'easeInOut'}}
-            >
-              <IconLayoutNavbarCollapse className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
-            </motion.div>
+            <IconLayoutNavbarCollapse
+              className={cn('h-4 w-4 text-muted-foreground motion-safe:transition-transform', open && 'rotate-180')}
+            />
           </button>
-        </div>
-      );
-    },
-);
+        </PopoverTrigger>
+        <PopoverContent
+          data-slot="dock-mobile-menu"
+          data-dock-no-drag="true"
+          aria-label={t('dock.navigation')}
+          side="top"
+          align="end"
+          sideOffset={8}
+          collisionPadding={12}
+          onCloseAutoFocus={(event) => {
+            // 新弹窗已接管焦点时，不再拉回已隐藏的底栏。
+            if (actionSelected.current) event.preventDefault();
+            actionSelected.current = false;
+          }}
+          className="w-48 max-w-[calc(100vw-1.5rem)] max-h-[min(70dvh,var(--radix-popover-content-available-height))] overflow-y-auto overscroll-contain rounded-2xl p-1.5 shadow-lg"
+        >
+          {groups.map((group, groupIndex) => (
+            <Fragment key={group.key || 'group-' + groupIndex}>
+              {groupIndex > 0 && (
+                <div
+                  data-slot="dock-group-separator"
+                  className="mx-2 my-1 border-t"
+                >
+                  {group.label ? (
+                    <span className="block px-1 pt-1.5 text-xs text-muted-foreground">{group.label}</span>
+                  ) : null}
+                </div>
+              )}
+              {group.items.map((item) => item.href ? (
+                <Link
+                  key={item.title}
+                  href={item.href}
+                  prefetch={false}
+                  aria-label={item.title}
+                  onNavigate={() => setOpen(false)}
+                  className={itemClass}
+                  {...((item.external || item.href.startsWith('https://')) ?
+                    {target: '_blank', rel: 'noopener noreferrer'} :
+                    {})}
+                >
+                  {item.icon}
+                  {item.title}
+                </Link>
+              ) : (
+                <button
+                  key={item.title}
+                  type="button"
+                  data-slot={item.slot}
+                  className={itemClass}
+                  onClick={() => {
+                    actionSelected.current = true;
+                    setOpen(false);
+                    item.onClick?.();
+                  }}
+                >
+                  {item.icon}
+                  {item.title}
+                </button>
+              ))}
+            </Fragment>
+          ))}
+        </PopoverContent>
+      </Popover>
+    </div>
+  );
+});
 
 FloatingDockMobile.displayName = 'FloatingDockMobile';
 
@@ -221,6 +196,7 @@ const FloatingDockDesktop = memo(
     items: FloatingDockItem[];
     className?: string;
   }) => {
+      const t = useT();
       const mouseX = useMotionValue(Infinity);
       const rootRef = useRef<HTMLDivElement>(null);
       const [activeDivider, setActiveDivider] = useState<number | null>(null);
@@ -256,6 +232,8 @@ const FloatingDockDesktop = memo(
       return (
         <motion.div
           ref={rootRef}
+          role="navigation"
+          aria-label={t('dock.navigation')}
           onMouseMove={handleMouseMove}
           onMouseLeave={handleMouseLeave}
           className={cn(
@@ -339,7 +317,7 @@ const IconContainer = memo(
       href,
       onClick,
       tooltip,
-      customComponent,
+      slot,
       external,
     }: FloatingDockItem & {mouseX: MotionValue}) => {
       const ref = useRef<HTMLDivElement>(null);
@@ -391,6 +369,12 @@ const IconContainer = memo(
       });
 
       const [hovered, setHovered] = useState(false);
+      const [focused, setFocused] = useState(false);
+      const interaction = {
+        className: 'rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
+        onFocus: (event: React.FocusEvent<HTMLElement>) => setFocused(event.currentTarget.matches(':focus-visible')),
+        onBlur: () => setFocused(false),
+      };
 
       const handleMouseEnter = useCallback(() => {
         setHovered(true);
@@ -400,47 +384,53 @@ const IconContainer = memo(
         setHovered(false);
       }, []);
 
-      const Element = customComponent ? 'div' : href ? 'a' : 'button';
-      const elementProps = customComponent ? {} : href ?
-      {
-        // 原生 <a> 不经过 next/link，basePath 不会自动生效
-        href: withBasePath(href),
-        'aria-label': title,
-        ...((external || href.startsWith('https://')) ?
-            {target: '_blank', rel: 'noopener noreferrer'} :
-            {}),
-      } :
-      {onClick, 'aria-label': title};
-
-      return (
-        <Element {...elementProps}>
+      const content = (
+        <motion.div
+          ref={ref}
+          style={{width, height}}
+          onMouseEnter={handleMouseEnter}
+          onMouseLeave={handleMouseLeave}
+          className="relative flex aspect-square items-center justify-center rounded-full bg-gray-200 cursor-pointer dark:bg-neutral-800"
+        >
+          <AnimatePresence>
+            {(hovered || focused) && (
+              <motion.div
+                initial={{opacity: 0, y: 10, x: '-50%'}}
+                animate={{opacity: 1, y: 0, x: '-50%'}}
+                exit={{opacity: 0, y: 2, x: '-50%'}}
+                className="absolute -top-8 left-1/2 w-fit rounded-md border border-gray-200 bg-gray-100 px-2 py-0.5 text-xs whitespace-pre text-neutral-700 dark:border-neutral-900 dark:bg-neutral-800 dark:text-white"
+              >
+                {tooltip || title}
+              </motion.div>
+            )}
+          </AnimatePresence>
           <motion.div
-            ref={ref}
-            style={{width, height}}
-            onMouseEnter={handleMouseEnter}
-            onMouseLeave={handleMouseLeave}
-            className="relative flex aspect-square items-center justify-center rounded-full bg-gray-200 cursor-pointer dark:bg-neutral-800"
+            style={{width: widthIcon, height: heightIcon}}
+            className="flex items-center justify-center"
           >
-            <AnimatePresence>
-              {hovered && (
-                <motion.div
-                  initial={{opacity: 0, y: 10, x: '-50%'}}
-                  animate={{opacity: 1, y: 0, x: '-50%'}}
-                  exit={{opacity: 0, y: 2, x: '-50%'}}
-                  className="absolute -top-8 left-1/2 w-fit rounded-md border border-gray-200 bg-gray-100 px-2 py-0.5 text-xs whitespace-pre text-neutral-700 dark:border-neutral-900 dark:bg-neutral-800 dark:text-white"
-                >
-                  {tooltip || title}
-                </motion.div>
-              )}
-            </AnimatePresence>
-            <motion.div
-              style={{width: widthIcon, height: heightIcon}}
-              className="flex items-center justify-center"
-            >
-              {customComponent || icon}
-            </motion.div>
+            {icon}
           </motion.div>
-        </Element>
+        </motion.div>
+      );
+
+      if (!href) return (
+        <button type="button" data-slot={slot} onClick={onClick} aria-label={title} {...interaction}>
+          {content}
+        </button>
+      );
+      // 站内切页要保留内存中的进行中任务，Link 会自动补上部署前缀。
+      return (
+        <Link
+          href={href}
+          prefetch={false}
+          aria-label={title}
+          {...interaction}
+          {...((external || href.startsWith('https://')) ?
+            {target: '_blank', rel: 'noopener noreferrer'} :
+            {})}
+        >
+          {content}
+        </Link>
       );
     },
 );

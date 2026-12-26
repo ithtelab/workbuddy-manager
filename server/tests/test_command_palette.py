@@ -161,7 +161,7 @@ class CommandPaletteBehaviourTest(unittest.TestCase):
         def run_once() -> subprocess.CompletedProcess:
             return subprocess.run(
                 [_NODE, '--experimental-strip-types', str(_SCRIPT)],
-                capture_output=True, text=True, timeout=120, cwd=str(_ROOT),
+                capture_output=True, encoding='utf-8', timeout=120, cwd=str(_ROOT),
             )
 
         proc = run_once()
@@ -410,9 +410,7 @@ class CommandPaletteInvariantTest(unittest.TestCase):
         """跳转用 `router.push`，且**不**套 `withBasePath`。
 
         `next/navigation` 的路由器由 Next 自己加部署前缀；再套一层会变成
-        `/wb/wb/tasks`。这与 `components/ui/floating-dock.tsx` 相反——那边是原生
-        `<a href>`，Next 管不到，所以**必须**自己补。两处看着矛盾，判据只有一条：
-        **这段路径经不经 Next 的路由器**。写反了本地（无前缀）完全看不出来。
+        `/wb/wb/tasks`。底栏的 Link 同理，二者都不需要自己加前缀。
         """
         code = _code(_COMPONENT)
         self.assertIn(
@@ -423,8 +421,7 @@ class CommandPaletteInvariantTest(unittest.TestCase):
         self.assertNotIn(
             'withBasePath', code,
             'CommandPalette 用了 withBasePath。`router.push` 由 Next 自己加部署前缀，'
-            '再套一层会变成 `/wb/wb/tasks`（本地无前缀，测不出来）。'
-            'floating-dock 需要它是因为那边是原生 <a>。',
+            '再套一层会变成 `/wb/wb/tasks`（本地无前缀，测不出来）。',
         )
 
     def test_renders_the_markers_the_acceptance_script_uses(self) -> None:

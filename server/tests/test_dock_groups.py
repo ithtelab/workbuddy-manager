@@ -85,7 +85,7 @@ class DockGroupsBehaviourTest(unittest.TestCase):
         def run_once() -> subprocess.CompletedProcess:
             return subprocess.run(
                 [_NODE, '--experimental-strip-types', str(_SCRIPT)],
-                capture_output=True, text=True, timeout=120, cwd=str(_ROOT),
+                capture_output=True, encoding='utf-8', timeout=120, cwd=str(_ROOT),
             )
 
         proc = run_once()
@@ -212,6 +212,17 @@ class DockGroupsInvariantTest(unittest.TestCase):
             '两个渲染分支都要判断「不是第一组才画线」——少了就会在最前面多画一条'
             '分隔线，看起来像「前面还有一组」。',
         )
+
+    def test_internal_links_keep_the_current_document(self) -> None:
+        """#579：整页导航会丢失生图的进行中请求及同标签页的结果。"""
+        dock = _code(_DOCK)
+        self.assertIn("import Link from 'next/link'", dock)
+        self.assertNotIn('withBasePath(', dock, 'Next Link 会自动添加部署前缀')
+        for section in ('FloatingDockMobile', 'IconContainer'):
+            with self.subTest(section=section):
+                body = dock[dock.index('const ' + section):dock.index(section + '.displayName')]
+                self.assertIn('<Link', body)
+                self.assertNotRegex(body, r'<a\s', '底栏内部链接不能引起整页加载')
 
     def test_divider_label_is_driven_by_live_rects(self) -> None:
         """组名的显隐必须由「当场量出来的矩形」决定，**不能**靠分隔线自己的 hover 事件。

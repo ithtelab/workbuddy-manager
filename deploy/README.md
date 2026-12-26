@@ -194,7 +194,7 @@ cd web && npm ci && npm run build:export && cd ..
 sudo bash deploy/install.sh
 ```
 
-> 若机器上无 Node.js，请改用 Release 包，或先安装 Node.js ≥18。
+> 源码构建建议使用 Node.js 22.x 最新补丁版或 24.x。没有 Node.js 时可直接使用 Release 包。
 
 ---
 

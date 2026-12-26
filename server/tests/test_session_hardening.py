@@ -20,7 +20,9 @@ import tempfile
 import textwrap
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -286,6 +288,164 @@ class RevokeEndpointTest(_UsersCase):
         self._db._conn = None
         config.DB_PATH = self._orig_db
         super().tearDown()
+
+    def _login_before_renewal(self) -> str:
+        # 使用正常登录签发的会话，推进到空闲窗口中段，不等待真实时钟。
+        idle = 3600
+        patch = mock.patch.object(config, 'SESSION_IDLE_HOURS', 1)
+        patch.start()
+        self.addCleanup(patch.stop)
+        with mock.patch('server.security.time.time', return_value=time.time() - idle // 2):
+            r = self.client.post('/api/login', json={'username': 'admin', 'password': 'p'})
+        self.assertEqual(r.status_code, 200, r.text)
+        token = self.client.cookies[config.COOKIE_NAME]
+        self.assertTrue(security.needs_renewal(self._payload(token)))
+        return token
+
+    def test_renewal_does_not_extend_absolute_lifetime(self) -> None:
+        before = self._payload(self._login_before_renewal())
+        with mock.patch.object(config, 'SESSION_DAYS', config.SESSION_DAYS + 1):
+            response = self.client.get('/api/me')
+        self.assertEqual(response.status_code, 200)
+        after = self._payload(self.client.cookies[config.COOKIE_NAME])
+        self.assertGreater(after['iat'], before['iat'])
+        for k in ('orig', 'exp', 'username', 'sv'):
+            self.assertEqual(after[k], before[k], k)
+
+    def test_revoke_clears_cookie_even_when_renewal_is_due(self) -> None:
+        old = self._login_before_renewal()
+        r = self.client.post('/api/sessions/revoke')
+        self.assertEqual(r.status_code, 200)
+        cookies = r.headers.get_list('set-cookie')
+        self.assertEqual(len(cookies), 1)
+        self.assertIn('Max-Age=0', cookies[0])
+        self.assertIsNone(security.renew_session(old))
+        self.assertEqual(self.client.get('/api/me').status_code, 401)
+
+    def test_sign_out_retires_this_login_including_its_renewals_only(self) -> None:
+        original = self._login_before_renewal()
+        other = security.issue_token('admin', 'admin')
+        self.assertEqual(self.client.get('/api/me').status_code, 200)
+        refreshed = self.client.cookies[config.COOKIE_NAME]
+        self.assertNotEqual(original, refreshed)
+        self.assertEqual(self.client.post('/api/logout').status_code, 200)
+        self.assertIsNone(security.renew_session(original))
+        for token, expected in ((refreshed, 401), (original, 401), (other, 200)):
+            self.client.cookies.clear()
+            self.client.cookies.set(config.COOKIE_NAME, token)
+            self.assertEqual(self.client.get('/api/me').status_code, expected)
+        row = security.load_users()['users'][0]
+        self.assertEqual(list(row['logged_out']), [self._payload(original)['sid']])
+
+    def test_logout_is_idempotent_and_prunes_expired_entries(self) -> None:
+        with security.edit_users() as cfg:
+            cfg['users'][0]['logged_out'] = {'old-session': time.time() - 60}
+        token = security.issue_token('admin', 'admin')
+        security.logout_session(token)
+        security.logout_session(token)
+        row = security.load_users()['users'][0]
+        self.assertEqual(len(row['logged_out']), 1)
+        self.assertNotIn('old-session', row['logged_out'])
+        security.revoke_sessions('admin')
+        self.assertNotIn('logged_out', security.load_users()['users'][0])
+
+    @mock.patch.object(config, 'SESSION_IDLE_HOURS', 12)
+    def test_logout_survives_shorter_renewal_and_later_expiry_cleanup(self) -> None:
+        start = int(time.time())
+        with mock.patch.object(config, 'SESSION_DAYS', 7):
+            with mock.patch('server.security.time.time', return_value=start):
+                token = security.issue_token('admin', 'admin')
+            for hours in (10, 17):
+                with mock.patch('server.security.time.time', return_value=start + hours * 3600):
+                    token = security.renew_session(token)
+                    self.assertIsNotNone(token)
+        with mock.patch.object(config, 'SESSION_DAYS', 1):
+            with mock.patch('server.security.time.time', return_value=start + 22 * 3600):
+                shorter = security.renew_session(token)
+                self.assertEqual(self._payload(shorter)['exp'], start + 86400)
+                security.logout_session(shorter)
+            with mock.patch('server.security.time.time', return_value=start + 25 * 3600):
+                security.logout_session(security.issue_token('admin', 'admin'))
+        with mock.patch.object(config, 'SESSION_DAYS', 7), \
+                mock.patch('server.security.time.time', return_value=start + 25 * 3600):
+            self.client.cookies.set(config.COOKIE_NAME, token)
+            self.assertEqual(self.client.get('/api/me').status_code, 401)
+            self.assertIsNone(security.renew_session(token))
+
+    def test_shortened_lifetime_applies_before_renewal(self) -> None:
+        with mock.patch.object(config, 'SESSION_DAYS', 7):
+            token = security.issue_token('admin', 'admin', orig=int(time.time()) - 86500)
+        self.client.cookies.set(config.COOKIE_NAME, token)
+        with mock.patch.object(config, 'SESSION_DAYS', 1):
+            self.assertEqual(self.client.get('/api/me').status_code, 401)
+
+    def test_malformed_revocation_metadata_fails_closed_until_reset(self) -> None:
+        for field, value in [('sv', 'invalid'), ('logged_out', None), ('logged_out', {'old': 'invalid'})]:
+            with self.subTest(field=field, value=value):
+                token = security.issue_token('admin', 'admin')
+                with security.edit_users() as cfg:
+                    cfg['users'][0][field] = value
+                self.client.cookies.clear()
+                self.client.cookies.set(config.COOKIE_NAME, token)
+                self.assertEqual(self.client.get('/api/me').status_code, 401)
+                self.assertEqual(self.client.post('/api/logout').status_code, 200)
+                security.revoke_sessions('admin')
+                self.client.cookies.set(config.COOKIE_NAME, security.issue_token('admin', 'admin'))
+                self.assertEqual(self.client.get('/api/me').status_code, 200)
+
+    def test_self_password_change_never_renews_old_session(self) -> None:
+        self._login_before_renewal()
+        r = self.client.patch('/api/users/admin', json={'password': 'changed-for-test-2026'})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()['relogin_required'])
+        self.assertNotIn('set-cookie', r.headers)
+        self.assertEqual(self.client.get('/api/me').status_code, 401)
+
+    def test_login_does_not_adopt_a_later_session_version(self) -> None:
+        original = security.verify_pwd
+
+        def verify_and_revoke(password, stored):
+            verified = original(password, stored)
+            security.revoke_sessions('admin')
+            return verified
+
+        with mock.patch.object(security, 'verify_pwd', side_effect=verify_and_revoke):
+            self.client.post('/api/login', json={'username': 'admin', 'password': 'p'})
+        self.assertEqual(self.client.get('/api/me').status_code, 401)
+
+    def test_concurrent_changes_preserve_each_revocation(self) -> None:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            versions = list(pool.map(security.revoke_sessions, ['admin'] * 8))
+        self.assertEqual(sorted(versions), list(range(1, 9)))
+        self.assertEqual(security.session_version(security.load_users(), 'admin'), 8)
+
+    def test_browser_writes_check_origin_but_keep_script_compatibility(self) -> None:
+        login = {'username': 'admin', 'password': 'p'}
+        foreign = {'Origin': 'https://unrelated.example', 'Sec-Fetch-Site': 'cross-site'}
+        local = {'Origin': 'http://testserver', 'Sec-Fetch-Site': 'same-origin'}
+        self.assertEqual(self.client.post('/api/login', json=login, headers=foreign).status_code, 403)
+        self.assertEqual(self.client.post('/api/login', json=login, headers=local).status_code, 200)
+        for path in ('/api/logout', '/api/sessions/revoke'):
+            for headers in (foreign, {'Origin': 'null'}, {'Sec-Fetch-Site': 'same-site'}):
+                with self.subTest(path=path, headers=headers):
+                    self.assertEqual(self.client.post(path, headers=headers).status_code, 403)
+        self.assertEqual(self.client.get('/api/me').status_code, 200)
+        self.assertEqual(self.client.post('/api/logout').status_code, 200)
+        self.assertEqual(self.client.get('/api/me').status_code, 401)
+
+    def test_explicitly_trusted_panel_origin(self) -> None:
+        headers = {'Origin': 'https://console.example', 'Sec-Fetch-Site': 'same-site'}
+        with mock.patch.object(config, 'CORS_ORIGINS', ['https://console.example']):
+            r = self.client.post('/api/login', json={'username': 'admin', 'password': 'p'},
+                                 headers=headers)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(self.client.post('/api/logout', headers=headers).status_code, 200)
+
+    def test_bare_responses_uses_same_cache_policy_as_v1(self) -> None:
+        for path in ('/responses', '/v1/responses'):
+            with self.subTest(path=path):
+                r = self.client.post(path, json={})
+                self.assertIn('no-store', r.headers.get('cache-control', ''))
 
     def test_requires_admin_and_returns_relogin(self) -> None:
         r = self.client.post('/api/sessions/revoke')

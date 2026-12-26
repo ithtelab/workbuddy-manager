@@ -136,6 +136,18 @@ class ToolOutputImageTest(unittest.TestCase):
     返回 400 / 11148）。
     """
 
+    def test_input_and_tool_images_keep_detail(self) -> None:
+        url = 'data:image/png;base64,QUJD'
+        out = R.to_chat_request({'model': 'm', 'input': [
+            {'role': 'user', 'content': [
+                {'type': 'input_image', 'image_url': url, 'detail': 'original'}]},
+            {'type': 'function_call', 'call_id': 'c1', 'name': 'read', 'arguments': '{}'},
+            {'type': 'function_call_output', 'call_id': 'c1', 'output': [
+                {'type': 'image_url', 'image_url': {'url': url, 'detail': 'high', 'extra': True}}]},
+        ]})
+        images = [msg['content'][0]['image_url'] for msg in out['messages'] if msg['role'] == 'user']
+        self.assertEqual(images, [{'url': url, 'detail': 'original'}, {'url': url, 'detail': 'high'}])
+
     def test_image_only_output_is_lifted_not_stringified(self) -> None:
         big = 'A' * 3_360_000
         out = R.to_chat_request({'model': 'm', 'input': [

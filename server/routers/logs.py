@@ -205,6 +205,8 @@ def list_logs(
             # 账号是采集上游日志后按时间对回来的，比请求本身晚几秒，
             # 所以刚打完的请求这一列可能是空的（界面显示「—」，刷新即可）。
             'account': r['account'],
+            # 旧记录为 NULL，沿用未采集筛选的口径。明确未选号的行不会自动回填。
+            'account_expected': r['account_expected'] != 0,
             # 思考强度（reasoning_effort）：客户端显式传的档位；NULL=没传/旧记录。
             'effort': r['effort'],
             # 客户端渠道（issue #233）：UA 归类；NULL=该列上线前的旧记录。
