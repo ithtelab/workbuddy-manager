@@ -1,0 +1,294 @@
+"""对归一后的 Chat 消息应用可选图片预算。默认关闭，详见 docs/image-budget.md。"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import logging
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import cache
+from typing import NamedTuple
+
+from .. import db
+
+logger = logging.getLogger('workbuddy.image_budget')
+SETTING_KEY = 'image_budget'
+_MIB = 1024 * 1024
+AUTO_COUNT = 20
+AUTO_TOTAL = 8 * _MIB
+AUTO_SINGLE = 2 * _MIB
+KEEP_CURRENT = 20
+KEEP_HISTORY = 10
+MAX_HISTORY = 40
+
+# 无论管理员如何调整网关入站限制，都不允许图片解码的开销随之无限增长。
+_MAX_IMAGES = 512
+_MAX_TOTAL = 64 * _MIB
+_MAX_SINGLE = 8 * _MIB
+_MAX_SIDE = 8192
+_MAX_PIXELS = 8 * _MIB
+_MIN_COMPRESS = 48 * 1024
+_TIMEOUT = 2.0
+_HEADER = re.compile(r'data:image/(png|jpe?g);base64,', re.ASCII | re.IGNORECASE)
+_SLOT = threading.BoundedSemaphore(1)
+_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='image-budget')
+
+
+def mode() -> str:
+    """只认本版保存的确切格式，旧库、空值和脏配置都不改写请求。"""
+    value = db.get_setting(SETTING_KEY)
+    if (isinstance(value, dict) and value.keys() == {'mode'}
+            and value['mode'] in ('auto', 'on')):
+        return value['mode']
+    return 'off'
+
+
+@cache
+def _pillow():
+    """仅在管理端查状态或压缩线程中加载。不要用旧版解码外部图片。"""
+    try:
+        from PIL import Image, features
+        if (int(Image.__version__.split('.')[0]) >= 13
+                and features.check_codec('jpg') and features.check_codec('zlib')):
+            return Image
+    except Exception:
+        pass  # 可选依赖或其二进制组件缺失
+    return None
+
+
+def settings() -> dict:
+    return {
+        'mode': mode(), 'available': _pillow() is not None,
+        'trigger_count': AUTO_COUNT, 'trigger_total_bytes': AUTO_TOTAL,
+        'trigger_single_bytes': AUTO_SINGLE, 'keep_current': KEEP_CURRENT,
+        'keep_history': KEEP_HISTORY, 'max_history': MAX_HISTORY,
+    }
+
+
+class _Image(NamedTuple):
+    url: str
+    size: int  # 仅 Base64 数据，不含前缀
+    format: str
+
+
+class _Ref(NamedTuple):
+    content: list
+    index: int
+    image: _Image
+
+
+def _scan(messages: list) -> tuple[list[_Ref], int]:
+    """只看明确的图片块。分界放在最后一次助手回复之后的新用户消息前。
+
+    工具输出里的图会被协议转换器提升为紧跟工具组的 user 消息。助手 → 工具 →
+    user 仍属于同一轮，不能把此前的本轮图片当成可省略的历史。
+    """
+    refs: list[_Ref] = []
+    history = 0
+    after_reply = False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get('role')
+        if role == 'assistant':
+            after_reply = True
+        if role not in ('user', 'tool'):
+            continue
+        if role == 'user' and after_reply:
+            history = len(refs)
+        after_reply = False
+        content = msg.get('content')
+        if not isinstance(content, list):
+            continue
+        for index, part in enumerate(content):
+            if not isinstance(part, dict) or part.get('type') not in ('input_image', 'image_url'):
+                continue
+            url = part.get('image_url')
+            if part.get('detail') == 'original':
+                continue
+            if isinstance(url, dict):
+                if url.get('detail') == 'original':
+                    continue
+                url = url.get('url')
+            match = _HEADER.match(url) if isinstance(url, str) else None
+            if not match or len(url) == match.end():
+                continue
+            if len(refs) >= _MAX_IMAGES:
+                raise OverflowError
+            fmt = 'PNG' if match[1].lower() == 'png' else 'JPEG'
+            refs.append(_Ref(content, index, _Image(url, len(url) - match.end(), fmt)))
+    return refs, history
+
+
+def _eligible(refs: list[_Ref], history: int, policy: str) -> list[tuple[int, _Image, bool]]:
+    """返回 (位置, 不可变的图片数据, 是否省略)，不把可写的请求体交给工作线程。"""
+    if (policy == 'off' or (policy == 'auto' and len(refs) <= AUTO_COUNT
+                            and sum(ref.image.size for ref in refs) <= AUTO_TOTAL
+                            and all(ref.image.size <= AUTO_SINGLE for ref in refs))):
+        return []
+    jobs = []
+    for i, ref in enumerate(refs):
+        keep = history - i <= KEEP_HISTORY if i < history else len(refs) - i <= KEEP_CURRENT
+        if keep or ref.image.size > _MAX_SINGLE:
+            continue
+        omit = history - i > MAX_HISTORY
+        if omit or ref.image.size * 3 // 4 >= _MIN_COMPRESS:
+            jobs.append((i, ref.image, omit))
+    return jobs
+
+
+def _simple_png(raw: bytes) -> bool:
+    # Pillow 在 open 时就会解析元数据。压缩文本、色彩配置、动画等无法受像素
+    # 上限约束，带这些块的文件保留原图。只检查块边界，实际解码仍交给 Pillow。
+    pos = 8
+    for _ in range(1024):
+        if pos + 12 > len(raw):
+            return False
+        chunk = raw[pos + 4:pos + 8]
+        if chunk in (b'zTXt', b'iTXt', b'iCCP', b'eXIf', b'acTL'):
+            return False
+        if chunk == b'IEND':
+            return True
+        pos += 12 + int.from_bytes(raw[pos:pos + 4], 'big')
+    return False
+
+
+def _convert(pillow, image: _Image, omit: bool) -> str | None:
+    """保持像素尺寸，压缩无收益则保留原图。None 只表示已验证的历史占位。"""
+    raw = base64.b64decode(image.url[-image.size:], validate=True)
+    if not omit and len(raw) < _MIN_COMPRESS:
+        return image.url
+    if image.format == 'PNG' and not _simple_png(raw):
+        return image.url
+    # 限制解码器，防止 data URI 的 MIME 与实际内容不符时启用其他格式插件。
+    with pillow.open(io.BytesIO(raw), formats=(image.format,)) as src:
+        if (src.format != image.format or max(src.size) > _MAX_SIDE
+                or src.width * src.height > _MAX_PIXELS or getattr(src, 'is_animated', False)
+                or src.mode not in ('L', 'RGB', 'RGBA') or 'transparency' in src.info
+                or src.info.get('exif') or src.info.get('icc_profile')):
+            return image.url
+        src.load()
+        if src.mode == 'RGBA' and src.getextrema()[3] != (255, 255):
+            return image.url
+        if omit:
+            return None
+        output = io.BytesIO()
+        if src.mode == 'RGBA':
+            with src.convert('RGB') as rgb:
+                rgb.save(output, format='JPEG', quality=85, comment=b'')
+        else:
+            src.save(output, format='JPEG', quality=85, comment=b'')
+    if output.tell() >= len(raw):
+        return image.url
+    url = 'data:image/jpeg;base64,' + base64.b64encode(output.getbuffer()).decode('ascii')
+    return url if len(url) < len(image.url) else image.url
+
+
+@cache
+def _warn_unavailable() -> None:
+    logger.warning('image_budget skipped=pillow_unavailable (requires Pillow>=13 with JPEG and PNG)')
+
+
+def _process(jobs: list[tuple[int, _Image, bool]], deadline: float) -> tuple[dict, int] | None:
+    pillow = _pillow()
+    if pillow is None:
+        _warn_unavailable()
+        return None
+    changes = {}
+    failed = 0
+    for index, image, omit in jobs:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        try:
+            url = _convert(pillow, image, omit)
+        except (ValueError, OSError, pillow.DecompressionBombError):
+            # 单张坏图原样交给上游。不把异常原文（可能含输入片段）写入日志。
+            failed += 1
+            continue
+        if url != image.url:
+            changes[index] = url
+    return changes, failed
+
+
+async def _run(jobs: list[tuple[int, _Image, bool]]) -> tuple[dict, int] | None:
+    # ThreadPoolExecutor 自带无界队列。忙时直接旁路，避免积压多份大请求。
+    if not _SLOT.acquire(blocking=False):
+        raise BlockingIOError
+    try:
+        future = _POOL.submit(_process, jobs, time.monotonic() + _TIMEOUT)
+    except BaseException:
+        _SLOT.release()
+        raise
+    # wait_for 超时或请求被取消都不能中断已经运行的原生解码。必须等线程真正
+    # 完成才放行下一份请求，不能在这个协程的 finally 里提前释放名额。
+    future.add_done_callback(lambda _: _SLOT.release())
+    return await asyncio.wait_for(asyncio.wrap_future(future), timeout=_TIMEOUT)
+
+
+def _apply(refs: list[_Ref], changes: dict[int, str | None]) -> None:
+    replacements = []
+    for i, url in changes.items():
+        content, index, _ = refs[i]
+        if url is None:
+            replacement = {'type': 'text', 'text': '[历史截图已省略]'}
+        else:
+            part = content[index]
+            source = part['image_url']
+            image = {**source, 'url': url} if isinstance(source, dict) else url
+            replacement = {**part, 'image_url': image}
+        replacements.append((content, index, replacement))
+    for content, index, replacement in replacements:
+        content[index] = replacement
+
+
+async def apply(payload: dict) -> None:
+    """三条协议在鉴权、转换和选定上游之后调用，同一份结果用于流式与非流式。"""
+    started = time.monotonic()
+    messages = payload.get('messages')
+    if not isinstance(messages, list):
+        return
+    try:
+        refs, history = _scan(messages)
+        if not refs:
+            return  # 无图时不读库、不导入 Pillow、不调度线程
+        policy = mode()
+        if policy == 'off':
+            return
+        total = sum(ref.image.size for ref in refs)
+        if total > _MAX_TOTAL:
+            raise OverflowError
+        jobs = _eligible(refs, history, policy)
+        changes = {}
+        failed = 0
+        status = 'no_candidates'
+        if jobs:
+            result = await _run(jobs)
+            if result is None:
+                status = 'pillow_unavailable'
+            else:
+                changes, failed = result
+                _apply(refs, changes)
+                status = 'done'
+    except OverflowError:
+        logger.info('image_budget skipped=size_limit')
+        return
+    except BlockingIOError:
+        logger.info('image_budget skipped=busy wait_ms=0')
+        return
+    except TimeoutError:
+        logger.warning('image_budget skipped=timeout')
+        return
+    except Exception:
+        logger.warning('image_budget skipped=internal_error')
+        return
+
+    omitted = sum(url is None for url in changes.values())
+    log = logger.warning if failed else logger.info
+    log('image_budget mode=%s images=%d current=%d history=%d base64_bytes=%d '
+        'compressed=%d kept=%d omitted=%d failed=%d status=%s elapsed_ms=%d wait_ms=0',
+        policy, len(refs), len(refs) - history, history, total,
+        len(changes) - omitted, len(refs) - len(changes), omitted, failed,
+        status, (time.monotonic() - started) * 1000)
