@@ -189,6 +189,39 @@ export interface RefreshPlan {
   next_run: number | null;
 }
 
+/** 额度排队对所有分组共用配置，国内版和国际版分别计算名额。 */
+export interface CreditQueuePlan {
+  enabled: boolean;
+  slots: number;
+  threshold: number;
+  interval_minutes: number;
+  revision: string;
+}
+
+export interface CreditQueueStatus {
+  plan: CreditQueuePlan;
+  running: boolean;
+  restoring: boolean;
+  groups: Array<{
+    id: number;
+    name: string;
+    reason: string;
+    managed: number;
+    pending: number;
+    exempt: number;
+    last_round: null | {
+      at: number;
+      active: number | null;
+      enabled: number;
+      disabled: number;
+      failed: number;
+      unknown: number;
+      restore: boolean;
+      reason: string;
+    };
+  }>;
+}
+
 /** 每日任务计划里的单个任务（签到 / 领取补偿 / 领奖 / 做任务） */
 export interface DailyTaskConfig {
   enabled: boolean;

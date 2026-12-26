@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse
 from .. import config, db, security, upstreamsvc
 from ..iputil import client_ip
 from ..services import (
-    accountcache, accountorder, accountrisk, credits as creditsvc, dailyplan, desktopswitch,
+    accountcache, accountorder, accountrisk, creditqueue, credits as creditsvc, dailyplan, desktopswitch,
     globalinit, grouppool, modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.realm import realm_of, supports_compensation
@@ -3021,6 +3021,44 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
     }
 
 
+@router.get('/accounts/credit-queue')
+def credit_queue_status(user: dict = Depends(security.current_user)) -> dict:
+    return creditqueue.status()
+
+
+@router.put('/accounts/credit-queue')
+async def save_credit_queue(body: dict, user: dict = Depends(security.require_admin)) -> dict:
+    try:
+        creditqueue.set_plan(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except creditqueue.QueueConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    security.audit(user, 'update_credit_queue', '',
+                   f"enabled={body['enabled']} slots={body['slots']} threshold={body['threshold']} "
+                   f"interval_minutes={body['interval_minutes']}")
+    return creditqueue.status()
+
+
+def _start_credit_queue(user: dict, restore: bool) -> dict:
+    try:
+        creditqueue.start_round(restore=restore)
+    except creditqueue.QueueConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    security.audit(user, 'restore_credit_queue' if restore else 'run_credit_queue', '')
+    return creditqueue.status()
+
+
+@router.post('/accounts/credit-queue/run', status_code=202)
+async def run_credit_queue(user: dict = Depends(security.require_admin)) -> dict:
+    return _start_credit_queue(user, False)
+
+
+@router.post('/accounts/credit-queue/restore', status_code=202)
+async def restore_credit_queue(user: dict = Depends(security.require_admin)) -> dict:
+    return _start_credit_queue(user, True)
+
+
 @router.get('/accounts/daily-plan')
 def get_daily_plan(user: dict = Depends(security.current_user)) -> dict:
     """每日任务计划：每个任务的开关 + 执行整点 + 本小时是否已跑。
@@ -3302,7 +3340,8 @@ async def account_clear_cooling(
     if not uid:
         raise HTTPException(status_code=400, detail='该账号文件缺少 uid，无法定位上游状态')
 
-    ok, message, detail = await wb2api.force_clear_account_cooling(uid)
+    async with creditqueue.manual_change(group):
+        ok, message, detail = await wb2api.force_clear_account_cooling(uid)
     if ok:
         # 冷却 / 限流状态变了：列表缓存作废，否则界面还显示「冷却中」（issue #444）。
         _invalidate_account_cache(group)
@@ -3377,9 +3416,11 @@ async def account_force_cooling(
     # 同一瞬间，但年份跳到 2100 会让人以为"永久"被算错了，接口返回值也随部署时区变。
     # （贡献者的环境是 UTC，所以在 +08 才暴露；那条断言 '2099' 也只在 UTC 下绿。）
     until_formatted = target_dt.astimezone(datetime.timezone.utc).isoformat()
-    ok, message, detail = await wb2api.force_set_account_cooling(uid, until_formatted, reason)
+    async with creditqueue.manual_change(group):
+        ok, message, detail = await wb2api.force_set_account_cooling(uid, until_formatted, reason)
     if not ok:
         raise HTTPException(status_code=400, detail=message)
+    creditqueue.note_manual_change(group, uid, True)
     # 冷却状态变了：列表缓存作废（issue #444）。
     _invalidate_account_cache(group)
     return {'ok': ok, 'message': message, 'until': until_formatted, **(detail or {})}
@@ -3595,6 +3636,17 @@ async def _apply_account_disabled(
     base_dir: Path,
     request_reload: Callable[[], bool],
 ) -> dict:
+    async with creditqueue.manual_change(group):
+        return await _apply_account_disabled_locked(filename, body, group, base_dir, request_reload)
+
+
+async def _apply_account_disabled_locked(
+    filename: str,
+    body: dict,
+    group: dict,
+    base_dir: Path,
+    request_reload: Callable[[], bool],
+) -> dict:
     """单账号「临时停用 / 启用」的核心逻辑（单账号路由与批量路由共用，issue #553）。"""
     if not isinstance(body.get('disabled'), bool):
         raise HTTPException(status_code=400, detail='disabled 必须是布尔值')
@@ -3647,6 +3699,7 @@ async def _apply_account_disabled(
                 uid, True, reason, base_url=group['base_url'],
                 api_key=upstreamsvc.forward_api_key(group))
             if ok:
+                creditqueue.note_manual_change(group, uid, True)
                 _invalidate_account_cache(group)
                 return {
                     'ok': True,
@@ -3685,6 +3738,7 @@ async def _apply_account_disabled(
             ok, bit_msg, bit_code = await wb2api.set_manual_disabled(
                 uid, False, base_url=base_url, api_key=api_key)
             if ok:
+                creditqueue.note_manual_change(group, uid, False)
                 # 「启用」要清的是**两位**，上面那步只清了 manual_disabled。
                 # 上游的 enable **不管系统自动禁用**（其 admin.go 原话：「若账号仍被
                 # 系统自动禁用（disabled），它不会因此回到选号池——那需要 revive」）。
