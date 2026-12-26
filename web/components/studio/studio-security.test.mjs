@@ -503,7 +503,8 @@ test('studio pages wire the hardened helpers and do not retain unsafe fallbacks'
   assert.doesNotMatch(videoPage, /setInterval/);
   assert.match(imagePage, /checkUploadSize\(/);
   assert.match(videoPage, /checkUploadSize\(/);
-  assert.match(imagePage, /limitHistory\([\s\S]*MAX_SHOTS/);
+  assert.match(imagePage, /mergeGenerationShots\([\s\S]*MAX_SHOTS\)/);
+  assert.match(imagePage, /addGenerationShot\(historyKey, shot, MAX_SHOTS\)/);
   assert.match(videoPage, /limitHistory\([\s\S]*MAX_JOBS/);
   assert.match(videoPage, /poller\.start\(\)[\s\S]*poller\.stop\(\)/);
   assert.match(filePicker, /MAX_FILE_BYTES/);
@@ -690,7 +691,8 @@ test('studio pages persist history and the optimizer choice through the storage 
   const promptField = readFileSync(new URL('./PromptField.tsx', import.meta.url), 'utf8');
   const filePicker = readFileSync(new URL('./FilePicker.tsx', import.meta.url), 'utf8');
 
-  assert.match(imagePage, /useStoredHistory<Shot>\(\s*imageHistoryKey\(realm\)/);
+  assert.match(imagePage, /scopedHistoryKey\(imageHistoryKey\(realm\), isAdmin \? verifiedUsername/);
+  assert.match(imagePage, /persistImageShot\(historyKey, shot, MAX_SHOTS\)/);
   assert.match(videoPage, /useStoredHistory<Job>\(\s*videoHistoryKey\(realm\)/);
   assert.match(promptField, /optimizerKey\(kind, realm\)/);
   assert.match(promptField, /writeJson\(storageKey, \{model: next\}\)/);

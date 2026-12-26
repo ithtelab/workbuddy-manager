@@ -8,13 +8,27 @@ import {JSDOM} from 'jsdom';
 import {
   addGenerationCredit,
   addGenerationShot,
+  clearGenerationSessions,
   getGenerationSession,
+  isCurrentGenerationSession,
   mergeGenerationShots,
   setGenerationBusy,
   subscribeGenerationSession,
+  tryStartGeneration,
   useGenerationSession,
 } from '../components/studio/generation-session.ts';
-import {shotToStored} from '../components/studio/studio-storage.ts';
+import {
+  imageHistoryKey,
+  imageResultUrl,
+  parseShots,
+  persistImageShot,
+  readJson,
+  RESULT_TTL_MS,
+  scopedHistoryKey,
+  shotToStored,
+  videoHistoryKey,
+  writeJson,
+} from '../components/studio/studio-storage.ts';
 
 function shot(overrides = {}) {
   return {
@@ -109,6 +123,66 @@ test('inline data URLs stay out of localStorage while http URLs persist', () => 
   assert.ok(stored);
   assert.equal(stored.url, http.url);
   assert.equal(stored.id, http.id);
+});
+
+test('a late result stays in the initiating account, site and realm after navigation', async () => {
+  await withDom(async () => {
+    const key = scopedHistoryKey(imageHistoryKey('cn'), 'alice', '/panel');
+    const unrelated = [
+      imageHistoryKey('cn'), // legacy data has no proven owner
+      scopedHistoryKey(imageHistoryKey('cn'), 'bob', '/panel'),
+      scopedHistoryKey(imageHistoryKey('cn'), 'alice', '/other-panel'),
+      scopedHistoryKey(imageHistoryKey('global'), 'alice', '/panel'),
+      scopedHistoryKey(videoHistoryKey('cn'), 'alice', '/panel'),
+    ];
+    for (const other of unrelated) writeJson(other, [{id: 'other'}]);
+    const now = Date.now();
+    const late = shot({id: 'late', ts: now});
+    assert.equal(scopedHistoryKey(imageHistoryKey('cn'), ''), '');
+    assert.equal(persistImageShot('', late, 30), false);
+    assert.equal(persistImageShot(key, shot({id: 'older', ts: now - 1000}), 30), true);
+    assert.equal(persistImageShot(key, late, 30), true);
+    assert.equal(persistImageShot(key, late, 30), true);
+    assert.equal(persistImageShot(key, shot({url: 'data:image/png;base64,AQ=='}), 30), false);
+    assert.deepEqual(parseShots(readJson(key)).map((s) => s.id), ['late', 'older']);
+    assert.equal(parseShots(readJson(key), now + RESULT_TTL_MS)[0].expired, true);
+    const inline = shot({id: 'inline', url: 'data:image/png;base64,AQ==', ts: now - 500});
+    const merged = mergeGenerationShots([inline], parseShots(readJson(key)), 3);
+    assert.deepEqual(merged.map((s) => s.id), ['late', 'inline', 'older']);
+    for (const other of unrelated) assert.deepEqual(readJson(other), [{id: 'other'}]);
+    assert.equal(persistImageShot(key, late, 1), true);
+    assert.deepEqual(parseShots(readJson(key)).map((s) => s.id), ['late']);
+    assert.equal(persistImageShot(key, late, 30, null), false);
+  });
+});
+
+test('a lock is synchronous and a new login invalidates unfinished work, even for the same admin', () => {
+  const key = scopedHistoryKey(imageHistoryKey('cn'), 'alice');
+  const old = getGenerationSession(key);
+  assert.equal(tryStartGeneration(key, old.id), true);
+  assert.equal(tryStartGeneration(key, old.id), false);
+  addGenerationShot(key, shot(), 30);
+  addGenerationCredit(key, 2);
+  assert.equal(isCurrentGenerationSession(key, old.id), true);
+  clearGenerationSessions();
+  const current = getGenerationSession(key);
+  assert.equal(isCurrentGenerationSession(key, old.id), false);
+  assert.deepEqual(current.shots, []);
+  assert.equal(current.creditTotal, 0);
+  assert.equal(current.busy, false);
+  assert.equal(tryStartGeneration(key, old.id), false);
+  assert.equal(tryStartGeneration(key, current.id), true);
+});
+
+test('untrusted image response URLs are checked before preview and save', () => {
+  assert.equal(imageResultUrl({url: 'https://cdn.example.test/a.png'}), 'https://cdn.example.test/a.png');
+  assert.equal(imageResultUrl({b64_json: 'AQ=='}), 'data:image/png;base64,AQ==');
+  assert.equal(imageResultUrl({url: 'data:image/webp;base64,AQ=='}), 'data:image/webp;base64,AQ==');
+  for (const url of ['data:text/html;base64,AQ==', 'data:image/svg+xml;base64,AQ==',
+    'https://user:password@example.test/a.png', 'blob:https://example.test/123', 'https://', 'file:///a.png']) {
+    assert.equal(imageResultUrl({url}), '');
+    assert.equal(shotToStored(shot({url})), null);
+  }
 });
 
 function withDom(run) {

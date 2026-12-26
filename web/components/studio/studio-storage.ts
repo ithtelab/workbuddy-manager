@@ -1,7 +1,7 @@
 /**
  * 生图台 / 生视频台的本地记忆：提示词优化模型的选择、图片与视频的生成记录。
  *
- * 只存浏览器本地（localStorage），不上传服务器；按「哪个台 + 哪个版本」分开存，
+ * 只存浏览器本地（localStorage），不上传服务器；记录按站点路径、用户、台与版本分开存，
  * 换版本互不干扰，清浏览器数据即清空。
  *
  * 读回来的一切都按不可信数据处理：逐字段校验类型、长度与地址协议。本地存储
@@ -44,6 +44,15 @@ export function videoHistoryKey(realm: string): string {
   return `${PREFIX}.history.video.${realm}`;
 }
 
+/**
+ * 历史里含有提示词和临时签名链接。同源多套部署、不同管理员不能串读。
+ * 未确认用户时不读写；旧的无主记录无法安全归属，保留原键但不自动认领。
+ */
+export function scopedHistoryKey(key: string, username: string, basePath = ''): string {
+  if (!username) return '';
+  return `${key}.owner.${JSON.stringify([basePath, username])}`;
+}
+
 export function readJson(key: string, storage: StorageLike | null = browserStorage()): unknown {
   try {
     const raw = storage?.getItem(key) ?? null;
@@ -80,7 +89,13 @@ export function isHttpUrl(value: unknown, max = 4096): value is string {
   if (typeof value !== 'string' || value.length === 0 || value.length > max) return false;
   if (!/^https?:\/\//i.test(value)) return false;
   // 空白与控制字符会让地址在被使用时产生歧义。
-  return !/[\s\u0000-\u001f\u007f]/.test(value);
+  if (/[\\\s\u0000-\u001f\u007f]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return !!url.hostname && !url.username && !url.password;
+  } catch {
+    return false;
+  }
 }
 
 const TASK_ID_PATTERN = new RegExp(`^[A-Za-z0-9_-]{1,${MAX_ID_LENGTH}}$`);
@@ -121,6 +136,14 @@ export type StoredShot = {
   expired: boolean;
 };
 
+/** 图片回执可以是直链或内联位图。展示和新标签页打开之前就做协议检查。 */
+export function imageResultUrl(item?: {url?: string; b64_json?: string}): string {
+  const url = item?.url;
+  if (isHttpUrl(url)) return url;
+  if (typeof url === 'string' && /^data:image\/(?:avif|gif|jpeg|jpg|png|webp);base64,\S/i.test(url)) return url;
+  return typeof item?.b64_json === 'string' && item.b64_json ? `data:image/png;base64,${item.b64_json}` : '';
+}
+
 export function shotToStored(shot: unknown): Omit<StoredShot, 'expired'> | null {
   if (!shot || typeof shot !== 'object') return null;
   const source = shot as Record<string, unknown>;
@@ -154,6 +177,25 @@ export function parseShots(raw: unknown, now = Date.now()): StoredShot[] {
     out.push({...stored, expired: now - stored.ts >= RESULT_TTL_MS});
   }
   return out;
+}
+
+/**
+ * 请求可能在离开页面或切版本后才完成。直接按发起时的键追加，不能再靠已卸载的
+ * React 组件写回；始终读最新列表，避免拿旧快照覆盖其他标签页的记录。
+ */
+export function persistImageShot(
+  key: string,
+  shot: unknown,
+  limit: number,
+  storage: StorageLike | null = browserStorage(),
+): boolean {
+  const item = shotToStored(shot);
+  if (!key || !item || !Number.isInteger(limit) || limit < 1) return false;
+  const previous = parseShots(readJson(key, storage))
+    .filter((old) => old.id !== item.id)
+    .slice(0, limit - 1)
+    .map(shotToStored);
+  return writeJson(key, [item, ...previous], storage);
 }
 
 // ── 生视频记录 ───────────────────────────────────────────────────────────────────
