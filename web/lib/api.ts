@@ -657,8 +657,8 @@ export const studioApi = {
     (await http.post<StudioVideoTask>('/api/studio/videos', body,
       {timeout: STUDIO_TIMEOUT})).data,
   /** 查询视频任务进度 */
-  videoTask: (taskId: string) =>
-    get<StudioVideoTask>(`/api/studio/videos/${encodeURIComponent(taskId)}`),
+  videoTask: async (taskId: string, signal?: AbortSignal) =>
+    (await http.get<StudioVideoTask>(`/api/studio/videos/${encodeURIComponent(taskId)}`, {signal})).data,
   /**
    * 由面板转发成品字节的地址。生视频台**不再用它**：播放与下载走任务回执里的签名
    * 直链，由浏览器直连成品所在的存储；这里保留给确实需要经过面板的场景。

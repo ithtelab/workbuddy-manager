@@ -15,6 +15,7 @@ import {
   setGenerationBusy,
   subscribeGenerationSession,
   tryStartGeneration,
+  updateVideoHistory,
   useGenerationSession,
 } from '../components/studio/generation-session.ts';
 import {
@@ -29,6 +30,27 @@ import {
   videoHistoryKey,
   writeJson,
 } from '../components/studio/studio-storage.ts';
+
+test('video submission after navigation stays in its original session, even without storage', () => {
+  const cn = scopedHistoryKey(videoHistoryKey('cn'), 'a', '/panel');
+  const international = scopedHistoryKey(videoHistoryKey('global'), 'a', '/panel');
+  const other = scopedHistoryKey(videoHistoryKey('cn'), 'b', '/panel');
+  const {id} = getGenerationSession(cn);
+  assert.equal(tryStartGeneration(cn, id), true);
+  const completed = {id: 'task-1', status: 'queued'};
+  updateVideoHistory(cn, id, () => [completed], () => false);
+  assert.deepEqual(getGenerationSession(cn).pendingJobs, [completed]);
+  assert.equal(getGenerationSession(international).pendingJobs, undefined);
+  assert.equal(getGenerationSession(other).pendingJobs, undefined);
+  let stored;
+  updateVideoHistory(cn, id, (pending) => pending.map(j => ({...j, progress: 42})),
+    jobs => { stored = jobs; return true; });
+  assert.equal(stored[0].progress, 42);
+  assert.equal(getGenerationSession(cn).pendingJobs, undefined);
+  clearGenerationSessions();
+  getGenerationSession(cn);
+  updateVideoHistory(cn, id, () => assert.fail('stale read'), () => assert.fail('stale write'));
+});
 
 function shot(overrides = {}) {
   return {

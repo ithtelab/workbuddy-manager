@@ -1,5 +1,5 @@
 /**
- * 生图台「本次浏览器会话」的连续性状态（#579）。
+ * 生图台与生视频台「本次浏览器会话」的连续性状态（#579）。
  *
  * 生成请求是同步的、没有可取消的 controller：用户切到别的页面时请求仍在飞，
  * 但组件会卸载，组件内的 busy / 结果列表随之消失。这里按管理员与版本把进行中状态、
@@ -10,7 +10,7 @@
  * studio-storage 持久化到 localStorage。
  */
 import {useCallback, useSyncExternalStore} from 'react';
-import type {StoredShot} from './studio-storage';
+import type {StoredJob, StoredShot} from './studio-storage';
 
 export type GenerationShot = Omit<StoredShot, 'expired'> & {expired?: boolean};
 
@@ -22,6 +22,8 @@ export type GenerationSession = {
   creditTotal: number;
   /** 只留在内存的图片（内联图片或持久化失败的直链），最新在前。 */
   shots: GenerationShot[];
+  /** 视频提交回执也可能在离页后到达。只有写入失败时保留内存副本。 */
+  pendingJobs?: StoredJob[];
 };
 
 const sessions = new Map<string, GenerationSession>();
@@ -89,6 +91,19 @@ export function addGenerationCredit(scope: string, credit: number | null): void 
   if (credit === null || !Number.isFinite(credit) || credit < 0) return;
   const current = getGenerationSession(scope);
   publish(scope, {...current, creditTotal: current.creditTotal + credit});
+}
+
+/** 从最新历史合并提交/轮询结果，避免切页卸载后依赖组件的 setState 写入。 */
+export function updateVideoHistory(
+  scope: string,
+  id: symbol,
+  update: (pending: StoredJob[] | undefined) => StoredJob[],
+  persist: (jobs: StoredJob[]) => boolean,
+): void {
+  if (!isCurrentGenerationSession(scope, id)) return;
+  const current = getGenerationSession(scope);
+  const jobs = update(current.pendingJobs);
+  publish(scope, {...current, pendingJobs: persist(jobs) ? undefined : jobs});
 }
 
 /** 追加一条结果（最新在前）并截断到 `limit` 条。 */

@@ -693,7 +693,10 @@ test('studio pages persist history and the optimizer choice through the storage 
 
   assert.match(imagePage, /scopedHistoryKey\(imageHistoryKey\(realm\), isAdmin \? verifiedUsername/);
   assert.match(imagePage, /persistImageShot\(historyKey, shot, MAX_SHOTS\)/);
-  assert.match(videoPage, /useStoredHistory<Job>\(\s*videoHistoryKey\(realm\)/);
+  assert.match(videoPage, /scopedHistoryKey\(videoHistoryKey\(realm\), isAdmin \? verifiedUsername/);
+  assert.match(videoPage, /updateVideoHistory\(\s*historyKey,\s*sessionId,/);
+  assert.match(videoPage, /fetchTask: studioApi\.videoTask/);
+  assert.doesNotMatch(videoPage, /BASE_PATH\}\/api\/studio\/videos/);
   assert.match(promptField, /optimizerKey\(kind, realm\)/);
   assert.match(promptField, /writeJson\(storageKey, \{model: next\}\)/);
   assert.match(filePicker, /fitPickedImage\(raw, minSide\)/);
