@@ -68,8 +68,9 @@ class SessionReuseTest(unittest.TestCase):
         """复用时不能 1.6 秒就自动关窗，否则那句提示等于没写。"""
         src = self._src()
         self.assertRegex(
-            src, r'if\s*\(\s*!reused\s*\)\s*window\.setTimeout\(\s*\(\)\s*=>\s*onOpenChange\(false\)',
+            src, r'if\s*\(\s*!reused\s*\)\s*\{\s*closeTimer\s*=\s*window\.setTimeout\(',
             '成功分支仍在无条件自动关闭 —— 复用提示一闪而过')
+        self.assertIn('window.clearTimeout(closeTimer)', src, '关闭或切换授权时应取消自动关窗')
         self.assertNotRegex(
             src, r'(?<!\n)\n\s*window\.setTimeout\(\(\) => onOpenChange\(false\), 1600\);',
             '还留着一条无条件的自动关闭')
