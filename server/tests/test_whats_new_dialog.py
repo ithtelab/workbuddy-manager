@@ -97,6 +97,21 @@ class WhatsNewCopyTest(unittest.TestCase):
         self.assertIn('sm:hidden', src)
         self.assertIn('hidden sm:inline', src)
 
+    def test_compact_dialog_reserves_space_for_release_notes(self) -> None:
+        """长译文和低矮视口下要能阅读正文，保留仓库和免责声明入口。"""
+        src = _DIALOG.read_text(encoding='utf-8')
+        region = re.search(r'<div\s+role="region"([^>]+)>', src)
+        self.assertIsNotNone(region)
+        self.assertIn('tabIndex={0}', region[1])
+        self.assertIn('aria-label=', region[1])
+        self.assertIn('overflow-y-auto', region[1])
+        self.assertIn('max-h-[40dvh]', src)
+        self.assertIn('[@media(max-height:34rem)]:hidden', src)
+        self.assertIn('[@media(max-height:34rem)]:flex', src)
+        compact = src.split('[@media(max-height:34rem)]:flex', 1)[1].split('<DialogFooter', 1)[0]
+        self.assertIn("t('whatsNew.starLink')", compact)
+        self.assertIn("t('whatsNew.disclaimerLink')", compact)
+
     def test_title_does_not_double_the_v_prefix(self) -> None:
         """标题曾经显示成 `vv2.11.2`：current 自带 v，模板里又加了一个。"""
         src = _DIALOG.read_text(encoding='utf-8')
