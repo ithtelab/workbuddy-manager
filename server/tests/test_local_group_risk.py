@@ -130,6 +130,21 @@ class LocalGroupRiskTest(unittest.IsolatedAsyncioTestCase):
         item = (await accountrisk.warnings(group_id=1))['items'][0]
         self.assertEqual(item['failures'], 1)
 
+    async def test_history_pruning_keeps_only_current_review_until_resume(self):
+        self.now -= 90 * 86400
+        for _ in range(3):
+            self.assertTrue(await accountrisk.pause_refresh(self.uid, self.local))
+            self.now += 301
+        self.now += 60 * 86400
+        cutoff = self.now - 30 * 86400
+        self.assertEqual(db.prune_older_than('account_risk_events', cutoff), 2)
+        self.assertTrue(await accountrisk.paused(self.uid, self.local))
+        item, = (await accountrisk.warnings(group_id=1))['items']
+        self.assertTrue(item['needs_review'])
+        self.assertTrue((await accountrisk.resume(item['id']))[0])
+        self.assertEqual(db.prune_older_than('account_risk_events', cutoff), 1)
+        self.assertFalse(await accountrisk.paused(self.uid, self.local))
+
     async def test_flat_local_account_uses_same_pause_as_local_routing(self):
         (self.local / 'workbuddy-a.json').write_text(
             json.dumps({'uid': self.uid, 'accessToken': 'at', 'refreshToken': 'rt'}), encoding='utf-8')

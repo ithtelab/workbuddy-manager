@@ -1689,7 +1689,14 @@ def prune_older_than(table: str, cutoff: int) -> int:
     with _lock:
         conn = connect()
         try:
-            cur = conn.execute(f'DELETE FROM {table} WHERE ts < ?', (int(cutoff),))
+            if table == 'account_risk_events':
+                # 本地分组没有独立网关可重新同步。活动保护的最后一次事件同时是
+                # 暂停状态，清理历史不能代替管理员解除复核。旧轮次仍按期清理。
+                cur = conn.execute('''DELETE FROM account_risk_events WHERE ts < ? AND NOT (
+                    operation='token_refresh' AND http_status=429 AND ts=last_failure_at
+                    AND (needs_review=1 OR pause_until>?))''', (int(cutoff), int(time.time())))
+            else:
+                cur = conn.execute(f'DELETE FROM {table} WHERE ts < ?', (int(cutoff),))
         except Exception:
             # 同 execute()：失败必须回滚，否则写锁会一直挂在共享连接上。
             try:
