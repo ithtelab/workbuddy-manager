@@ -1931,6 +1931,14 @@ export interface DatabaseCompactResult {
 }
 
 /* ── 页面监控（watchdog）──────────────────────────────── */
+/** 账号重登提醒独立于网页改版监控，机器人密钥不回传。 */
+export interface WeComConfig {
+  enabled: boolean;
+  configured: boolean;
+  last_attempt_at: number | null;
+  last_ok: boolean | null;
+}
+
 /**
  * 监控目标。`kind` 决定「比什么」：
  *   · `html`   —— 页面结构行（标签 + 可见文本）；

@@ -60,6 +60,7 @@ import {ProxyPanel} from '@/components/common/settings/ProxyPanel';
 import {TokensPanel} from '@/components/common/settings/TokensPanel';
 import {ChangelogPanel} from '@/components/common/settings/ChangelogPanel';
 import {WatchdogPanel} from '@/components/common/settings/WatchdogPanel';
+import {WeComPanel} from '@/components/common/settings/WeComPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
 import {CopyButton} from '@/components/ui/copy-button';
@@ -2120,6 +2121,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
         {/* ═══ 页面监控 ═══ */}
         <TabsContent value="watchdog" className="mt-4 space-y-4">
+          <WeComPanel />
           <WatchdogPanel />
         </TabsContent>
 

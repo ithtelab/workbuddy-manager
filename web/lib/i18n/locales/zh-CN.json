@@ -1644,6 +1644,20 @@
     "compactFailed": "压缩失败，原库未被改动。",
     "pruneRemoved": "清理了 {n} 行过期记录"
   },
+  "wecom": {
+    "title": "企业微信重登提醒",
+    "hint": "每分钟检查已标记为「需重登」的账号。每次掉线只提醒一次，群内仅显示账号数量和 UID 前缀。无需开启页面监控。",
+    "address": "群机器人 Webhook 地址",
+    "keep": "已保存地址。留空保留原地址，输入新地址可替换。",
+    "save": "保存提醒设置",
+    "test": "发送测试消息",
+    "sent": "已发送测试消息",
+    "sendFailed": "测试消息发送失败，请检查机器人地址和网络连接。",
+    "remove": "移除机器人",
+    "removeHint": "这会关闭重登提醒并从面板删除已保存的 Webhook 地址。再次启用时需要重新填写。",
+    "lastSent": "上次提醒已发送 · {time}",
+    "lastFailed": "上次提醒发送失败 · {time}。请检查机器人地址和网络连接。"
+  },
   "watchdog": {
     "qqTitle": "QQ 通知（AstrBot）",
     "qqDesc": "通过 AstrBot 的 HTTP OpenAPI 发送消息。QQ 官方机器人的 AppID、IP 白名单与主动消息限制都在 AstrBot 侧，管理端只负责一次 HTTP 调用。",

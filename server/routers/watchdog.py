@@ -11,13 +11,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from .. import security
 from ..iputil import client_ip
 from ..services import qq as qqsvc
-from ..services import watchdog
+from ..services import watchdog, wecom
 
 router = APIRouter(prefix='/api/watchdog', tags=['watchdog'])
 
@@ -206,6 +207,52 @@ async def test_qq(request: Request,
                    f"ok={result.get('ok')} stage={result.get('stage')}；"
                    f"来源 {client_ip(request)}", ip=client_ip(request))
     return result
+
+
+async def _wecom_body(request: Request) -> dict:
+    # 手动解析，避免框架的 422 错误把非法输入（含机器人密钥）原样回给浏览器。
+    security.require_json_content_type(request)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 4096:
+            raise HTTPException(status_code=413, detail='企微提醒设置无效')
+        raw.extend(chunk)
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail='企微提醒设置无效')
+    return body
+
+
+@router.get('/wecom')
+def get_wecom(user: dict = Depends(security.require_session_admin)) -> dict:
+    return wecom.public_config()
+
+
+@router.put('/wecom')
+async def put_wecom(request: Request, user: dict = Depends(security.require_session_admin)) -> dict:
+    body = await _wecom_body(request)
+    try:
+        result = wecom.save_config(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    security.audit(user, 'update_wecom_relogin', '',
+                   f"enabled={result['enabled']} configured={result['configured']}",
+                   ip=client_ip(request))
+    return result
+
+
+@router.post('/wecom/test')
+async def test_wecom(request: Request, user: dict = Depends(security.require_session_admin)) -> dict:
+    body = await _wecom_body(request)
+    try:
+        ok = await wecom.send_test(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    security.audit(user, 'test_wecom_relogin', '', f'ok={ok}', ip=client_ip(request))
+    return {'ok': ok}
 
 
 @router.post('/llm/test')

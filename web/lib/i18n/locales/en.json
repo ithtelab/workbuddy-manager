@@ -1674,6 +1674,20 @@
     "compactFailed": "Compaction failed; the original database was not changed.",
     "pruneRemoved": "Removed {n} expired rows"
   },
+  "wecom": {
+    "title": "WeCom sign-in alerts",
+    "hint": "Checks once a minute for accounts marked as needing sign-in. The group receives one alert per incident, with only a count and UID prefixes. Page monitoring can stay off.",
+    "address": "Group bot webhook URL",
+    "keep": "A webhook is saved. Leave blank to keep it, or enter a new URL to replace it.",
+    "save": "Save alerts",
+    "test": "Send test message",
+    "sent": "Test message sent",
+    "sendFailed": "Test failed. Check the webhook URL and network connection.",
+    "remove": "Disconnect bot",
+    "removeHint": "This turns off sign-in alerts and deletes the saved webhook URL from the panel. To reconnect, enter it again.",
+    "lastSent": "Last alert sent · {time}",
+    "lastFailed": "Last alert failed at {time}. Check the webhook URL and network connection."
+  },
   "watchdog": {
     "qqTitle": "QQ notifications (AstrBot)",
     "qqDesc": "Messages go through AstrBot's HTTP OpenAPI. The QQ official bot's AppID, IP allowlist and proactive-message limits all live on the AstrBot side; the manager only makes one HTTP call.",
@@ -2036,6 +2050,8 @@
     "tabPricing": "Pricing"
   },
   "phrases": {
+    "请填写企业微信群机器人的完整 Webhook 地址": "Enter the full webhook URL for the WeCom group bot.",
+    "企微提醒设置无效": "Invalid WeCom alert settings.",
     "保底积分": "Credit floor",
     "账号可用积分低于该值时不再选它，换用其他账号；只有全部账号都低于保底时才会继续用。余额未同步的账号不参与判断，0 = 关闭": "Accounts whose available credits are below this value are skipped in favour of other accounts; they are used again only when every account is below it. Accounts with an unsynced balance are ignored. 0 disables it.",
     "思考内容兜底为正文": "Use reasoning as content fallback",
