@@ -49,6 +49,11 @@ const AUDIT_LABEL_KEYS: Record<string, string> = {
   delete_user: 'security.auditDeleteUser',
   add_user: 'security.auditAddUser',
   update_security: 'security.auditSecurity',
+  update_wecom_relogin: 'security.auditWeComChange',
+  test_wecom_relogin: 'security.auditWeComTest',
+  update_credit_queue: 'security.auditQueueChange',
+  run_credit_queue: 'security.auditQueueRun',
+  restore_credit_queue: 'security.auditQueueRestore',
   update_key_rpm: 'security.auditKeyRpm',
   update_image_budget: 'imageBudget.audit',
 };

@@ -10,6 +10,7 @@ import asyncio
 import calendar
 from contextlib import asynccontextmanager
 import json
+import math
 import os
 import re
 import tempfile
@@ -1000,6 +1001,10 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         if accounts is None:
             return False, None, '响应结构无法识别', []
 
+        # 自动停用必须有完整、明确的数值依据。普通展示兼容旧响应的缺省值，
+        # 不能拿同样的缺省 0 做停用决策。任一积分包异常则合计不可信。
+        if auth.get('_strict_credits') and not _verified_packages(accounts):
+            return False, None, '无法确认积分包余额', []
         total = 0.0
         expiries: list[dict] = []
         for item in accounts:
@@ -1067,6 +1072,9 @@ async def _fetch_enterprise_credits(
             return False, None, f'企业额度查询失败 code={code}', []
 
         raw_limit = data.get('limitNum')
+        if auth.get('_strict_credits') and not (
+                _credit_number(raw_limit) and _credit_number(data.get('credit'))):
+            return False, None, '无法确认企业额度', []
         limit = float(raw_limit) if raw_limit is not None else 0.0
         if limit < 0:
             return True, None, '企业额度不限量', []
@@ -1630,6 +1638,28 @@ def _is_credit_package(item: dict) -> bool:
     if not isinstance(unit, str) or not unit.strip():
         return True
     return unit.strip().lower() in ('credits', 'credit')
+
+
+def _credit_number(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _verified_packages(accounts: list) -> bool:
+    found = False
+    for item in accounts:
+        if not isinstance(item, dict):
+            return False
+        if not _is_credit_package(item):
+            continue
+        size = item.get('CycleCapacitySize', 0)
+        if not _credit_number(size):
+            return False
+        if size > 0 and not _credit_number(item.get('CycleCapacityUsed', 0)):
+            return False
+        if not _credit_number(item.get('CycleCapacityRemain' if size > 0 else 'CapacityRemain')):
+            return False
+        found = True
+    return found
 
 
 def _package_remain(item: dict) -> float:

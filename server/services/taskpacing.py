@@ -55,14 +55,21 @@ class AccountPacer:
         self.enabled = self.bounds[1] > 0
         self.started = False
 
-    async def wait(self):
+    async def wait(self, *, interrupt: asyncio.Event | None = None):
         if not self.enabled:
             return
         if self.started:
             delay = random.randint(*self.bounds)
             logger.info('%s pacing: next account in %ss', self.task, delay)
             if delay:
-                await asyncio.sleep(delay)
+                if interrupt is None:
+                    await asyncio.sleep(delay)
+                else:
+                    # 排队等候期间管理员关闭了计划，立刻结束等待，调用方重新核对开关。
+                    try:
+                        await asyncio.wait_for(interrupt.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
         self.started = True
 
 

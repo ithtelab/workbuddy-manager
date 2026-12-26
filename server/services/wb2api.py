@@ -699,7 +699,8 @@ def _admin_route_missing(resp: object) -> bool:
 
 async def _admin_account_call(uid: str, action: str, *, reason: str = '',
                               base_url: str | None = None,
-                              api_key: str | None = None, payload: dict | None = None) -> tuple[bool, str, str, dict]:
+                              api_key: str | None = None, payload: dict | None = None,
+                              report_rejection: bool = False) -> tuple[bool, str, str, dict]:
     """调上游的 `POST /admin/accounts/{uid}/{action}`，返回 (成功, 说明, 结果码, 回显)。
 
     三个 action（disable / enable / revive）的**错误语义完全一样**，所以只写一份；
@@ -710,7 +711,8 @@ async def _admin_account_call(uid: str, action: str, *, reason: str = '',
       · `ok`        —— 调用成功（注意：成功 ≠ 账号已回到选号池，见 revive_account）；
       · `no_route`  —— 上游没注册这组接口（旧版本、或 `admin.enabled=false`）；
       · `not_found` —— 接口在，但该 uid 不在池里（文件还没被加载等）；
-      · `error`     —— 其它失败（网络、5xx、鉴权）。
+      · `rejected`  —— 仅 report_rejection=True 时，明确拒绝且未执行的请求；
+      · `error`     —— 其它失败（网络、5xx、默认情况下的鉴权失败）。
 
     ## 关于 `admin.enabled` 默认关闭
 
@@ -737,10 +739,12 @@ async def _admin_account_call(uid: str, action: str, *, reason: str = '',
         if _admin_route_missing(resp):
             return False, '上游未启用管理接口（admin.enabled=false 或版本较旧）', 'no_route', {}
         return False, '该账号不在上游账号池里', 'not_found', {}
-    if resp.status_code == 401:
-        return False, '上游拒绝了鉴权（api_key 不一致）', 'error', {}
     if resp.status_code >= 400:
-        return False, f'上游返回 {resp.status_code}', 'error', {}
+        # 队列遇到超时或网关故障须保留写入意图，明确拒绝时才可安全撤销。
+        rejected = report_rejection and resp.status_code in (400, 401, 403, 405, 422, 429)
+        message = ('上游拒绝了鉴权（api_key 不一致）' if resp.status_code == 401
+                   else f'上游返回 {resp.status_code}')
+        return False, message, 'rejected' if rejected else 'error', {}
     try:
         payload = resp.json()
     except Exception:  # noqa: BLE001 —— 回显只是锦上添花，解析不了不算失败
@@ -772,7 +776,7 @@ async def clear_refresh_risk(uid: str, **kwargs) -> tuple[bool, str, str, dict]:
 
 async def set_manual_disabled(uid: str, disabled: bool, reason: str = '',
                               *, base_url: str | None = None,
-                              api_key: str | None = None) -> tuple[bool, str, str]:
+                              api_key: str | None = None, report_rejection: bool = False) -> tuple[bool, str, str]:
     """用上游的 `manual_disabled` 状态位停用/启用账号。
 
     ## 为什么优先用它，而不是改文件名（issue #45）
@@ -796,7 +800,7 @@ async def set_manual_disabled(uid: str, disabled: bool, reason: str = '',
     """
     ok, msg, code, _ = await _admin_account_call(
         uid, 'disable' if disabled else 'enable', reason=reason,
-        base_url=base_url, api_key=api_key)
+        base_url=base_url, api_key=api_key, report_rejection=report_rejection)
     if not ok:
         return False, msg, code
     return True, ('已通过上游状态位停用（签到与保活照常执行）' if disabled

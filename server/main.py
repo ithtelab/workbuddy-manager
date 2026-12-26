@@ -28,7 +28,7 @@ from .routers import (
     watchdog as watchdog_router,
 )
 from .services import (
-    accountlog, accountrisk, autoupdate, cooling, dailyplan, dbmaintenance, gatewaycors,
+    accountlog, accountrisk, autoupdate, cooling, creditqueue, dailyplan, dbmaintenance, gatewaycors,
     globalinit, modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog, wecom,
 )
 
@@ -109,6 +109,7 @@ def _start_services() -> None:
     # 每日任务计划（签到 / 领奖 / 做任务）：管理端自己的调度器，把「一键」动作
     # 做成每天到点自动跑。默认全部关闭，由用户在账号页显式开启（full 有风控风险）。
     dailyplan.start_scheduler()
+    creditqueue.start_scheduler()
     # 请求日志的「账号」回填（issue #69）：账号是上游选的、不在响应里回传，
     # 只能从它的容器日志里读出来再按时间对回去（见 accountlog 的说明）。
     accountlog.start_collector()
@@ -136,6 +137,7 @@ async def _stop_services() -> None:
     modelrecovery.stop_scheduler()
     speedhealth.stop_scheduler()
     dailyplan.stop_scheduler()
+    await creditqueue.stop_scheduler()
     accountlog.stop_collector()
     pgsync.stop_scheduler()
     watchdog.stop_scheduler()

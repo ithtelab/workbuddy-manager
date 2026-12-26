@@ -350,6 +350,11 @@ async def available_async(auth_dir: Path | str | None = None) -> tuple[bool, str
     return await asyncio.to_thread(available, auth_dir)
 
 
+def is_running() -> bool:
+    """仅查看子任务运行状态，不触发 status() 的容器探测与脚本提取。"""
+    return bool(_state['running'])
+
+
 def status() -> dict:
     """当前/上次运行状态（供界面轮询）。
 

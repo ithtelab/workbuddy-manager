@@ -7,6 +7,8 @@ import type {
   AccountsResponse,
   RefreshPlan,
   DailyPlan,
+  CreditQueuePlan,
+  CreditQueueStatus,
   TaskSchedulerStatus,
   TaskSchedulerApply,
   DailyTask,
@@ -557,6 +559,12 @@ export const accountApi = {
     checked: number; renewed: number; failed: number; skipped: number;
     last_run: number; next_run: number | null;
   }>('/api/accounts/refresh-plan/run'),
+  /** 额度排队。手动执行和恢复均提交后台处理，完成情况看下次状态。 */
+  creditQueue: () => get<CreditQueueStatus>('/api/accounts/credit-queue'),
+  saveCreditQueue: (plan: CreditQueuePlan) =>
+    put<CreditQueueStatus>('/api/accounts/credit-queue', plan),
+  runCreditQueue: () => post<CreditQueueStatus>('/api/accounts/credit-queue/run'),
+  restoreCreditQueue: () => post<CreditQueueStatus>('/api/accounts/credit-queue/restore'),
   /** 每日任务计划（签到 / 领奖 / 做任务，到点自动跑） */
   dailyPlan: () => get<DailyPlan>('/api/accounts/daily-plan'),
   saveDailyPlan: (plan: DailyPlan) =>
