@@ -105,6 +105,9 @@ test('confirmation notifies once per close, clears passwords and lets the user r
     assert.deepEqual(events, [true, false, true, false]);
   } finally {
     await act(async () => root.unmount());
+    // Radix restores focus on a zero-delay timer. Keep JSDOM's Event constructors
+    // in place until that final dispatch finishes.
+    await new Promise(resolve => setTimeout(resolve, 0));
     dom.window.close();
     for (const [key, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
