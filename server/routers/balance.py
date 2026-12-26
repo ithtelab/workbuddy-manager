@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -27,14 +29,15 @@ TOKEN_SCALE = 1_000_000
 # 60 秒也远小于上游自己的积分刷新周期，不会让数字显得比实际更新。
 POOL_TTL_SECONDS = 60
 
-_pool_cache: dict[str, tuple[float, float]] = {}
+# (分组、口径) → (采样时间、绑定目标、余额)。同一 id 改绑地址或目录后立即失效。
+_pool_cache: dict[tuple[int | None, str], tuple[float, tuple, float]] = {}
 
 
 def _number(value: object) -> float:
     """转成非负浮点。脏值（None / 字符串 / NaN / 负数）一律当 0。"""
     try:
         result = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if result != result or result in (float('inf'), float('-inf')):
         return 0.0
@@ -70,91 +73,75 @@ def _amounts(key: dict, pool_credits: float) -> tuple[float, float, float]:
     return total, 0.0, total
 
 
-def _snapshot_total(uids: set[str] | None = None) -> float:
-    """本端已登记的余额快照合计，不发任何网络请求。
-
-    uids 非空时只算这些账号：快照不会随账号删除而清理，不过滤就会把已经
-    不在池里的号也加进来。
-    """
+def _snapshot_total(uids: set[str]) -> float:
+    """快照表跨分组、跨版本，且包含已删除账号，必须先限定本次有权查看的 uid。"""
+    if not uids:
+        return 0.0
     try:
         rows = credits.snapshot_entries().get('accounts') or []
     except Exception:  # noqa: BLE001
         return 0.0
     return sum(_number(row.get('credits')) for row in rows
-               if isinstance(row, dict)
-               and (uids is None or str(row.get('uid')) in uids))
+               if isinstance(row, dict) and str(row.get('uid')) in uids)
 
 
-def _pool_total(status: dict) -> float | None:
-    """账号池的剩余积分。拿不到返回 None —— 不能拿 0 冒充。
+def _in_scope(row: dict, scope: str) -> bool:
+    return scope == 'merged' or balance_realm.normalize_realm(row.get('realm') or 'cn') == scope
 
-    上游整池报 0 时改用本地快照：它的 `credits` 只在自身定时任务里刷新，
-    重启后或两次刷新之间会整池报 0，而这个 0 分不清「真花光」与「没上报」。
-    快照来自腾讯账单，更可信。
-    """
-    if not status.get('connected'):
+
+def _local_members(auth_dir: str, scope: str) -> set[str]:
+    """只看配置的分组目录；未配置时不能借用默认目录。"""
+    if not auth_dir:
+        return set()
+    try:
+        rows = wb2api.list_auth_accounts(Path(auth_dir))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return set()
+    return {str(row['uid']) for row in rows if row.get('uid') and _in_scope(row, scope)
+            and not row.get('disabled_by_panel') and not row.get('invalid_reason')}
+
+
+async def _pool_credits(key: dict, scope: str) -> float | None:
+    """只为已解析的目标分组、版本取一次状态。未知余额和已知空池分别返回 None、0。"""
+    try:
+        upstream = upstreamsvc.resolve_for_key(key)
+    except upstreamsvc.UpstreamUnavailable:
         return None
-    accounts = status.get('accounts')
+
+    auth_dir = str(upstream.get('auth_dir') or '').strip()
+    marker = (upstream.get('id'), scope)
+    target = (upstream.get('base_url'), auth_dir, upstream.get('updated_at'))
+    hit = _pool_cache.get(marker)
+    now = time.monotonic()
+    if hit and hit[1] == target and now - hit[0] <= POOL_TTL_SECONDS:
+        return hit[2]
+
+    local_group = upstreamsvc.uses_local_group_pool(upstream)
+    if local_group:
+        status = grouppool.group_pool_status(upstream)
+    else:
+        status = await wb2api.get_status(base_url=upstream.get('base_url'),
+                                         api_key=upstreamsvc.forward_api_key(upstream))
+    accounts = status.get('accounts') if status.get('connected') else None
     if not isinstance(accounts, list):
-        return None
-    rows = [item for item in accounts if isinstance(item, dict)]
-    total = sum(_number(item.get('credits')) for item in rows)
-    if total:
-        return total
-    uids = {str(item.get('uid')) for item in rows if item.get('uid')}
-    return _snapshot_total(uids)
-
-
-async def _pool_credits(key: dict) -> float:
-    """密钥所属账号池的剩余积分总额：内存缓存 → 上游 /status → 本地快照。"""
-    try:
-        upstream = upstreamsvc.resolve_for_key(key)
-    except upstreamsvc.UpstreamUnavailable:
-        return _snapshot_total()
-
-    marker = str(upstream.get('id') or 'default')
-    hit = _pool_cache.get(marker)
-    now = time.time()
-    if hit and now - hit[0] <= POOL_TTL_SECONDS:
-        return hit[1]
-
-    if upstreamsvc.uses_local_group_pool(upstream):
-        status = grouppool.group_pool_status(upstream)
+        # 上游离线时只能对本地目录里能确认归属的账号求和。没有目录的远端
+        # 分组或已删除的绑定无法确定范围，不能沿用全局余额。
+        members = await asyncio.to_thread(_local_members, auth_dir, scope)
+        if not members:
+            return None
+        total = _snapshot_total(members)
     else:
-        status = await wb2api.get_status(base_url=upstream.get('base_url'),
-                                         api_key=upstreamsvc.forward_api_key(upstream))
-    total = _pool_total(status)
-    if total is None:
-        total = _snapshot_total()
-    _pool_cache[marker] = (now, total)
+        rows = [r for r in accounts if isinstance(r, dict) and _in_scope(r, scope)]
+        total = sum(_number(row.get('credits')) for row in rows)
+        if not total and rows and not local_group:
+            # 上游重启后可能暂时整池报 0。默认实例用其池内 uid，独立远端还需
+            # 核对本地分组目录。同址分组的 status 本身已经读取过本地快照。
+            members = {str(row['uid']) for row in rows if row.get('uid')}
+            if not upstream.get('is_default'):
+                members &= await asyncio.to_thread(_local_members, auth_dir, scope)
+            total = _snapshot_total(members)
+    _pool_cache[marker] = (now, target, total)
     return total
-
-
-async def _realm_credits(key: dict, realm: str) -> float | None:
-    """按版本汇总池内积分；拿不到返回 None（调用方回退合并口径）。"""
-    try:
-        upstream = upstreamsvc.resolve_for_key(key)
-    except upstreamsvc.UpstreamUnavailable:
-        return None
-    marker = f"{upstream.get('id') or 'default'}:{realm}"
-    now = time.time()
-    hit = _pool_cache.get(marker)
-    if hit and now - hit[0] <= POOL_TTL_SECONDS:
-        return hit[1]
-    if upstreamsvc.uses_local_group_pool(upstream):
-        status = grouppool.group_pool_status(upstream)
-    else:
-        status = await wb2api.get_status(base_url=upstream.get('base_url'),
-                                         api_key=upstreamsvc.forward_api_key(upstream))
-    value = balance_realm.realm_credits(status, realm)
-    if value is None:
-        return None
-    if not value:
-        # 与 `_pool_total` 同口径：上游该版本整档报 0 时改用本地快照
-        # （上游 credits 只在自身定时任务里刷新，0 分不清「真花光」与「没上报」）
-        value = _snapshot_total(balance_realm.realm_uids(status, realm))
-    _pool_cache[marker] = (now, value)
-    return value
 
 
 def _last_call_realm(key: dict) -> str:
@@ -198,14 +185,9 @@ async def token_usage(request: Request):
         last_realm=_last_call_realm(key),
         requested=request.query_params.get('scope') or '',
     )
-    pool = 0.0 if has_limit else await _pool_credits(key)
-    available, used, total = _amounts(key, pool)
-    # 未设上限时才按池拆分：拆出来的是「那个版本此刻能花多少」；
-    # 设了上限的密钥回答的是它自己的额度，拆了就自相矛盾。
-    if not has_limit and scope in balance_realm.POOL_SCOPES:
-        split = await _realm_credits(key, scope)
-        if split is not None:
-            available, used, total = split, 0.0, split
+    pool = 0.0 if has_limit else await _pool_credits(key, scope)
+    # 保留余额插件所需的数值字段。无法确定池范围时另报不可用，避免泄漏其它池的余额。
+    available, used, total = _amounts(key, pool or 0.0)
     return {
         'code': True,
         'data': {
@@ -218,6 +200,7 @@ async def token_usage(request: Request):
             'total_available': available,
             # 口径：cn / global / merged。客户端不必理解，供面板与排障
             'scope': scope,
+            **({} if has_limit else {'pool_available': pool is not None}),
         },
     }
 
@@ -257,5 +240,6 @@ async def client_credits(request: Request):
             # RikkaHub 读这个当余额；与 total_available 同值
             'total_usage': data.get('total_available'),
             'scope': data.get('scope'),
+            **({'pool_available': data['pool_available']} if 'pool_available' in data else {}),
         },
     }

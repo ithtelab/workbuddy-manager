@@ -48,6 +48,12 @@ curl https://wb.example.com/v1/usage -H "Authorization: Bearer wbk_xxxxxxxx"
 不会向腾讯发起任何请求、也不算一次调用 —— 所以额度用尽、已过期或被停用时
 **照样能查**，正好用来确认「调不动」是哪种原因。适合写进自己的监控脚本。
 
+客户端余额面板可查询 `/v1/credits` 或 `/api/usage/token/`。设置了额度时显示密钥自身的剩余量。
+不限额时只统计密钥绑定的分组，未绑定则统计默认分组。限定版本的密钥只能查对应版本，
+其余密钥可用 `?scope=cn`、`?scope=global` 或 `?scope=merged` 选择统计范围。
+上游离线时只采用能在该分组、该版本核实的本地积分快照。若分组已停用或找不到对应账号目录，
+`pool_available` 为 `false`，此时客户端显示的 0 表示暂时无法确认余额。
+
 ### 4. 下游接入
 
 完全兼容 OpenAI 协议，Base URL 指向本服务的 `/v1`：
