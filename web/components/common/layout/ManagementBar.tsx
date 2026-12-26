@@ -300,19 +300,22 @@ export function ManagementBar() {
 
   // 拉取受管账号数量；账号页增删后通过自定义事件刷新
   useEffect(() => {
-    let alive = true;
+    let revision = 0;
     const fetchCount = async () => {
+      const request = ++revision;
       try {
         const data = await accountApi.list();
-        if (alive) setAccountCount(data.total);
+        if (revision === request) {
+          setAccountCount(Number.isSafeInteger(data.total) && data.total >= 0 ? data.total : null);
+        }
       } catch {
-        if (alive) setAccountCount(null);
+        if (revision === request) setAccountCount(null);
       }
     };
     fetchCount();
     window.addEventListener('workbuddy-manager:accounts-changed', fetchCount);
     return () => {
-      alive = false;
+      revision++;
       window.removeEventListener('workbuddy-manager:accounts-changed', fetchCount);
     };
   }, []);
