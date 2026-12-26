@@ -67,6 +67,89 @@ class GroupStreamCleanupTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(self.pool, '_open_account_client', return_value=client):
             return await self.pool._handle_chat(body, {}, want_stream=True)
 
+    async def test_fragmented_first_error_is_not_a_successful_response(self):
+        client = _Client(fail_close=False)
+        wire = 'data: {"error":{"code":11133,"message":"工具参数格式错误"}}\r\n\r\n'.encode()
+
+        async def chunks():
+            for byte in wire:
+                yield bytes([byte])
+
+        client.stream.aiter_bytes = chunks
+        response = await self._request(client)
+        try:
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertEqual(response.json()['error']['code'], '11133')
+            self.assertEqual(response.json()['error']['message'], '工具参数格式错误')
+        finally:
+            await response.aclose()
+        self.assertEqual((client.stream.closed, client.closed), (1, 1))
+        self.assertEqual((self.runtime.in_flight, self.runtime.err_total), (0, 0))
+
+    async def test_fragmented_success_keeps_exact_bytes_and_heartbeat_is_immediate(self):
+        for prefix in (b'', b': ping\n\n'):
+            client = _Client(fail_close=False)
+            body = 'data: {"choices":[{"delta":{"content":"测试"}}]}\n\ndata: [DONE]\n\n'.encode()
+            resume = anyio.Event()
+
+            async def chunks():
+                if prefix:
+                    yield prefix
+                    await resume.wait()
+                yield body[:3]
+                yield body[3:]
+
+            client.stream.aiter_bytes = chunks
+            with anyio.fail_after(2):
+                response = await self._request(client)
+                try:
+                    self.assertEqual(response.status_code, 200)
+                    iterator = response.aiter_bytes()
+                    received = await anext(iterator)
+                    if prefix:
+                        self.assertEqual(received, prefix)
+                        resume.set()
+                    received += b''.join([chunk async for chunk in iterator])
+                    self.assertEqual(received, prefix + body)
+                finally:
+                    await response.aclose()
+            self.assertEqual((client.stream.closed, client.closed), (1, 1))
+
+    async def test_cancel_during_partial_line_closes_transport(self):
+        client = _Client(fail_close=False)
+        with anyio.CancelScope() as scope:
+            async def chunks():
+                yield b'data: {"error":'
+                scope.cancel()
+                await anyio.sleep_forever()
+
+            client.stream.aiter_bytes = chunks
+            await self._request(client)
+        self.assertTrue(scope.cancel_called)
+        self.assertEqual((client.stream.closed, client.closed), (1, 1))
+        self.assertEqual((self.runtime.in_flight, self.runtime.err_total), (0, 0))
+
+    async def test_prefetch_is_bounded_and_does_not_drop_the_overflow(self):
+        prefix = b'data: '
+        body = b'x' * 65536
+
+        async def chunks():
+            yield prefix
+            yield body
+            await anyio.sleep_forever()
+
+        with anyio.fail_after(2):
+            self.assertEqual(await grouppool._read_initial_data(chunks()), prefix + body)
+
+    async def test_partial_line_has_a_deadline(self):
+        async def chunks():
+            yield b'data: {'
+            await anyio.sleep_forever()
+
+        with mock.patch.object(grouppool, '_MAX_REQUEST_SECONDS', 0):
+            with self.assertRaises(TimeoutError):
+                await grouppool._read_initial_data(chunks())
+
     async def test_disconnect_does_not_exhaust_group(self):
         clients = []
         for _ in range(grouppool._MAX_IN_FLIGHT_PER_ACCOUNT + 1):

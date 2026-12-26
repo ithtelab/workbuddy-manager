@@ -1043,9 +1043,13 @@ class GroupPoolClient:
                 client = await self._open_account_client(acct)
                 req = client.build_request('POST', url, json=outbound_body, headers=headers)
                 resp = await client.send(req, stream=True)
+            except anyio.get_cancelled_exc_class():
+                if client is not None:
+                    await _close_group_stream(None, client)
+                raise
             except Exception:  # noqa: BLE001
                 if client is not None:
-                    await client.aclose()
+                    await _close_group_stream(None, client)
                 _classify_failure(gkey, uid, bare_model, 502, 'transport_error', '')
                 return {'kind': 'rotate', 'message': '上游连接失败'}
 
@@ -1056,10 +1060,7 @@ class GroupPoolClient:
                 except Exception:  # noqa: BLE001 - 保留已收到的状态码，避免输出传输异常
                     raw = f'HTTP {status_code}'.encode()
                 finally:
-                    try:
-                        await resp.aclose()
-                    finally:
-                        await client.aclose()
+                    await _close_group_stream(resp, client)
                 text = raw.decode('utf-8', errors='replace')
                 code, msg = tencent._parse_error_body(text, status_code)
                 if tencent._is_channel_check(code, text) and idx < len(paths) - 1:
@@ -1094,15 +1095,16 @@ class GroupPoolClient:
 
             byte_iter = resp.aiter_bytes()
             try:
-                first_chunk = await anext(byte_iter)
+                first_chunk = await _read_initial_data(byte_iter)
+            except anyio.get_cancelled_exc_class():
+                await _close_group_stream(resp, client)
+                raise
             except StopAsyncIteration:
-                await resp.aclose()
-                await client.aclose()
+                await _close_group_stream(resp, client)
                 _classify_failure(gkey, uid, bare_model, 502, 'empty_stream', 'empty stream')
                 return {'kind': 'rotate', 'message': '上游返回空流'}
             except Exception:  # noqa: BLE001
-                await resp.aclose()
-                await client.aclose()
+                await _close_group_stream(resp, client)
                 _classify_failure(gkey, uid, bare_model, 502, 'stream_error', '')
                 return {'kind': 'rotate', 'message': '上游响应读取失败'}
 
@@ -1110,8 +1112,7 @@ class GroupPoolClient:
             first_text = first_chunk.decode('utf-8', errors='replace')
             early_err = _detect_first_chunk_error(first_text)
             if early_err is not None:
-                await resp.aclose()
-                await client.aclose()
+                await _close_group_stream(resp, client)
                 e_code, e_msg = early_err
                 if tencent._is_channel_check(e_code, first_text) and idx < len(paths) - 1:
                     idx += 1
@@ -1130,13 +1131,7 @@ class GroupPoolClient:
                 # 在每个 await 处再次取消。必须在本层保护关闭操作，并且无论哪一步
                 # 失败都要归还名额，否则同一账号断开两次后就会永久命中并发上限。
                 try:
-                    with anyio.CancelScope(shield=True):
-                        try:
-                            await resp.aclose()
-                        finally:
-                            await client.aclose()
-                except Exception as exc:  # noqa: BLE001 - 清理故障不能覆盖原始请求结果
-                    logger.warning('分组流式连接关闭失败（%s）', type(exc).__name__)
+                    await _close_group_stream(resp, client)
                 finally:
                     with _lock:
                         rt = _runtime_for(gkey, uid)
@@ -1353,6 +1348,42 @@ class GroupPoolClient:
 class _InFlightHandOff(dict):
     """带 `_holds_inflight=True` 标记的返回字典，表明流式生成器负责最终释放 in_flight。"""
     _holds_inflight = True
+
+
+async def _close_group_stream(resp: httpx.Response | None, client: httpx.AsyncClient) -> None:
+    """预读、请求中断、正常结束均须释放上游连接，清理故障不能覆盖原始请求结果。"""
+    try:
+        with anyio.CancelScope(shield=True):
+            try:
+                if resp is not None:
+                    await resp.aclose()
+            finally:
+                await client.aclose()
+    except Exception as exc:  # noqa: BLE001 - 只记异常类型，避免输出代理凭据
+        logger.warning('分组流式连接关闭失败（%s）', type(exc).__name__)
+
+
+async def _read_initial_data(chunks: AsyncIterator[bytes]) -> bytes:
+    """只在首行 data: 被传输层拆开时补读，不能把半个 JSON 当作成功开流。
+
+    完整行和保活帧立即转交网关。最多预读到首行结束或 64 KiB，已读字节完整
+    保留，即使最后一块还包含下一个事件也绝不截断。
+    """
+    first = await anext(chunks)
+    limit = 64 * 1024
+    if b'\n' in first or b'\r' in first or len(first) >= limit:
+        return first
+    prefix = first.lstrip()
+    if not prefix or not (prefix.startswith(b'data:') or b'data:'.startswith(prefix)):
+        return first
+    buf = bytearray(first)
+    # 零星发送的残缺首行会不断重置 HTTP 的 read timeout，仍需总时长上限。
+    with anyio.fail_after(_MAX_REQUEST_SECONDS):
+        async for chunk in chunks:
+            buf.extend(chunk)
+            if b'\n' in chunk or b'\r' in chunk or len(buf) >= limit:
+                break
+    return bytes(buf)
 
 
 def _detect_first_chunk_error(text: str) -> tuple[object, str] | None:
