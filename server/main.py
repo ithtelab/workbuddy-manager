@@ -381,7 +381,7 @@ class GatewayCorsMiddleware:
                 headers.append((b'access-control-allow-origin', allow.encode('latin-1')))
                 if b'access-control-expose-headers' not in {k.lower() for k, _ in headers}:
                     headers.append((b'access-control-expose-headers',
-                                    b'x-trace-id,x-request-id'))
+                                    b'x-trace-id,x-request-id,retry-after'))
                 # Vary 必须**并进已有值**，不能「有就跳过」：下游可能已经带了
                 # `Vary: Accept-Encoding`（压缩中间件），跳过就等于没声明按 Origin
                 # 区分，共享缓存会把 A 来源的响应复用给 B 来源。
@@ -502,7 +502,7 @@ class ApiBodyLimitMiddleware:
 # 用**按路径段**判定而不是 `startswith('/v1')`：后者会把 `/v1foo` 也吃进来。
 GATEWAY_PATH_PREFIXES = ('/v1/', '/v2/')
 # 不带前缀的网关端点（精确匹配，避免误吃 `/responses-admin` 之类）
-GATEWAY_BARE_PATHS = ('/responses',)
+GATEWAY_BARE_PATHS = gatewaycors.BARE_API_PATHS
 
 
 def _is_gateway_path(path: str) -> bool:
