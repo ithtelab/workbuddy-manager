@@ -35,6 +35,12 @@
           "cache_hit": {"peak": 0.3, "off_peak": 0.15},
           "cache_miss": {"peak": 9.0, "off_peak": 4.5},
           "output": {"peak": 27.0, "off_peak": 13.5}
+        },
+        "kimi-k3.2-flash": {
+          "label": "Kimi-K3.2-Flash",
+          "cache_hit": {"peak": 0.04, "off_peak": 0.04},
+          "cache_miss": {"peak": 2.0, "off_peak": 2.0},
+          "output": {"peak": 8.0, "off_peak": 8.0}
         }
       }
     }
@@ -45,6 +51,7 @@
     "deepseek-v4.1-flash": "deepseek-flash",
     "deepseek-v4-flash": "deepseek-flash",
     "deepseek-v4-flash-vision-exp": "deepseek-flash",
-    "deepseek-v4-pro": "deepseek-v4-pro"
+    "deepseek-v4-pro": "deepseek-v4-pro",
+    "kimi-k3.2-flash": "kimi-k3.2-flash"
   }
 }
