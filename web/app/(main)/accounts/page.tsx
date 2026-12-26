@@ -457,15 +457,26 @@ export default function AccountsPage() {
     setRefreshTokensBusy(true);
     try {
       const r = await accountApi.refreshAllTokens(groupId);
-      if (r.succeeded === r.total) {
+      const counts = {ok: r.succeeded, total: r.total};
+      const pending = r.succeeded > 0 && !r.reload_triggered;
+      if (!r.total) {
+        notify.info(t('dashboard.noAccounts'));
+      } else if (r.succeeded === r.total && !pending) {
         notify.ok(
           t('accounts.refreshTokensDone'),
-          t('accounts.refreshTokensDoneDetail', {ok: r.succeeded, total: r.total}),
+          t('accounts.refreshTokensDoneDetail', counts),
         );
       } else {
+        // 写入新凭证与上游重载是两步。网络或限流也会造成部分失败，
+        // 不能一律提示重新登录。这里只展示首条失败原因，不展开整个账号清单。
+        const failed = r.total - r.succeeded;
         notify.warn(
-          t('accounts.refreshTokensPartial', {failed: r.total - r.succeeded}),
-          t('accounts.refreshTokensPartialDetail', {ok: r.succeeded, total: r.total}),
+          failed ? t('accounts.refreshTokensPartial', {failed}) : t('accounts.refreshTokensDone'),
+          [
+            t('accounts.refreshTokensPartialDetail', counts),
+            pending && t('accounts.refreshTokensReloadPending'),
+            r.results?.find((result) => !result.ok)?.message,
+          ].filter(Boolean).join(' '),
         );
       }
       await reloadAll();
@@ -1087,8 +1098,7 @@ export default function AccountsPage() {
       );
     }
     if (tier === 'needsRelogin') {
-      // 登录态被上游作废（billing 连续 401）。这是**能直接修**的状态：
-      // 重新扫码即可。用玫红而不是中性灰——它确实需要用户动手。
+      // 先刷新令牌，确认授权失效再重新扫码。明确的账号限制另有提示。
       return (
         <Badge
           variant="secondary"
@@ -1275,6 +1285,9 @@ export default function AccountsPage() {
     // 「需重登」优先于任何余额：实时值可能是失效前查到的旧数，单账号刷新失败
     // 时也不会被删掉；继续展示数字会让人以为账号还能用（2026-11-28 审查）。
     if (a.needs_relogin) {
+      if (availabilityOf(a) !== 'needsRelogin') {
+        return <span className="text-xs text-muted-foreground">—</span>;
+      }
       return (
         <span
           className="text-xs text-rose-600 dark:text-rose-400"
@@ -1288,16 +1301,9 @@ export default function AccountsPage() {
     const live = liveCredits[a.uid];
     const value = live ?? a.credits;
     if (value === null || value === undefined) {
-      // 登录态失效时余额本来就不可信：别用「上游尚未返回积分」那套说法，
-      // 它会把人引向「上游不可达」，而真正要做的动作是重新登录。
       return (
-        <span
-          className={`text-xs ${a.needs_relogin ? 'text-rose-600 dark:text-rose-400' : 'text-muted-foreground'}`}
-          title={a.needs_relogin
-            ? t('accounts.badgeNeedsReloginTitle')
-            : t('accounts.creditsNoneTitle')}
-        >
-          {a.needs_relogin ? t('accounts.badgeNeedsRelogin') : '—'}
+        <span className="text-xs text-muted-foreground" title={t('accounts.creditsNoneTitle')}>
+          —
         </span>
       );
     }

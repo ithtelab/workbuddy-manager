@@ -257,6 +257,10 @@
     "accountsLoadFailed": "Account data failed to load",
     "valid": "Valid tokens",
     "allOk": "All healthy",
+    "expiryUnknown": {
+      "one": "Unknown expiry for {n} account",
+      "other": "Unknown expiry for {n} accounts"
+    },
     "abnormal": {
       "one": "{n} needs attention",
       "other": "{n} need attention"
@@ -633,7 +637,8 @@
     "refreshTokensDone": "Tokens refreshed",
     "refreshTokensDoneDetail": "{ok}/{total} accounts renewed; upstream reloaded",
     "refreshTokensPartial": "Some tokens were not refreshed ({failed})",
-    "refreshTokensPartialDetail": "{ok}/{total} succeeded; the rest may have an expired refreshToken and need to sign in again",
+    "refreshTokensPartialDetail": "Renewed tokens for {ok}/{total} accounts.",
+    "refreshTokensReloadPending": "New tokens were saved. The upstream reload is unconfirmed. Check that the upstream has loaded the new credentials.",
     "planTitle": "Token refresh plan",
     "dailyCheckin": "Daily check-in",
     "dailyClaim": "Daily claim",
@@ -710,7 +715,7 @@
     "reloginQueueWaitingCount": "Queue ({count})",
     "reloginQueueListHint": "Click a row to switch · Re-login jumps straight in",
     "badgeNeedsRelogin": "● Re-login",
-    "badgeNeedsReloginTitle": "This account's session was rejected upstream by Tencent (billing queries kept returning 401); it is not your panel login expiring. Try Refresh token on this account first: if the refresh token is still valid it will recover and clear this flag automatically; if refreshing fails (e.g. 12153 revoked), use Re-login to scan again."
+    "badgeNeedsReloginTitle": "The upstream service repeatedly rejected this account’s credit checks or token refreshes. Try Refresh token first. A successful refresh clears this alert. If you see 12153 or invalid_grant, select Re-login and scan again. For network errors or rate limits, try again later."
   },
   "whatsNew": {
     "title": "What's new in v{version}",

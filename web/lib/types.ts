@@ -114,10 +114,10 @@ export interface Account {
   /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
   invalid_reason_code?: 'panel_disabled';
   /**
-   * 登录态被上游作废（billing 连续返回 401，issue #490）。
+   * 积分查询或刷新令牌连续收到明确的认证拒绝（issue #490）。
    *
    * 为 true 时后端已把 `credits` 置空（旧快照会误导），界面应显示「需重登」
-   * 而不是一个看起来正常的余额。重新登录成功或任意一次积分查询成功后自动清除。
+   * 而不是一个看起来正常的余额。重登、刷新令牌或积分查询成功后自动清除。
    */
   needs_relogin?: boolean;
   /**

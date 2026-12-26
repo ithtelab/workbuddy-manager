@@ -233,6 +233,7 @@
     "accountsLoadFailed": "账号数据加载失败",
     "valid": "有效期内",
     "allOk": "全部正常",
+    "expiryUnknown": "有 {n} 个账号的有效期未知",
     "abnormal": "{n} 个异常",
     "needRefresh": "<1h 需刷新",
     "noRisk": "暂无风险",
@@ -606,7 +607,8 @@
     "refreshTokensDone": "令牌已刷新",
     "refreshTokensDoneDetail": "{ok}/{total} 个账号续期成功，上游已重载生效",
     "refreshTokensPartial": "部分账号令牌未刷新（{failed} 个）",
-    "refreshTokensPartialDetail": "{ok}/{total} 成功，其余 refreshToken 可能已失效，需重新扫码或登录",
+    "refreshTokensPartialDetail": "{ok}/{total} 个账号续期成功。",
+    "refreshTokensReloadPending": "新令牌已保存，尚未确认上游重载。请检查上游是否已加载新凭证。",
     "planTitle": "令牌刷新计划",
     "dailyCheckin": "每日签到",
     "dailyClaim": "每日领奖",
@@ -683,7 +685,7 @@
     "reloginQueueWaitingCount": "列表（共 {count} 个）",
     "reloginQueueListHint": "点击行跳转 · 点重登直达",
     "badgeNeedsRelogin": "● 需重登",
-    "badgeNeedsReloginTitle": "该账号在腾讯侧的登录会话被拒绝（积分查询连续返回 401），不是面板登录过期。可先对该账号点「刷新 Token」：refreshToken 仍有效时会直接恢复并自动清除标记；刷新失败（如 12153 revoked）再点「重登」重新扫码。"
+    "badgeNeedsReloginTitle": "上游连续拒绝了该账号的积分查询或令牌刷新。请先点击「刷新 Token」，成功后会自动清除标记。若刷新返回 12153 或 invalid_grant，点击「重登」重新扫码。网络异常或限流时请稍后再试。"
   },
   "whatsNew": {
     "title": "本次更新：v{version}",

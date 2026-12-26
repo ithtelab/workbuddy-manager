@@ -233,6 +233,7 @@
     "accountsLoadFailed": "帳號資料載入失敗",
     "valid": "有效期內",
     "allOk": "全部正常",
+    "expiryUnknown": "有 {n} 個帳號的有效期未知",
     "abnormal": "{n} 個異常",
     "needRefresh": "<1h 需重新整理",
     "noRisk": "暫無風險",
@@ -606,7 +607,8 @@
     "refreshTokensDone": "Token 已重新整理",
     "refreshTokensDoneDetail": "{ok}/{total} 個帳號續期成功，上游已重載生效",
     "refreshTokensPartial": "部分帳號 Token 未重新整理（{failed} 個）",
-    "refreshTokensPartialDetail": "{ok}/{total} 成功，其餘 refreshToken 可能已失效，需重新掃碼或登入",
+    "refreshTokensPartialDetail": "{ok}/{total} 個帳號續期成功。",
+    "refreshTokensReloadPending": "新權杖已儲存，尚未確認上游重新載入。請檢查上游是否已載入新憑證。",
     "planTitle": "權杖重新整理計畫",
     "dailyCheckin": "每日簽到",
     "dailyClaim": "每日領獎",
@@ -683,7 +685,7 @@
     "reloginQueueWaitingCount": "列表（共 {count} 個）",
     "reloginQueueListHint": "點擊列切換 · 點重登直達",
     "badgeNeedsRelogin": "● 需重登",
-    "badgeNeedsReloginTitle": "該帳號在騰訊側的登入工作階段被拒絕（積分查詢連續回傳 401），不是面板登入過期。可先對該帳號點「重新整理 Token」：refreshToken 仍有效時會直接恢復並自動清除標記；重新整理失敗（如 12153 revoked）再點「重登」重新掃碼。"
+    "badgeNeedsReloginTitle": "上游連續拒絕了該帳號的積分查詢或權杖更新。請先按「重新整理 Token」，成功後會自動清除標記。若回傳 12153 或 invalid_grant，請按「重新登入」重新掃碼。網路異常或流量受限時請稍後再試。"
   },
   "whatsNew": {
     "title": "本次更新：v{version}",

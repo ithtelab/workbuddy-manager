@@ -233,6 +233,7 @@
     "accountsLoadFailed": "アカウントデータの読み込みに失敗しました",
     "valid": "有効期限内",
     "allOk": "すべて正常",
+    "expiryUnknown": "{n} 件の有効期限が不明です",
     "abnormal": "{n} 件の異常",
     "needRefresh": "1 時間未満・要更新",
     "noRisk": "リスクなし",
@@ -606,7 +607,8 @@
     "refreshTokensDone": "トークンを更新しました",
     "refreshTokensDoneDetail": "{ok}/{total} 件のアカウントを更新し、上流を再読み込みしました",
     "refreshTokensPartial": "一部のトークンを更新できませんでした（{failed} 件）",
-    "refreshTokensPartialDetail": "{ok}/{total} 件成功。残りは refreshToken が失効している可能性があり、再ログインが必要です",
+    "refreshTokensPartialDetail": "{ok}/{total} 件のアカウントを更新しました。",
+    "refreshTokensReloadPending": "新しいトークンを保存しました。上流の再読み込みは未確認です。新しい認証情報が読み込まれたか確認してください。",
     "planTitle": "トークン更新プラン",
     "dailyCheckin": "毎日チェックイン",
     "dailyClaim": "毎日受け取り",
@@ -683,7 +685,7 @@
     "reloginQueueWaitingCount": "一覧（全 {count} 件）",
     "reloginQueueListHint": "行をクリックで切替 · 再ログインは直接開始",
     "badgeNeedsRelogin": "● 再ログイン",
-    "badgeNeedsReloginTitle": "このアカウントのログインセッションが上流で拒否されました（請求照会が 401 を返し続けています）。パネルのログイン期限切れではありません。先にこのアカウントの「Token 更新」を試してください。refreshToken が有効なら復旧し、この表示は自動で消えます。更新に失敗した場合（12153 revoked など）は「再ログイン」から再スキャンしてください。"
+    "badgeNeedsReloginTitle": "このアカウントの残高照会またはトークン更新が上流で連続して拒否されました。まず「Token 更新」をお試しください。成功すると表示が消えます。更新時に 12153 または invalid_grant が返された場合は「再ログイン」から再度スキャンしてください。通信エラーやレート制限の場合は、しばらくしてからお試しください。"
   },
   "whatsNew": {
     "title": "今回の更新：v{version}",

@@ -233,6 +233,7 @@
     "accountsLoadFailed": "계정 데이터를 불러오지 못했습니다",
     "valid": "유효 기간 내",
     "allOk": "모두 정상",
+    "expiryUnknown": "계정 {n}개의 만료일을 알 수 없음",
     "abnormal": "{n}개 이상",
     "needRefresh": "1시간 미만 · 갱신 필요",
     "noRisk": "위험 없음",
@@ -606,7 +607,8 @@
     "refreshTokensDone": "Token을 갱신했습니다",
     "refreshTokensDoneDetail": "{ok}/{total}개 계정 갱신 완료, 업스트림 재로드됨",
     "refreshTokensPartial": "일부 Token을 갱신하지 못했습니다 ({failed}개)",
-    "refreshTokensPartialDetail": "{ok}/{total}개 성공. 나머지는 refreshToken이 만료되었을 수 있어 다시 로그인해야 합니다",
+    "refreshTokensPartialDetail": "계정 {ok}/{total}개의 토큰을 갱신했습니다.",
+    "refreshTokensReloadPending": "새 토큰이 저장되었습니다. 업스트림 재로드 여부를 확인할 수 없습니다. 새 인증 정보가 적용되었는지 확인하세요.",
     "planTitle": "Token 갱신 계획",
     "dailyCheckin": "매일 체크인",
     "dailyClaim": "매일 보상 수령",
@@ -683,7 +685,7 @@
     "reloginQueueWaitingCount": "목록(총 {count}개)",
     "reloginQueueListHint": "행 클릭으로 전환 · 재로그인은 바로 시작",
     "badgeNeedsRelogin": "● 재로그인",
-    "badgeNeedsReloginTitle": "이 계정의 로그인 세션이 업스트림에서 거부되었습니다(청구 조회가 401을 계속 반환). 패널 로그인이 만료된 것이 아닙니다. 먼저 이 계정에서 'Token 갱신'을 시도하세요. refreshToken이 유효하면 바로 복구되고 이 표시는 자동으로 사라집니다. 갱신이 실패하면(예: 12153 revoked) '재로그인'으로 다시 스캔하세요."
+    "badgeNeedsReloginTitle": "이 계정의 잔액 조회 또는 토큰 갱신이 연속으로 거부되었습니다. 먼저 ‘Token 갱신’을 시도하세요. 성공하면 이 표시가 사라집니다. 갱신할 때 12153 또는 invalid_grant가 표시되면 ‘재로그인’을 눌러 다시 스캔하세요. 네트워크 오류 또는 요청 제한이 발생하면 나중에 다시 시도하세요."
   },
   "whatsNew": {
     "title": "이번 업데이트: v{version}",
