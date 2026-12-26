@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator
 
+import anyio
 import httpx
 
 from .. import config, upstreamsvc
@@ -1125,10 +1126,18 @@ class GroupPoolClient:
                 if closed:
                     return
                 closed = True
+                # 这里先于网关的 finally 运行。客户端断开后，已取消的作用域会
+                # 在每个 await 处再次取消。必须在本层保护关闭操作，并且无论哪一步
+                # 失败都要归还名额，否则同一账号断开两次后就会永久命中并发上限。
                 try:
-                    await resp.aclose()
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            await resp.aclose()
+                        finally:
+                            await client.aclose()
+                except Exception as exc:  # noqa: BLE001 - 清理故障不能覆盖原始请求结果
+                    logger.warning('分组流式连接关闭失败（%s）', type(exc).__name__)
                 finally:
-                    await client.aclose()
                     with _lock:
                         rt = _runtime_for(gkey, uid)
                         rt.in_flight = max(0, rt.in_flight - 1)
