@@ -170,6 +170,7 @@ if (!/dashboard/.test(page.url())) {
 //              8=设置页配置挂（主数据） 9=只设置页用户列表挂
 //             10=账号池挂 11=只上游状态挂 12=模型目录挂 13=红包列表挂 14=三页都延迟
 //             15=上游重载中 16=上游重载失败 17=上游重载已生效 18=上游重载空闲（强制）
+//             19=自动查询实时积分失败
 const MODE = {value: 0};
 
 /**
@@ -210,6 +211,7 @@ await page.route('**/api/**', async (route) => {
   // 账号页：主数据是账号池（`/api/accounts`）；上游状态是另一个 hook（`/api/upstream/status`）
   if (MODE.value === 10 && is('accounts')) return fail();
   if (MODE.value === 11 && is('upstream/status')) return fail();
+  if (MODE.value === 19 && is('accounts/refresh-credits')) return fail();
   if (MODE.value === 12 && is('model-catalog')) return fail();
   if (MODE.value === 13 && is('red-packets')) return fail();
   if (MODE.value === 14 && (is('accounts') || is('model-catalog') || is('red-packets'))) {
@@ -498,9 +500,30 @@ step(/状态未知/.test(text), '账号状态标成「未知」而不是「未�
 step(!/暂无账号/.test(text), '也不落进「暂无账号」');
 await page.screenshot({path: `${OUT}/15-accounts-status-failed.png`, fullPage: true});
 
+// 恢复后点故障旁的重试，无需整页重载，也不能等 30 秒心跳碰巧把提示清掉。
 MODE.value = 0;
+const statusWarning = page.getByRole('status').filter({hasText: '上游状态没取到'});
+const statusHits = hits['upstream/status'];
+await statusWarning.getByRole('button').click();
+await statusWarning.waitFor({state: 'hidden', timeout: 5000}).catch(() => {});
+step(hits['upstream/status'] === statusHits + 1 && !await statusWarning.isVisible(),
+     '上游状态重试只补查一次上游状态，成功后收起提示');
+
+// 自动查询的重试仍要走只读路径，不能变成需要管理员权限的强制刷新。
+MODE.value = 19;
 await page.reload({waitUntil: 'load'});
-await page.waitForTimeout(3000);
+const creditWarning = page.getByRole('status').filter({hasText: '实时积分这次没取到'});
+await creditWarning.waitFor({state: 'visible'});
+MODE.value = 0;
+const creditHits = hits['accounts/refresh-credits'];
+const [creditRetry] = await Promise.all([
+  page.waitForRequest(/\/api\/accounts\/refresh-credits\?/),
+  creditWarning.getByRole('button').click(),
+]);
+await creditWarning.waitFor({state: 'hidden', timeout: 5000}).catch(() => {});
+step(new URL(creditRetry.url()).searchParams.get('force') === 'false' &&
+     hits['accounts/refresh-credits'] === creditHits + 1 && !await creditWarning.isVisible(),
+     '积分重试保留只读权限，成功后收起提示');
 text = await bodyText();
 step(!/数据加载失败/.test(text) && !/上游状态没取到/.test(text) && !/暂无账号/.test(text),
      '恢复后账号页正常');

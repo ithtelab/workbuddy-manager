@@ -259,6 +259,9 @@ export default function AccountsPage() {
    * 所以这里如实记下，并在积分列旁给一句说明（原实现是裸 `catch {}` 吞掉）。
    */
   const [creditsFailed, setCreditsFailed] = useState(false);
+  const [creditsBusy, setCreditsBusy] = useState(false);
+  // 分组切换或整组刷新后，忽略上一轮的响应，避免旧积分和错误提示串组。
+  const creditsGeneration = useRef(0);
 
   /**
    * 账号池 = 这一页的**主数据**，单独一个 hook。
@@ -352,7 +355,8 @@ export default function AccountsPage() {
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
   useEffect(() => {
-    let alive = true;
+    const generation = ++creditsGeneration.current;
+    setCreditsBusy(false);
     // 换分组就换了一套账号，上一组的实时积分/缓存元信息不再适用，先清掉；
     // 否则同一个 uid 在两组的账目会串味。
     setLiveCredits({});
@@ -363,7 +367,7 @@ export default function AccountsPage() {
         // force=false：60 秒内重复打开页面直接命中服务端缓存，
         // 不再每次都全量请求腾讯；命中时界面会明确标注「缓存」
         const r = await accountApi.refreshCredits(false, groupId);
-        if (!alive) return;
+        if (generation !== creditsGeneration.current) return;
         setLiveCredits(
           Object.fromEntries(
             Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
@@ -374,11 +378,11 @@ export default function AccountsPage() {
         // 这次没取到**不是**致命的：上游 /status 自带快照值，界面会照常显示并标注
         // 「上游快照」。但不能像原来那样裸吞——用户会以为快照就是当前余额。
         // 记下来，由积分列旁的一句说明如实交代（见 creditsFailed）。
-        if (alive) setCreditsFailed(true);
+        if (generation === creditsGeneration.current) setCreditsFailed(true);
       }
     })();
     return () => {
-      alive = false;
+      creditsGeneration.current += 1;
     };
   }, [groupId]);
 
@@ -395,12 +399,14 @@ export default function AccountsPage() {
     [reload, reloadStatus]);
   useHeartbeat(heartbeatReload, 30000);
 
-  /** 刷新所有账号的实时积分（直接向腾讯查询，非上游缓存值） */
-  const [creditsBusy, setCreditsBusy] = useState(false);
-  const refreshCredits = useCallback(async () => {
+  /** 自动查询失败时按原权限重试，只有管理员主动刷新才强制查询上游。 */
+  const refreshCredits = useCallback(async (force: boolean) => {
+    const generation = ++creditsGeneration.current;
     setCreditsBusy(true);
     try {
-      const r = await accountApi.refreshCredits(true, groupId);
+      const r = await accountApi.refreshCredits(force, groupId);
+      if (generation !== creditsGeneration.current) return;
+      setCreditsFailed(false);
       setLiveCredits(
         Object.fromEntries(
           Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
@@ -413,17 +419,19 @@ export default function AccountsPage() {
         notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail', {ok: r.succeeded, total: r.total}));
       }
     } catch (e) {
-      notify.err(errText(e));
+      if (generation === creditsGeneration.current) notify.err(errText(e));
     } finally {
-      setCreditsBusy(false);
+      if (generation === creditsGeneration.current) setCreditsBusy(false);
     }
   }, [groupId, t]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
+    const generation = creditsGeneration.current;
     setCreditsBusy(true);
     try {
       const r = await accountApi.refreshCredits(true, groupId, file);
+      if (generation !== creditsGeneration.current) return;
       const num = Object.fromEntries(
         Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
       );
@@ -437,9 +445,9 @@ export default function AccountsPage() {
           {ok: r.succeeded, total: r.total}));
       }
     } catch (e) {
-      notify.err(errText(e));
+      if (generation === creditsGeneration.current) notify.err(errText(e));
     } finally {
-      setCreditsBusy(false);
+      if (generation === creditsGeneration.current) setCreditsBusy(false);
     }
   }, [groupId, t]);
 
@@ -1805,7 +1813,7 @@ export default function AccountsPage() {
                 size="sm"
                 variant="outline"
                 className="rounded-full"
-                onClick={refreshCredits}
+                onClick={() => void refreshCredits(true)}
                 disabled={creditsBusy || !visible.length}
                 title={t('accounts.refreshCreditsTitle')}
               >
@@ -2007,13 +2015,16 @@ export default function AccountsPage() {
         <LoadError message={t('accounts.refreshFailed')} onRetry={reload} />
       )}
       {upstreamFailed && (
-        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reload} />
+        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reloadStatus} />
       )}
       {groupsFailed && (
         <LoadError message={t('accounts.groupsFailed')} onRetry={reloadGroups} />
       )}
       {creditsFailed && (
-        <LoadError message={t('accounts.creditsAutoFailed')} onRetry={refreshCredits} />
+        <LoadError
+          message={t('accounts.creditsAutoFailed')}
+          onRetry={creditsBusy ? undefined : () => void refreshCredits(false)}
+        />
       )}
 
       {/* 账号池：首屏还没取到就渲染骨架，取不到就给错误态 + 重试。
