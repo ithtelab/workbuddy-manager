@@ -2570,7 +2570,7 @@
     "noShotsDesc": "Write a prompt on the left and press \"Generate image\".",
     "edited": "image-to-image",
     "download": "Download",
-    "linkExpiry": "Records are kept in this browser; image links stay valid for about 12 hours and can no longer be previewed or downloaded afterwards. Save early.",
+    "linkExpiry": "Generation continues as you navigate. This browser saves image links for you. They expire in about 12 hours. Download images without a link before reloading, closing this tab or signing out.",
     "oncePerClick": "One image per run",
     "creditRatio": "Credit ratio {v}",
     "fileChoose": "Choose image",

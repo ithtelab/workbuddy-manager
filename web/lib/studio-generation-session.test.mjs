@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
+import * as jsxRuntime from 'react/jsx-runtime';
+import ts from 'typescript';
 import React from 'react';
 import {act} from 'react';
 import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
 
-import {
+import * as historyLimits from '../components/studio/history-limits.ts';
+import * as imageModels from '../components/studio/image-models.ts';
+import * as uploadLimits from '../components/studio/upload-limits.ts';
+import * as sessions from '../components/studio/generation-session.ts';
+import * as storage from '../components/studio/studio-storage.ts';
+
+const {
   addGenerationCredit,
   addGenerationShot,
   clearGenerationSessions,
@@ -17,8 +26,8 @@ import {
   tryStartGeneration,
   updateVideoHistory,
   useGenerationSession,
-} from '../components/studio/generation-session.ts';
-import {
+} = sessions;
+const {
   imageHistoryKey,
   imageResultUrl,
   parseShots,
@@ -29,7 +38,7 @@ import {
   shotToStored,
   videoHistoryKey,
   writeJson,
-} from '../components/studio/studio-storage.ts';
+} = storage;
 
 test('video submission after navigation stays in its original session, even without storage', () => {
   const cn = scopedHistoryKey(videoHistoryKey('cn'), 'a', '/panel');
@@ -283,5 +292,148 @@ test('remount restores an in-flight state and a result completed while unmounted
     await act(async () => inFlight.render(React.createElement(StudioView, {realm})));
     assert.equal(document.querySelector('[data-busy]').textContent, 'generating');
     await act(async () => inFlight.unmount());
+  });
+});
+
+// 真正执行页面的生成回调。只替换界面控件与网络边界；版本选择、异步完成时机、
+// 会话和 localStorage 都走生产代码。只用一个模拟 store 无法发现卸载后漏写或串版。
+function imagePageFixture() {
+  const state = {realm: 'cn', user: 'alice', pending: [], notices: [], catalogFailed: false};
+  const catalog = {models: [{id: 'image-model', generation_kind: 'image'}]};
+  const component = () => null;
+  const decorations = new Proxy({}, {get: () => component});
+  const imports = {
+    react: React,
+    'react/jsx-runtime': jsxRuntime,
+    'lucide-react': decorations,
+    '@/components/studio/generation-session': sessions,
+    '@/components/studio/studio-storage': storage,
+    '@/components/studio/history-limits': historyLimits,
+    '@/components/studio/image-models': imageModels,
+    '@/components/studio/upload-limits': uploadLimits,
+    '@/components/studio/PromptField': {
+      PromptField: ({onChange, disabled}) =>
+        React.createElement('button', {disabled, onClick: () => onChange('some image')}, 'fill'),
+    },
+    '@/components/ui/button': {
+      Button: ({children, onClick, disabled}) => React.createElement('button', {onClick, disabled}, children),
+    },
+    '@/lib/api': {
+      studioApi: {generateImage: (body) => new Promise((resolve, reject) => state.pending.push({body, resolve, reject}))},
+      errText: String,
+    },
+    '@/lib/use-async-data': {
+      useAsyncAll: () => ({values: state.catalogFailed ? {} : {catalog}, isInitialFailed: state.catalogFailed}),
+    },
+    '@/lib/auth-context': {useAuth: () => ({isAdmin: true, verifiedUsername: state.user})},
+    '@/lib/base-path': {BASE_PATH: '/panel'},
+    '@/lib/realm-context': {useRealm: () => ({realm: state.realm})},
+    '@/lib/i18n/provider': {useT: () => (key) => key},
+    '@/lib/format': {fmtCredit: String},
+    '@/lib/utils': {cn: String},
+    '@/lib/toast': {notify: {info() {}, dismiss() {}, ok: (s) => state.notices.push(s), err: (s) => state.notices.push(s)}},
+  };
+  const source = readFileSync(new URL('../app/(main)/image-studio/page.tsx', import.meta.url), 'utf8');
+  const compiled = ts.transpileModule(source, {
+    fileName: 'page.tsx',
+    compilerOptions: {jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+  }).outputText;
+  const page = {};
+  new Function('require', 'exports', compiled)((id) => {
+    if (id in imports) return imports[id];
+    if (id.startsWith('@/components/')) return decorations;
+    throw new Error('unexpected module ' + id);
+  }, page);
+  const root = createRoot(document.getElementById('root'));
+  const show = (visible = true) => act(async () => root.render(visible ? React.createElement(page.default) : null));
+  const click = (name) => act(async () => {
+    const button = [...document.querySelectorAll('button')].find((node) => node.textContent === name);
+    assert.ok(button && !button.disabled, 'expected enabled button ' + name);
+    button.click();
+  });
+  const submit = async () => {
+    await click('fill');
+    await click('studio.generateRun');
+    return state.pending.shift();
+  };
+  return {state, show, submit, dispose: () => act(async () => root.unmount())};
+}
+
+test('image page routes late completions correctly across navigation, logout and a fresh login', async () => {
+  clearGenerationSessions();
+  await withDom(async () => {
+    const {state, show, submit, dispose} = imagePageFixture();
+    const key = scopedHistoryKey(imageHistoryKey('cn'), 'alice', '/panel');
+    const other = scopedHistoryKey(imageHistoryKey('global'), 'alice', '/panel');
+    const url = 'https://example.test/first.png';
+    const images = () => [...document.querySelectorAll('figure img')].map((img) => img.src);
+    const busy = () => !!document.querySelector('[role="status"]');
+    try {
+      await show();
+      const first = await submit();
+      assert.equal(first.body.realm, 'cn');
+      assert.ok(busy());
+      await show(false);
+      await show();
+      assert.ok(busy(), 'still generating after remount');
+      state.realm = 'global';
+      await show();
+      assert.equal(busy(), false);
+      await act(async () => first.resolve({data: [{url}], usage: {credit: 2}}));
+      assert.deepEqual(images(), []);
+      assert.equal(readJson(other), null);
+      assert.equal(readJson(key)[0].url, url);
+      state.realm = 'cn';
+      await show();
+      assert.deepEqual(images(), [url]);
+      const second = await submit();
+      await show(false);
+      await act(async () => second.resolve({data: [{b64_json: 'AQ=='}], usage: {credit: 1}}));
+      state.catalogFailed = true;
+      await show();
+      assert.deepEqual(images(), ['data:image/png;base64,AQ==', url]);
+      assert.equal(readJson(key).length, 1);
+      assert.equal(getGenerationSession(key).creditTotal, 3);
+      state.catalogFailed = false;
+      await show();
+      const pending = await submit();
+      await show(false);
+      clearGenerationSessions();
+      state.user = 'bob';
+      await show();
+      assert.deepEqual(images(), []);
+      state.user = 'alice';
+      await show();
+      assert.deepEqual(images(), [url], 'only the saved link should survive logout');
+      const next = await submit();
+      await act(async () => pending.resolve({data: [{url: 'https://example.test/stale.png'}]}));
+      assert.ok(busy(), 'old completion must not unlock a newer request');
+      assert.equal(readJson(key).length, 1);
+      assert.deepEqual(state.notices, ['studio.imageDone', 'studio.imageDone']);
+      await act(async () => next.reject(new Error('offline')));
+      assert.equal(busy(), false);
+      assert.equal(state.notices.at(-1), 'studio.imageFailed');
+
+      // Another tab clears the linked history while this one has the preview open.
+      await act(async () => document.querySelector('figure img').click());
+      assert.equal(document.querySelectorAll('img').length, 2);
+      window.localStorage.removeItem(key);
+      await act(async () => {
+        window.dispatchEvent(new window.StorageEvent('storage', {key}));
+      });
+      assert.equal(document.querySelectorAll('img').length, 0);
+
+      // A blocked localStorage must not discard a paid result.
+      const fallback = await submit();
+      window.Storage.prototype.setItem = () => {throw new Error('quota');};
+      await act(async () => fallback.resolve({data: [{url}]}));
+      await show(false);
+      await show();
+      assert.deepEqual(images(), [url]);
+      assert.equal(readJson(key), null);
+    } finally {
+      await dispose();
+      clearGenerationSessions();
+    }
   });
 });
