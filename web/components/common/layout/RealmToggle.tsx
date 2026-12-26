@@ -30,7 +30,7 @@ export function RealmToggle({compact = false}: {compact?: boolean}) {
       role="tablist"
       aria-label={t('realm.switch')}
     >
-      {options.map(({id, label, title, icon: Icon}) => {
+      {options.map(({id, label, title, icon: Icon}, index) => {
         const active = realm === id;
         return (
           <button
@@ -38,6 +38,21 @@ export function RealmToggle({compact = false}: {compact?: boolean}) {
             type="button"
             role="tab"
             aria-selected={active}
+            tabIndex={active ? 0 : -1}
+            onKeyDown={(event) => {
+              if (event.altKey || event.metaKey || event.ctrlKey) return;
+              let next: number;
+              switch (event.key) {
+                case 'Home': next = 0; break;
+                case 'End': next = options.length - 1; break;
+                case 'ArrowLeft': next = (index + options.length - 1) % options.length; break;
+                case 'ArrowRight': next = (index + 1) % options.length; break;
+                default: return;
+              }
+              event.preventDefault();
+              event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+              setRealm(options[next].id);
+            }}
             title={title}
             onClick={() => setRealm(id)}
             className={cn(

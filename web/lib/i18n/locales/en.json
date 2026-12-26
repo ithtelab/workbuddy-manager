@@ -142,6 +142,7 @@
     "switchToLight": "Switch to light mode"
   },
   "dock": {
+    "navigation": "Main navigation",
     "tipTitle": "Menu bar guide",
     "tipDismiss": "Got it",
     "tipNext": "Next",
@@ -149,7 +150,7 @@
     "desktop2": "The second button from the right opens QR onboarding for Tencent accounts.",
     "desktop3": "The rightmost button opens your profile and account info.",
     "mobile1": "The menu bar has moved here — tap to expand.",
-    "mobile2": "Long-press an empty area of the menu bar to drag it anywhere.",
+    "mobile2": "Press and hold the closed menu button to drag it.",
     "mobile3": "Once expanded, the second-to-last button quickly adds a Tencent account.",
     "mobile4": "Once expanded, the last button opens personal settings and account info."
   },
