@@ -48,11 +48,15 @@ const ctx = await browser.newContext({viewport: {width: 1440, height: 1000}, loc
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
+// 本次更新弹窗会挡住被测控件。验收只访问本机，跳过 GitHub 更新查询。
+await page.route('**/api/system/changelog*', (r) => r.fulfill({json: {available: false}}));
+await page.route('**/api/system/check-update*', (r) => r.fulfill({json: {has_any: false}}));
 
 await page.goto(`${BASE}/login`, {waitUntil: 'domcontentloaded'});
+await page.locator('button[type=submit]:enabled').waitFor({state: 'visible'});
 await page.fill('#username', 'admin');
 await page.fill('#password', PASS);
-await Promise.all([page.waitForURL(/dashboard/).catch(() => {}),
+await Promise.all([page.waitForURL(/dashboard/, {timeout: 10000}),
                    page.click('button[type=submit]')]);
 await page.waitForTimeout(1500);
 
@@ -106,6 +110,25 @@ if (opened) {
   const dialogsAfter = await page.locator('[role=dialog]').count();
   step(dialogsAfter === 0, 'Esc 能关掉命令面板（对话框数回到 0）', `对话框数=${dialogsAfter}`);
 }
+
+// #579：底栏切页不能重新加载文档，否则内存中的生成结果和进行中请求都会丢失。
+// 仅检查页面生命周期，不发送任何生成请求。
+await page.goto(BASE + '/image-studio', {waitUntil: 'load'});
+await page.locator('[data-slot=dock-root]').waitFor({state: 'visible'});
+await page.evaluate(() => { window.__sameDocument = true; });
+await page.locator('[data-slot=dock-root] a[href*="/dashboard"]:visible').click();
+await page.waitForURL(/\/dashboard\/?$/);
+step(await page.evaluate(() => window.__sameDocument === true), '桌面底栏切页保留内存状态');
+
+await page.setViewportSize({width: 320, height: 568});
+const toggle = page.locator('[data-slot=dock-mobile-toggle]');
+await toggle.click();
+await page.locator('a[aria-label="模型"]:visible').click();
+await page.waitForURL(/\/models\/?$/);
+step(await page.evaluate(() => window.__sameDocument === true), '手机底栏切页保留内存状态');
+await page.locator('[data-slot=section-tab][href*="/video-studio"]').waitFor({state: 'visible'});
+step(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+     '320px 下模型中心的四个入口不撑宽整个页面');
 
 step(errors.length === 0, '没有未捕获的前端异常', errors.slice(0, 2).join(' | '));
 

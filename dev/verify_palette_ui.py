@@ -24,16 +24,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-DATA = REPO / 'dev' / '.palette'
-SHOTS = REPO / 'dev' / '.shots-palette'
+# 输出到已忽略的验收目录，避免清理或覆盖仓库中保存的样例截图。
+DATA = REPO / 'dev' / '.verify-palette'
+SHOTS = REPO / 'dev' / '.shot-palette'
 UPSTREAM_PORT = 8061
 MANAGER_PORT = 8062
 ADMIN_PW = 'palette-pass'
 
 
 class Upstream(BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
-
     def log_message(self, *a):
         pass
 

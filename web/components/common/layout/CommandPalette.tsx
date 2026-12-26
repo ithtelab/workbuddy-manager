@@ -43,10 +43,8 @@ import {cn} from '@/lib/utils';
  *
  * ## 为什么跳转用 `router.push` 而**不**补 basePath
  *
- * `next/navigation` 的 `router.push` 由 Next 自己加部署前缀；再套一层
- * `withBasePath` 会变成 `/wb/wb/tasks`。这与 `components/ui/floating-dock.tsx`
- * 相反——那边是原生 `<a href>`，Next 管不到，所以**必须**自己补。两处看着
- * 矛盾，其实判据只有一条：**这段路径经不经 Next 的路由器**。
+ * 底栏的 Link 与这里的 router.push 都由 Next 自动添加部署前缀。
+ * 再套一层 withBasePath 会变成 /wb/wb/tasks。
  */
 export function CommandPalette() {
   const t = useT();
