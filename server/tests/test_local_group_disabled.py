@@ -39,7 +39,7 @@ class LocalGroupDisabledTest(unittest.IsolatedAsyncioTestCase):
             for owner, name in (
                 (wb2api, 'set_manual_disabled'), (wb2api, 'account_disabled'),
                 (wb2api, 'revive_account'), (wb2api, 'get_status'),
-                (reload, 'request_restart'), (reload, 'request_reload_or_restart'),
+                (wb2api, 'restart_container'),
             )
         ]
         self.name = 'workbuddy-a.json'
@@ -136,3 +136,58 @@ class LocalGroupDisabledTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.local / self.name).is_file())
         disable.assert_awaited_once_with(
             'a', True, '面板手动停用', base_url=self.group['base_url'], api_key='test-key')
+
+    async def test_login_and_relogin_keep_shared_upstream_out_of_the_flow(self):
+        result = {'uid': 'a', 'access_token': 'new-local', 'refresh_token': 'new-refresh',
+                  'realm': 'cn', 'expires_at': 4102444800, 'nickname': 'local'}
+        with mock.patch.object(accounts, '_login_targets', {'relogin': 'a'}), \
+             mock.patch.object(accounts, '_schedule_revive_after_login') as revive, \
+             mock.patch.object(credits, 'clear_session_dead'), \
+             mock.patch.object(reload, 'request_reload_or_restart') as hotload:
+            await accounts._revive_after_login('a', self.group)
+            saved = await accounts._finish_and_revive(result, 'cn', '', 'login', self.group)
+            self.assertTrue(saved['updated'])
+            out = await accounts._finish_and_revive(result, 'cn', '', 'relogin', self.group)
+            self.assertTrue(out['revive']['ok'])
+            self.assertFalse(out['revive']['attempted'])
+            hotload.assert_not_called()
+            revive.assert_not_called()
+        self.assertEqual(wb2api.read_account_file(self.name, self.local)['auth']['accessToken'], 'new-local')
+
+    async def test_relogin_never_clears_local_protection(self):
+        await self.toggle(True)
+        out = await accounts._revive_inline('a', self.group)
+        self.assertFalse(out['ok'])
+        self.assertTrue(out['still_disabled'])
+        self.assertEqual(self.live_uids(), [])
+        await self.toggle(False)
+        grouppool._classify_failure(
+            grouppool._group_key(self.group), 'a', 'model', 403, 11140, 'request illegal')
+        out = await accounts._revive_inline('a', self.group)
+        self.assertFalse(out['ok'])
+        self.assertTrue(out['still_disabled'])
+        self.assertTrue(grouppool.local_account_disabled(self.group, 'a'))
+
+    async def test_local_changes_cannot_restart_or_probe_shared_instance(self):
+        with mock.patch.object(reload, '_request_group_reload') as hotload, \
+             mock.patch.object(reload, '_restart_container_bg') as background:
+            self.assertFalse(reload.request_reload_or_restart('a', upstream=self.group))
+            self.assertFalse(reload.request_restart(self.group))
+            self.assertFalse((await reload.restart_now(upstream=self.group))[0])
+            hotload.assert_not_called()
+            background.assert_not_called()
+
+    async def test_local_refresh_does_not_need_upstream_reload(self):
+        result = {'uid': 'a', 'nickname': 'local', 'message': '续期成功', 'ok': True, 'expires_at': 4102444800}
+        with mock.patch.object(accounts, '_refresh_one_token', return_value=result), \
+             mock.patch.object(reload, 'restart_now') as restart:
+            one = await accounts.account_refresh(self.name, upstream_id=3, user={'role': 'admin'})
+            all_tokens = await accounts.refresh_all_tokens(upstream_id=3, user={'role': 'admin'})
+            restart.assert_not_called()
+        self.assertTrue(one['ok'])
+        self.assertFalse(one['reload_triggered'])
+        self.assertIn('本地分组', one['message'])
+        self.assertEqual(all_tokens['succeeded'], 1)
+        self.assertFalse(all_tokens['reload_required'])
+        self.assertFalse(all_tokens['reload_triggered'])
+        self.assertFalse(all_tokens['reload_error'])

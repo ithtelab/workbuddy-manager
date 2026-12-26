@@ -1366,6 +1366,8 @@ async def _revive_after_login(uid: str, group: dict) -> None:
     新凭证可修复会话失效，但不能解除腾讯侧账号封禁。统一交给 revive_account
     再次核对当前状态：拒绝封禁账号，只恢复仍可通过登录修复的系统禁用。
     """
+    if upstreamsvc.uses_local_group_pool(group):
+        return
     base_url = group.get('base_url')
     api_key = upstreamsvc.forward_api_key(group)
     deadline = time.monotonic() + _REVIVE_WAIT_SECONDS
@@ -1489,6 +1491,20 @@ async def _revive_inline(uid: str, group: dict) -> dict:
       · `pending`       还没等到账号入池，已转后台继续；
       · `message`       给用户的一句话（成功时为空）。
     """
+    if upstreamsvc.uses_local_group_pool(group):
+        # 登录只更新本地凭证。保留本组的手动停用和系统禁用，不能恢复共享上游的同名账号。
+        if grouppool.local_account_disabled(group, uid):
+            return {'attempted': False, 'ok': False, 'still_disabled': True,
+                    'message': '该账号仍被系统禁用，重新登录无法解除'}
+        path = tencent.find_auth_file_for_uid(uid, _require_dir(group))
+        if path is None or path.is_symlink():
+            return {'attempted': False, 'ok': False, 'still_disabled': None,
+                    'message': '无法确认本地分组的账号文件，请检查账号目录'}
+        if path.name.endswith(wb2api.DISABLED_SUFFIX):
+            return {'attempted': False, 'ok': False, 'still_disabled': True,
+                    'message': '该账号已手动停用，需在本地分组单独启用'}
+        return {'attempted': False, 'ok': True, 'still_disabled': False, 'message': ''}
+
     base_url = group.get('base_url')
     api_key = upstreamsvc.forward_api_key(group)
     deadline = time.monotonic() + _REVIVE_INLINE_WAIT_SECONDS
@@ -1584,13 +1600,12 @@ def _save_and_finish(result: dict, realm_of_result: str, region_msg: str,
     # 不阻塞本次响应）。此前无脑重启，而重启期间上游 /status 不可用 —— 前端
     # 收到成功立刻刷新账号列表，那一刷会一直挂到容器起来，用户看到的是
     # 「登录成功却要等 20-30 秒」。详见 reload.request_reload_or_restart。
-    reload.request_reload_or_restart(str(result.get('uid') or ''),
-                                     upstream=_reload_target(group))
-    # 登录后尝试恢复会话失效导致的系统禁用；revive_account 会拒绝上游封禁账号。
-    # 重登（`targeted`）不走这里：那条路要**当场**把结果回给界面，由 auth_poll
-    # 调 `_revive_inline` 完成；两条同时跑会对着同一个账号重复 revive。
-    if not targeted:
-        _schedule_revive_after_login(str(result.get('uid') or ''), group)
+    if not upstreamsvc.uses_local_group_pool(group):
+        reload.request_reload_or_restart(str(result.get('uid') or ''),
+                                         upstream=_reload_target(group))
+        # 重登由 _revive_inline 当场反馈，避免同时在后台重复恢复。
+        if not targeted:
+            _schedule_revive_after_login(str(result.get('uid') or ''), group)
 
     return {
         'status': 'success',
@@ -2757,6 +2772,8 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
 
 def _refresh_reload_tail(group: dict, reloaded: bool, reload_error: str) -> str:
     """重载结果 → 追在成功文案后面的那句话（单账号 / 批量共用）。"""
+    if upstreamsvc.uses_local_group_pool(group):
+        return '，本地分组将在下次请求时读取新凭证'
     if reloaded:
         return '，上游已重载生效'
     if group['is_default'] or str(group.get('container') or '').strip():
@@ -2790,7 +2807,9 @@ async def account_refresh(filename: str, upstream_id: int | None = Query(None),
     # restart_now() 返回 (ok, message) 二元组，必须解包：直接当布尔用会因为
     # 非空元组恒为真，从而在重载失败时仍报「已重载生效」（且 reload_triggered
     # 会变成数组、与前端声明的 boolean 不符）。
-    reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
+    reloaded, reload_error = False, ''
+    if not upstreamsvc.uses_local_group_pool(group):
+        reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
     # 令牌已换发：列表里的有效期 / 签发时间都变了，缓存立刻作废。
     _invalidate_account_cache(group)
     return {
@@ -2843,8 +2862,10 @@ async def refresh_all_tokens(upstream_id: int | None = Query(None),
 
     # 一个都没成功就不重载：重载既不续期，也治不了 refreshToken 失效。
     reloaded, reload_error = False, ''
+    reload_required = not upstreamsvc.uses_local_group_pool(group)
     if succeeded > 0:
-        reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
+        if reload_required:
+            reloaded, reload_error = await reload.restart_now(upstream=_reload_target(group))
         # 有账号换发了令牌：列表缓存作废（issue #444）。
         _invalidate_account_cache(group)
 
@@ -2853,6 +2874,7 @@ async def refresh_all_tokens(upstream_id: int | None = Query(None),
         'succeeded': succeeded,
         'failed': failed,
         'results': results,
+        'reload_required': reload_required,
         'reload_triggered': reloaded,
         'reload_error': '' if (not succeeded or reloaded) else reload_error,
     }

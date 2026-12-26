@@ -541,6 +541,7 @@ export const accountApi = {
       succeeded: number;
       failed: string[];
       results: {file: string; nickname: string; uid: string; ok: boolean; message: string}[];
+      reload_required?: boolean;
       reload_triggered: boolean;
     }>(`/api/accounts/refresh-tokens${groupQs(upstreamId)}`),
   /** 令牌刷新计划（计划任务：每 N 天自动全量刷新一次） */

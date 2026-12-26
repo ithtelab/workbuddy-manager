@@ -96,6 +96,9 @@ def request_restart(upstream: dict | None = None) -> bool:
     返回 False 表示没有运行中的事件循环，无法调度后台任务。
     """
     if upstream is not None:
+        # 同址独立目录由面板直接读取。即使误填了共享容器名，也不应重启默认组。
+        if upstreamsvc.uses_local_group_pool(upstream):
+            return False
         container = str(upstream.get('container') or '').strip()
         if not container:
             return False
@@ -138,6 +141,8 @@ async def restart_now(upstream: dict | None = None) -> tuple[bool, str]:
     """
     if upstream is None:
         return await wb2api.restart_container()
+    if upstreamsvc.uses_local_group_pool(upstream):
+        return False, '该分组使用本地账号池，账号变更无需重启共享上游'
     container = str(upstream.get('container') or '').strip()
     if not container:
         return False, '该分组未配置容器名，无法从面板重启（账号改动由上游热加载自动收录）'
@@ -202,6 +207,8 @@ def request_reload_or_restart(uid: str, *, upstream: dict | None = None) -> bool
     返回 False 表示没有运行中的事件循环，调用方自行决定。
     """
     if upstream is not None:
+        if upstreamsvc.uses_local_group_pool(upstream):
+            return False
         return _request_group_reload(uid, upstream)
     global _reload_worker
     uid = str(uid or '').strip()

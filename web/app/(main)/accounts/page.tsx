@@ -458,13 +458,14 @@ export default function AccountsPage() {
     try {
       const r = await accountApi.refreshAllTokens(groupId);
       const counts = {ok: r.succeeded, total: r.total};
-      const pending = r.succeeded > 0 && !r.reload_triggered;
+      const pending = r.succeeded > 0 && r.reload_required !== false && !r.reload_triggered;
       if (!r.total) {
         notify.info(t('dashboard.noAccounts'));
       } else if (r.succeeded === r.total && !pending) {
         notify.ok(
           t('accounts.refreshTokensDone'),
-          t('accounts.refreshTokensDoneDetail', counts),
+          r.reload_triggered ? t('accounts.refreshTokensDoneDetail', counts)
+            : t('accounts.refreshTokensPartialDetail', counts),
         );
       } else {
         // 写入新凭证与上游重载是两步。网络或限流也会造成部分失败，
