@@ -919,7 +919,11 @@ def _credit_envelope(resp: httpx.Response) -> tuple[int, Any]:
     # 给账号累计登录失败，也不能把 5xx 中的旧账单当成一次成功查询。
     if resp.status_code in (407, 429) or resp.status_code >= 500:
         return resp.status_code, None
-    return _envelope(resp)
+    code, data = _envelope(resp)
+    # 4xx 可附带业务错误码（例如 12153），但不能用旧的成功正文清除登录告警。
+    if code == 0 and not 200 <= resp.status_code < 300:
+        return resp.status_code, None
+    return code, data
 
 
 async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list[dict]]:

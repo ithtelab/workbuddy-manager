@@ -1884,25 +1884,29 @@ async def refresh_all_credits(
 
     async def one(
         acc: dict,
-    ) -> tuple[str, int | float | None, str, bool, int | None, list[dict]]:
+    ) -> tuple[str, bool, int | float | None, str, bool, int | None, list[dict]]:
         # 信号量包住**整次取数**而不是只包网络那一段：缓存命中时它几乎瞬时，
         # 等到有空位才读凭证，避免排队期间账号已经重登或续期。
         async with sem:
             try:
                 raw = wb2api.read_account_file(acc['file'], base_dir)
-            except Exception as exc:  # noqa: BLE001
-                return acc['uid'], None, f'读取失败: {exc}', False, None, []
+            except Exception:  # 一个文件损坏不应打断整批，也不回传宿主机目录
+                return acc['uid'], False, None, '读取账号文件失败，请检查文件或刷新列表', False, None, []
+            auth = _auth_dict(raw, base_dir)
+            if not auth['uid'] or str(auth['uid']) != acc['uid']:
+                # 排队期间文件可能已替换，不能把新账号的余额返回给旧的列表项。
+                return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, []
             ok, value, message, cached, age, expiries = await creditsvc.get_credits(
-                _auth_dict(raw, base_dir), force=force, nickname=str(acc.get('nickname') or ''),
+                auth, force=force, nickname=str(acc.get('nickname') or ''),
             )
-        return acc['uid'], value if ok else None, message, cached, age, expiries
+        return acc['uid'], ok, value if ok else None, message, cached, age, expiries
 
     results = await asyncio.gather(*(one(a) for a in accounts)) if accounts else []
 
     credits_map: dict[str, int | float | None] = {}
     meta: dict[str, dict] = {}
     failed: list[str] = []
-    for uid, credits, message, cached, age, expiries in results:
+    for uid, ok, credits, message, cached, age, expiries in results:
         credits_map[uid] = credits
         meta[uid] = {
             'cached': cached,
@@ -1910,7 +1914,8 @@ async def refresh_all_credits(
             'message': message,
             'expiries': expiries,
         }
-        if credits is None:
+        # 企业额度不限量时，查询成功但没有可相加的数值。
+        if not ok:
             failed.append(f'{uid[:12]}: {message}')
 
     return {

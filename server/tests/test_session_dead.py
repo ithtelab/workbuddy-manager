@@ -133,6 +133,28 @@ class SessionDeadTest(_IsolatedDb):
                         asyncio.run(credits.get_credits(auth, force=True))
                 self.assertEqual(status == 401, auth['uid'] in credits.session_dead_uids())
 
+    def test_billing_http_rejection_cannot_clear_warning_with_cached_success(self) -> None:
+        for enterprise in ('', 'group'):
+            uid = 'stale-body-' + enterprise
+            auth = {'uid': uid, 'access_token': 'at', 'enterprise_id': enterprise}
+            credits.note_session_failure(uid)
+            credits.note_session_failure(uid)
+            data = {'Accounts': [{'CapacityRemain': 200}], 'limitNum': 200, 'credit': 0}
+            for status in (401, 403, 429, 502):
+                with self.subTest(enterprise=enterprise, status=status):
+                    resp = mock.Mock(status_code=status)
+                    resp.json.return_value = {'code': 0, 'data': data}
+                    client = mock.AsyncMock()
+                    client.__aenter__.return_value = client
+                    client.post.return_value = resp
+                    with mock.patch.object(credits.tencent, '_account_http_client', return_value=client):
+                        ok, value, message, *_ = asyncio.run(credits.get_credits(auth, force=True))
+                    self.assertFalse(ok)
+                    self.assertIsNone(value)
+                    self.assertIn(f'code={status}', message)
+                    self.assertIn(uid, credits.session_dead_uids())
+                    self.assertIsNone(credits.cached_credits(uid))
+
     # ── 本地过期令牌不算「被上游作废」（issue #546）──────────
     def _fetch_401(self, auth: dict) -> tuple:
         async def fake_fetch(_auth: dict):
