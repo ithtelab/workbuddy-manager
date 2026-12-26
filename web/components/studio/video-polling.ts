@@ -108,6 +108,71 @@ export function isVideoJobExpired(
   return now - job.ts >= ttlMs;
 }
 
+/** 完成回执可能早于成品链接。只读原任务，一次自动补查后由用户决定是否重试。 */
+export function createVideoLinkLookup(options: {
+  fetchTask: VideoPollerOptions['fetchTask'];
+  onFound: (job: VideoPollJob, url: string) => void;
+  onPending: (ids: ReadonlySet<string>) => void;
+}) {
+  const controller = new AbortController();
+  const {signal} = controller;
+  let missing: VideoPollJob[] = [];
+  const tried = new Map<string, number>();
+  const pending = new Map<string, VideoPollJob>();
+  let running = false;
+
+  const drain = async () => {
+    if (running || signal.aborted || !pending.size) return;
+    running = true;
+    try {
+      while (!signal.aborted && pending.size) {
+        const job = pending.values().next().value!;
+        let url = '';
+        try {
+          if (!isVideoJobExpired(job)) url = videoResultUrl(await options.fetchTask(job.id, signal));
+        } catch {
+          // 保留完成记录，允许稍后重试。
+        }
+        if (signal.aborted) return;
+        // 另一标签页可能已补回链接、移除记录，或同一任务号已被复用。
+        if (pending.get(job.id) !== job) continue;
+        pending.delete(job.id);
+        if (url && !isVideoJobExpired(job)) options.onFound(job, url);
+        options.onPending(new Set(pending.keys()));
+      }
+    } finally {
+      running = false;
+    }
+  };
+
+  const setJobs = (jobs: VideoPollJob[]) => {
+    if (signal.aborted) return;
+    missing = jobs.filter(job => isDoneVideoStatus(job.status) && !job.url && !isVideoJobExpired(job));
+    const current = new Map(missing.map(job => [job.id, job.ts]));
+    for (const [id, ts] of tried) {
+      if (current.get(id) === ts) continue;
+      tried.delete(id);
+      pending.delete(id);
+    }
+    for (const job of missing) {
+      if (tried.has(job.id)) continue;
+      tried.set(job.id, job.ts);
+      pending.set(job.id, job);
+    }
+    options.onPending(new Set(pending.keys()));
+    void drain();
+  };
+
+  const retry = (job: VideoPollJob) => {
+    if (signal.aborted || pending.has(job.id) || isVideoJobExpired(job)) return;
+    if (!missing.some(item => item.id === job.id && item.ts === job.ts)) return;
+    pending.set(job.id, job);
+    options.onPending(new Set(pending.keys()));
+    void drain();
+  };
+  return {setJobs, retry, stop: () => controller.abort()};
+}
+
 export function videoPollBackoffMs(
   failures: number,
   pollMs = POLL_INTERVAL_MS,

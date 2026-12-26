@@ -53,6 +53,7 @@ import {checkUploadSize, formatBytes} from '@/components/studio/upload-limits';
 import {MIN_IMAGE_SIDE} from '@/components/studio/image-input';
 import {resolveVideoOptions} from '@/components/studio/video-options';
 import {
+  createVideoLinkLookup,
   createVideoPoller,
   isDoneVideoStatus,
   isFinalVideoStatus,
@@ -166,7 +167,10 @@ function VideoStudio({historyKey}: {historyKey: string}) {
       onUpdate: (taskId, patch) => {
         setJobs((prev) => prev.map((job) => (job.id === taskId ? {...job, ...patch} : job)));
       },
-      onDone: () => notify.ok(tRef.current('studio.videoDone')),
+      onDone: (job) => {
+        if (job.url) notify.ok(tRef.current('studio.videoDone'));
+        else notify.info(tRef.current('studio.videoLinkLoading'));
+      },
       onError: (job, error) =>
         notify.err(
           tRef.current('studio.videoFailed'),
@@ -188,39 +192,26 @@ function VideoStudio({historyKey}: {historyKey: string}) {
     return () => poller.stop();
   }, [poller]);
 
-  // 重新打开页面时，已完成任务可能没有成品直链（旧记录没存、或当时回执里没带）：
-  // 各补查一次任务把直链补上。查任务只回一小段 JSON，不转发成品本身。
-  const urlFetchedFor = useRef<Set<string>>(new Set());
-  const urlLookup = useRef<AbortController | null>(null);
+  const [pendingLinks, setPendingLinks] = useState<ReadonlySet<string>>(() => new Set());
+  const urlLookup = useRef<ReturnType<typeof createVideoLinkLookup> | null>(null);
   useEffect(() => {
-    const controller = new AbortController();
-    urlLookup.current = controller;
-    const fetched = urlFetchedFor.current;
-    return () => {
-      controller.abort();
-      fetched.clear();
-    };
-  }, []);
+    const lookup = createVideoLinkLookup({
+      fetchTask: studioApi.videoTask,
+      onPending: setPendingLinks,
+      onFound: (job, url) => {
+        setJobs((prev) => prev.map((item) =>
+          item.id === job.id && item.ts === job.ts && isDoneVideoStatus(item.status) && !item.url
+            ? {...item, url}
+            : item,
+        ));
+      },
+    });
+    urlLookup.current = lookup;
+    return () => lookup.stop();
+  }, [setJobs]);
   useEffect(() => {
-    const missing = jobs.filter((job) => isDoneVideoStatus(job.status) && !job.url);
-    const controller = urlLookup.current;
-    if (!controller || !missing.length) return;
-    void (async () => {
-      for (const job of missing) {
-        if (controller.signal.aborted) return;
-        if (urlFetchedFor.current.has(job.id)) continue;
-        urlFetchedFor.current.add(job.id);
-        try {
-          const url = videoResultUrl(await studioApi.videoTask(job.id, controller.signal));
-          if (url && !controller.signal.aborted) {
-            setJobs((prev) => prev.map((item) => (item.id === job.id ? {...item, url} : item)));
-          }
-        } catch {
-          // 取不到就保持现状：任务过期或上游暂时查不到，界面上不会给出播放不了的东西。
-        }
-      }
-    })();
-  }, [jobs, setJobs]);
+    urlLookup.current?.setJobs(jobs);
+  }, [jobs]);
 
   /**
    * 下载：浏览器直接向成品直链取文件并存到本地，不经过面板转发。
@@ -635,6 +626,7 @@ function VideoStudio({historyKey}: {historyKey: string}) {
                 const failed = isFinalVideoStatus(j.status) && !done && !expired;
                 // 成品直链：播放与下载由浏览器直连成品所在的存储，不经过面板转发。
                 const playable = done && !!j.url;
+                const lookingUp = pendingLinks.has(j.id);
                 return (
                   <article key={j.id} className="overflow-hidden rounded-[20px] bg-muted">
                     {playable && (
@@ -696,6 +688,23 @@ function VideoStudio({historyKey}: {historyKey: string}) {
                       <p className="line-clamp-3 text-xs leading-5">{j.prompt}</p>
                       {j.error && (
                         <p className="text-[11px] text-red-600 dark:text-red-400">{j.error}</p>
+                      )}
+                      {done && !playable && (
+                        <div className="flex flex-wrap items-center gap-2 rounded-xl bg-background/70 p-3">
+                          <p role="status" className="min-w-0 flex-[1_1_14rem] text-xs leading-5">
+                            {lookingUp ? t('studio.videoLinkLoading') : t('studio.videoLinkMissing')}
+                          </p>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={lookingUp}
+                            onClick={() => urlLookup.current?.retry(j)}
+                          >
+                            {lookingUp ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                            {t('studio.videoLinkRetry')}
+                          </Button>
+                        </div>
                       )}
                       <div className="flex items-center gap-2">
                         {playable &&
