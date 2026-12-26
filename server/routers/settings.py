@@ -4,13 +4,13 @@ from __future__ import annotations
 import os
 import secrets
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .. import config, db, security
-from ..services import pricing
+from ..services import imagebudget, pricing
 from ..iputil import client_ip
 from ..services import autoupdate, gatewaycors, modelmap, reload, updater, wb2api
 
@@ -274,6 +274,30 @@ def save_gateway_cors(body: dict, request: Request,
     return {**result, 'max_origins': gatewaycors.MAX_ORIGINS,
             'prefixes': list(gatewaycors.DATA_API_PREFIXES),
             'admin_origins': list(config.CORS_ORIGINS)}
+
+
+# ── 图片上下文预算（issue #529）──────────────────────────────
+class ImageBudgetIn(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    mode: Literal['off', 'auto', 'on']
+
+
+@router.get('/settings/image-budget')
+def get_image_budget(user: dict = Depends(security.require_session_admin)) -> dict:
+    return imagebudget.settings()
+
+
+@router.put('/settings/image-budget', dependencies=[Depends(security.require_json_content_type)])
+def save_image_budget(body: ImageBudgetIn, request: Request,
+                      user: dict = Depends(security.require_session_admin)) -> dict:
+    settings = imagebudget.settings()
+    if body.mode != 'off' and not settings['available']:
+        raise HTTPException(status_code=409, detail='图片预算需要安装 Pillow 13 或更新版本并重启管理端')
+    db.set_setting(imagebudget.SETTING_KEY, body.model_dump())
+    ip = client_ip(request)
+    security.audit(user, 'update_image_budget', '',
+                   f'图片预算={body.mode}；来源 {ip}', ip=ip)
+    return {**settings, 'mode': body.mode}
 
 
 # ── GitHub 镜像（issue #216）─────────────────────────────────

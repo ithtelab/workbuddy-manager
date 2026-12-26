@@ -20,7 +20,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import grouppool, modelcatalog, modelmap, tap as tap_svc, tencent, upstreamtimeout
+from ..services import grouppool, imagebudget, modelcatalog, modelmap, tap as tap_svc, tencent, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -1606,6 +1606,7 @@ async def _chat(request: Request, upstream_path: str):
     if trace_id:
         up_headers['X-Trace-ID'] = trace_id
     started = time.time()
+    await imagebudget.apply(body)
 
     if not stream:
         try:

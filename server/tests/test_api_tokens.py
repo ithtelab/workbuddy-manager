@@ -324,6 +324,8 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         # 自动更新开关：开了就等于授权面板无人值守时自行下载安装新版本并重启，
         # 与一键更新同级，只对会话开放。
         'PUT /api/settings/auto-update',
+        # 图片预算可能有损改写所有密钥的历史截图，仅管理员会话可决定。
+        'PUT /api/settings/image-budget',
         'POST /api/task-logs/clear',
         # 调用抓包（Trace Tap）：开关与清理都是**会话级**动作。
         #   · PUT config：打开抓包等于授权「把完整对话写进本机库」，关掉则抹掉

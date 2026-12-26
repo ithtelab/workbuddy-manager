@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
-from ..services import grouppool, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, imagebudget, tap as tap_svc, upstreamtimeout
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
 # Anthropic 的 `signature` 与 Responses 的 `encrypted_content` 语义完全相同——
 # 都是「客户端原样搬来搬去的不透明串」，两边编解码必须一致，否则同一轮对话在
@@ -1058,6 +1058,7 @@ async def messages(request: Request):
     if trace_id:
         up_headers['X-Trace-ID'] = trace_id
     started = time.time()
+    await imagebudget.apply(payload)
 
     if not stream:
         try:

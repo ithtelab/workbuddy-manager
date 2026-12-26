@@ -45,7 +45,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
-from ..services import grouppool, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, imagebudget, tap as tap_svc, upstreamtimeout
 from . import gateway
 
 logger = logging.getLogger('workbuddy.responses')
@@ -1813,6 +1813,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     if trace_id:
         up_headers['X-Trace-ID'] = trace_id
     started = time.time()
+    await imagebudget.apply(payload)
 
     if not stream:
         try:
