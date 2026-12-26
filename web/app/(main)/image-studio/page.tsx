@@ -44,12 +44,20 @@ import {
 import {checkUploadSize, formatBytes} from '@/components/studio/upload-limits';
 import {
   imageHistoryKey,
+  isHttpUrl,
   parseShots,
   readJson,
   shotToStored,
   writeJson,
 } from '@/components/studio/studio-storage';
 import {useStoredHistory} from '@/components/studio/use-stored-history';
+import {
+  addGenerationCredit,
+  addGenerationShot,
+  mergeGenerationShots,
+  setGenerationBusy,
+  useGenerationSession,
+} from '@/components/studio/generation-session';
 import {errText, modelApi, studioApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useAuth} from '@/lib/auth-context';
@@ -132,9 +140,13 @@ export default function ImageStudioPage() {
   const [quality, setQuality] = useState('');
   const [reference, setReference] = useState<PickedImage | null>(null);
   const [mask, setMask] = useState<PickedImage | null>(null);
-  const [busy, setBusy] = useState(false);
-  // 生成记录存在浏览器本地（按版本分开）；只有带外链的记录能在重新打开后恢复。
-  const [shots, setShots] = useStoredHistory<Shot>(
+  // 切页卸载后请求仍在飞：busy、本次会话结果与积分放在模块级 store，重新挂载时恢复。
+  const generationSession = useGenerationSession(realm);
+  const busy = generationSession.busy;
+  const sessionCredit = generationSession.creditTotal;
+  // 直链记录存在浏览器本地（按版本分开）；只有带外链的记录能在重新打开后恢复，
+  // 内联 data: URL 只活在上面的会话 store 里。
+  const [storedShots, setStoredShots] = useStoredHistory<Shot>(
     imageHistoryKey(realm),
     (key) => parseShots(readJson(key)),
     (key, items) =>
@@ -143,7 +155,10 @@ export default function ImageStudioPage() {
         items.map((shot) => shotToStored(shot)).filter((shot) => shot !== null),
       ),
   );
-  const [sessionCredit, setSessionCredit] = useState(0);
+  const shots = useMemo(
+    () => mergeGenerationShots(generationSession.shots, storedShots, MAX_SHOTS),
+    [generationSession.shots, storedShots],
+  );
   const [preview, setPreview] = useState<Shot | null>(null);
   const downloadControllersRef = useRef(new Map<string, AbortController>());
   const shotObjectUrlsRef = useRef(new Set<string>());
@@ -220,7 +235,7 @@ export default function ImageStudioPage() {
       );
       return;
     }
-    setBusy(true);
+    setGenerationBusy(realm, true);
     const pending = notify.info(t('studio.generating'));
     try {
       const body: Record<string, unknown> = {model, realm, prompt: text};
@@ -235,25 +250,22 @@ export default function ImageStudioPage() {
       const url = item?.url || (item?.b64_json ? `data:image/png;base64,${item.b64_json}` : '');
       if (!url) throw new Error(t('studio.noImageReturned'));
       const credit = typeof res.usage?.credit === 'number' ? res.usage.credit : null;
-      setShots((prev) =>
-        limitHistory(
-          [
-            {
-              id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-              url,
-              prompt: text,
-              model,
-              size,
-              credit,
-              ts: Date.now(),
-              edit: !!reference,
-            },
-            ...prev,
-          ],
-          MAX_SHOTS,
-        ),
-      );
-      if (credit !== null) setSessionCredit((v) => v + credit);
+      const shot: Shot = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        url,
+        prompt: text,
+        model,
+        size,
+        credit,
+        ts: Date.now(),
+        edit: !!reference,
+      };
+      // 会话 store 保证切页卸载后结果仍在；http 直链另外进 localStorage 历史。
+      addGenerationShot(realm, shot, MAX_SHOTS);
+      if (isHttpUrl(url)) {
+        setStoredShots((prev) => limitHistory([shot, ...prev], MAX_SHOTS));
+      }
+      if (credit !== null) addGenerationCredit(realm, credit);
       notify.dismiss(pending);
       notify.ok(
         t('studio.imageDone'),
@@ -263,9 +275,9 @@ export default function ImageStudioPage() {
       notify.dismiss(pending);
       notify.err(t('studio.imageFailed'), errText(e));
     } finally {
-      setBusy(false);
+      setGenerationBusy(realm, false);
     }
-  }, [busy, current, mask, model, prompt, quality, realm, reference, setShots, size, t]);
+  }, [busy, current, mask, model, prompt, quality, realm, reference, setStoredShots, size, t]);
 
   /**
    * 目标存储不允许跨页读取时，浏览器只会报一个笼统的网络错误 —— 这时把这张图的
@@ -387,7 +399,7 @@ export default function ImageStudioPage() {
               realm={realm}
               chatModels={chatModels}
               disabled={busy}
-              onCredit={(c) => setSessionCredit((v) => v + c)}
+              onCredit={(c) => addGenerationCredit(realm, c)}
             />
 
             <div className="grid grid-cols-2 gap-2">
