@@ -384,9 +384,6 @@ class DockGroupsInvariantTest(unittest.TestCase):
         )
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 class DockDialogVisibilityTest(unittest.TestCase):
     """issue #406：弹窗打开时底栏跟随动画仍在跑。"""
 
@@ -396,3 +393,15 @@ class DockDialogVisibilityTest(unittest.TestCase):
         self.assertIn('profileOpen || addOpen', src,
                       '个人信息/快速添加弹窗打开时没有隐藏底栏')
         self.assertIn("{visibility: 'hidden'}", src)
+
+    def test_profile_only_displays_the_running_manager_version(self) -> None:
+        src = (_ROOT / 'web' / 'components' / 'common' / 'layout' / 'ManagementBar.tsx'
+               ).read_text(encoding='utf-8')
+        self.assertNotRegex(src, r"""from\s+['"][^'"]*package\.json['"]""")
+        self.assertIn("t('profile.versionFallback')", src)
+        self.assertIn("t('update.managerVersion', {v: runtimeVersion})", src)
+        self.assertIn('if (!profileOpen || versionKnown) return', src)
+
+
+if __name__ == '__main__':
+    unittest.main()
