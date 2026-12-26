@@ -12,6 +12,8 @@ python -m pip install --upgrade 'Pillow>=13.0.0'
 
 容器请把依赖装进自建的管理端镜像。运行中的容器重新创建后会丢失临时安装的包。Pillow 需带 PNG 和 JPEG 支持。最低版本依据 [PNG 读取修复公告](https://github.com/advisories/GHSA-5xm2-6676-qcp9) 选定，建议随部署及时更新。
 
+部署前请查看 [Pillow 的 ImageMath 安全公告](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)。公告列出的受影响版本包括 13.0.0。网关只解码指定的 PNG、JPEG 格式，处理 L、RGB、RGBA 三种像素模式，不执行 ImageMath 表达式或整数图像运算。若环境要求所有依赖均无已知告警，请暂时保持关闭且不安装可选依赖，等修复版发布后再启用。
+
 用管理员账号登录，打开「设置 → 系统更新 → 图片上下文预算」，选择模式并保存。变更影响**全部密钥**之后的请求，即时生效。可以随时切回关闭，已经发送给上游的内容无法撤回。
 
 | 模式 | 处理条件 |

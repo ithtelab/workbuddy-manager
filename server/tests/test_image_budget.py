@@ -7,6 +7,7 @@ import copy
 import io
 import random
 import sqlite3
+import sys
 import threading
 import unittest
 from types import SimpleNamespace
@@ -339,6 +340,22 @@ class RealCodecTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.size, (256, 128))
             self.assertTrue(all(x == _part(changed) for x in parts[1:31]))
             self.assertTrue(all(x == _part(url) for x in parts[31:]))
+
+    async def test_budget_does_not_require_image_math_or_process_integer_modes(self):
+        with self.pillow.new('I;16', (64, 64), 128) as image:
+            data = io.BytesIO()
+            image.save(data, format='PNG')
+        encoded = base64.b64encode(data.getvalue()).decode('ascii')
+        url = _PREFIX + encoded
+        # 即使处于可省略的历史区，不支持的格式或像素模式也要保留原图。
+        with patch.dict(sys.modules, {'PIL.ImageMath': None, 'PIL._imagingmath': None}):
+            for fmt in ('PNG', 'TIFF'):
+                ref = budget._Image(url, len(encoded), fmt)
+                self.assertEqual(budget._convert(self.pillow, ref, True), url)
+            body = _body(21, self._sample())
+            await budget.apply(body)
+            result = body['messages'][0]['content'][0]['image_url']['url']
+            self.assertTrue(result.startswith('data:image/jpeg;base64,'))
 
     async def test_transparency_metadata_and_limits_preserve_images(self):
         for url in (self._sample(mode='RGBA'), self._sample(icc_profile=b'profile')):

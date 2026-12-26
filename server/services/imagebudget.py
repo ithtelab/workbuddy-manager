@@ -161,6 +161,9 @@ def _simple_png(raw: bytes) -> bool:
 
 def _convert(pillow, image: _Image, omit: bool) -> str | None:
     """保持像素尺寸，压缩无收益则保留原图。None 只表示已验证的历史占位。"""
+    # 仅对受支持的解码器做直接像素转换，不接受任意格式或 ImageMath 表达式。
+    if image.format not in ('PNG', 'JPEG'):
+        return image.url
     raw = base64.b64decode(image.url[-image.size:], validate=True)
     if not omit and len(raw) < _MIN_COMPRESS:
         return image.url

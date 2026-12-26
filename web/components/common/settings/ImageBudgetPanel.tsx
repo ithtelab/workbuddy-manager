@@ -82,6 +82,7 @@ export function ImageBudgetPanel() {
         >
           <SelectTrigger
             id="image-budget-mode"
+            aria-label={t('imageBudget.mode')}
             className="min-w-36 flex-1 sm:w-44 sm:flex-none"
             aria-describedby="image-budget-hint"
           >
