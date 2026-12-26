@@ -588,11 +588,9 @@ def set_account_disabled(filename: str, disabled: bool,
 
     实现原理
     --------
-    上游 `auth.LoadAuthFiles` 用 glob `workbuddy*.json` 收集账号文件，所以把文件
-    改名成 `workbuddy-xxx.json.disabled` 之后它就不再被加载——账号随即从池里消失、
-    不会被选中。启用就是改回原名。上游**没有**任何禁用/启用的 HTTP 接口
-    （它内部有 `Disable`/`ReviveDisabled`，但只被自身的错误处理调用，未对外暴露），
-    而且 `state.json` 每 5 秒被上位机覆盖、改它没有意义，所以改名是唯一可行路径。
+    上游 `auth.LoadAuthFiles` 与面板本地分组都只收集 `workbuddy*.json`，改名成
+    `workbuddy-xxx.json.disabled` 就会退出选号池。启用时改回原名。面板管理的
+    同址独立目录在每次请求时读盘，不使用共享上游的管理接口，也不需要重启。
 
     生效方式（新旧上游不同）
     ------------------------
@@ -624,20 +622,20 @@ def set_account_disabled(filename: str, disabled: bool,
     base_path = _safe_file(base, base_dir)
     disabled_path = base_dir / (base + _DISABLED_SUFFIX)
 
-    if disabled:
-        if disabled_path.exists():
-            return {'file': disabled_path.name, 'disabled': True, 'changed': False}
-        if not base_path.exists():
+    # 与令牌续期等写入者共用锁。若两种文件同时存在，保留两份并提示人工核对。
+    with file_lock(base_path), file_lock(disabled_path):
+        for path in (base_path, disabled_path):
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError('账号路径必须是普通文件')
+        source, destination = (base_path, disabled_path) if disabled else (disabled_path, base_path)
+        if destination.exists():
+            if source.exists():
+                raise ValueError('同名的启用和停用文件同时存在，请先核对账号文件')
+            return {'file': destination.name, 'disabled': disabled, 'changed': False}
+        if not source.exists():
             raise ValueError(f'账号文件不存在：{base}')
-        base_path.rename(disabled_path)
-        return {'file': disabled_path.name, 'disabled': True, 'changed': True}
-
-    if base_path.exists():
-        return {'file': base_path.name, 'disabled': False, 'changed': False}
-    if not disabled_path.exists():
-        raise ValueError(f'账号文件不存在：{base}')
-    disabled_path.rename(base_path)
-    return {'file': base_path.name, 'disabled': False, 'changed': True}
+        source.rename(destination)
+        return {'file': destination.name, 'disabled': disabled, 'changed': True}
 
 
 ASYNC_HEADERS = {'Content-Type': 'application/json'}

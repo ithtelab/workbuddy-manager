@@ -3578,6 +3578,31 @@ async def _apply_account_disabled(
     reason = str(body.get('reason') or '').strip() or '面板手动停用'
     reload_allowed = body.get('reload', True) is not False
 
+    if upstreamsvc.uses_local_group_pool(group):
+        # 同址独立目录只由本地账号池读取。共享上游的状态位属于默认组，
+        # 即使 uid 相同也不能向它发 disable / enable / revive 或请求重载。
+        try:
+            if not disabled:
+                raw = wb2api.read_account_file_any(filename, base_dir)
+                uid = str((raw.get('account') or {}).get('uid') or raw.get('uid') or '').strip()
+                if not uid:
+                    raise ValueError('账号文件缺少 uid，无法确认启用状态')
+                if grouppool.local_account_disabled(group, uid):
+                    raise HTTPException(status_code=409, detail='该账号仍被系统禁用，无法启用')
+            result = wb2api.set_account_disabled(filename, disabled, base_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail='账号文件不存在') from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail='无法修改本地分组的账号文件，请检查目录权限和文件状态') from exc
+        _invalidate_account_cache(group)
+        return {
+            **result, 'ok': True, 'via': 'rename', 'bit_code': 'skipped', 'reload_triggered': False,
+            'message': ('已在本地分组停用该账号，自动任务也会暂停' if disabled
+                        else '已在本地分组启用该账号'),
+        }
+
     # uid 用于调上游的状态位接口。用 any 版本读：用户手里的文件名可能与磁盘
     # 形态不一致（刚停用/刚启用时界面仍持旧名），只按一个名字读会解析不出 uid，
     # 于是状态位那条路被静默跳过——「点了启用但没恢复」正是这么来的。

@@ -136,6 +136,13 @@ def _runtime_for(gkey: str, uid: str) -> _AccountRuntime:
     return rt
 
 
+def local_account_disabled(upstream: dict, uid: str) -> bool:
+    """检查本地分组的系统禁用位。共享上游里的同名账号与此分组无关。"""
+    with _lock:
+        rt = _runtime_by_group.get(_group_key(upstream), {}).get(uid)
+        return bool(rt and rt.disabled)
+
+
 def format_account_label(nickname: str, uid: str) -> str:
     """构造与上游日志回填及日志筛选器完全同构的 `昵称(uid8)` 标签。"""
     uid_clean = str(uid or '').strip()
