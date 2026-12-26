@@ -53,7 +53,7 @@
 #    （git clone）—— 两种部署都一条命令跑通，用户不必先装 Node。
 #
 # 6. **基础镜像用 Alpine（musl）+ 多阶段构建**，把镜像压到尽可能小：
-#    · 前端阶段用 node:20-alpine，运行阶段用 python:3.12-alpine —— 基础层
+#    · 前端阶段用 node:22-alpine，运行阶段用 python:3.12-alpine —— 基础层
 #      比 Debian slim 小一个数量级（压缩后约 12MB vs 约 55MB）。
 #    · Python 依赖装在独立的 deps 阶段（带临时编译工具兜底 musl 缺 wheel 的
 #      情况），只把 site-packages 拷进运行镜像 —— 编译器、pip 缓存都不进成品。
@@ -99,7 +99,7 @@ FROM ${UPSTREAM_IMAGE} AS upstream
 #   web/out 已存在 → 直接用它（发布包与 CI 走这条，秒过）
 #   否则           → 容器内 npm ci + next build（git clone 走这条，
 #                    用户不必先自行构建前端）
-FROM node:20-alpine AS web-builder
+FROM node:22-alpine AS web-builder
 
 WORKDIR /src
 
