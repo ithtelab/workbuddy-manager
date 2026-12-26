@@ -680,9 +680,14 @@ function VideoStudio({historyKey}: {historyKey: string}) {
 
                       {/* 进度条：只有进行中才画，避免终态留一条没意义的满格条 */}
                       {!isFinalVideoStatus(j.status) && (
-                        <div className="h-1 w-full overflow-hidden rounded-full bg-background">
+                        <div
+                          role="progressbar"
+                          aria-label={j.prompt || j.model}
+                          aria-valuenow={j.progress}
+                          className="h-1 w-full overflow-hidden rounded-full bg-background"
+                        >
                           <div
-                            className="h-full bg-foreground/60 transition-all"
+                            className="h-full bg-foreground/60 transition-[width] motion-reduce:transition-none"
                             style={{width: `${Math.max(2, Math.min(100, j.progress))}%`}}
                           />
                         </div>
