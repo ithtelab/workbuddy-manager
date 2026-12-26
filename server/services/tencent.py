@@ -16,6 +16,7 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -389,8 +390,22 @@ def _atomic_write_json(target: Path, payload: dict) -> None:
         raise
 
 
+def same_credentials(raw: dict, expected: dict) -> bool:
+    """核对发起刷新时的账号和凭证。分组可读取扁平或嵌套账号文件。"""
+    if not isinstance(raw, dict):
+        return False
+    account = raw.get('account') if isinstance(raw.get('account'), dict) else {}
+    auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+    uid = account.get('uid') or raw.get('uid')
+    access = auth.get('accessToken') or raw.get('accessToken') or raw.get('access_token')
+    refresh = auth.get('refreshToken') or raw.get('refreshToken') or raw.get('refresh_token')
+    return all(str(value or '').strip() == str(expected.get(key) or '').strip() for key, value in (
+        ('uid', uid), ('access_token', access), ('refresh_token', refresh),
+    ))
+
+
 def update_auth_tokens(filename: str, fields: dict,
-                       auth_dir: Path | None = None) -> None:
+                       auth_dir: Path | None = None, *, expected: dict | None = None) -> None:
     """就地更新账号文件里的 token 字段，**其余原样保留**（issue #40）。
 
     与 `write_auth_file` 的分工：那个是「新建/重登」，按登录响应重建整份文件；
@@ -408,6 +423,8 @@ def update_auth_tokens(filename: str, fields: dict,
     target = _safe_auth_path(filename, auth_dir)
     # 读—改—写必须串行（见 filelock.py）：否则续期与其它写者会互相覆盖。
     with file_lock(target):
+        if target.is_symlink():
+            raise ValueError('账号文件不能是符号链接')
         try:
             raw = json.loads(target.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -416,6 +433,8 @@ def update_auth_tokens(filename: str, fields: dict,
             raise ValueError(f'账号文件无法解析，已放弃写入：{err_text(exc)}') from exc
         if not isinstance(raw, dict):
             raise ValueError('账号文件格式异常，已放弃写入')
+        if expected is not None and not same_credentials(raw, expected):
+            raise ValueError('刷新期间账号凭证已变更，已保留新凭证')
 
         auth = raw.get('auth')
         if not isinstance(auth, dict):
@@ -600,7 +619,8 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
 
     返回 `(是否成功, 说明, 新字段)`；成功时 `新字段` 含
     `access_token` / `refresh_token` / `expires_at`（后两者可能缺省 = 上游没返回、
-    保持旧值）。
+    保持旧值）。失败时仅明确的会话拒绝带 `session_rejected=True`，
+    由调用方核对账号文件未被替换后再计数。
 
     ## 为什么管理端要自己实现这一步
 
@@ -625,7 +645,8 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     `X-Auth-Refresh-Source: plugin` 是官方客户端的刷新渠道标识，缺了可能被风控
     当异常来源（上游 D3 实测）。
     """
-    refresh = str(auth.get('refresh_token') or '').strip()
+    refresh = auth.get('refresh_token')
+    refresh = refresh.strip() if isinstance(refresh, str) else ''
     if '_risk_auth_dir' in auth:
         from . import accountrisk
         uid = str(auth.get('uid') or '')
@@ -655,50 +676,78 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     url = f'{chat_base(realm)}/v2/plugin/auth/token/refresh'
     try:
         async with _account_http_client(auth) as client:
+            # 保护性暂停检查也可能等待网络。等待期间若已换号、重登或续期，
+            # 不再把旧凭证发出去。响应回来后写入时还要在文件锁内复核一次。
+            if '_refresh_file' in auth:
+                from . import wb2api
+                try:
+                    current = wb2api.read_account_file(*auth['_refresh_file'])
+                except (ValueError, OSError):
+                    return False, '无法确认当前账号凭证，未发送刷新请求', {}
+                if not same_credentials(current, auth):
+                    return False, '账号凭证已变更，请刷新列表后再试', {}
             resp = await client.post(url, headers=headers)
+    except (httpx.LocalProtocolError, UnicodeEncodeError):
+        # httpx 的请求头编码错误可能带完整的 header value。
+        return False, '刷新请求头格式异常，请检查账号文件', {}
     except Exception as exc:  # noqa: BLE001
         return False, f'刷新异常: {err_text(exc)}', {}
 
-    if resp.status_code >= 400:
-        if resp.status_code == 429:
-            paused = False
-            retry_after = _refresh_retry_after(resp)
-            if '_risk_auth_dir' in auth:
-                from . import accountrisk
-                paused = await accountrisk.pause_refresh(
-                    str(auth.get('uid') or ''),
-                    auth['_risk_auth_dir'],
-                    retry_after=retry_after,
-                    detail=f'token refresh throttled (http 429, retry_after={retry_after}s)',
-                )
-            return False, ('令牌刷新接口限流（HTTP 429），不是凭证失效；'
-                           + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}
-        # 12153 / session dead 的典型表现：refreshToken 也失效了，只能重新登录。
-        # 说清楚「该重新扫码」比让用户反复点刷新有用。
-        return False, (f'刷新失败（HTTP {resp.status_code}）——'
-                       '若反复失败说明登录态已失效，需重新扫码或登录'), {}
+    if resp.status_code == 429:
+        paused = False
+        retry_after = _refresh_retry_after(resp)
+        if '_risk_auth_dir' in auth:
+            from . import accountrisk
+            paused = await accountrisk.pause_refresh(
+                str(auth.get('uid') or ''),
+                auth['_risk_auth_dir'],
+                retry_after=retry_after,
+                detail=f'token refresh throttled (http 429, retry_after={retry_after}s)',
+            )
+        return False, ('令牌刷新接口限流（HTTP 429），不是凭证失效；'
+                       + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}
 
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001
-        return False, '刷新响应不是 JSON', {}
+        if 200 <= resp.status_code < 300:
+            return False, '刷新响应不是 JSON', {}
+        data = {}
+
+    # 错误信息会进入任务记录和界面，只使用已知码，不能回显响应正文或令牌。
+    envelope = data if isinstance(data, dict) else {}
+    code = str(envelope.get('code', '')).strip()
+    if resp.status_code in (200, 400, 401) and (
+            code == '12153' or envelope.get('error') == 'invalid_grant'):
+        reason = '12153' if code == '12153' else 'invalid_grant'
+        return False, f'刷新凭证已被拒绝（HTTP {resp.status_code}，{reason}），请重新扫码或登录', {'session_rejected': True}
+    if resp.status_code == 401:
+        return False, '刷新请求被拒绝（HTTP 401），请检查账号状态；持续失败时请重新扫码或登录', {}
+    if not 200 <= resp.status_code < 300:
+        return False, f'刷新失败（HTTP {resp.status_code}），请检查上游服务和网络后再试', {}
+    if code not in ('', '0', '200'):
+        return False, '刷新接口返回业务错误，未更改本地凭证', {}
 
     # 上游可能把结果包在 data 里（与登录接口同风格），两种形态都认
     body = (data.get('data') if isinstance(data, dict)
             and isinstance(data.get('data'), dict) else data)
     if not isinstance(body, dict):
         return False, '刷新响应格式异常', {}
-    new_access = str(body.get('accessToken') or '')
-    if not new_access:
-        return False, '刷新响应里没有 accessToken —— 需重新扫码或登录', {}
+    new_access = body.get('accessToken')
+    if not isinstance(new_access, str) or not re.fullmatch(r'[!-~]+', new_access):
+        return False, '刷新响应缺少有效的 accessToken，请检查上游响应后再决定是否重新扫码', {}
 
     out: dict = {'access_token': new_access}
-    new_refresh = str(body.get('refreshToken') or '')
-    if new_refresh:
+    new_refresh = body.get('refreshToken')
+    if new_refresh not in (None, ''):
+        if not isinstance(new_refresh, str) or not re.fullmatch(r'[!-~]+', new_refresh):
+            return False, '刷新响应中的 refreshToken 格式异常，未更改本地凭证', {}
         out['refresh_token'] = new_refresh
     # expiresIn 缺省时**保留旧到期时间**（与上游 preserveExpiry 同口径）：
     # 拿不到就不要乱写，否则会把有效期改成错的值、让面板显示误导信息。
     expires_in = body.get('expiresIn')
+    if isinstance(expires_in, str) and re.fullmatch(r'[0-9]{1,9}', expires_in):
+        expires_in = int(expires_in)
     if isinstance(expires_in, bool):
         expires_in = None
     if isinstance(expires_in, (int, float)) and 0 < expires_in < 10 * 365 * 86400:
@@ -706,9 +755,6 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     if isinstance(body.get('domain'), str) and body['domain']:
         out['domain'] = body['domain']
 
-    if '_risk_auth_dir' in auth and not auth.get('_risk_cached'):
-        from . import accountrisk
-        await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'])
     when = out.get('expires_at')
     if when:
         left = max(0, when - int(time.time()))

@@ -124,6 +124,13 @@ class RefreshTokenTest(unittest.TestCase):
             _Resp(200, {'accessToken': 'new-at'}), self._auth())
         self.assertNotIn('expires_at', fields, '缺 expiresIn 时不该编造到期时间')
 
+    def test_digit_duration_has_the_same_meaning_as_numeric_duration(self) -> None:
+        now = int(time.time())
+        with mock.patch.object(tencent.time, 'time', return_value=now):
+            (_ok, _m, fields), _ = _refresh(
+                _Resp(200, {'accessToken': 'new-at', 'expiresIn': '3600'}), self._auth())
+        self.assertEqual(fields['expires_at'], now + 3600)
+
     def test_absurd_expires_in_ignored(self) -> None:
         """超量级的 expiresIn 是脏数据（上游同样按脏值处理，防 token 永不刷新）。"""
         (_ok, _m, fields), _ = _refresh(
@@ -141,6 +148,38 @@ class RefreshTokenTest(unittest.TestCase):
         (ok, msg, _f), _ = _refresh(_Resp(401, {'error': 'x'}), self._auth())
         self.assertFalse(ok)
         self.assertIn('重新扫码', msg, '该告诉用户刷新失败就得重新登录')
+        self.assertNotIn('session_rejected', _f, '单次普通 401 不能确认登录凭证已作废')
+
+    def test_temporary_failures_do_not_prescribe_relogin(self) -> None:
+        for status in (403, 407, 500, 502, 503):
+            (ok, msg, fields), _ = _refresh(_Resp(status, {'msg': 'internal'}), self._auth())
+            self.assertFalse(ok)
+            self.assertIn(str(status), msg)
+            self.assertNotIn('重新扫码', msg)
+            self.assertNotIn('session_rejected', fields)
+
+    def test_explicit_rejection_uses_only_known_error_codes(self) -> None:
+        for status, body, code in (
+            (401, {'code': 12153, 'msg': 'private'}, '12153'),
+            (400, {'error': 'invalid_grant', 'error_description': 'private'}, 'invalid_grant'),
+            (200, {'code': '12153', 'msg': 'private', 'accessToken': 'bad'}, '12153'),
+        ):
+            with self.subTest(status=status):
+                (ok, msg, fields), _ = _refresh(_Resp(status, body), self._auth())
+                self.assertFalse(ok)
+                self.assertTrue(fields['session_rejected'])
+                self.assertIn(code, msg)
+                self.assertNotIn('private', msg)
+
+    def test_malformed_tokens_are_never_stringified_and_saved(self) -> None:
+        for body in ({'accessToken': '   '}, {'accessToken': {'token': 'private'}},
+                     {'accessToken': 'private\r\nvalue'},
+                     {'accessToken': 'new', 'refreshToken': ['private']},
+                     {'code': 503, 'accessToken': 'new'}):
+            with self.subTest(body=body):
+                (ok, _msg, fields), _ = _refresh(_Resp(200, body), self._auth())
+                self.assertFalse(ok)
+                self.assertEqual(fields, {})
 
     def test_response_without_access_token_fails(self) -> None:
         ok, msg, _ = _refresh(_Resp(200, {'refreshToken': 'rt-2'}), self._auth())[0]

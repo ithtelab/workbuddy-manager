@@ -1616,10 +1616,7 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
     """
     acct = raw.get('account') or {}
     auth = raw.get('auth') or {}
-    try:
-        expires_at = int(auth.get('expiresAt') or 0)
-    except (TypeError, ValueError):
-        expires_at = 0
+    expires_at = wb2api.account_expiry(auth.get('expiresAt'))
     return {
         '_risk_auth_dir': str(directory or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
@@ -1627,7 +1624,7 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
         'nickname': str(acct.get('nickname') or ''),
         'enterprise_id': acct.get('enterpriseId', ''),
         'domain': auth.get('domain', ''),
-        'realm': auth.get('realm'),
+        'realm': raw.get('realm') or auth.get('realm'),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
         'proxy_session': str(raw.get('proxy_session') or ''),
@@ -2724,51 +2721,31 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
     """
     try:
         raw = _load(filename, base_dir)
-    except HTTPException as exc:
-        return {'ok': False, 'message': str(exc.detail), 'nickname': '',
+    except (HTTPException, OSError) as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else '账号文件读取失败'
+        return {'ok': False, 'message': str(detail), 'nickname': '',
                 'uid': '', 'expires_at': None}
-    acct = raw.get('account') or {}
-    auth = raw.get('auth') or {}
-    nickname = str(acct.get('nickname') or '')
-    uid = str(acct.get('uid') or '')
-    if not auth.get('accessToken'):
+    payload = renew._account_payload(raw, base_dir)
+    nickname = payload['nickname']
+    uid = str(payload['uid'] or '')
+    if not payload['access_token']:
         return {'ok': False, 'message': '该账号无有效 accessToken', 'nickname': nickname,
                 'uid': uid, 'expires_at': None}
-    if not str(auth.get('refreshToken') or '').strip():
+    if not str(payload['refresh_token'] or '').strip():
         return {'ok': False, 'message': '该账号没有 refreshToken —— 只能重新扫码或登录',
                 'nickname': nickname, 'uid': uid, 'expires_at': None}
 
-    ok, message, fields = await tencent.refresh_token({
-        '_risk_auth_dir': str(base_dir),
-        'access_token': auth.get('accessToken', ''),
-        'refresh_token': auth.get('refreshToken', ''),
-        'uid': uid,
-        'enterprise_id': acct.get('enterpriseId', ''),
-        'domain': auth.get('domain', ''),
-        'realm': auth.get('realm'),
-        'device_token': str(raw.get('device_token') or ''),
-        # v1.0.78 起：刷新要带上该账号的线路（proxy），否则走默认出口，
-        # 与账号绑定的线路不一致可能被风控当成异常来源。
-        'proxy': str(raw.get('proxy') or ''),
-    })
+    # _load 允许沿用停用/启用前的文件名，写回也必须落到实际读到的文件。
+    if not (base_dir / filename).exists():
+        alternate = (filename.removesuffix('.disabled') if filename.endswith('.disabled')
+                     else filename + '.disabled')
+        if (base_dir / alternate).exists():
+            filename = alternate
+    ok, message, fields = await renew.refresh_and_save(filename, base_dir, payload)
     if not ok:
         return {'ok': False, 'message': message, 'nickname': nickname,
                 'uid': uid, 'expires_at': None}
 
-    try:
-        tencent.update_auth_tokens(filename, fields, base_dir)
-    except (ValueError, FileNotFoundError, OSError) as exc:
-        # 刷新成功但写不进去：如实说清。**不能报成功**——用户以为续期了，
-        # 而磁盘上还是旧 token，重启后又变回过期状态，比直接失败更难查。
-        return {'ok': False,
-                'message': f'{message}，但写入账号文件失败：{exc}（有效期未保存）',
-                'nickname': nickname, 'uid': uid, 'expires_at': None}
-    # 刷新成功证明 refreshToken 仍有效、会话已恢复：清掉「登录态失效（需重登）」
-    # 标记（issue #546），否则账号已经能用、列表却还挂着旧徽章。
-    try:
-        creditsvc.clear_session_dead(uid)
-    except Exception:  # noqa: BLE001
-        pass
     return {'ok': True, 'message': message, 'nickname': nickname,
             'uid': uid, 'expires_at': fields.get('expires_at')}
 

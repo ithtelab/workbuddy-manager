@@ -37,8 +37,7 @@ from typing import AsyncIterator
 import httpx
 
 from .. import config, upstreamsvc
-from . import credits as creditsvc, realm as realmsvc, tencent, wb2api
-from .filelock import file_lock
+from . import credits as creditsvc, realm as realmsvc, renew, tencent, wb2api
 
 logger = logging.getLogger('workbuddy.grouppool')
 
@@ -185,51 +184,54 @@ def _load_group_accounts(auth_dir: Path) -> list[dict]:
             raw = json.loads(path.read_text(encoding='utf-8'))
         except Exception:  # noqa: BLE001
             continue
-        if not isinstance(raw, dict):
-            continue
-        nested_acct = raw.get('account') if isinstance(raw.get('account'), dict) else {}
-        nested_auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
-
-        uid = str(nested_acct.get('uid') or raw.get('uid') or '').strip()
-        access_token = str(nested_auth.get('accessToken') or raw.get('accessToken')
-                           or raw.get('access_token') or '').strip()
-        refresh_token = str(nested_auth.get('refreshToken') or raw.get('refreshToken')
-                            or raw.get('refresh_token') or '').strip()
-        if not uid or (not access_token and not refresh_token):
-            continue
-        try:
-            expires_at = int(nested_auth.get('expiresAt') or raw.get('expiresAt')
-                             or raw.get('expires_at') or 0)
-        except (TypeError, ValueError):
-            expires_at = 0
-        domain = str(nested_auth.get('domain') or raw.get('domain') or '').strip()
-        explicit_realm = str(raw.get('realm') or nested_auth.get('realm') or '').strip()
-        acct_realm = realmsvc.realm_of({'realm': explicit_realm, 'domain': domain})
-        nickname = str(nested_acct.get('nickname') or raw.get('nickname') or '').strip()
-        enterprise_id = str(nested_acct.get('enterpriseId') or raw.get('enterpriseId')
-                            or raw.get('enterprise_id') or '').strip()
-        out.append({
-            'file': path.name,
-            'path': path,
-            'uid': uid,
-            'nickname': nickname,
-            'enterprise_id': enterprise_id,
-            'access_token': access_token,
-            'refresh_token': refresh_token,
-            'expires_at': expires_at,
-            'domain': domain,
-            'realm': acct_realm,
-            'proxy': str(raw.get('proxy') or '').strip(),
-            'proxy_session': str(raw.get('proxy_session') or '').strip(),
-            'device_token': str(raw.get('device_token') or '').strip(),
-            # 与其它直连腾讯的路径同口径：带目录后，refresh_token 与出站客户端
-            # 都能检查「保护性暂停」，不会绕过账号预警继续发请求。
-            # 分组账号不在上游实例里，风险状态只能读本端表（不发 /status 探测）。
-            '_risk_auth_dir': str(auth_dir),
-            '_risk_cached': True,
-            'pick_weight': _pick_weight(raw.get('weight')),
-        })
+        acct = _parse_group_account(path, raw)
+        if acct:
+            out.append(acct)
     return out
+
+
+def _parse_group_account(path: Path, raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    nested_acct = raw.get('account') if isinstance(raw.get('account'), dict) else {}
+    nested_auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+
+    uid = str(nested_acct.get('uid') or raw.get('uid') or '').strip()
+    access_token = str(nested_auth.get('accessToken') or raw.get('accessToken')
+                       or raw.get('access_token') or '').strip()
+    refresh_token = str(nested_auth.get('refreshToken') or raw.get('refreshToken')
+                        or raw.get('refresh_token') or '').strip()
+    if not uid or (not access_token and not refresh_token):
+        return None
+    expires_at = wb2api.account_expiry(nested_auth.get('expiresAt') or raw.get('expiresAt')
+                                      or raw.get('expires_at'))
+    domain = str(nested_auth.get('domain') or raw.get('domain') or '').strip()
+    explicit_realm = str(raw.get('realm') or nested_auth.get('realm') or '').strip()
+    acct_realm = realmsvc.realm_of({'realm': explicit_realm, 'domain': domain})
+    nickname = str(nested_acct.get('nickname') or raw.get('nickname') or '').strip()
+    enterprise_id = str(nested_acct.get('enterpriseId') or raw.get('enterpriseId')
+                        or raw.get('enterprise_id') or '').strip()
+    return {
+        'file': path.name,
+        'path': path,
+        'uid': uid,
+        'nickname': nickname,
+        'enterprise_id': enterprise_id,
+        'access_token': access_token,
+        'refresh_token': refresh_token,
+        'expires_at': expires_at,
+        'domain': domain,
+        'realm': acct_realm,
+        'proxy': str(raw.get('proxy') or '').strip(),
+        'proxy_session': str(raw.get('proxy_session') or '').strip(),
+        'device_token': str(raw.get('device_token') or '').strip(),
+        # 与其它直连腾讯的路径同口径：带目录后，refresh_token 与出站客户端
+        # 都能检查「保护性暂停」，不会绕过账号预警继续发请求。
+        # 分组账号不在上游实例里，风险状态只能读本端表（不发 /status 探测）。
+        '_risk_auth_dir': str(path.parent),
+        '_risk_cached': True,
+        'pick_weight': _pick_weight(raw.get('weight')),
+    }
 
 
 def _extract_sticky_key(body: dict) -> str:
@@ -505,7 +507,7 @@ def _classify_failure(
 
         # 4) 鉴权拒绝 / 会话失效 / 403 WAF / 5xx 服务端异常 → 软冷却并换号
         if (status_code in (401, 403, 404) or status_code >= 500
-                or code_str in ('12153', '14017')):
+                or code_str in ('12153', '14017', 'refresh_failed')):
             cooldown = _DEFAULT_SERVER_COOLDOWN if status_code >= 500 else _DEFAULT_SOFT_COOLDOWN
             rt.cool_until = max(rt.cool_until, now + cooldown)
             rt.cool_reason = f'upstream {code_str or status_code}'
@@ -545,46 +547,31 @@ async def _account_paused(acct: dict) -> bool:
 
 async def _try_refresh_account_token(acct: dict) -> bool:
     """用账号自带的 refreshToken 续期并原子写回本分组目录。"""
-    rt_val = str(acct.get('refresh_token') or '').strip()
-    if not rt_val:
+    path = acct.get('path')
+    if not isinstance(path, Path) or path.is_symlink() or not acct.get('refresh_token'):
         return False
     try:
-        ok, _msg, refreshed = await tencent.refresh_token(acct)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning('分组账号令牌自动续期失败 uid=%s: %s', acct.get('uid', '')[:8], exc)
+        # 对话返回 401 时，另一请求可能已完成轮换并退出了在途表。
+        # 只接受同一账号、同一版本且尚未过期的新凭证，不能重发手上的旧令牌。
+        raw = wb2api.read_account_file(path.name, path.parent)
+        current = _parse_group_account(path, raw)
+        if not current or current['uid'] != acct['uid'] or current['realm'] != acct['realm']:
+            return False
+        if not tencent.same_credentials(raw, acct):
+            if not current['access_token'] or current['access_token'] == acct['access_token']:
+                return False
+            if 0 < current['expires_at'] <= time.time() or await _account_paused(current):
+                return False
+            acct.update(current)
+            return True
+
+        ok, _msg, fields = await renew.refresh_and_save(path.name, path.parent, current)
+        if ok:
+            acct.update(fields)
+        return ok
+    except (ValueError, OSError) as exc:
+        logger.warning('分组账号令牌自动续期失败 uid=%s: %s', acct.get('uid', '')[:8], type(exc).__name__)
         return False
-    if not ok or not isinstance(refreshed, dict):
-        return False
-    new_at = str(refreshed.get('access_token') or '').strip()
-    if not new_at:
-        return False
-    new_rt = str(refreshed.get('refresh_token') or rt_val).strip()
-    new_exp = int(refreshed.get('expires_at') or 0)
-    new_domain = str(refreshed.get('domain') or '').strip()
-    acct['access_token'] = new_at
-    acct['refresh_token'] = new_rt
-    if new_exp > 0:
-        acct['expires_at'] = new_exp
-    if new_domain:
-        acct['domain'] = new_domain
-    path = acct.get('path')
-    if isinstance(path, Path) and path.is_file() and not path.is_symlink():
-        try:
-            with file_lock(path):
-                raw = json.loads(path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict):
-                    auth_obj = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
-                    auth_obj['accessToken'] = new_at
-                    auth_obj['refreshToken'] = new_rt
-                    if new_exp > 0:
-                        auth_obj['expiresAt'] = new_exp
-                    if new_domain:
-                        auth_obj['domain'] = new_domain
-                    raw['auth'] = auth_obj
-                    tencent._atomic_write_json(path, raw)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning('写回分组账号新令牌失败 file=%s: %s', path.name, exc)
-    return True
 
 
 class _GroupResponse:
@@ -858,7 +845,7 @@ class GroupPoolClient:
             if (acct['expires_at'] > 0 and now >= acct['expires_at']) or not acct['access_token']:
                 refreshed_once = True
                 if not await _try_refresh_account_token(acct):
-                    _classify_failure(gkey, uid, bare_model, 401, '12153', 'token expired and refresh failed')
+                    _classify_failure(gkey, uid, bare_model, 0, 'refresh_failed', 'token expired and refresh failed')
                     all_model_missing = False
                     last_error_msg = f'分组账号 {label} 令牌已过期且自动续期失败'
                     continue

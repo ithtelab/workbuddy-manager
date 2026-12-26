@@ -61,8 +61,31 @@ def _safe_file(filename: str, auth_dir: Path | None = None) -> Path:
     return target
 
 
+def _read_account_json(path: Path) -> dict:
+    """坏文件只影响自身，不能让整组列表或续期巡检中断。"""
+    if path.is_symlink():
+        raise ValueError('账号文件不能是符号链接')
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(raw, dict) or any(
+        raw.get(key) is not None and not isinstance(raw[key], dict) for key in ('account', 'auth')
+    ):
+        raise ValueError('账号文件格式异常')
+    return raw
+
+
 def read_account_file(filename: str, auth_dir: Path | None = None) -> dict:
-    return json.loads(_safe_file(filename, auth_dir).read_text(encoding='utf-8'))
+    return _read_account_json(_safe_file(filename, auth_dir))
+
+
+def account_expiry(value: object) -> int:
+    """Unix 秒，缺失或超出可表示的日期范围时返回 0（未知）。"""
+    if isinstance(value, bool):
+        return 0
+    try:
+        exp = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return exp if 0 < exp <= 253402300799 else 0  # 9999-12-31 23:59:59 UTC
 
 
 def set_account_proxy(filename: str, proxy: str, auth_dir: Path | None = None) -> dict:
@@ -322,13 +345,15 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     files += sorted(base.glob('workbuddy*.json.disabled'))
     for path in files:
         try:
-            raw = json.loads(path.read_text(encoding='utf-8'))
+            raw = _read_account_json(path)
         except Exception:
             continue
         acct = raw.get('account', {}) or {}
         auth = raw.get('auth', {}) or {}
-        exp = int(auth.get('expiresAt', 0) or 0)
+        exp = account_expiry(auth.get('expiresAt'))
         token = str(auth.get('accessToken') or '')
+        realm = realm_of({'realm': str(raw.get('realm') or auth.get('realm') or ''),
+                          'domain': str(auth.get('domain') or '')})
 
         # 上游 `Parse` 明确拒绝的情形：accessToken 为空时直接返回
         # `parse_error: missing accessToken`，`LoadDir` 随即静默跳过该文件
@@ -363,7 +388,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 旧的 proxy_pool（一个账号挂多条线路）已废弃，不再透传。
                 'proxy_session': str(raw.get('proxy_session') or ''),
                 'uid': str(acct.get('uid', '')),
-                'nickname': acct.get('nickname') or '未命名',
+                'nickname': str(acct.get('nickname') or '未命名'),
                 'enterprise_id': acct.get('enterpriseId', '') or '',
                 'expires_at': exp,
                 # expiresAt=0 is an unknown expiry, not an already expired token.
@@ -376,8 +401,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 账号所属版本（cn / global）。上游据此路由到不同上游，
                 # 管理端据此做视图过滤与端点分派；存量文件无 realm 字段时
                 # 按 domain 回退，domain 也为空则判 cn（行为与升级前一致）
-                'realm': realm_of({'realm': raw.get('realm') or auth.get('realm'),
-                                   'domain': auth.get('domain')}),
+                'realm': realm,
                 'domain': str(auth.get('domain') or ''),
                 # 手写权重（issue #187）：0 = 未设置（上游按 1.0 处理）。
                 # 原样给出，不做钳制——界面要按文件里的真实值回显，
@@ -392,9 +416,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 2026-12-16 抓包）；企业账号（enterpriseId 非空）没有个人成长体系：
                 # 签到端点恒返回 400 code=10001「企业账号不支持该操作」（实测 2026-10-18）。
                 # 这里把企业账号置 False，面板不渲染签到按钮、定时任务也不发起请求。
-                'checkin_supported': not str(acct.get('enterpriseId') or '').strip() and supports_checkin(
-                    realm_of({'realm': raw.get('realm') or auth.get('realm'),
-                              'domain': auth.get('domain')})),
+                'checkin_supported': not str(acct.get('enterpriseId') or '').strip() and supports_checkin(realm),
                 'source': 'file',
                 # 已知上游不会加载该文件时的原因（空 = 没发现明显问题）。
                 # 目前只覆盖「accessToken 为空」这一条——那是上游 `Parse`
