@@ -1,5 +1,7 @@
 {
   "risk": {
+    "empty": "No warnings need attention.",
+    "emptyHistory": "No warnings recorded.",
     "pausedCount": "Currently safety-paused: {n}",
     "noNewPauses": "These are historical or recovered events. No accounts are currently safety-paused by these warnings.",
     "acknowledged": "Warnings acknowledged. No account pause state was changed.",

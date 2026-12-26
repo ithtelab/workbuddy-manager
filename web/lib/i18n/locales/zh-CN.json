@@ -1,5 +1,7 @@
 {
   "risk": {
+    "empty": "当前没有需要处理的预警",
+    "emptyHistory": "暂无预警记录",
     "pausedCount": "当前保护性暂停：{n}",
     "noNewPauses": "以下是历史或已恢复的记录，当前没有账号因这些预警被保护性暂停。",
     "acknowledged": "预警已确认；没有更改任何账号的暂停状态。",
