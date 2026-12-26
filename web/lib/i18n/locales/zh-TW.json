@@ -1,5 +1,7 @@
 {
   "risk": {
+    "empty": "目前沒有需要處理的預警",
+    "emptyHistory": "暫無預警紀錄",
     "pausedCount": "目前保護性暫停：{n}",
     "noNewPauses": "以下為歷史或已恢復的紀錄，目前沒有帳號因這些預警而保護性暫停。",
     "acknowledged": "已確認預警；未變更任何帳號的暫停狀態。",

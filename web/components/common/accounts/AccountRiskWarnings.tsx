@@ -1,8 +1,8 @@
 'use client';
 
-import {useEffect, useState} from 'react';
+import {useEffect, useId, useRef, useState} from 'react';
 import Link from 'next/link';
-import {ChevronDown, ChevronUp, ShieldAlert} from 'lucide-react';
+import {ChevronDown, ShieldAlert} from 'lucide-react';
 import {accountRiskApi, errText} from '@/lib/api';
 import {taskLogResultText} from '@/lib/tasklog-text';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -39,101 +39,125 @@ function operationLabel(op: string, t: (key: string) => string): string {
   }
 }
 
-export function AccountRiskWarnings({
-  upstreamId = null,
-  allGroups = false,
-  activeOnly = false,
-  hideLowPriority = false,
-}: {
-  upstreamId?: number | null;
-  allGroups?: boolean;
-  /**
-   * 仅在存在「当前保护性暂停」或「未确认的新预警（非安装前历史回填）」时渲染。
-   * 用于仪表盘 / 账号页：没有待处理异常时不占页头，一旦触发新预警或
-   * 发生限流暂停就能第一时间看到；确认后且无活跃暂停即自动收走。
-   * 过滤在服务端 SQL 完成（`active_only`），不依赖客户端截断 200 行。
-   */
-  activeOnly?: boolean;
-  /** 仪表盘隐藏 `taskrun` 5xx 等低级记录；账号页保持可见。 */
-  hideLowPriority?: boolean;
-}) {
+/** 仅在主动展开时加载。换版本、换人或关闭后不保留旧列表。 */
+export function AccountRiskReview() {
+  const t = useT();
+  const {realm} = useRealm();
+  const {verifiedUsername, isAdmin} = useAuth();
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  return (
+    <div className="min-w-0 rounded-[20px] bg-muted">
+      <button
+        type="button"
+        data-slot="risk-review-toggle"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex w-full items-center gap-2 rounded-[20px] px-3.5 py-3 text-left text-sm font-medium hover:bg-foreground/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+      >
+        <ShieldAlert className="size-4 shrink-0" />
+        <span>{t('risk.title')}</span>
+        <span className="ml-auto hidden text-xs font-normal text-muted-foreground sm:block">{t('risk.details')}</span>
+        <ChevronDown className={`ml-auto size-4 shrink-0 sm:ml-0 ${open ? 'rotate-180' : ''}`} />
+      </button>
+      <div id={panelId} hidden={!open}>
+        {open && <AccountRiskWarnings key={JSON.stringify([realm, verifiedUsername, isAdmin])} />}
+      </div>
+    </div>
+  );
+}
+
+function AccountRiskWarnings() {
   const {realm} = useRealm();
   const {isAdmin} = useAuth();
   const t = useT();
   const [history, setHistory] = useState(false);
-  /** 折叠偏好：'1' 收起 / '0' 展开 / null 还没选过。默认在「没有账号被暂停」时收起。 */
-  const [foldPref, setFoldPref] = useState<string | null>(null);
-  useEffect(() => {
-    try { setFoldPref(window.localStorage.getItem('wb.account-risk.collapsed')); } catch { /* 读不到按未选处理 */ }
-  }, []);
   const [busy, setBusy] = useState(false);
-  const {values, errors, reload} = useAsyncAll(
-    {warnings: () => accountRiskApi.list(
-      realm, upstreamId, allGroups, activeOnly ? false : history, activeOnly,
-    )},
-    [realm, upstreamId, allGroups, activeOnly, history],
+  const action = useRef<AbortController | null>(null);
+  useEffect(() => () => action.current?.abort(), []);
+  const {values, errors, isInitialLoading, isRefreshing, reload} = useAsyncAll(
+    {warnings: () => accountRiskApi.list(realm, null, true, history)},
+    [realm, history],
   );
-  useHeartbeat(reload, 30000);
+  useHeartbeat(() => {
+    if (!action.current) void reload();
+  }, 30000);
   const data = values.warnings;
   const failed = !!errors.warnings || !!data?.failed_groups?.length;
-  const rawItems = data?.items ?? [];
-  const items = hideLowPriority ? rawItems.filter((x) => x.severity !== 'info') : rawItems;
-  const pausedCount = new Set(items.filter((x) => x.paused === true).map((x) => `${x.group}:${x.uid}`)).size;
-  // 接口失败时必须显示出来（带重试），不能因为 items 为空就把整条预警栏隐藏——
-  // 用户会以为「当前没有任何预警」，而实际上只是没取到。
-  if (!items.length && !data?.total && !failed) return null;
-  /** 没被暂停时默认收起：列表里多为非暂停类异常记录（旅行领奖 500、签到 429…），
-   *  默认一行顶栏即可提醒运维处理或确认；真有账号被暂停才默认展开。
-   *  加载失败时强制展开，否则错误行藏在折叠区里看不见。 */
-  const fold = failed ? false : (foldPref === null ? pausedCount === 0 : foldPref === '1');
-  function toggleFold() {
-    const next = !fold;
-    setFoldPref(next ? '1' : '0');
-    try { window.localStorage.setItem('wb.account-risk.collapsed', next ? '1' : '0'); } catch { /* 写不进去只影响下次默认 */ }
-  }
+  const items = data?.items ?? [];
+  const distinct = (pausedOnly: boolean) => new Set(
+    items.filter((item) => !pausedOnly || item.paused === true)
+      .map((item) => JSON.stringify([item.group, item.uid])),
+  ).size;
+  const pending = items.filter((item) => !item.acknowledged);
+  const disabled = busy || isInitialLoading || isRefreshing || !!errors.warnings;
 
-  async function resume(id: string) {
-    setBusy(true);
-    try { await accountRiskApi.resume(id); await reload(); notify.ok(t('risk.resumed')); }
-    catch (e) { notify.err(errText(e)); }
-    finally { setBusy(false); }
-  }
-
-  async function acknowledge() {
+  // 只处理点击时可见的记录。切换身份、版本或离开页面后中止剩余操作。
+  async function applyAction(resumeId?: string) {
+    if (!isAdmin || disabled || action.current) return;
+    const current = new AbortController();
+    action.current = current;
     setBusy(true);
     try {
-      for (const item of items.filter((item) => !item.acknowledged)) await accountRiskApi.acknowledge(item.id);
-      await reload();
-      notify.ok(t('risk.acknowledged'));
-    } catch (e) { notify.err(errText(e)); }
-    finally { setBusy(false); }
+      if (resumeId) {
+        await accountRiskApi.resume(resumeId);
+      } else {
+        for (const item of pending) {
+          if (current.signal.aborted) return;
+          await accountRiskApi.acknowledge(item.id);
+        }
+      }
+      if (!current.signal.aborted) notify.ok(t(resumeId ? 'risk.resumed' : 'risk.acknowledged'));
+    } catch (e) {
+      if (!current.signal.aborted) notify.err(errText(e));
+    } finally {
+      if (!current.signal.aborted) {
+        // 批量确认可能有部分成功，失败后同样需要刷新。
+        await reload();
+        action.current = null;
+        if (!current.signal.aborted) setBusy(false);
+      }
+    }
   }
 
   return (
-    <section aria-label={t('risk.title')} className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm">
-      <div className="flex flex-wrap items-center gap-2">
-        <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
-        <h2 className="font-semibold">{t('risk.title')}</h2>
-        <span className="text-xs text-muted-foreground">{t('risk.count', {n: new Set(items.map((x) => `${x.group}:${x.uid}`)).size})}</span>
-        {!failed && <span className="text-xs font-medium">{t('risk.pausedCount', {n: pausedCount})}</span>}
-        {isAdmin && items.some((x) => !x.acknowledged) && (
-          <Button variant="outline" size="sm" className="ml-auto" disabled={busy} onClick={acknowledge}>{t('risk.acknowledge')}</Button>
+    <section aria-label={t('risk.title')} aria-busy={busy || isRefreshing || isInitialLoading}
+             className="min-w-0 space-y-3 px-3.5 pb-3.5 text-xs leading-5 [overflow-wrap:anywhere]">
+      <p className="text-muted-foreground">{t('risk.explanation')}</p>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <label className="inline-flex min-h-8 items-center gap-2">
+          <input type="checkbox" disabled={busy} checked={history} onChange={(e) => setHistory(e.target.checked)} />
+          {t('risk.history')}
+        </label>
+        {isAdmin && pending.length > 0 && (
+          <Button type="button" variant="outline" size="sm" className="h-auto min-h-9 whitespace-normal sm:ml-auto"
+                  disabled={disabled || failed} onClick={() => void applyAction()}>
+            {t('risk.acknowledge')}
+          </Button>
         )}
-        <Button variant="ghost" size="sm" className={isAdmin && items.some((x) => !x.acknowledged) ? '' : 'ml-auto'}
-                aria-expanded={!fold} onClick={toggleFold}>
-          {fold ? <ChevronDown className="mr-1 h-3.5 w-3.5" /> : <ChevronUp className="mr-1 h-3.5 w-3.5" />}
-          {t(fold ? 'risk.expand' : 'risk.collapse')}
-        </Button>
       </div>
-      {!fold && (<>
-        <p className="mt-2 text-xs leading-5 text-muted-foreground">{t('risk.explanation')}</p>
-        {!failed && pausedCount === 0 && items.every((x) => x.paused === false) && <p className="mt-2 text-xs font-medium">{t('risk.noNewPauses')}</p>}
-        {failed && <p role="alert" className="mt-2 text-xs text-red-600">{t('risk.loadFailed')} <Button variant="link" size="sm" onClick={reload}>{t('state.retry')}</Button></p>}
-        {!activeOnly && (
-          <label className="mt-2 flex items-center gap-2 text-xs"><input type="checkbox" checked={history} onChange={(e) => setHistory(e.target.checked)} />{t('risk.history')}</label>
-        )}
-        {items.length > 0 && (
-          <ul className="mt-2 max-h-72 space-y-2 overflow-y-auto">
+      {failed && (
+        <p role="alert" className="text-destructive">
+          {t('risk.loadFailed')} <Button type="button" variant="link" size="sm" disabled={busy || isRefreshing}
+                                        onClick={() => void reload()}>{t('state.retry')}</Button>
+        </p>
+      )}
+      {isInitialLoading ? (
+        <p role="status">{t('common.loading')}</p>
+      ) : !failed && items.length === 0 ? (
+        <p role="status" className="rounded-xl bg-background/70 p-3">{t(history ? 'risk.emptyHistory' : 'risk.empty')}</p>
+      ) : null}
+      {items.length > 0 && (
+        <>
+          {!failed && (
+            <div className="flex flex-wrap gap-x-4 gap-y-1 font-medium">
+              <span>{t('risk.count', {n: distinct(false)})}</span>
+              <span>{t('risk.pausedCount', {n: distinct(true)})}</span>
+            </div>
+          )}
+          {!failed && items.every((item) => item.paused === false) && <p>{t('risk.noNewPauses')}</p>}
+          <ul className="max-h-80 space-y-2 overflow-y-auto">
             {items.map((item) => {
               const translated = (item.detail_cn || item.detail)
                 ? taskLogResultText({message_cn: item.detail_cn, message: item.detail})
@@ -169,15 +193,22 @@ export function AccountRiskWarnings({
                   )}
                   {item.paused === true && !item.needs_review && <div>{t('risk.retryAt')} {fmtDateTime(item.pause_until)}</div>}
                   {item.needs_review && <div>{t('risk.repeatCount', {n: item.failures})}</div>}
-                  {isAdmin && item.paused === true && item.needs_review && <Button variant="outline" size="sm" className="mt-1" disabled={busy} onClick={() => resume(item.id)}>{t('risk.resume')}</Button>}
+                  {isAdmin && item.paused === true && item.needs_review && (
+                    <Button type="button" variant="outline" size="sm" className="mt-1 h-auto min-h-9 whitespace-normal"
+                              disabled={disabled} onClick={() => void applyAction(item.id)}>
+                        {t('risk.resume')}
+                      </Button>
+                    )}
                   {item.action_error && <p className="text-red-600">{t('risk.pauseFailed')} ({item.action_error})</p>}
                 </li>
               );
             })}
           </ul>
-        )}
-        <p className="mt-2 text-xs text-muted-foreground">{t('risk.recovery')} <Link href="/accounts" className="underline">{t('risk.accounts')}</Link></p>
-      </>)}
+        </>
+      )}
+      <p className="text-muted-foreground">
+        {t('risk.recovery')} <Link href="/accounts" className="underline">{t('risk.accounts')}</Link>
+      </p>
     </section>
   );
 }

@@ -87,6 +87,8 @@ def initialize() -> int:
                 db.execute(f'ALTER TABLE account_risk_events ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0')
         if 'detail' not in columns:
             db.execute("ALTER TABLE account_risk_events ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
+        db.execute('CREATE INDEX IF NOT EXISTS idx_risk_scope_realm_ts '
+                   'ON account_risk_events(scope, realm, ts DESC, id)')
         enabled = db.get_setting('account_risk_enabled_at')
         if not isinstance(enabled, int) or enabled <= 0:
             enabled = int(time.time())
@@ -409,6 +411,28 @@ def _project_warnings(payload: dict, realm: str | None) -> dict:
     return {'items': items, 'failed_groups': payload['failed_groups'], 'total': total}
 
 
+def _warning_rows(scope: str, *, include_acknowledged: bool, active_only: bool):
+    """保护中的账号不受历史条数限制。普通记录先过滤再按版本各取一页。"""
+    now = int(time.time())
+    # 同一账号的旧记录也可能带着当前暂停标志，只有最后一次失败对应本次暂停。
+    current = ("operation='token_refresh' AND http_status=429 AND ts=last_failure_at "
+               "AND (needs_review=1 OR pause_until>?)")
+    queries = [f'SELECT * FROM account_risk_events WHERE scope=? AND {current}']
+    args: list = [scope, now]
+    filters = ''
+    if active_only or not include_acknowledged:
+        filters += ' AND acknowledged=0'
+    if active_only:
+        filters += ' AND historical=0'
+    # 在同一条语句中读取，确认或恢复操作不会造成两次查询之间的漏项、重复。
+    for realm in ('cn', 'global'):
+        queries.append(
+            'SELECT * FROM (SELECT * FROM account_risk_events WHERE scope=? AND realm=? '
+            f'AND NOT ({current}){filters} ORDER BY ts DESC, id LIMIT ?)')
+        args.extend((scope, realm, now, _WARNINGS_LIMIT))
+    return db.query(' UNION ALL '.join(queries), args)
+
+
 async def _collect_warnings(*, group_id: int | None, all_groups: bool,
                             include_acknowledged: bool, active_only: bool) -> dict:
     initialize()
@@ -432,17 +456,7 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
         local = {a['uid']: a for a in wb2api.list_auth_accounts(Path(scope))}
         for uid, account in pool.items():
             observe_pause(scope, {**local.get(uid, {}), **account})
-        where = ['scope=?']
-        args: list = [scope]
-        if active_only:
-            # 在 SQL 层先丢掉「已确认且未暂停」与历史回填行，避免每组拉 200 行
-            # 再在 Python 里筛。保护性暂停行即使已确认也保留（与页面语义一致）。
-            where.append("((acknowledged=0 AND historical=0) OR (operation='token_refresh' "
-                         "AND http_status=429 AND (needs_review=1 OR pause_until>?)))")
-            args.append(int(time.time()))
-        rows = db.query(
-            f"SELECT * FROM account_risk_events WHERE {' AND '.join(where)} "
-            f'ORDER BY ts DESC LIMIT {_WARNINGS_LIMIT}', args)
+        rows = _warning_rows(scope, include_acknowledged=include_acknowledged, active_only=active_only)
         seen_paused: set[str] = set()
         visible = []
         for row in rows:
@@ -467,7 +481,11 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
             if active:
                 seen_paused.add(row['uid'])
             visible.append((row, active, risk))
-        details = _backfill_details([row for row, _, _ in visible])
+        # 两个版本及全部暂停合并后可能超过一页，控制每批 SQL 参数数量。
+        details = {}
+        for start in range(0, len(visible), _WARNINGS_LIMIT):
+            batch = visible[start:start + _WARNINGS_LIMIT]
+            details.update(_backfill_details([row for row, _, _ in batch]))
         for row, active, risk in visible:
             detail = details.get(str(row['id']), '')
             nickname = str(local.get(row['uid'], {}).get('nickname') or row['nickname'] or row['uid'])
@@ -516,6 +534,15 @@ async def resume(ident: str) -> tuple[bool, str]:
         return False, '分组不可用'
     if row['operation'] != 'token_refresh' or row['http_status'] != 429:
         return False, '该预警不对应令牌刷新暂停'
+
+    def newer_pause() -> bool:
+        return db.query_one('''SELECT 1 FROM account_risk_events
+            WHERE scope=? AND uid=? AND last_failure_at>? LIMIT 1''',
+            (row['scope'], row['uid'], row['ts'])) is not None
+
+    changed = '保护暂停记录已变化，请刷新后重新复核'
+    if newer_pause():
+        return False, changed
     if not upstreamsvc.uses_local_group_pool(group):
         ok, message, _, payload = await wb2api.clear_refresh_risk(row['uid'], base_url=group['base_url'],
             api_key=upstreamsvc.forward_api_key(group))
@@ -523,8 +550,12 @@ async def resume(ident: str) -> tuple[bool, str]:
             return False, message
         if is_risk_pause(payload):
             return False, '暂停尚未解除'
-    db.execute('''UPDATE account_risk_events SET pause_until=0,needs_review=0,protection_active=0,failures=0
-        WHERE scope=? AND uid=?''', (row['scope'], row['uid']))
+    # 等待上游期间可能又收到一次限流，旧的复核不能覆盖较新的暂停。
+    with db._lock:
+        if newer_pause():
+            return False, changed
+        db.execute('''UPDATE account_risk_events SET pause_until=0,needs_review=0,protection_active=0,failures=0
+            WHERE scope=? AND uid=?''', (row['scope'], row['uid']))
     _clear_warnings_cache()
     accountcache.invalidate(group['id'])
     return True, ''
