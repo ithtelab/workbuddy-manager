@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import sys
 import unittest
 from pathlib import Path
@@ -35,6 +36,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server import config  # noqa: E402
 from server.services import wb2api  # noqa: E402
+
+
+# 测试域名的真实解析因本机 DNS、代理或离线环境而异。只替代解析结果，
+# 仍由正式的地址判定和请求逻辑决定能否发出请求。
+_PUBLIC_DNS = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('1.2.3.4', 0))]
 
 
 class InternalHostRejectionTest(unittest.TestCase):
@@ -61,11 +67,12 @@ class InternalHostRejectionTest(unittest.TestCase):
             )
 
     def test_allowed_hosts(self) -> None:
-        for h in self.ALLOWED:
-            self.assertIsNone(
-                wb2api._reject_internal_host(h),
-                f'{h} 是合法目标，不应被拦（否则自建/第三方 Redis 会被误伤）',
-            )
+        with mock.patch.object(socket, 'getaddrinfo', return_value=_PUBLIC_DNS):
+            for h in self.ALLOWED:
+                self.assertIsNone(
+                    wb2api._reject_internal_host(h),
+                    f'{h} 是合法目标，不应被拦（否则自建/第三方 Redis 会被误伤）',
+                )
 
     def test_empty_host_rejected(self) -> None:
         self.assertIsNotNone(wb2api._reject_internal_host(''))
@@ -110,6 +117,13 @@ class TestUpstashEndpointTest(unittest.TestCase):
             self.assertEqual(sent, [], f'{url} 竟然发出了请求：{sent}')
             self.assertIn('不允许探测', msg)
 
+    def test_mixed_dns_answers_never_requested(self) -> None:
+        answers = [*_PUBLIC_DNS, (socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('::1', 0, 0, 0))]
+        with mock.patch.object(socket, 'getaddrinfo', return_value=answers):
+            ok, _, sent = self._call('https://redis.example')
+        self.assertFalse(ok)
+        self.assertEqual(sent, [], '任一解析结果为内部地址时都不能发起 HTTP 请求')
+
     def test_public_target_is_actually_probed(self) -> None:
         """公网地址要照常探测 —— 修复不能把正常功能一起关掉。"""
         sent: list[str] = []
@@ -132,7 +146,8 @@ class TestUpstashEndpointTest(unittest.TestCase):
                 sent.append(u)
                 return _Resp()
 
-        with mock.patch.object(config, 'http_client', _Client):
+        with mock.patch.object(socket, 'getaddrinfo', return_value=_PUBLIC_DNS), \
+             mock.patch.object(config, 'http_client', _Client):
             ok, msg = asyncio.run(wb2api.test_upstash('https://us1-abc.upstash.io', 'tok'))
         self.assertTrue(ok, msg)
         self.assertEqual(len(sent), 1, '公网地址应正常探测')
@@ -243,7 +258,9 @@ class SelfHostedRedisProbeTest(unittest.TestCase):
 
     def test_私网地址不再被拦而是如实报连接结果(self) -> None:
         """不可达的私网地址：消息里不能再出现「不允许探测」。"""
-        ok, msg = self._probe('redis://10.255.255.1:6379')
+        with mock.patch.object(asyncio, 'open_connection', side_effect=ConnectionRefusedError) as connect:
+            ok, msg = self._probe('redis://10.255.255.1:6379')
+        connect.assert_awaited_once()
         self.assertFalse(ok)
         self.assertNotIn('不允许探测', msg, '私网自建 Redis 不该再被判定为非法目标')
         self.assertIn('无法连接', msg)

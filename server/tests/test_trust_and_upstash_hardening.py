@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,10 @@ class UpstashSavedTokenTest(unittest.TestCase):
         self._patch_http = mock.patch.object(config, 'http_client', RecordingClient)
         self._patch_cfg.start()
         self._patch_http.start()
+        # 和 HTTP 一起隔离 DNS，确保测试覆盖已保存 Token 的地址匹配规则。
+        self.enterContext(mock.patch.object(socket, 'getaddrinfo', return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('1.2.3.4', 0)),
+        ]))
 
     def tearDown(self) -> None:
         self._patch_http.stop()

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import datetime
+import importlib.util
 import json
 import os
 import sys
@@ -199,9 +200,18 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
 
         db._conn = None
         db.connect()
-        from server.main import app
+        # 静态路由在导入时注册。全套测试可能已在没有 web/out 的环境下导入
+        # server.main，这里单独加载应用，避免复用无 SPA 的路由或污染其他用例。
+        spec = importlib.util.spec_from_file_location(
+            'server._gateway_contract_app', Path(__file__).resolve().parents[1] / 'main.py')
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        cls.addClassCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(module)
         cls.key = keysvc.create_key(name='gateway-contract-test')['key']
-        cls.c = TestClient(app)
+        cls.c = TestClient(module.app)
+        cls.addClassCleanup(cls.c.close)
 
     @classmethod
     def tearDownClass(cls) -> None:
