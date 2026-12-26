@@ -353,12 +353,9 @@ def _text_of_parts(content: object) -> tuple[str, list[dict]]:
                 texts.append(text)
                 blocks.append({'type': 'text', 'text': text})
         elif kind in ('input_image', 'image_url'):
-            url = part.get('image_url') or part.get('url')
-            # Responses 允许 image_url 是字符串或 {url: ...}
-            if isinstance(url, dict):
-                url = url.get('url')
-            if isinstance(url, str) and url:
-                blocks.append({'type': 'image_url', 'image_url': {'url': url}})
+            image = gateway._image_part_to_openai(part)
+            if image is not None:
+                blocks.append(image)
     return '\n'.join(texts), blocks
 
 

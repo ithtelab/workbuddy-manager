@@ -28,6 +28,19 @@ class ImageNormalizeTest(unittest.TestCase):
         self.assertEqual(body['messages'][0]['content'][0]['image_url']['url'],
                          'data:image/png;base64,AA')
 
+    def test_image_detail_preserved_without_extra_fields(self) -> None:
+        for detail in ('low', 'high', 'auto', 'original'):
+            image = {'url': 'https://x.test/a.png', 'detail': detail}
+            part = {'type': 'image_url', 'image_url': image}
+            body = {'messages': [{'role': 'user', 'content': [part]}]}
+            self.assertEqual(gateway.normalize_chat_images(body), 0)
+            self.assertIs(body['messages'][0]['content'][0], part)
+
+        for invalid in ('unknown', {}, 123, False):
+            image = {'url': 'https://x.test/a.png', 'detail': invalid, 'extra': 1}
+            fixed = gateway._image_part_to_openai({'type': 'image_url', 'image_url': image})
+            self.assertEqual(fixed['image_url'], {'url': image['url']})
+
     def test_anthropic_base64_source(self) -> None:
         body = {'messages': [{'role': 'user', 'content': [
             {'type': 'image', 'source': {'type': 'base64',

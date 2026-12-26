@@ -558,9 +558,18 @@ def _image_part_to_openai(part: dict) -> dict | None:
         return ''
 
     if kind in ('input_image', 'image_url'):
-        url = _url_of(part.get('image_url')) or _url_of(part.get('url'))
+        source = part.get('image_url')
+        url = _url_of(source) or _url_of(part.get('url'))
         if url:
-            return {'type': 'image_url', 'image_url': {'url': url}}
+            # Chat 的 detail 在 image_url 内，Responses 的 input_image 则在外层。
+            # 只传标准档位，避免把对象里的任意附加字段带给上游。
+            image = {'url': url}
+            detail = source.get('detail') if isinstance(source, dict) else None
+            if detail is None:
+                detail = part.get('detail')
+            if detail in ('auto', 'low', 'high', 'original'):
+                image['detail'] = detail
+            return {'type': 'image_url', 'image_url': image}
         return None
     if kind == 'image':
         source = part.get('source')
