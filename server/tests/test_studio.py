@@ -348,6 +348,29 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(int(settled['settled']), 1, '下载成功即说明任务完成，要补记')
         self.assertEqual(settled['task_status'], 'completed')
 
+    def test_studio_rejects_mismatched_video_receipt_before_settlement_and_download(self) -> None:
+        hits = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            hits.append(request.url.path)
+            if request.method == 'POST':
+                return httpx.Response(200, json={'id': 'mine', 'status': 'queued'})
+            return httpx.Response(200, json={
+                'id': 'mine', 'task_id': 'other', 'status': 'completed', 'usage': {'credit': 2},
+            })
+
+        with self._upstream(handler):
+            self.client.post('/api/studio/videos', json={'model': 'minimax-video-h3', 'prompt': 'x'})
+            for path in ('/api/studio/videos/mine', '/api/studio/videos/mine/content'):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(response.json()['error']['code'], 'video_task_mismatch')
+                self.assertNotIn('other', response.text)
+        self.assertNotIn('/v1/videos/mine/content', hits)
+        self.assertIsNone(self._log('other'))
+        self.assertEqual(self._log('mine')['settled'], 0)
+        self.assertEqual(media._media_slots.total, 0)
+
     def test_video_task_rejects_unsafe_id(self) -> None:
         hits: list[httpx.Request] = []
 

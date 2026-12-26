@@ -411,8 +411,7 @@ async def studio_video_task(task_id: str, request: Request,
     try:
         async with config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5) as client:
             async with client.stream('GET', url, headers=headers) as resp:
-                payload, response_raw = await media._read_response_payload(
-                    resp, media.VIDEO_TASK_RESPONSE_MAX_BYTES)
+                payload, response_raw = await media._read_video_receipt(resp, task_id)
         latency = int((time.time() - started) * 1000)
         if resp.status_code < 400:
             if payload is None:
@@ -425,6 +424,8 @@ async def studio_video_task(task_id: str, request: Request,
         _note_studio_video_error(task_id, resp.status_code, latency, ip, ua,
                                  media._error_text(payload, response_raw))
         return media._error_response(resp, payload, response_raw)
+    except media._VideoTaskMismatch as exc:
+        return exc.response()
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
@@ -465,7 +466,7 @@ async def studio_video_content(task_id: str, request: Request,
         settled_before = db.studio_video_log_settled(task_id)
         if not settled_before:
             # 与公共 content 路由一致：先查任务拿 completed/failed 与 usage，
-            # 查询失败不阻断内容转发，成功下载仍可自愈补记 completed。
+            # 明确的任务号冲突会中止下载，普通查询失败仍可取成品。
             await media._query_video_task(client, upstream, None, ip, ua, task_id, studio=True)
             settled_before = db.studio_video_log_settled(task_id)
         req = client.build_request('GET', url, headers=headers)
@@ -473,6 +474,8 @@ async def studio_video_content(task_id: str, request: Request,
     except Exception as exc:  # noqa: BLE001
         media._media_slots.release(None)
         await client.aclose()
+        if isinstance(exc, media._VideoTaskMismatch):
+            return exc.response()
         return gateway._oai_error(f'上游不可用: {exc}' + gateway._upstream_hint(upstream),
                                   502, 'api_error', 'upstream_unavailable')
 
@@ -483,12 +486,13 @@ async def studio_video_content(task_id: str, request: Request,
         declared = 0
     if status_code >= 400:
         try:
-            payload, response_raw = await media._read_response_payload(
-                resp, media.VIDEO_TASK_RESPONSE_MAX_BYTES)
+            payload, response_raw = await media._read_video_receipt(resp, task_id)
             _note_studio_video_error(task_id, status_code,
                                      int((time.time() - started) * 1000), ip, ua,
                                      media._error_text(payload, response_raw))
             response = media._error_response(resp, payload, response_raw)
+        except media._VideoTaskMismatch as exc:
+            response = exc.response()
         except media._UpstreamPayloadTooLarge:
             response = gateway._oai_error('上游视频错误响应过大', 502, 'api_error', 'upstream_response_too_large')
         finally:
