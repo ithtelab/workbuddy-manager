@@ -22,15 +22,18 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-from server import db, keysvc  # noqa: E402
+from server import db, keysvc
+from server.tests.usage_db import UsageDatabaseTestCase
 
 
-class UsageAllowanceTest(unittest.TestCase):
+class UsageAllowanceTest(UsageDatabaseTestCase):
     def setUp(self) -> None:
+        super().setUp()
         db.connect()
         self.client = TestClient(self._app())
+        self.addCleanup(self.client.close)
 
     @staticmethod
     def _app():

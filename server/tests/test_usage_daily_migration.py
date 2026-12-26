@@ -19,14 +19,14 @@ from __future__ import annotations
 
 import sqlite3
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from server import config, db  # noqa: E402
-from server.routers import stats  # noqa: E402
+from server import config, db
+from server.routers import stats
+from server.tests.usage_db import UsageDatabaseTestCase
 
 # v1.0.33 之前建表 + 之后只 ADD COLUMN realm 的形态（issue #9 的真实库结构）
 _OLD_USAGE_DAILY = """
@@ -57,22 +57,7 @@ CREATE TABLE api_keys (
 """
 
 
-class LegacyUsageDailyMigrationTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self._orig = config.DB_PATH
-        config.DB_PATH = Path(self._tmp.name) / 'legacy.db'
-
-    def tearDown(self) -> None:
-        if db._conn is not None:
-            db._conn.close()
-        db._conn = None
-        config.DB_PATH = self._orig
-        try:
-            self._tmp.cleanup()
-        except PermissionError:
-            pass
-
+class LegacyUsageDailyMigrationTest(UsageDatabaseTestCase):
     def _make_legacy_db(self, rows: list[tuple] = ()) -> None:
         """建一个「v1.0.32 建表 + v1.0.33 只加了列」的旧库。"""
         conn = sqlite3.connect(config.DB_PATH)
@@ -119,7 +104,8 @@ class LegacyUsageDailyMigrationTest(unittest.TestCase):
     def test_bump_usage_works_after_migration(self) -> None:
         """核心回归：迁移后写入必须成功（issue #9 之前这里是静默失败）。"""
         self._make_legacy_db()
-        db.connect()
+        conn = db.connect()
+        self.assertTrue(config.DB_PATH.samefile(conn.execute('PRAGMA database_list').fetchone()[2]))
         db.bump_usage(1, 'glm-5.2', 10, 20, credit=0.5, realm='cn')
         row = db.query_one("SELECT requests, prompt_tokens, realm FROM usage_daily "
                            "WHERE model='glm-5.2'")
@@ -220,7 +206,7 @@ class LegacyUsageDailyMigrationTest(unittest.TestCase):
         self.assertEqual(got, {'a': 'cn', 'b': 'global'})
 
 
-class UsageHealthTest(unittest.TestCase):
+class UsageHealthTest(UsageDatabaseTestCase):
     """统计健康提示：暴露「今天有请求但统计为 0」这一异常组合。
 
     issue #9 最伤的地方是**静默**：统计写入是旁路（失败只记 warning、不影响
@@ -229,21 +215,8 @@ class UsageHealthTest(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self._orig = config.DB_PATH
-        config.DB_PATH = Path(self._tmp.name) / 'h.db'
-        db._conn = None
+        super().setUp()
         db.connect()
-
-    def tearDown(self) -> None:
-        if db._conn is not None:
-            db._conn.close()
-        db._conn = None
-        config.DB_PATH = self._orig
-        try:
-            self._tmp.cleanup()
-        except PermissionError:
-            pass
 
     def _log_today(self, n: int = 1) -> None:
         # 必须带 token：`_usage_health` 只数**本该累计用量**的日志
@@ -277,7 +250,7 @@ class UsageHealthTest(unittest.TestCase):
         """健康检查本身绝不能把统计接口带崩——它只是个提示。"""
         db._conn.close()
         db._conn = None
-        config.DB_PATH = Path(self._tmp.name) / 'nope' / 'x.db'
+        config.DB_PATH = config.DB_PATH.parent / 'nope' / 'x.db'
         h = stats._usage_health(db.day_of(), 0)
         self.assertIn('ok', h)
 
