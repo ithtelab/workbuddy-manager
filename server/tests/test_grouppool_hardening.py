@@ -12,6 +12,7 @@ from server import upstreamsvc
 class FailureClassificationTest(unittest.TestCase):
     def setUp(self) -> None:
         grouppool.reset_state()
+        self.addCleanup(grouppool.reset_state)
 
     def test_channel_check_is_request_level_not_ban(self) -> None:
         verdict = grouppool._classify_failure(
@@ -21,6 +22,24 @@ class FailureClassificationTest(unittest.TestCase):
         rt = grouppool._runtime_for('g', 'u')
         self.assertFalse(rt.disabled, '渠道校验不能永久禁用账号')
         self.assertEqual(rt.err_total, 0)
+
+    def test_request_id_is_not_a_model_error(self) -> None:
+        raw = '{"code":11133,"msg":"invalid schema","requestId":"a11102b"}'
+        verdict = grouppool._classify_failure('g', 'u', 'm', 400, 11133, raw)
+        self.assertEqual(verdict, 'client_error')
+        rt = grouppool._runtime_for('g', 'u')
+        self.assertEqual(rt.err_total, 0)
+        self.assertEqual(rt.model_blocks, {})
+
+    def test_structured_credit_code_takes_precedence_over_http_429(self) -> None:
+        raw = json.dumps({'error': {'message': json.dumps({'code': 14018, 'msg': 'credit exhausted'})}})
+        code, message = tencent._parse_error_body(raw, 429)
+        self.assertEqual((code, message), (14018, 'credit exhausted'))
+        verdict = grouppool._classify_failure('g', 'u', 'm', 429, code, raw)
+        self.assertEqual(verdict, 'rotate')
+        rt = grouppool._runtime_for('g', 'u')
+        self.assertIn('14018', rt.cool_reason)
+        self.assertEqual(rt.model_blocks, {})
 
     def test_console_11102_does_not_poison_model(self) -> None:
         verdict = grouppool._classify_failure(

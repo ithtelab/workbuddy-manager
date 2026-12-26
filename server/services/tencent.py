@@ -1860,12 +1860,30 @@ def _is_channel_check(code: object, raw: str) -> bool:
     low = raw.lower()
     return ('渠道校验' in raw or 'channel verification' in low or 'official client' in low)
 
+def _error_fields(error: dict, fallback: object = None) -> tuple[object, str]:
+    """读取实际业务码。OpenAI 错误的 message 还可能嵌着一层 {code,msg}。"""
+    code = error.get('code', fallback)
+    message = str(error.get('msg') or error.get('message') or '')
+    if message.lstrip().startswith('{'):
+        try:
+            nested = json.loads(message)
+        except (ValueError, RecursionError):
+            nested = None
+        if isinstance(nested, dict):
+            code = nested.get('code', code)
+            message = str(nested.get('msg') or nested.get('message') or message)
+    return code, message
+
+
 def _parse_error_body(raw: str, status: int) -> tuple[int | str, str]:
-    """错误响应可能是 {code,msg} 信封，也可能是纯文本。"""
+    """错误响应可能是 {code,msg}、OpenAI 错误信封或纯文本。"""
     try:
         env = json.loads(raw)
         if isinstance(env, dict):
-            return env.get('code', status), str(env.get('msg') or env.get('message') or '')
+            err = env.get('error')
+            code, message = _error_fields(err if isinstance(err, dict) else env,
+                                          env.get('code', status))
+            return code if isinstance(code, (int, str)) else status, message
     except Exception:  # noqa: BLE001
         pass
     return status, raw.strip()[:200]
@@ -2368,15 +2386,8 @@ def aggregate_chat_sse(
         if event.get('error') and not event.get('choices'):
             err = event['error']
             if isinstance(err, dict):
-                msg = str(err.get('message') or err.get('msg') or err)
-                code = err.get('code')
-                try:
-                    nested = json.loads(msg)
-                    if isinstance(nested, dict):
-                        code = nested.get('code', code)
-                        msg = str(nested.get('msg') or nested.get('message') or msg)
-                except ValueError:
-                    pass
+                code, msg = _error_fields(err)
+                msg = msg or str(err)
                 partial = bool(content_parts or reasoning_parts or tool_by_idx)
                 return None, {'code': code, 'message': msg, 'raw': payload,
                               'partial': partial}

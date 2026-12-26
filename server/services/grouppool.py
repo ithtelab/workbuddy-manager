@@ -65,6 +65,11 @@ _DEFAULT_SOFT_COOLDOWN = 60.0
 _DEFAULT_CREDIT_COOLDOWN = 300.0
 _DEFAULT_SERVER_COOLDOWN = 15.0
 _MODEL_MISSING_TTL = 600.0
+_MODEL_MISSING_REASON = '11102 model not available'
+_MODEL_RATE_REASON = '6004 model rate limit'
+# 消息解析、参数校验和工具历史错配均由请求体决定。即使出现在 200 SSE 的
+# 第一个错误事件中，也不能把合成的 502 当成账号故障去冷却整组（#440）。
+_CHAT_BAD_REQUEST_CODES = frozenset({'11101', '11133', '11148'})
 
 AGENTTOOL_BASE_CN = 'https://www.workbuddy.cn'
 AGENTTOOL_BASE_GLOBAL = 'https://www.workbuddy.ai'
@@ -458,12 +463,15 @@ def _classify_failure(
     # 该账号无此模型（11102）：仅屏蔽该模型，账号对其它模型仍健康。
     # `/console` 兜底路径的 11102 只说明这条路径没有该模型，不代表账号缺模型；
     # 不写模型负缓存、不喂连败，直接换下一个账号/路径（上游 0018/0031）。
-    if code_str == '11102' or '11102' in raw_text or 'service info not found' in low:
+    if code_str == '11102' or 'service info not found' in low:
         if bare_model and '/console' not in path:
             with _lock:
                 _runtime_for(gkey, uid).model_blocks[bare_model] = (
-                    now + _MODEL_MISSING_TTL, '11102 model not available')
+                    now + _MODEL_MISSING_TTL, _MODEL_MISSING_REASON)
         return 'model_missing'
+
+    if status_code == 400 and code_str in _CHAT_BAD_REQUEST_CODES:
+        return 'client_error'
 
     with _lock:
         rt = _runtime_for(gkey, uid)
@@ -472,10 +480,10 @@ def _classify_failure(
         rt.last_err = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
 
         # 1) 模型级 / 账号级限流（6004 / 429）
-        if status_code == 429 or code_str == '6004':
+        if (status_code == 429 and code_str != '14018') or code_str == '6004':
             until = _parse_reset_until(raw_text, now)
             if bare_model and code_str == '6004':
-                rt.model_blocks[bare_model] = (until, '6004 model rate limit')
+                rt.model_blocks[bare_model] = (until, _MODEL_RATE_REASON)
             else:
                 rt.cool_until = max(rt.cool_until, until)
                 rt.cool_reason = '429 rate limit'
@@ -665,6 +673,57 @@ def _oai_err_response(
     )
 
 
+def _cached_model_error(
+    gkey: str, accounts: list[dict], target_realm: str, bare_model: str,
+) -> _GroupResponse | None:
+    """同版本全组仅因同一模型限制被跳过时，保持第一次的 404/429。
+
+    在任务占满、停用、整号冷却、版本不匹配或多种原因混杂时保留通用 503。
+    不向客户端返回账号标识、分组名或数量。
+    """
+    now = time.time()
+    reasons: set[str] = set()
+    with _lock:
+        for acct in accounts:
+            if acct['realm'] != target_realm:
+                continue
+            rt = _runtime_for(gkey, acct['uid'])
+            block = rt.model_blocks.get(bare_model)
+            if (not block or block[0] <= now or not rt.healthy_for_model(now, '')
+                    or rt.in_flight >= _MAX_IN_FLIGHT_PER_ACCOUNT
+                    or (0 < acct['expires_at'] <= now and not acct['refresh_token'])):
+                return None
+            reasons.add(block[1])
+    if reasons == {_MODEL_MISSING_REASON}:
+        return _oai_err_response('11102: service info not found', 404,
+                                 err_type='invalid_request_error', code='model_not_found')
+    if reasons == {_MODEL_RATE_REASON}:
+        return _oai_err_response('6004: model rate limit', 429,
+                                 err_type='rate_limit_error', code='rate_limit_exceeded')
+    return None
+
+
+def _first_event_failure(
+    gkey: str, uid: str, bare_model: str, code: object, message: str,
+    raw: str, path: str, label: str,
+) -> dict:
+    """仅在上游尚未输出内容时调用。分流确定的请求错误，其余沿用原有策略。"""
+    if str(code) in _CHAT_BAD_REQUEST_CODES:
+        return {
+            'kind': 'client_error',
+            'response': _oai_err_response(
+                (message or 'Invalid request')[:500], 400, err_type='invalid_request_error',
+                code=str(code), account_label=label,
+            ),
+        }
+    verdict = _classify_failure(gkey, uid, bare_model, 502, code, raw, path=path)
+    return {
+        'kind': verdict,
+        'message': (f'{code}: {message}' if code else message or raw)[:500],
+        'until': _parse_reset_until(raw, time.time()) if verdict == 'rate_limit' else None,
+    }
+
+
 class GroupPoolClient:
     """面向单个同址账号分组的异步上游客户端（替代直连默认上游的 `httpx.AsyncClient`）。"""
 
@@ -845,10 +904,15 @@ class GroupPoolClient:
                     best_rate_limit_until = until
                     best_rate_limit_msg = outcome['message']
 
+        if not saw_any_attempt:
+            cached = _cached_model_error(gkey, accounts, target_realm, bare_model)
+            if cached is not None:
+                return cached
         if saw_any_attempt and all_model_missing:
             return _oai_err_response(
                 last_error_msg or '11102: service info not found',
-                503,
+                404,
+                err_type='invalid_request_error',
                 code='model_not_found',
                 account_label=last_account_label,
             )
@@ -918,7 +982,8 @@ class GroupPoolClient:
                     if tencent._is_channel_check(code, text) and idx < len(paths) - 1:
                         idx += 1
                         continue
-                    if status_code in (404, 405) and str(code) != '11102' and '11102' not in text and idx < len(paths) - 1:
+                    if (status_code in (404, 405) and str(code) != '11102'
+                            and 'service info not found' not in text.lower() and idx < len(paths) - 1):
                         idx += 1
                         continue
                     if (status_code == 401 or str(code) == '12153') and not did_refresh and acct.get('refresh_token'):
@@ -962,12 +1027,9 @@ class GroupPoolClient:
                                 code='upstream_stream_error', account_label=label,
                             ),
                         }
-                    verdict = _classify_failure(gkey, uid, bare_model, 502, s_code, s_raw, path=path)
-                    return {
-                        'kind': 'rotate' if verdict == 'client_error' else verdict,
-                        'message': str(stream_err.get('message') or s_raw)[:500],
-                        'until': _parse_reset_until(s_raw, time.time()) if verdict == 'rate_limit' else None,
-                    }
+                    return _first_event_failure(
+                        gkey, uid, bare_model, s_code, str(stream_err.get('message') or ''),
+                        s_raw, path, label)
 
                 _note_success(gkey, uid)
                 return {
@@ -1003,7 +1065,8 @@ class GroupPoolClient:
                 if tencent._is_channel_check(code, text) and idx < len(paths) - 1:
                     idx += 1
                     continue
-                if status_code in (404, 405) and str(code) != '11102' and '11102' not in text and idx < len(paths) - 1:
+                if (status_code in (404, 405) and str(code) != '11102'
+                        and 'service info not found' not in text.lower() and idx < len(paths) - 1):
                     idx += 1
                     continue
                 if (status_code == 401 or str(code) == '12153') and not did_refresh and acct.get('refresh_token'):
@@ -1053,12 +1116,8 @@ class GroupPoolClient:
                 if tencent._is_channel_check(e_code, first_text) and idx < len(paths) - 1:
                     idx += 1
                     continue
-                verdict = _classify_failure(gkey, uid, bare_model, 502, e_code, first_text, path=path)
-                return {
-                    'kind': 'rotate' if verdict == 'client_error' else verdict,
-                    'message': e_msg or first_text[:300],
-                    'until': _parse_reset_until(first_text, time.time()) if verdict == 'rate_limit' else None,
-                }
+                return _first_event_failure(
+                    gkey, uid, bare_model, e_code, e_msg, first_text, path, label)
 
             closed = False
 
@@ -1309,7 +1368,7 @@ def _detect_first_chunk_error(text: str) -> tuple[object, str] | None:
         if obj.get('error'):
             err = obj['error']
             if isinstance(err, dict):
-                return err.get('code'), str(err.get('message') or err.get('msg') or '')
+                return tencent._error_fields(err)
             return None, str(err)
         if obj.get('code') not in (None, 0, 200):
             return obj.get('code'), str(obj.get('msg') or obj.get('message') or '')
@@ -1369,12 +1428,12 @@ def group_pool_status(upstream: dict) -> dict:
             is_cooling = rt.cool_until > now
             cool_rem = max(0, int(rt.cool_until - now)) if is_cooling else 0
             rate_models = [
-                {'model': m, 'reason': reason, 'remaining_sec': max(0, int(until - now))}
+                {'model': m, 'reason': reason, 'remaining_sec': max(0, int(until - now)),
+                 'until': _dt.datetime.fromtimestamp(until, _dt.timezone.utc).isoformat()}
                 for m, (until, reason) in rt.model_blocks.items()
                 if until > now
             ]
-            if rate_models and not is_cooling:
-                is_cooling = True
+            # 模型台账独立于整号冷却，前端按 until 判定；其它模型仍可被选中。
             is_dis = rt.disabled
             bucket = realm_totals.get(acct['realm']) or realm_totals['cn']
             bucket['total'] += 1
