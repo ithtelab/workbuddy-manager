@@ -8,7 +8,10 @@ import ipaddress
 import json
 import os
 import secrets
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import Depends, HTTPException, Request
@@ -126,6 +129,18 @@ def dummy_verify(pwd: str) -> None:
 
 
 # ── 用户存储 ─────────────────────────────────────────────
+_users_lock = threading.RLock()
+
+
+@contextmanager
+def edit_users() -> Iterator[dict]:
+    """把同一面板进程的读、改、原子替换串起来，避免并发写丢掉会话吊销或角色变更。"""
+    with _users_lock:
+        cfg = load_users()
+        yield cfg
+        save_users(cfg)
+
+
 def load_users() -> dict:
     """读取 users.json。
 
@@ -140,7 +155,9 @@ def load_users() -> dict:
     """
     config.ensure_dirs()
     if not config.USERS_FILE.exists():
-        return bootstrap_users()
+        with _users_lock:
+            if not config.USERS_FILE.exists():
+                return bootstrap_users()
     try:
         data = json.loads(config.USERS_FILE.read_text(encoding='utf-8'))
     except Exception as exc:  # noqa: BLE001
@@ -317,8 +334,9 @@ def _unsign(token: str, secret: str) -> dict | None:
         return None
 
 
-def issue_token(username: str, role: str, *, orig: int | None = None) -> str:
-    """签发会话 cookie（登录与**续期**共用）。
+def issue_token(username: str, role: str, *, orig: int | None = None,
+                users: dict | None = None) -> str:
+    """签发会话 cookie。滑动续期由 renew_session 保留旧版本号和截止时间。
 
     载荷里带 `sv`（session version）：该用户当前的会话版本号。改密码 / 改角色 /
     「吊销会话」都会递增它，于是**已签发的 cookie 立即失效**——否则被盗会话
@@ -334,7 +352,9 @@ def issue_token(username: str, role: str, *, orig: int | None = None) -> str:
     """
     now = int(time.time())
     started = int(orig or now)
-    cfg = load_users()
+    # 登录使用核验密码时的同一份用户快照。核验期间如已改密或吊销，
+    # 旧密码对应的会话不能获得新版本号。
+    cfg = users if users is not None else load_users()
     sv = session_version(cfg, username)
     payload = json.dumps(
         {'username': username, 'role': role, 'sv': sv,
@@ -342,6 +362,28 @@ def issue_token(username: str, role: str, *, orig: int | None = None) -> str:
          'exp': started + config.SESSION_DAYS * 86400}
     )
     return _sign(payload, cfg['secret'])
+
+
+def renew_session(token: str) -> str | None:
+    """仅更新活动时间，保留签发时的身份、会话版本与绝对截止时间。"""
+    cfg = load_users()
+    obj = _unsign(token, cfg['secret'])
+    if not obj or idle_expired(obj) or not needs_renewal(obj):
+        return None
+    username = obj.get('username')
+    if not username or not any(u.get('username') == username for u in cfg['users']):
+        return None
+    if obj.get('sv', 0) != session_version(cfg, username):
+        return None
+    now = int(time.time())
+    started = obj.get('orig')
+    if not isinstance(started, int) or not 0 < started <= now:
+        return None
+    # 管理员缩短会话期限时取较早的时间，调长时也不能替旧会话延寿。
+    expires = min(obj['exp'], started + config.SESSION_DAYS * 86400)
+    if expires <= now:
+        return None
+    return _sign(json.dumps({**obj, 'iat': now, 'exp': expires}), cfg['secret'])
 
 
 def idle_expired(obj: dict) -> bool:
@@ -602,18 +644,13 @@ def session_version(cfg: dict, username: str) -> int:
 
 def revoke_sessions(username: str) -> int:
     """递增该用户的会话版本，返回新值。其全部既有 cookie 立即失效。"""
-    cfg = load_users()
-    new_sv = 0
-    for u in cfg.get('users', []):
-        if u.get('username') == username:
-            try:
-                new_sv = int(u.get('sv') or 0) + 1
-            except (TypeError, ValueError):
-                new_sv = 1
-            u['sv'] = new_sv
-            break
-    save_users(cfg)
-    return new_sv
+    with edit_users() as cfg:
+        for u in cfg.get('users', []):
+            if u.get('username') == username:
+                new_sv = session_version(cfg, username) + 1
+                u['sv'] = new_sv
+                return new_sv
+    return 0
 
 
 def audit(actor: dict | None, action: str, target: str = '', detail: str = '',
@@ -737,9 +774,12 @@ def current_user(request: Request) -> dict:
     session_err: HTTPException | None = None
     if request.cookies.get(config.COOKIE_NAME):
         try:
-            return _cookie_identity(request, cfg)
+            identity = _cookie_identity(request, cfg)
         except HTTPException as exc:
             session_err = exc
+        else:
+            check_browser_write(request)
+            return identity
     token = _bearer_token(request)
     if token:
         return _token_identity(request, token)
@@ -831,6 +871,25 @@ def panel_origin_candidates(request: Request) -> set[tuple[str, str, int]]:
     port = explicit if explicit is not None else port
     return {(scheme, hostname, port or (443 if scheme == 'https' else 80))
             for scheme in schemes}
+
+
+def check_browser_write(request: Request) -> None:
+    """登录、退出和 Cookie 写操作校验浏览器来源，兼容无浏览器头的已有脚本。
+
+    管理员明确允许的跨域前端按精确 Origin 放行。生图等敏感操作在路由里
+    仍会额外执行 require_cookie_write，不因这里的兼容处理放宽原有限制。
+    """
+    if getattr(request, 'method', 'GET') in ('GET', 'HEAD', 'OPTIONS'):
+        return
+    if 'origin' not in request.headers and 'sec-fetch-site' not in request.headers:
+        return
+    if 'origin' in request.headers:
+        origin = _origin(request.headers['origin'])
+        if origin is None:
+            raise HTTPException(status_code=403, detail='请求 Origin 无效')
+        if any(_origin(item) == origin for item in config.CORS_ORIGINS):
+            return
+    require_cookie_write(request)
 
 
 def require_cookie_write(request: Request) -> None:

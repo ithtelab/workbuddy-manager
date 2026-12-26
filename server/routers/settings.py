@@ -396,17 +396,16 @@ def add_user(body: UserIn, request: Request,
     problem = security.password_problem(pw, body.username)
     if problem:
         raise HTTPException(status_code=400, detail=problem)
-    cfg = security.load_users()
-    if any(u.get('username') == body.username for u in cfg.get('users', [])):
-        raise HTTPException(status_code=409, detail='用户名已存在')
-    cfg.setdefault('users', []).append({
-        'username': body.username,
-        'role': body.role,
-        'pwd_hash': security.make_hash(pw),
-        # 随机初始 sv：删除同名用户再重建时，不会让旧会话「复活」
-        'sv': secrets.randbelow(1 << 30),
-    })
-    security.save_users(cfg)
+    with security.edit_users() as cfg:
+        if any(u.get('username') == body.username for u in cfg.get('users', [])):
+            raise HTTPException(status_code=409, detail='用户名已存在')
+        cfg.setdefault('users', []).append({
+            'username': body.username,
+            'role': body.role,
+            'pwd_hash': security.make_hash(pw),
+            # 随机初始 sv：删除同名用户再重建时，不会让旧会话「复活」
+            'sv': secrets.randbelow(1 << 30),
+        })
     ip = client_ip(request)
     security.audit(user, 'add_user', body.username,
                    f'角色={body.role}；来源 {ip}', ip=ip)
@@ -425,34 +424,32 @@ def update_user(username: str, body: UserPatch, request: Request,
 
     吊销按用户进行（递增其 sv），不影响其他已登录用户。
     """
-    cfg = security.load_users()
-    target = next((u for u in cfg.get('users', []) if u.get('username') == username), None)
-    if not target:
-        raise HTTPException(status_code=404, detail='用户不存在')
+    with security.edit_users() as cfg:
+        target = next((u for u in cfg.get('users', []) if u.get('username') == username), None)
+        if not target:
+            raise HTTPException(status_code=404, detail='用户不存在')
 
-    changed_pwd = changed_role = False
-    if body.password:
-        pw = str(body.password)
-        # 管理端是公网入口：弱口令等于没有防护，统一走与启动时相同的策略。
-        problem = security.password_problem(pw, username)
-        if problem:
-            raise HTTPException(status_code=400, detail=problem)
-        target['pwd_hash'] = security.make_hash(pw)
-        changed_pwd = True
-    if body.role and body.role != target.get('role'):
-        admins = [u for u in cfg.get('users', []) if u.get('role') == 'admin']
-        if target.get('role') == 'admin' and len(admins) <= 1:
-            raise HTTPException(status_code=400, detail='至少保留一个管理员')
-        target['role'] = body.role
-        changed_role = True
+        changed_pwd = changed_role = False
+        if body.password:
+            pw = str(body.password)
+            # 管理端是公网入口：弱口令等于没有防护，统一走与启动时相同的策略。
+            problem = security.password_problem(pw, username)
+            if problem:
+                raise HTTPException(status_code=400, detail=problem)
+            target['pwd_hash'] = security.make_hash(pw)
+            changed_pwd = True
+        if body.role and body.role != target.get('role'):
+            admins = [u for u in cfg.get('users', []) if u.get('role') == 'admin']
+            if target.get('role') == 'admin' and len(admins) <= 1:
+                raise HTTPException(status_code=400, detail='至少保留一个管理员')
+            target['role'] = body.role
+            changed_role = True
 
-    if changed_pwd or changed_role:
-        try:
-            target['sv'] = int(target.get('sv') or 0) + 1
-        except (TypeError, ValueError):
-            target['sv'] = 1
-
-    security.save_users(cfg)
+        if changed_pwd or changed_role:
+            try:
+                target['sv'] = int(target.get('sv') or 0) + 1
+            except (TypeError, ValueError):
+                target['sv'] = 1
     if changed_pwd and username == 'admin':
         # 改掉初始密码后，把 issue #179 留的那份明文副本抹掉 ——
         # 这里只存了初始 admin 密码，改其他用户的密码不应让它失效。
@@ -466,8 +463,8 @@ def update_user(username: str, body: UserPatch, request: Request,
         ip = client_ip(request)
         security.audit(user, 'update_user', username,
                        '、'.join(parts) + f'；来源 {ip}', ip=ip)
-    # 把自己的密码改了，当前会话也会失效——前端据此提示重新登录
-    self_revoked = bool(changed_pwd and username == user.get('username'))
+    # 把自己的密码或角色改了，当前会话也会失效——前端据此提示重新登录
+    self_revoked = bool((changed_pwd or changed_role) and username == user.get('username'))
     return {
         'username': target['username'],
         'role': target.get('role', 'viewer'),
@@ -479,18 +476,17 @@ def update_user(username: str, body: UserPatch, request: Request,
 @router.delete('/users/{username}')
 def delete_user(username: str, request: Request,
                 user: dict = Depends(security.require_session_admin)) -> dict:
-    cfg = security.load_users()
-    users = cfg.get('users', [])
-    target = next((u for u in users if u.get('username') == username), None)
-    if not target:
-        raise HTTPException(status_code=404, detail='用户不存在')
-    admins = [u for u in users if u.get('role') == 'admin']
-    if target.get('role') == 'admin' and len(admins) <= 1:
-        raise HTTPException(status_code=400, detail='至少保留一个管理员')
-    if target.get('username') == user.get('username'):
-        raise HTTPException(status_code=400, detail='不能删除当前登录用户')
-    cfg['users'] = [u for u in users if u.get('username') != username]
-    security.save_users(cfg)
+    with security.edit_users() as cfg:
+        users = cfg.get('users', [])
+        target = next((u for u in users if u.get('username') == username), None)
+        if not target:
+            raise HTTPException(status_code=404, detail='用户不存在')
+        admins = [u for u in users if u.get('role') == 'admin']
+        if target.get('role') == 'admin' and len(admins) <= 1:
+            raise HTTPException(status_code=400, detail='至少保留一个管理员')
+        if target.get('username') == user.get('username'):
+            raise HTTPException(status_code=400, detail='不能删除当前登录用户')
+        cfg['users'] = [u for u in users if u.get('username') != username]
     if target.get('username') == 'admin':
         # 被删掉的就是初始账号，那份明文初始密码也随之失效。
         security.clear_initial_password_file()
