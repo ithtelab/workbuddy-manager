@@ -2246,7 +2246,8 @@ def settle_studio_video_log(**fields: object) -> bool:
                 return False
             if row is None:
                 payload = dict(fields)
-                payload.update(key_id=None, task_id=task_id, protocol='video', settled=1)
+                payload.update(key_id=None, task_id=task_id, protocol='video', settled=1,
+                               realm=realm_of_model(fields.get('mapped_model') or fields.get('model')))
                 _insert_request_log(conn, payload)
             else:
                 updates = {
@@ -2261,8 +2262,12 @@ def settle_studio_video_log(**fields: object) -> bool:
                     'task_status': _clean(fields.get('task_status'), 32) or row['task_status'],
                     'settled': 1,
                 }
-                if fields.get('model'):
+                # 复查回执可能只带裸名，不能覆盖提交时指定的域。没有本地提交
+                # 记录、先遇到查询失败时，才根据终态回执补回模型和版本。
+                if not row['model'] and fields.get('model'):
                     updates['model'] = _clean(fields.get('model'), 128)
+                    updates['realm'] = realm_of_model(row['mapped_model'] or updates['model'])
+                    updates['account_expected'] = fields.get('account_expected', 1)
                 assignments = ', '.join(f'{name} = ?' for name in updates)
                 conn.execute(f'UPDATE request_logs SET {assignments} WHERE id = ?',
                              (*updates.values(), row['id']))

@@ -91,6 +91,20 @@ def _qualified_model(model: str, realm: str) -> str:
     return m
 
 
+def _prepare_media_model(body: dict) -> tuple[str, str]:
+    """改写转发请求，同时保留日志所需的原请求名和实际转发名。
+
+    只转发补了 global: 的名字却用裸名记账，会把国际版请求记到国内版。
+    """
+    requested = str(body.get('model') or '').strip()
+    realm = str(body.pop('realm', '') or '').strip().lower()
+    if not requested:
+        return '', ''
+    sent = _qualified_model(requested, realm)
+    body['model'] = sent
+    return requested, sent if sent != requested else ''
+
+
 def _clean_optimized(text: str) -> str:
     """剥掉模型回执里的包裹物，只留提示词正文。"""
     out = (text or '').strip()
@@ -230,11 +244,7 @@ async def _studio_image_authorized(request: Request, edit: bool) -> Response:
     if err:
         return err
     assert body is not None
-    requested_model = str(body.get('model') or '').strip()
-    realm = 'global' if str(body.get('realm') or '').strip().lower() == 'global' else 'cn'
-    if requested_model:
-        body['model'] = _qualified_model(requested_model, realm)
-    body.pop('realm', None)
+    requested_model, mapped_model = _prepare_media_model(body)
 
     upstream = _upstream()
     path = '/v1/images/edits' if edit else '/v1/images/generations'
@@ -252,7 +262,7 @@ async def _studio_image_authorized(request: Request, edit: bool) -> Response:
         usage, pt, ct, _credit = media._media_usage(
             payload.get('usage') if isinstance(payload, dict) else None)
         error = None if resp.status_code < 400 else media._error_text(payload, response_raw)
-        gateway._record(None, ip, requested_model, '', resp.status_code, pt, ct, latency, ua,
+        gateway._record(None, ip, requested_model, mapped_model, resp.status_code, pt, ct, latency, ua,
                         error, False, usage=usage, account=gateway._response_account(resp),
                         protocol='image', count_usage=resp.status_code < 400)
         if resp.status_code >= 400:
@@ -263,7 +273,7 @@ async def _studio_image_authorized(request: Request, edit: bool) -> Response:
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
-        gateway._record(None, ip, requested_model, '', 502, 0, 0,
+        gateway._record(None, ip, requested_model, mapped_model, 502, 0, 0,
                         int((time.time() - started) * 1000), ua, str(exc), False,
                         account_expected=gateway._account_expected_after_error(exc),
                         protocol='image')
@@ -338,11 +348,7 @@ async def _studio_video_submit_authorized(request: Request) -> Response:
     if err:
         return err
     assert body is not None
-    requested_model = str(body.get('model') or '').strip()
-    realm = 'global' if str(body.get('realm') or '').strip().lower() == 'global' else 'cn'
-    if requested_model:
-        body['model'] = _qualified_model(requested_model, realm)
-    body.pop('realm', None)
+    requested_model, mapped_model = _prepare_media_model(body)
 
     upstream = _upstream()
     url = f'{upstream["base_url"]}/v1/videos/generations'
@@ -360,7 +366,7 @@ async def _studio_video_submit_authorized(request: Request) -> Response:
         if not task_status:
             task_status = 'queued' if task_id else ''
         error = None if resp.status_code < 400 else media._error_text(payload, response_raw)
-        gateway._record(None, ip, requested_model, '', resp.status_code, 0, 0, latency, ua,
+        gateway._record(None, ip, requested_model, mapped_model, resp.status_code, 0, 0, latency, ua,
                         error or task_error, False, account=gateway._response_account(resp),
                         protocol='video', task_id=task_id or None,
                         task_status=task_status or None, settled=not bool(task_id))
@@ -377,7 +383,7 @@ async def _studio_video_submit_authorized(request: Request) -> Response:
     except media._UpstreamPayloadTooLarge as exc:
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
-        gateway._record(None, ip, requested_model, '', 502, 0, 0,
+        gateway._record(None, ip, requested_model, mapped_model, 502, 0, 0,
                         int((time.time() - started) * 1000), ua, str(exc), False,
                         account_expected=gateway._account_expected_after_error(exc),
                         protocol='video')
