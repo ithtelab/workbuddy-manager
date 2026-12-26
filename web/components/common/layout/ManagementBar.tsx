@@ -369,9 +369,7 @@ export function ManagementBar() {
     };
   }, []);
 
-  const handleLogout = () => {
-    logout();
-  };
+  const handleLogout = () => logout();
 
   const handleDismissDockTip = useCallback(() => {
     setShowDockTip(false);
@@ -736,7 +734,7 @@ export function ManagementBar() {
                                 notify.ok(t('profile.revoked'));
                                 // 服务端已失效所有会话（含本机），必须回登录页
                                 setProfileOpen(false);
-                                logout();
+                                await logout(true);
                               } catch (e) {
                                 notify.err(errText(e));
                               }

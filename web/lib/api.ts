@@ -99,6 +99,8 @@ import type {
   StudioVideoTask,
 } from './types';
 
+export const ME_CACHE_KEY = BASE_PATH ? `wb-me:${BASE_PATH}` : 'wb-me';
+
 export const http = axios.create({
   // 子路径部署时接口也挂在前缀下（反向代理剥掉前缀再转发给本服务）。
   // 这里必须用 basePath，否则所有请求都会打到域名根路径的 /api 上。
@@ -154,8 +156,8 @@ http.interceptors.response.use(
       // 那是「请登录」而不是「过期了」（用户会以为面板坏了）。
       let hadSession = false;
       try {
-        hadSession = !!window.sessionStorage.getItem('wb-me');
-        window.sessionStorage.removeItem('wb-me');
+        hadSession = !!window.sessionStorage.getItem(ME_CACHE_KEY);
+        window.sessionStorage.removeItem(ME_CACHE_KEY);
       } catch {
         // 禁用存储时仍要处理 401，并将原始错误交还登录页或公开页。
       }
@@ -196,7 +198,7 @@ const del = async <T>(url: string): Promise<T> => (await http.delete<T>(url)).da
 
 /* ── 鉴权 ───────────────────────────────────────────── */
 export const authApi = {
-  me: () => get<Me>('/api/me'),
+  me: async (signal?: AbortSignal) => (await http.get<Me>('/api/me', {signal})).data,
   login: (username: string, password: string) =>
     post<{ok: boolean; username: string; role: string}>('/api/login', {username, password}),
   logout: () => post<{ok: boolean}>('/api/logout'),

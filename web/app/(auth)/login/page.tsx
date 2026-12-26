@@ -12,7 +12,7 @@ import {LanguageToggle} from '@/components/common/layout/LanguageToggle';
 import {useT} from '@/lib/i18n/provider';
 
 export default function LoginPage() {
-  const {me, loading, login} = useAuth();
+  const {verifiedUsername, login} = useAuth();
   const router = useRouter();
   const t = useT();
   const [missing, setMissing] = useState<'username' | 'password' | null>(null);
@@ -30,8 +30,8 @@ export default function LoginPage() {
   useEffect(() => setReady(true), []);
 
   useEffect(() => {
-    if (!loading && me) router.replace('/dashboard');
-  }, [loading, me, router]);
+    if (verifiedUsername) router.replace('/dashboard');
+  }, [verifiedUsername, router]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -60,7 +60,6 @@ export default function LoginPage() {
     setBusy(true);
     try {
       await login(finalUser, finalPass);
-      router.replace('/dashboard');
     } catch (err) {
       setError(errText(err));
     } finally {
