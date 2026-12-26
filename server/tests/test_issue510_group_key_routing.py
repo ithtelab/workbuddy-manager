@@ -764,12 +764,42 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
                         body = {'model': 'glm-5.2', 'stream': stream, 'input': 'hi'}
                     response = self.client.post(path, headers=auth, json=body)
                     self.assertEqual(response.status_code, 503)
+                    self.assertNotIn('空分组', response.text)
                     row = self.client.get('/api/logs').json()['items'][0]
                     self.assertIsNone(row['account'])
                     self.assertIs(row['account_expected'], False)
         self.assertEqual(self.client.get('/api/logs', params={'account': 'none'}).json()['total'], 0)
         self.assertEqual(self.harness.default_upstream_hits, [])
         self.assertEqual(self.harness.tencent_hits, [])
+
+    def test_group_diagnostics_keep_account_and_transport_secrets_private(self) -> None:
+        from server.services import grouppool
+
+        gid = self._create_same_instance_group('private-team', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1, nickname='private-user')
+        key = self._create_key('private-test', upstream_id=gid)
+        headers = {'Authorization': f"Bearer {key['key']}"}
+
+        def disconnected(*_):
+            raise httpx.ConnectError('cannot connect to https://user:secret@proxy.internal:8080')
+
+        self.harness.account_behaviors[UID_IN_1] = disconnected
+        for paused in (True, False):
+            for stream in (True, False):
+                with self.subTest(paused=paused, stream=stream):
+                    grouppool.reset_state()
+                    with mock.patch.object(grouppool, '_account_paused', return_value=paused):
+                        response = self.client.post('/v1/chat/completions', headers=headers, json={
+                            'model': 'glm-5.2', 'stream': stream,
+                            'messages': [{'role': 'user', 'content': 'hi'}]})
+                    self.assertEqual(response.status_code, 503)
+                    self.assertNotIn(grouppool.GROUP_ACCOUNT_HEADER, response.headers)
+                    for private in ('private-team', 'private-user', UID_IN_1[:8], 'secret', 'proxy.internal'):
+                        self.assertNotIn(private, response.text)
+                    row = self.client.get('/api/logs').json()['items'][0]
+                    self.assertIn('private-user', row['account'])
+                    self.assertNotIn('secret', row['error'])
+                    self.assertIn('保护性暂停' if paused else '上游连接失败', row['error'])
 
     def test_never_leaks_to_outside_accounts_when_group_has_no_available_account(self) -> None:
         """空分组、全部停用、无对应版本账号、或组内全部故障时，一律报错拒绝，绝不回落默认池。"""

@@ -771,9 +771,6 @@ class GroupPoolClient:
     def _auth_dir(self) -> Path:
         return Path(str(self.upstream.get('auth_dir') or '').strip())
 
-    def _group_name(self) -> str:
-        return str(self.upstream.get('name') or f"#{self.upstream.get('id')}")
-
     async def _open_account_client(self, acct: dict):
         proxy = config.account_proxy(acct)
         if proxy is None:
@@ -788,7 +785,6 @@ class GroupPoolClient:
         want_stream: bool,
     ) -> _GroupResponse:
         group_dir = self._auth_dir()
-        group_name = self._group_name()
         gkey = _group_key(self.upstream)
         accounts = _load_group_accounts(group_dir)
         requested_model = str(body.get('model') or '').strip()
@@ -798,7 +794,7 @@ class GroupPoolClient:
 
         if not accounts:
             return _oai_err_response(
-                f'分组「{group_name}」内没有可用账号（未回退至分组外账号池）',
+                '绑定分组内没有可用账号（未回退至分组外账号池）',
                 503,
                 code='no_healthy_account',
             )
@@ -853,7 +849,7 @@ class GroupPoolClient:
                 if not await _try_refresh_account_token(acct):
                     _classify_failure(gkey, uid, bare_model, 0, 'refresh_failed', 'token expired and refresh failed')
                     all_model_missing = False
-                    last_error_msg = f'分组账号 {label} 令牌已过期且自动续期失败'
+                    last_error_msg = '分组账号令牌已过期且自动续期失败'
                     continue
 
             with _lock:
@@ -920,7 +916,7 @@ class GroupPoolClient:
             )
         detail = f'（最后原因：{last_error_msg}）' if last_error_msg else ''
         return _oai_err_response(
-            f'分组「{group_name}」内当前没有可用的{("国际版" if target_realm == "global" else "国内版")}账号'
+            f'绑定分组内当前没有可用的{("国际版" if target_realm == "global" else "国内版")}账号'
             f'{detail}；已严格阻断向分组外账号池回退',
             503,
             code='no_healthy_account',
@@ -945,7 +941,7 @@ class GroupPoolClient:
         uid = acct['uid']
         if await _account_paused(acct):
             return {'kind': 'rotate',
-                    'message': f'分组账号 {label} 已保护性暂停，未向腾讯发送请求'}
+                    'message': '分组账号已保护性暂停，未向腾讯发送请求'}
         acct_realm, base, headers = tencent.build_chat_headers_for_account(
             acct,
             conversation_id=conv_id,
@@ -960,15 +956,17 @@ class GroupPoolClient:
             path = paths[idx]
             url = f'{base}{path}'
 
+            # 异常文本可能含代理凭据、内部域名。只向调用方返回通用原因；
+            # 账号归属通过 wb_group_account 写管理端日志，绝不拼进消息。
             if not want_stream:
                 try:
                     async with (await self._open_account_client(acct)) as client:
                         resp = await client.post(url, json=outbound_body, headers=headers)
                         raw = await resp.aread()
                         status_code = resp.status_code
-                except Exception as exc:  # noqa: BLE001
-                    _classify_failure(gkey, uid, bare_model, 502, 'transport_error', str(exc))
-                    return {'kind': 'rotate', 'message': str(exc)}
+                except Exception:  # noqa: BLE001
+                    _classify_failure(gkey, uid, bare_model, 502, 'transport_error', '')
+                    return {'kind': 'rotate', 'message': '上游连接失败'}
 
                 if status_code >= 400:
                     text = raw.decode('utf-8', errors='replace')
@@ -1039,21 +1037,28 @@ class GroupPoolClient:
                 }
 
             # 流式路径：先建连并预读首块，以拦截 HTTP >= 400、空流或首帧渠道校验失败
-            client = await self._open_account_client(acct)
-            resp = None
+            client = None
             try:
+                client = await self._open_account_client(acct)
                 req = client.build_request('POST', url, json=outbound_body, headers=headers)
                 resp = await client.send(req, stream=True)
-            except Exception as exc:  # noqa: BLE001
-                await client.aclose()
-                _classify_failure(gkey, uid, bare_model, 502, 'transport_error', str(exc))
-                return {'kind': 'rotate', 'message': str(exc)}
+            except Exception:  # noqa: BLE001
+                if client is not None:
+                    await client.aclose()
+                _classify_failure(gkey, uid, bare_model, 502, 'transport_error', '')
+                return {'kind': 'rotate', 'message': '上游连接失败'}
 
             if resp.status_code >= 400:
-                raw = await resp.aread()
                 status_code = resp.status_code
-                await resp.aclose()
-                await client.aclose()
+                try:
+                    raw = await resp.aread()
+                except Exception:  # noqa: BLE001 - 保留已收到的状态码，避免输出传输异常
+                    raw = f'HTTP {status_code}'.encode()
+                finally:
+                    try:
+                        await resp.aclose()
+                    finally:
+                        await client.aclose()
                 text = raw.decode('utf-8', errors='replace')
                 code, msg = tencent._parse_error_body(text, status_code)
                 if tencent._is_channel_check(code, text) and idx < len(paths) - 1:
@@ -1094,11 +1099,11 @@ class GroupPoolClient:
                 await client.aclose()
                 _classify_failure(gkey, uid, bare_model, 502, 'empty_stream', 'empty stream')
                 return {'kind': 'rotate', 'message': '上游返回空流'}
-            except Exception as exc:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 await resp.aclose()
                 await client.aclose()
-                _classify_failure(gkey, uid, bare_model, 502, 'stream_error', str(exc))
-                return {'kind': 'rotate', 'message': str(exc)}
+                _classify_failure(gkey, uid, bare_model, 502, 'stream_error', '')
+                return {'kind': 'rotate', 'message': '上游响应读取失败'}
 
             # 检查首块是否已经是无 choices 的立即业务错误帧（如 6004 / 11102 / 11-128）
             first_text = first_chunk.decode('utf-8', errors='replace')
@@ -1160,7 +1165,7 @@ class GroupPoolClient:
         accounts = _load_group_accounts(group_dir)
         if not accounts:
             return _oai_err_response(
-                f'分组「{self._group_name()}」内没有可用账号（未回退至分组外账号池）',
+                '绑定分组内没有可用账号（未回退至分组外账号池）',
                 503, code='no_healthy_account')
         now = int(time.time())
         entries: list[dict] = []
@@ -1213,19 +1218,18 @@ class GroupPoolClient:
 
         if not entries:
             return _oai_err_response(
-                f'分组「{self._group_name()}」暂时取不到模型清单（组内账号均不可用）',
+                '绑定分组暂时取不到模型清单（组内账号均不可用）',
                 503, code='model_catalog_unavailable')
         return _GroupResponse(200, json_data={'object': 'list', 'data': entries})
 
     async def _handle_tool_search(self, body: dict) -> _GroupResponse:
         """在分组内轮换账号执行 `/v1/tools/search`（绝不转发到默认上游池）。"""
         group_dir = self._auth_dir()
-        group_name = self._group_name()
         gkey = _group_key(self.upstream)
         accounts = _load_group_accounts(group_dir)
         if not accounts:
             return _oai_err_response(
-                f'分组「{group_name}」内没有可用账号执行搜索',
+                '绑定分组内没有可用账号执行搜索',
                 503,
                 code='no_healthy_account',
             )
@@ -1269,7 +1273,7 @@ class GroupPoolClient:
             label = format_account_label(acct.get('nickname', ''), uid)
             last_label = label
             if await _account_paused(acct):
-                last_err = f'分组账号 {label} 已保护性暂停'
+                last_err = '分组账号已保护性暂停'
                 continue
 
             acct_realm, _, headers = tencent.build_chat_headers_for_account(acct)
@@ -1284,9 +1288,9 @@ class GroupPoolClient:
                     )
                     raw = await resp.aread()
                     status_code = resp.status_code
-            except Exception as exc:  # noqa: BLE001
-                _classify_failure(gkey, uid, '', 502, 'transport_error', str(exc))
-                last_err = str(exc)
+            except Exception:  # noqa: BLE001
+                _classify_failure(gkey, uid, '', 502, 'transport_error', '')
+                last_err = '上游连接失败'
                 continue
 
             text = raw.decode('utf-8', errors='replace')
@@ -1330,7 +1334,7 @@ class GroupPoolClient:
                 account_label=last_label,
             )
         return _oai_err_response(
-            f'分组「{group_name}」内没有可用账号完成搜索' + (f'：{last_err}' if last_err else ''),
+            '绑定分组内没有可用账号完成搜索' + (f'：{last_err}' if last_err else ''),
             503,
             code='no_healthy_account',
             account_label=last_label,
