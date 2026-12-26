@@ -55,7 +55,7 @@ class _Rep:
         self.state['target_version'] = tag
 
     def set_integrity(self, status: str, digest: str = '') -> None:
-        self.state['signature'] = {'status': status, 'detail': detail}
+        self.state['integrity'] = {'status': status, 'digest': digest}
 
     def finish(self, ok: bool) -> None:
         self.state['ok'] = ok
@@ -1615,12 +1615,12 @@ class EntrypointPermissionsTest(unittest.TestCase):
         defined = set(re.findall(r'(?m)^([A-Za-z_][\w]*)\s*\(\)\s*\{', entry))
 
         used: set[str] = set()
-        in_heredoc = False
+        heredoc_end = None
         for raw in entry.splitlines():
             line = raw.strip()
-            if in_heredoc:
-                if line.startswith(heredoc_end):  # type: ignore[possibly-undefined]
-                    in_heredoc = False
+            if heredoc_end is not None:
+                if line == heredoc_end:
+                    heredoc_end = None
                 continue
             if not line or line.startswith('#'):
                 continue
@@ -1632,7 +1632,6 @@ class EntrypointPermissionsTest(unittest.TestCase):
             m = re.search(r'<<-?\s*[\'"]?([A-Za-z_][\w]*)', line)
             if m:
                 heredoc_end = m.group(1)
-                in_heredoc = True
             # 命令起始位置：行首、`; ` `&&` `||` `|` `(` 之后、`then/do/else` 之后。
             # 要求候选词后面紧跟空白或行尾 —— 否则 `-o -g "$PGID"` 里的 `g`、
             # `--supervise` 里的词也会被误当成命令。
