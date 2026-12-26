@@ -57,6 +57,23 @@ test('a delayed identity check cannot replace a new login, and failed logout can
     await act(async () => { await assert.rejects(auth.logout(), /offline/); });
     assert.equal(auth.verifiedUsername, 'next');
     assert.equal(auth.verifyingIdentity, false);
+    const changed = (name) => window.dispatchEvent(new window.StorageEvent('storage', {
+      key: name + ':changed', newValue: '1',
+    }));
+    await act(async () => { changed('wb-me:/another-panel'); });
+    assert.equal(pending.length, 1);
+    await act(async () => { changed(key); });
+    assert.equal(auth.verifiedUsername, '', 'discard the old tab identity before rechecking');
+    assert.equal(auth.me, null);
+    assert.equal(auth.loading, true);
+    await act(async () => { pending[1].resolve(old); });
+    assert.equal(auth.verifiedUsername, 'old');
+    await act(async () => {
+      window.dispatchEvent(new window.PageTransitionEvent('pageshow', {persisted: true}));
+    });
+    assert.equal(auth.me, null, 'BFCache may contain data from an earlier login');
+    await act(async () => { pending[2].resolve(next); });
+    assert.equal(auth.verifiedUsername, 'next');
     await act(() => auth.logout());
     assert.equal(auth.me, null);
     assert.equal(window.sessionStorage.getItem(key), null);
