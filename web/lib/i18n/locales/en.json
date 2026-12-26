@@ -2059,6 +2059,7 @@
   "phrases": {
     "请填写企业微信群机器人的完整 Webhook 地址": "Enter the full webhook URL for the WeCom group bot.",
     "企微提醒设置无效": "Invalid WeCom alert settings.",
+    "图片预算需要安装 Pillow 13 或更新版本并重启管理端": "All images currently pass through unchanged. To enable this feature, install Pillow 13 or later with PNG and JPEG support on the manager and restart it.",
     "保底积分": "Credit floor",
     "账号可用积分低于该值时不再选它，换用其他账号；只有全部账号都低于保底时才会继续用。余额未同步的账号不参与判断，0 = 关闭": "Accounts whose available credits are below this value are skipped in favour of other accounts; they are used again only when every account is below it. Accounts with an unsynced balance are ignored. 0 disables it.",
     "思考内容兜底为正文": "Use reasoning as content fallback",
@@ -2562,6 +2563,23 @@
     "copyValue": "Copy value",
     "longStrings": "Long strings worth reading ({n}):",
     "loadMore": "Load more ({n} more)"
+  },
+  "imageBudget": {
+    "title": "Image context budget",
+    "scope": "Reduce the size of screenshots sent upstream for all keys. Only inline PNG and JPEG images are eligible. Text and remote image links stay unchanged.",
+    "mode": "Processing mode",
+    "off": "Off",
+    "auto": "Automatic",
+    "on": "Always apply",
+    "offHint": "Off keeps every image. Long conversations may upload slowly or time out.",
+    "thresholds": "Automatic mode applies the budget above {count} images, {total} MiB in total, or {single} MiB for one image. Sizes use the length of the Base64 data.",
+    "protection": "The newest {current} images in this turn and the newest {history} in earlier turns stay intact. Older images may lose detail during compression. Eligible images beyond the latest {max} in earlier turns are replaced with text placeholders.",
+    "unavailable": "All images currently pass through unchanged. To enable this feature, install Pillow 13 or later with PNG and JPEG support on the manager and restart it.",
+    "loadFailed": "Could not load the image budget. Please retry.",
+    "saved": "Image budget saved for subsequent requests",
+    "audit": "Changed image budget",
+    "rules": "Show automatic thresholds and retention rules",
+    "save": "Save image budget"
   },
   "gatewayCors": {
     "loading": "Loading gateway CORS settings…",

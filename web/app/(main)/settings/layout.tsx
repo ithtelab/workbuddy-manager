@@ -56,6 +56,7 @@ import {UpdatePanel} from '@/components/common/settings/UpdatePanel';
 import {PgSyncPanel} from '@/components/common/settings/PgSyncPanel';
 import {DatabaseMaintenancePanel} from '@/components/common/settings/DatabaseMaintenancePanel';
 import {GatewayCorsPanel} from '@/components/common/settings/GatewayCorsPanel';
+import {ImageBudgetPanel} from '@/components/common/settings/ImageBudgetPanel';
 import {ProxyPanel} from '@/components/common/settings/ProxyPanel';
 import {TokensPanel} from '@/components/common/settings/TokensPanel';
 import {ChangelogPanel} from '@/components/common/settings/ChangelogPanel';
@@ -2117,6 +2118,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
           {/* 网关跨域（issue #445）：这是本服务自身的入站策略，与上游 config.json
               无关，所以放在「系统」而不是「上游」。 */}
           <GatewayCorsPanel />
+          {isAdmin && <ImageBudgetPanel />}
         </TabsContent>
 
         {/* ═══ 页面监控 ═══ */}

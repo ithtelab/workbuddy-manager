@@ -37,6 +37,7 @@ import type {
   AutoUpdateInfo,
   GithubMirror,
   GatewayCors,
+  ImageBudget,
   IpAccessLog,
   IpRule,
   KeyExportResult,
@@ -1105,6 +1106,9 @@ export const systemApi = {
   gatewayCors: () => get<GatewayCors>('/api/settings/gateway-cors'),
   saveGatewayCors: (body: Partial<Pick<GatewayCors, 'enabled' | 'origins' | 'max_age'>>) =>
     put<GatewayCors>('/api/settings/gateway-cors', body),
+  imageBudget: () => get<ImageBudget>('/api/settings/image-budget'),
+  saveImageBudget: (mode: ImageBudget['mode']) =>
+    put<ImageBudget>('/api/settings/image-budget', {mode}),
   /** 自动更新：定时检测，在时间窗内自动执行一键更新 */
   autoUpdate: () => get<AutoUpdateInfo>('/api/settings/auto-update'),
   saveAutoUpdate: (cfg: AutoUpdateConfig) =>
