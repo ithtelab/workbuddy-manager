@@ -6,18 +6,24 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .. import db, security
+from .. import config, db, security
 from ..iputil import client_ip
 from ..iputil import ip_matches
 
 router = APIRouter(prefix='/api/security', tags=['security'])
 
-DEFAULT_CONFIG = {'enabled': False, 'mode': 'blacklist'}
+DEFAULT_CONFIG = {'enabled': False, 'mode': 'blacklist', 'global_rpm': 0}
 
 
 class ConfigIn(BaseModel):
     enabled: bool
     mode: str = Field(pattern='^(whitelist|blacklist)$')
+    global_rpm: int = Field(default=0, ge=0, le=config.MAX_RPM, strict=True)
+
+
+class RpmIn(BaseModel, extra='forbid'):
+    """独立保存 RPM 时不回写旧的 IP 策略。"""
+    global_rpm: int = Field(ge=0, le=config.MAX_RPM, strict=True)
 
 
 class RuleIn(BaseModel):
@@ -27,23 +33,27 @@ class RuleIn(BaseModel):
 
 
 def get_config() -> dict:
-    return {**DEFAULT_CONFIG, **(db.get_setting('security', {}) or {})}
+    cfg = {**DEFAULT_CONFIG, **(db.get_setting('security', {}) or {})}
+    cfg['global_rpm'] = config.normalize_rpm(cfg['global_rpm'])
+    return cfg
 
 
 @router.get('/config')
 def read_config(user: dict = Depends(security.current_user)) -> dict:
-    return get_config()
+    return {**get_config(), 'default_rpm': config.GATEWAY_RATE_PER_MIN}
 
 
 @router.post('/config')
-def write_config(body: ConfigIn, request: Request,
+def write_config(body: ConfigIn | RpmIn, request: Request,
                  user: dict = Depends(security.require_session_admin)) -> dict:
-    cfg = body.model_dump()
-    db.set_setting('security', cfg)
-    # 改 IP 管控开关/模式会直接影响对外放行策略，必须留痕
+    # 两个控件互不关联。旧客户端只提交 enabled / mode 时保留已设置的网关上限。
+    with db._lock:
+        cfg = {**get_config(), **body.model_dump(exclude_unset=True)}
+        db.set_setting('security', cfg)
+    ip = client_ip(request)
     security.audit(user, 'update_security', '',
-                   f"enabled={cfg.get('enabled')} mode={cfg.get('mode')}；来源 {client_ip(request)}")
-    return cfg
+                   f"enabled={cfg['enabled']} mode={cfg['mode']} global_rpm={cfg['global_rpm']}；来源 {ip}", ip=ip)
+    return {**cfg, 'default_rpm': config.GATEWAY_RATE_PER_MIN}
 
 
 @router.get('/rules')

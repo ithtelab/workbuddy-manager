@@ -263,6 +263,17 @@ SECURE_COOKIE = _env('WB_SECURE_COOKIE', 'auto')  # auto | true | false
 # 「没有任何人手动打开」的部署保持原有安全预期 —— 这是显式选择加入的能力。
 KEY_CUSTOM_ENABLED = _env_bool('WB_KEY_CUSTOM_ENABLED', False)
 
+# 单密钥 RPM 的部署默认值。设为 0 仅关闭继承的限制，显式设置的上限仍然生效。
+GATEWAY_RATE_PER_MIN = max(0, _env_int('WB_GATEWAY_RATE_PER_MIN', 120))
+# 表单、API 统一上限，防止误填极大整数；现有环境变量不受影响。
+MAX_RPM = 1_000_000
+
+
+def normalize_rpm(value: object) -> int:
+    """兼容未配置或旧备份中的异常值。HTTP 表单另行严格校验，不静默重置。"""
+    return value if type(value) is int and 0 <= value <= MAX_RPM else 0
+
+
 # 允许的 CORS 来源（同源部署时留空即可）
 CORS_ORIGINS = [o for o in _env('WB_CORS_ORIGINS', '').split(',') if o]
 

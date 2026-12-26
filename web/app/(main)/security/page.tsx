@@ -7,7 +7,9 @@ import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
 import {securityApi, errText} from '@/lib/api';
-import type {AuditLog, IpAccessLog, IpRule, SecurityConfig} from '@/lib/types';
+import type {AuditLog, IpAccessLog, IpRule, SecurityConfig, SecurityUpdate} from '@/lib/types';
+import {RpmField} from '@/components/common/keys/RpmField';
+import {parseRpm} from '@/lib/rpm';
 import {fmtDateTime} from '@/lib/format';
 import {FileClock} from 'lucide-react';
 import {PageHeader} from '@/components/common/layout/PageHeader';
@@ -46,6 +48,8 @@ const AUDIT_LABEL_KEYS: Record<string, string> = {
   update_user: 'security.auditUpdateUser',
   delete_user: 'security.auditDeleteUser',
   add_user: 'security.auditAddUser',
+  update_security: 'security.auditSecurity',
+  update_key_rpm: 'security.auditKeyRpm',
 };
 
 /**
@@ -166,10 +170,15 @@ export default function SecurityPage() {
   const [newCidr, setNewCidr] = useState('');
   const [newNote, setNewNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
+  // 心跳刷新时保留未提交的输入，保存 IP 规则也不把草稿一起提交。
+  const [rpmDraft, setRpmDraft] = useState<string | null>(null);
   /** 保存配置时的乐观值，见 saveConfig 的说明。null = 没有在途改动 */
-  const [optimistic, setOptimistic] = useState<SecurityConfig | null>(null);
+  const [optimistic, setOptimistic] = useState<{base: SecurityConfig | null; value: SecurityConfig} | null>(null);
   /** 实际显示的那份配置：在途改动优先，否则用取回来的 */
-  const shownConfig = optimistic ?? config;
+  const shownConfig = optimistic && (savingConfig || optimistic.base === config) ? optimistic.value : config;
+  const rpmValue = rpmDraft ?? String(shownConfig?.global_rpm ?? 0);
+  const rpm = parseRpm(rpmValue);
 
   // IP 规则与访问日志会随流量变化，心跳刷新保持同步。
   // 走 reload（刷新模式）：只把新数据换上去，**不**重走首屏流程——否则骨架会每
@@ -201,10 +210,14 @@ export default function SecurityPage() {
    *    （reload 会在这轮请求落地后才 resolve，见 lib/use-async-data.ts）。
    * 失败时撤掉乐观值即可：显示回落到**服务端最后确认过**的那份值。
    */
-  async function saveConfig(next: SecurityConfig) {
-    setOptimistic(next);
+  async function saveConfig(patch: SecurityUpdate) {
+    if (savingConfig || !isAdmin || !shownConfig) return;
+    setSavingConfig(true);
+    setOptimistic({base: config, value: {...shownConfig, ...patch}});
     try {
-      await securityApi.saveConfig(next);
+      const saved = await securityApi.saveConfig(patch);
+      setOptimistic({base: config, value: saved});
+      if ('global_rpm' in patch) setRpmDraft(null);
       notify.ok(t('security.configSaved'));
       // 刷新**成功**才撤乐观值：写入已被服务端接受，若这一次刷新失败还把显示退回
       // 旧值，开关会跳回原态——用户以为没保存上，其实只是列表没刷上（顶部那条
@@ -213,6 +226,8 @@ export default function SecurityPage() {
     } catch (e) {
       setOptimistic(null);
       notify.err(errText(e));
+    } finally {
+      setSavingConfig(false);
     }
   }
 
@@ -293,24 +308,55 @@ export default function SecurityPage() {
                   <Switch
                     aria-label={t('security.enableControl')}
                     checked={shownConfig.enabled}
-                    disabled={!isAdmin}
-                    onCheckedChange={(v) => saveConfig({...shownConfig, enabled: v})}
+                    disabled={!isAdmin || savingConfig}
+                    onCheckedChange={(v) => saveConfig({mode: shownConfig.mode, enabled: v})}
                   />
                 </div>
                 <div className="space-y-1.5">
                   <Label className="text-[11px] text-muted-foreground">{t('security.mode')}</Label>
                   <Select
                     value={shownConfig.mode}
-                    disabled={!isAdmin}
-                    onValueChange={(v) => saveConfig({...shownConfig, mode: v as SecurityConfig['mode']})}
+                    disabled={!isAdmin || savingConfig}
+                    onValueChange={(v) => saveConfig({enabled: shownConfig.enabled, mode: v as SecurityConfig['mode']})}
                   >
-                    <SelectTrigger className="bg-background" aria-label={t('security.mode')}><SelectValue /></SelectTrigger>
-                    <SelectContent>
+                    <SelectTrigger
+                      className="min-h-9 w-full min-w-0 whitespace-normal bg-background text-left data-[size=default]:h-auto *:data-[slot=select-value]:line-clamp-none"
+                      aria-label={t('security.mode')}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent className="w-[var(--radix-select-trigger-width)]">
                       <SelectItem value="blacklist">{t('security.modeBlacklist')}</SelectItem>
                       <SelectItem value="whitelist">{t('security.modeWhitelist')}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
+                <form
+                  className="border-t border-border/60 pt-4"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (rpm !== null && rpm !== shownConfig.global_rpm) void saveConfig({global_rpm: rpm});
+                  }}
+                >
+                  <RpmField
+                    label={t('security.globalRpm')}
+                    hint={t('security.globalRpmHint', {n: shownConfig.default_rpm})}
+                    value={rpmValue}
+                    onChange={setRpmDraft}
+                    disabled={!isAdmin || savingConfig}
+                    inputClassName="bg-background"
+                  >
+                    {isAdmin && (
+                      <Button
+                        type="submit"
+                        className="rounded-full"
+                        disabled={savingConfig || rpm === null || rpm === shownConfig.global_rpm}
+                      >
+                        {t('common.save')}
+                      </Button>
+                    )}
+                  </RpmField>
+                </form>
               </>
             )}
           </div>

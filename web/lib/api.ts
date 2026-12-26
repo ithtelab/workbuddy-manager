@@ -61,6 +61,7 @@ import type {
   ReloadState,
   RequestLog,
   SecurityConfig,
+  SecurityUpdate,
   StatsSummary,
   StatsRealtime,
   TapConfigResponse,
@@ -94,6 +95,7 @@ import type {
   WatchdogSaveResult,
   WatchdogStatus,
   WatchdogVerdict,
+  WeComConfig,
   StudioImageResult,
   StudioOptimizeResult,
   StudioVideoTask,
@@ -953,7 +955,7 @@ export const statsApi = {
 /* ── 安全 / IP ──────────────────────────────────────── */
 export const securityApi = {
   config: () => get<SecurityConfig>('/api/security/config'),
-  saveConfig: (body: SecurityConfig) => post<SecurityConfig>('/api/security/config', body),
+  saveConfig: (body: SecurityUpdate) => post<SecurityConfig>('/api/security/config', body),
   rules: () => get<IpRule[]>('/api/security/rules'),
   addRule: (body: {kind: 'allow' | 'deny'; cidr: string; note?: string}) =>
     post<IpRule>('/api/security/rules', body),
@@ -1043,6 +1045,10 @@ export const settingsApi = {
  * 结束，界面可以直接把结果写出来，不用再引入一套任务轮询。
  */
 export const watchdogApi = {
+  wecom: () => get<WeComConfig>('/api/watchdog/wecom'),
+  saveWecom: (body: {enabled: boolean; webhook?: string; clear?: boolean}) =>
+    put<WeComConfig>('/api/watchdog/wecom', body),
+  testWecom: (webhook: string) => post<{ok: boolean}>('/api/watchdog/wecom/test', {webhook}),
   config: () => get<WatchdogConfigResponse>('/api/watchdog/config'),
   /** 只传要改的段即可；打码值 `********` 表示保持原密码/密钥不变 */
   saveConfig: (body: Record<string, unknown>) =>

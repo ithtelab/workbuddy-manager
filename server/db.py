@@ -121,6 +121,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
   -- 未结算视频任务占用的 token 预留下限（每槽 1 token）。只参与 validate，
   -- 不计入 used_tokens；任务终态时释放，避免重置用量后出现负数。
   reserved_video_tokens INTEGER NOT NULL DEFAULT 0,
+  -- 每分钟请求数上限。0 沿用部署的 WB_GATEWAY_RATE_PER_MIN。
+  rpm_limit         INTEGER NOT NULL DEFAULT 0,
   -- 每日 token 限额：0 = 不限。与总额度 quota 各自独立，任一超限即拒绝。
   -- daily_used_tokens 只记 daily_used_day 那一天（本地日期，与 usage_daily 同口径）；
   -- 日期一变即视为 0，不需要定时任务去清零。
@@ -944,6 +946,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('api_keys', 'quota_credit', 'REAL NOT NULL DEFAULT 0'),
     ('api_keys', 'used_credit', 'REAL NOT NULL DEFAULT 0'),
     ('api_keys', 'reserved_video_tokens', 'INTEGER NOT NULL DEFAULT 0'),
+    ('api_keys', 'rpm_limit', 'INTEGER NOT NULL DEFAULT 0'),
     # 每日 token 限额。存量密钥为 0 = **不限**，行为不变。
     # 已用量按本地日期记在 daily_used_day 名下，跨天自动归零（读时判断，写时重置）。
     ('api_keys', 'daily_quota', 'INTEGER NOT NULL DEFAULT 0'),

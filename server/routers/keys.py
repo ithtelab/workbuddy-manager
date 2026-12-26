@@ -100,6 +100,8 @@ class KeyIn(BaseModel):
     quota_credit: float = 0
     # 每日 token 限额：0 = 不限。与总额度 quota 各自独立，按本地日期每天 0 点恢复。
     daily_quota: int = Field(default=0, ge=0)
+    # 0 沿用部署默认值；正数覆盖默认值，仍受网关总上限约束。
+    rpm_limit: int = Field(default=0, ge=0, le=config.MAX_RPM, strict=True)
     # 版本归属：'' = 不限制（存量密钥的形态）。非 cn/global 的值由
     # keysvc._norm_realm 归一化成 ''——不报错，免得旧前端（不带该字段）被拒。
     realm: str = Field(default='', max_length=16)
@@ -120,6 +122,7 @@ class KeyPatch(BaseModel):
     quota: int | None = None
     quota_credit: float | None = None
     daily_quota: int | None = Field(default=None, ge=0)
+    rpm_limit: int = Field(default=0, ge=0, le=config.MAX_RPM, strict=True)
     realm: str | None = None
 
 
@@ -189,6 +192,7 @@ def create_key(body: KeyIn, request: Request,
             realm=body.realm,
             quota_credit=body.quota_credit,
             daily_quota=body.daily_quota,
+            rpm_limit=body.rpm_limit,
             upstream_id=body.upstream_id,
             custom_token=body.custom_token,
         )
@@ -203,13 +207,15 @@ def create_key(body: KeyIn, request: Request,
     if created.get('upstream_id'):
         row = upstreamsvc.get_upstream(created['upstream_id'])
         upstream_name = row['name'] if row else f"#{created['upstream_id']}（已删除）"
+    ip = client_ip(request)
     security.audit(user, 'create_key', str(created.get('name') or ''),
-                   f"id={created.get('id')}；上游={upstream_name}；来源 {client_ip(request)}")
+                   f"id={created.get('id')}；上游={upstream_name}；RPM={body.rpm_limit}；来源 {ip}", ip=ip)
     return created
 
 
 @router.patch('/{key_id}')
-def update_key(key_id: int, body: KeyPatch, user: dict = Depends(security.require_admin)) -> dict:
+def update_key(key_id: int, body: KeyPatch, request: Request,
+               user: dict = Depends(security.require_admin)) -> dict:
     # 只校验本次真的提交了的字段（PATCH 是部分更新，`exclude_unset` 语义）
     patch = body.model_dump(exclude_unset=True)
     if 'name' in patch:
@@ -221,6 +227,9 @@ def update_key(key_id: int, body: KeyPatch, user: dict = Depends(security.requir
     updated = keysvc.update_key(key_id, patch)
     if not updated:
         raise HTTPException(status_code=404, detail='密钥不存在')
+    if 'rpm_limit' in patch:
+        ip = client_ip(request)
+        security.audit(user, 'update_key_rpm', str(key_id), f'RPM={body.rpm_limit}；来源 {ip}', ip=ip)
     return updated
 
 

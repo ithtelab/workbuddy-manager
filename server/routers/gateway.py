@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import os
 import re
-from typing import NamedTuple
-from urllib.parse import urlsplit
-import logging
 import threading
 import time
 import uuid
+from collections import OrderedDict, deque
+from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
@@ -375,42 +377,59 @@ async def _read_json_body(request: Request) -> tuple[dict | None, JSONResponse |
     return body, None
 
 
-# ── 简单的每密钥速率限制（滑动窗口）─────────────────────
-# 目的：单个密钥被打爆时保护上游账号池，避免拖垮其他调用方。
-# 计数放在进程内存，单实例足够；多实例部署时可换成 Redis。
-_rate: dict[int, list[float]] = {}
+# ── 网关总量 + 每密钥 RPM（issue #52、#575）─────────────
+# 单进程滑动窗口。None 是所有密钥共用的窗口，整数是密钥 id。
+# 按最后一次放行排序，过期时只需从头摘掉已闲置的窗口。
+_rate: OrderedDict[int | None, deque[float]] = OrderedDict()
+_rate_lock = threading.Lock()
 RATE_WINDOW = 60
-RATE_MAX_PER_MIN = _env_int('WB_GATEWAY_RATE_PER_MIN', 120)
+RATE_MAX_PER_MIN = config.GATEWAY_RATE_PER_MIN
 
 
-def _rate_limited(key: dict) -> tuple[bool, int]:
-    """返回 (是否限流, 窗口内计数)。
+class _RateDecision(NamedTuple):
+    limited: bool
+    count: int
+    retry_after: int = 0
+    message: str = ''
 
-    **只有放行的请求才占用窗口额度**（issue #52）。此前不分放行与拒绝一律
-    `append()`，被拒的请求同样计入，于是与客户端重试构成正反馈：客户端以高于
-    阈值的速率持续重试时，窗口计数永远降不回阈值以下，表现为「凑满一窗之后
-    持续全拒、永不恢复」——限流器本该限速，却变成了熔断。
 
-    现在的语义是「滑动窗口内**放行**了多少次」：超出的请求被拒且不占额度，
-    因此客户端把速率降到阈值以下能立刻恢复，保持高于阈值则稳定放行到上限
-    （多余的被拒，不会雪崩）。放行数上限仍是 `RATE_MAX_PER_MIN`。
-    """
+def _rate_limited(key: dict, global_rpm: int = 0) -> _RateDecision:
+    """两层都可放行才一起记一笔。被任一层拒绝的重试都不能挤占另一层额度。"""
     kid = int(key['id'])
-    if RATE_MAX_PER_MIN <= 0:
-        return False, 0
-    now = time.time()
-    hits = [t for t in _rate.get(kid, []) if now - t < RATE_WINDOW]
-    limited = len(hits) >= RATE_MAX_PER_MIN
-    if not limited:
-        hits.append(now)
-    # 拒绝的分支也要回写：窗口内已过期的记录要顺手清掉，否则长期被限的密钥
-    # 会一直拖着一串陈旧时间戳（金额上限看不出问题，但内存是白占的）。
-    _rate[kid] = hits
-    # 顺带清理过期键，避免长期运行后字典无限增长
-    if len(_rate) > 2000:
-        for k in [k for k, v in _rate.items() if not v or now - v[-1] > RATE_WINDOW]:
-            _rate.pop(k, None)
-    return limited, len(hits)
+    limit = key.get('rpm_limit') or RATE_MAX_PER_MIN
+    with _rate_lock:
+        now = time.monotonic()
+        cutoff = now - RATE_WINDOW
+        while _rate and next(iter(_rate.values()))[-1] <= cutoff:
+            _rate.popitem(last=False)
+
+        windows = []
+        denied = None
+        for slot, cap in ((kid, limit), (None, global_rpm)):
+            if cap <= 0:
+                _rate.pop(slot, None)
+                continue
+            hits = _rate.get(slot)
+            if hits is None:
+                hits = deque()
+            while hits and hits[0] <= cutoff:
+                hits.popleft()
+            windows.append((slot, hits))
+            if len(hits) >= cap:
+                # 热调低上限后可能需要多笔过期才能放行，不能只等最早一笔。
+                # 两层都超限时取较长等待，向上取整避免客户端提早重试。
+                wait = max(1, math.ceil(hits[-cap] + RATE_WINDOW - now))
+                if denied is None or wait > denied.retry_after:
+                    scope = '网关总请求' if slot is None else '该密钥请求'
+                    denied = _RateDecision(True, len(hits), wait,
+                                           f'{scope}过于频繁（{RATE_WINDOW}s 内上限 {cap} 次）')
+        if denied is not None:
+            return denied
+        for slot, hits in windows:
+            hits.append(now)
+            _rate[slot] = hits
+            _rate.move_to_end(slot)
+        return _RateDecision(False, len(windows[0][1]) if windows else 0)
 
 
 # ── 未鉴权入口的入站日志采样 ─────────────────────────────
@@ -830,14 +849,15 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             logger.warning('累计用量失败（不影响请求）: %s', exc)
 
 
-def _global_ip_blocked(ip: str) -> bool:
+def _global_ip_blocked(ip: str, sec: dict | None = None) -> bool:
     """全局入站 IP 规则是否拦截该来源（未启用安全策略时恒为放行）。
 
     从 `_authorize` 抽出：`/v1/usage` 与调用路径必须同口径——它虽是只读端点，
     但同样暴露密钥元数据与余量，被全局黑名单拦住的来源不该换条路就能查
     （2026-10-21 安全检查 L4）。
     """
-    sec = get_security_config()
+    if sec is None:
+        sec = get_security_config()
     if not sec.get('enabled'):
         return False
     rules = [
@@ -881,8 +901,9 @@ def _authorize(request: Request, model: str | None,
     # 一条本不该在那儿的记录，且看不出它原本指向国际版。
     mapped = _map_model(model) if mapped is None else mapped
 
-    # 全局入站 IP 规则
-    if _global_ip_blocked(ip):
+    # 共用同一份安全配置快照，网关总 RPM 与 IP 策略开关互相独立。
+    sec = get_security_config()
+    if _global_ip_blocked(ip, sec):
         _log_ip(ip, path, True, ua, 'ip_blocked')
         _record(key, ip, model or '', mapped or '', 403, 0, 0, 0, ua, 'IP 被拦截', False,
                 account_expected=False, protocol=protocol)
@@ -911,14 +932,14 @@ def _authorize(request: Request, model: str | None,
             retry_after=60 if reject_status == 429 else None,
         )
 
-    limited, count = _rate_limited(key)
-    if limited:
-        msg = f'请求过于频繁（{RATE_WINDOW}s 内超过 {RATE_MAX_PER_MIN} 次）'
+    rate = _rate_limited(key, sec.get('global_rpm', 0))
+    if rate.limited:
+        msg = rate.message
         _record(key, ip, model or '', mapped or '', 429, 0, 0, 0, ua, msg, False,
                 account_expected=False, protocol=protocol)
         _log_ip(ip, path, True, ua, 'rate_limited')
         return None, ip, _oai_error(msg, 429, 'rate_limit_error', 'rate_limit_exceeded',
-                                    retry_after=RATE_WINDOW)
+                                    retry_after=rate.retry_after)
 
     _log_ip(ip, path, False, ua)
     return key, ip, None
