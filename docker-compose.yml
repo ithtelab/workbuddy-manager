@@ -122,6 +122,8 @@ services:
       # 启动失败时只打精简说明 + 项目栈帧。临时抓请求时设 WB_ACCESS_LOG=1。
       WB_ACCESS_LOG: ${WB_ACCESS_LOG:-0}
       WB_STARTUP_FAILURE_STACK: ${WB_STARTUP_FAILURE_STACK:-1}
+      # 单密钥 RPM 的默认值；可在「密钥管理」逐把覆盖。
+      WB_GATEWAY_RATE_PER_MIN: ${WB_GATEWAY_RATE_PER_MIN:-120}
       # 媒体端点独立请求体 / 成品转发上限（MB；任务查询体为字节）。
       WB_GATEWAY_IMAGE_MAX_BODY_MB: ${WB_GATEWAY_IMAGE_MAX_BODY_MB:-64}
       WB_GATEWAY_VIDEO_MAX_BODY_MB: ${WB_GATEWAY_VIDEO_MAX_BODY_MB:-16}

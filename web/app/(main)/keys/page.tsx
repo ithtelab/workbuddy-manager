@@ -22,6 +22,8 @@ import {Button} from '@/components/ui/button';
 import {CopyButton} from '@/components/ui/copy-button';
 import {RichText} from '@/lib/i18n/rich-text';
 import {useT} from '@/lib/i18n/provider';
+import {RpmField} from '@/components/common/keys/RpmField';
+import {parseRpm} from '@/lib/rpm';
 import {Badge} from '@/components/ui/badge';
 import {Input} from '@/components/ui/input';
 import {
@@ -67,6 +69,7 @@ interface FormState {
   quotaCredit: string;
   /** 每日 token 限额：0 = 不限，按服务器本地日期每天 0 点恢复 */
   dailyQuota: string;
+  rpmLimit: string;
   /** 版本归属：'cn' | 'global' | ''（不限制，仅存量密钥） */
   realm: Realm | '';
   /** 绑定的上游（账号池分组）：null = 默认上游。见 server/upstreamsvc.py */
@@ -90,6 +93,7 @@ const emptyForm: FormState = {
   quota: '0',
   quotaCredit: '0',
   dailyQuota: '0',
+  rpmLimit: '0',
   realm: 'cn',
   upstream_id: null,
   customToken: '',
@@ -259,6 +263,7 @@ export default function KeysPage() {
       quota: String(k.quota ?? 0),
       quotaCredit: String(k.quota_credit ?? 0),
       dailyQuota: String(k.daily_quota ?? 0),
+      rpmLimit: String(k.rpm_limit ?? 0),
       realm: k.realm || '',
       upstream_id: k.upstream_id ?? null,
       // 编辑时不可自定义（换 token 等于换一把密钥，已有客户端会立刻失效）
@@ -272,6 +277,8 @@ export default function KeysPage() {
     // 同步锁：必须在任何 await / setState 之前判断并置位。
     // 只看 `busy` 不够——那个状态要等重渲染才生效，连点会漏过去。
     if (submitting.current) return;
+    const rpmLimit = parseRpm(form.rpmLimit);
+    if (rpmLimit === null) return;
     if (!form.name.trim()) {
       notify.err(t('keys.nameRequired'));
       return;
@@ -288,6 +295,8 @@ export default function KeysPage() {
         quota: Number(form.quota) || 0,
         quota_credit: Number(form.quotaCredit) || 0,
         daily_quota: Math.max(0, Math.floor(Number(form.dailyQuota) || 0)),
+        // 未改动时不回写，避免覆盖另一位管理员刚调整的限流。
+        ...(!editing || rpmLimit !== editing.rpm_limit ? {rpm_limit: rpmLimit} : {}),
         // '' 是有意义的取值（不限制版本），必须照传——后端以它区分
         // 「存量密钥，两版都能调」与「限定了某一版」
         //
@@ -712,6 +721,9 @@ export default function KeysPage() {
                     {k.models?.length
                       ? t('keys.modelsCount', {count: k.models.length, n: k.models.length})
                       : t('keys.modelsAll')}
+                    {k.rpm_limit > 0 && (
+                      <div className="mt-0.5 tabular-nums" title={t('keys.rpmLimit')}>{k.rpm_limit} RPM</div>
+                    )}
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">
                     {(() => {
@@ -930,8 +942,8 @@ export default function KeysPage() {
                   </div>
                 </div>
               )}
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="self-end space-y-1.5">
                   <Label className="text-[11px] text-muted-foreground">{t('keys.maxIps')}</Label>
                   <Input
                     type="number"
@@ -940,7 +952,7 @@ export default function KeysPage() {
                     onChange={(e) => setForm({...form, maxIps: e.target.value})}
                   />
                 </div>
-                <div className="space-y-1.5">
+                <div className="self-end space-y-1.5">
                   <Label className="text-[11px] text-muted-foreground">{t('keys.quotaTokens')}</Label>
                   <Input
                     type="number"
@@ -980,6 +992,13 @@ export default function KeysPage() {
                   </p>
                 </div>
               </div>
+              <RpmField
+                label={t('keys.rpmLimit')}
+                hint={t('keys.rpmLimitHint')}
+                value={form.rpmLimit}
+                onChange={(rpmLimit) => setForm({...form, rpmLimit})}
+                disabled={busy}
+              />
               <div className="space-y-1.5">
                 <Label className="text-[11px] text-muted-foreground">{t('keys.ipWhitelist')}</Label>
                 <Textarea
@@ -1163,7 +1182,7 @@ export default function KeysPage() {
             <Button variant="outline" className="rounded-full" onClick={() => setFormOpen(false)}>
               {t('common.cancel')}
             </Button>
-            <Button className="rounded-full" onClick={submit} disabled={busy}>
+            <Button className="rounded-full" onClick={submit} disabled={busy || parseRpm(form.rpmLimit) === null}>
               {editing ? t('common.save') : t('keys.create')}
             </Button>
           </DialogFooter>

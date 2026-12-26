@@ -61,6 +61,7 @@ import type {
   ReloadState,
   RequestLog,
   SecurityConfig,
+  SecurityUpdate,
   StatsSummary,
   StatsRealtime,
   TapConfigResponse,
@@ -953,7 +954,7 @@ export const statsApi = {
 /* ── 安全 / IP ──────────────────────────────────────── */
 export const securityApi = {
   config: () => get<SecurityConfig>('/api/security/config'),
-  saveConfig: (body: SecurityConfig) => post<SecurityConfig>('/api/security/config', body),
+  saveConfig: (body: SecurityUpdate) => post<SecurityConfig>('/api/security/config', body),
   rules: () => get<IpRule[]>('/api/security/rules'),
   addRule: (body: {kind: 'allow' | 'deny'; cidr: string; note?: string}) =>
     post<IpRule>('/api/security/rules', body),

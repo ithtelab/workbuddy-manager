@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 import time
 
-from . import db
+from . import config, db
 from .iputil import ip_matches
 
 TOKEN_PREFIX = 'wbk_'
@@ -295,6 +295,7 @@ def _parse(row) -> dict:
         'used_credit': row['used_credit'],
         # 未结算视频占槽预留的 token；只参与限额判断，不计入真实已用量。
         'reserved_video_tokens': int(_row_get(row, 'reserved_video_tokens') or 0),
+        'rpm_limit': config.normalize_rpm(_row_get(row, 'rpm_limit')),
         # 每日 token 限额：0 = 不限。已用量只算今天（本地日期），记账日不是今天即为 0。
         'daily_quota': int(_row_get(row, 'daily_quota') or 0),
         'daily_used_tokens': _daily_used(row),
@@ -343,6 +344,7 @@ def create_key(
     daily_quota: int = 0,
     custom_token: str | None = None,
     *,
+    rpm_limit: int = 0,
     _conn: sqlite3.Connection | None = None,
 ) -> dict:
     """创建一个密钥。返回含**明文 token** 的字典。
@@ -368,8 +370,8 @@ def create_key(
         else TOKEN_PREFIX + secrets.token_urlsafe(32)
     sql = ('INSERT INTO api_keys(name, key_hash, key_plain, prefix, enabled, expires_at, '
            'max_ips, ip_allowlist, models, realm, quota, used_tokens, quota_credit, '
-           'used_credit, created_at, upstream_id, daily_quota) '
-           'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)')
+           'used_credit, created_at, upstream_id, daily_quota, rpm_limit) '
+           'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)')
     args = (
         name,
         _hash(token),
@@ -385,6 +387,7 @@ def create_key(
         int(time.time()),
         _norm_upstream_id(upstream_id),
         _norm_daily_quota(daily_quota),
+        config.normalize_rpm(rpm_limit),
     )
     if _conn is not None:
         try:
@@ -458,6 +461,8 @@ def update_key(key_id: int, patch: dict) -> dict | None:
         fields['quota_credit'] = _norm_credit_quota(patch['quota_credit'])
     if 'daily_quota' in patch:
         fields['daily_quota'] = _norm_daily_quota(patch['daily_quota'])
+    if 'rpm_limit' in patch:
+        fields['rpm_limit'] = config.normalize_rpm(patch['rpm_limit'])
     if 'upstream_id' in patch:
         # 显式传 null / 0 是**允许**的：管理员可以把密钥改回「默认上游」。
         # 与 realm 同口径，不能用真值判断（否则改不回默认上游）。

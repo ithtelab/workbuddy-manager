@@ -37,7 +37,7 @@ class _Clock:
     def __init__(self) -> None:
         self.now = 1_000_000.0
 
-    def time(self) -> float:
+    def monotonic(self) -> float:
         return self.now
 
     def advance(self, seconds: float) -> None:
@@ -48,8 +48,7 @@ def _burst(clock: _Clock, n: int, gap: float) -> tuple[int, int]:
     """在假时钟上连打 n 次请求，返回 (放行数, 拒绝数)。"""
     ok = rejected = 0
     for _ in range(n):
-        limited, _count = G._rate_limited(KEY)
-        if limited:
+        if G._rate_limited(KEY).limited:
             rejected += 1
         else:
             ok += 1
@@ -72,16 +71,16 @@ class RateWindowTest(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_allows_up_to_limit_then_rejects(self) -> None:
-        self.assertEqual([G._rate_limited(KEY)[0] for _ in range(3)],
+        self.assertEqual([G._rate_limited(KEY).limited for _ in range(3)],
                          [False, False, False])
-        self.assertEqual([G._rate_limited(KEY)[0] for _ in range(3)],
+        self.assertEqual([G._rate_limited(KEY).limited for _ in range(3)],
                          [True, True, True])
 
     def test_rejected_requests_do_not_consume_quota(self) -> None:
         """被拒的请求不该让窗口计数继续上涨——否则永远出不来。"""
         for _ in range(3):
             G._rate_limited(KEY)
-        counts = [G._rate_limited(KEY)[1] for _ in range(5)]
+        counts = [G._rate_limited(KEY).count for _ in range(5)]
         self.assertEqual(counts, [3, 3, 3, 3, 3],
                          '被拒绝的请求也计入窗口了（issue #52 的根因）')
 
@@ -100,18 +99,18 @@ class RateWindowTest(unittest.TestCase):
     def test_recovers_immediately_after_slowing_down(self) -> None:
         for _ in range(3):
             G._rate_limited(KEY)
-        self.assertTrue(G._rate_limited(KEY)[0])
+        self.assertTrue(G._rate_limited(KEY).limited)
         self.clock.advance(G.RATE_WINDOW + 1)
-        self.assertFalse(G._rate_limited(KEY)[0], '窗口过去后仍被拒')
+        self.assertFalse(G._rate_limited(KEY).limited, '窗口过去后仍被拒')
 
     def test_window_is_per_key(self) -> None:
         for _ in range(3):
             G._rate_limited(KEY)
-        self.assertFalse(G._rate_limited({'id': 8})[0], '限流串到了别的密钥上')
+        self.assertFalse(G._rate_limited({'id': 8}).limited, '限流串到了别的密钥上')
 
     def test_zero_disables_limit(self) -> None:
         with mock.patch.object(G, 'RATE_MAX_PER_MIN', 0):
-            self.assertEqual([G._rate_limited(KEY)[0] for _ in range(10)],
+            self.assertEqual([G._rate_limited(KEY).limited for _ in range(10)],
                              [False] * 10)
 
 

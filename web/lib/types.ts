@@ -557,6 +557,8 @@ export interface ApiKey {
   used_credit: number;
   /** 每日 token 限额：0 = 不限；与 quota 各自独立，任一超限即拒绝 */
   daily_quota: number;
+  /** 每分钟请求数上限，0 继承部署默认值。 */
+  rpm_limit: number;
   /** 今天（服务器本地日期）已用的 token，次日 0 点归零 */
   daily_used_tokens: number;
   /**
@@ -1108,7 +1110,13 @@ export interface IpAccessLog {
 export interface SecurityConfig {
   enabled: boolean;
   mode: 'whitelist' | 'blacklist';
+  /** 所有密钥共享的每分钟请求数上限，0 关闭。 */
+  global_rpm: number;
+  /** 部署级单密钥默认值，只读。 */
+  default_rpm: number;
 }
+
+export type SecurityUpdate = Pick<SecurityConfig, 'enabled' | 'mode'> | Pick<SecurityConfig, 'global_rpm'>;
 
 export interface UserItem {
   username: string;

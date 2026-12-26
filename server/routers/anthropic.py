@@ -36,7 +36,7 @@ import uuid
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .. import config, db, iputil, keysvc, upstreamsvc
+from .. import config, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
 from ..services import grouppool, tap as tap_svc, upstreamtimeout
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
@@ -63,7 +63,7 @@ _STOP_REASON = {
 
 
 def _err(message: str, status: int = 400, err_type: str = 'invalid_request_error',
-         hint: str | None = None) -> JSONResponse:
+         hint: str | None = None, *, retry_after: int | None = None) -> JSONResponse:
     """Anthropic 风格的错误体。
 
     与 OpenAI 的区别不只是字段名：Anthropic 把错误包在 `{"type":"error","error":{...}}`
@@ -76,7 +76,8 @@ def _err(message: str, status: int = 400, err_type: str = 'invalid_request_error
     err: dict = {'type': err_type, 'message': message}
     if hint:
         err['gateway_hint'] = hint
-    return JSONResponse({'type': 'error', 'error': err}, status_code=status)
+    return JSONResponse({'type': 'error', 'error': err}, status_code=status,
+                        headers=gateway._retry_after_header(retry_after))
 
 
 def _as_int(value: object) -> int:
@@ -219,29 +220,15 @@ def _authorize(request: Request, model: str | None, *,
         )
         return None, ip, _err('API Key 无效', 401, 'authentication_error')
 
-    # 供记账用（IP 拦截早于下面的映射归一化，这里先算一份）
-    _mapped_for_log = gateway._map_model(model) if mapped is None else mapped
+    # 拒绝路径也用映射后的模型记账，保证版本归属正确。
+    mapped = gateway._map_model(model) if mapped is None else mapped
 
     sec = get_security_config()
-    if sec.get('enabled'):
-        rules = [
-            {'kind': r['kind'], 'cidr': r['cidr']}
-            for r in db.query('SELECT kind, cidr FROM ip_rules')
-        ]
-        if not iputil.evaluate(ip, rules, sec.get('mode', 'blacklist')):
-            gateway._log_ip(ip, path, True, ua, 'ip_blocked')
-            gateway._record(key, ip, model or '', _mapped_for_log or '', 403, 0, 0, 0, ua, 'IP 被拦截', False,
-                            account_expected=False, protocol='anthropic')
-            return None, ip, _err(f'来源 IP {ip} 被安全策略拦截', 403, 'permission_error')
-
-    # 注意：`blocked=False` 的这一行现在默认**不写库**（审计日志只留拦截，
-    # 见 gateway._log_ip 的说明）——保留调用是为了 WB_AUDIT_ALL_ACCESS=1 时
-    # 与 gateway 行为一致，不多一条分叉。
-    gateway._log_ip(ip, path, False, ua)
-
-    # 映射只算一次：拒绝路径也要用它记账（口径见 gateway._authorize 的说明——
-    # 日志的 realm 按实际要用的那个名字归档，别名不带前缀，按请求名记会归错栏）。
-    mapped = gateway._map_model(model) if mapped is None else mapped
+    if gateway._global_ip_blocked(ip, sec):
+        gateway._log_ip(ip, path, True, ua, 'ip_blocked')
+        gateway._record(key, ip, model or '', mapped or '', 403, 0, 0, 0, ua, 'IP 被拦截', False,
+                        account_expected=False, protocol='anthropic')
+        return None, ip, _err(f'来源 IP {ip} 被安全策略拦截', 403, 'permission_error')
 
     # model 为 None 时按「模型发现类请求」处理：跳过版本与模型白名单
     # （没有 model 就无从判定版本），但停用/过期/配额/IP 这些照常校验。
@@ -257,16 +244,18 @@ def _authorize(request: Request, model: str | None, *,
         # 「IP 访问日志」里**完全看不到**（只有 gateway 那条路记），两套协议
         # 的审计口径不一致。原因码复用 gateway 的归类，避免两处写法漂移。
         gateway._log_ip(ip, path, True, ua, gateway._key_reject_code(reason, model is None))
-        return None, ip, _err(reason, status, getattr(reason, 'err_type', 'permission_error'))
+        return None, ip, _err(reason, status, getattr(reason, 'err_type', 'permission_error'),
+                              retry_after=60 if status == 429 else None)
 
-    limited, _count = gateway._rate_limited(key)
-    if limited:
-        msg = f'请求过于频繁（{gateway.RATE_WINDOW}s 内超过 {gateway.RATE_MAX_PER_MIN} 次）'
+    rate = gateway._rate_limited(key, sec.get('global_rpm', 0))
+    if rate.limited:
+        msg = rate.message
         gateway._record(key, ip, model or '', mapped or '', 429, 0, 0, 0, ua, msg, False,
                         account_expected=False, protocol='anthropic')
         gateway._log_ip(ip, path, True, ua, 'rate_limited')
-        return None, ip, _err(msg, 429, 'rate_limit_error')
+        return None, ip, _err(msg, 429, 'rate_limit_error', retry_after=rate.retry_after)
 
+    gateway._log_ip(ip, path, False, ua)
     return key, ip, None
 
 
