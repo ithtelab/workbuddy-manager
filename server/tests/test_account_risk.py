@@ -297,6 +297,60 @@ class AccountRiskTest(unittest.TestCase):
         # 完整视图仍保留「未确认的历史回填」；已确认且未暂停的记录只在 history 里。
         self.assertEqual(len(self.warnings(include_acknowledged=True)['items']), 3)
 
+    def test_review_and_other_realm_survive_a_full_window_of_newer_warnings(self):
+        account = self.pool['accounts'][0]
+        account['refresh_risk'] = self.risk(needs_review=True, failures=3, last_failure_at=self.now-40)
+        paused, = self.warnings()['items']
+        self.assertTrue(accountrisk.acknowledge(paused['id']))
+        global_id, _ = accountrisk.record(config.AUTH_DIR, {'uid': 'g', 'realm': 'global'},
+                                          'travel', 500, self.now-30)
+        for age in range(4):
+            accountrisk.record(config.AUTH_DIR, account, 'travel', 500, self.now-age, detail='recent')
+        with mock.patch.object(accountrisk, '_WARNINGS_LIMIT', 3):
+            for active_only in (False, True):
+                with self.subTest(active_only=active_only):
+                    cn = self.warnings(realm='cn', active_only=active_only)
+                    self.assertEqual([w['id'] for w in cn['items'] if w['paused']], [paused['id']])
+                    self.assertEqual(cn['total'], 4)
+                    other = self.warnings(realm='global', active_only=active_only)
+                    self.assertEqual([w['id'] for w in other['items']], [global_id])
+
+    def test_acknowledged_history_does_not_hide_pending_work_before_limit(self):
+        account = self.pool['accounts'][0]
+        pending, _ = accountrisk.record(config.AUTH_DIR, account, 'checkin', 500, self.now-10)
+        for age in range(3):
+            newer, _ = accountrisk.record(config.AUTH_DIR, account, 'travel', 500, self.now-age)
+            self.assertTrue(accountrisk.acknowledge(newer))
+        with mock.patch.object(accountrisk, '_WARNINGS_LIMIT', 2):
+            self.assertEqual([w['id'] for w in self.warnings()['items']], [pending])
+            self.assertEqual(self.warnings(include_acknowledged=True)['total'], 2)
+
+    def test_outdated_review_does_not_clear_a_later_pause(self):
+        account = self.pool['accounts'][0]
+        account['refresh_risk'] = self.risk(needs_review=True, failures=3, last_failure_at=self.now-30)
+        first, = self.warnings()['items']
+        account['refresh_risk'] = self.risk(needs_review=True, failures=4)
+        self.warnings()
+        with mock.patch.object(wb2api, 'clear_refresh_risk', return_value=(True, '', 'ok', {})) as clear:
+            ok, _ = asyncio.run(accountrisk.resume(first['id']))
+            self.assertFalse(ok)
+            clear.assert_not_called()
+
+    def test_new_pause_survives_inflight_review(self):
+        account = self.pool['accounts'][0]
+        account['refresh_risk'] = self.risk(needs_review=True, failures=3, last_failure_at=self.now-30)
+        first, = self.warnings()['items']
+
+        async def delayed_clear(*args, **kwargs):
+            account['refresh_risk'] = self.risk(needs_review=True, failures=4)
+            accountrisk.observe_pause(config.AUTH_DIR, account)
+            return True, '', 'ok', {}
+
+        with mock.patch.object(wb2api, 'clear_refresh_risk', side_effect=delayed_clear):
+            ok, _ = asyncio.run(accountrisk.resume(first['id']))
+        self.assertFalse(ok)
+        self.assertTrue(accountrisk.paused_cached(self.uid, config.AUTH_DIR))
+
     def test_backfill_details_uses_one_batch_query(self):
         raw = 'claim record=63955533: upstream server (http 500): {"msg":"grant credits failed"}'
         db.add_task_logs([
