@@ -127,9 +127,10 @@ async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -
     except (ValueError, OSError) as exc:
         return False, f'{message}，但写入账号文件失败：{err_text(exc)}（有效期未保存）', {}
     creditsvc.clear_session_dead(uid)
-    if not auth.get('_risk_cached') and uid:
+    if uid:
         try:
-            await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'])
+            await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'],
+                                                   local_only=bool(auth.get('_risk_cached')))
         except Exception as exc:
             logger.warning('令牌已保存，更新预警状态失败 uid=%s: %s', uid[:8], type(exc).__name__)
     return True, message, fields

@@ -1443,7 +1443,10 @@ def group_pool_status(upstream: dict) -> dict:
         return {'connected': False, 'accounts': [], 'total': 0, 'healthy': 0,
                 'cooling': 0, 'disabled': 0,
                 'realm_totals': {'cn': dict(zero), 'global': dict(zero)}}
+    from . import accountrisk
+
     accounts = _load_group_accounts(Path(auth_dir_raw))
+    pauses = accountrisk.local_pauses(auth_dir_raw)
     gkey = _group_key(upstream)
     now = time.time()
 
@@ -1470,8 +1473,10 @@ def group_pool_status(upstream: dict) -> dict:
         for acct in accounts:
             uid = acct['uid']
             rt = _runtime_for(gkey, uid)
-            is_cooling = rt.cool_until > now
-            cool_rem = max(0, int(rt.cool_until - now)) if is_cooling else 0
+            risk = pauses.get(uid)
+            cool_until = max(rt.cool_until, risk['until'] if risk else 0)
+            is_cooling = cool_until > now or risk is not None
+            cool_rem = max(0, int(cool_until - now))
             rate_models = [
                 {'model': m, 'reason': reason, 'remaining_sec': max(0, int(until - now)),
                  'until': _dt.datetime.fromtimestamp(until, _dt.timezone.utc).isoformat()}
@@ -1496,6 +1501,7 @@ def group_pool_status(upstream: dict) -> dict:
                 'nickname': acct['nickname'],
                 'realm': acct['realm'],
                 'credits': snap_by_uid.get(uid),
+                'refresh_risk': risk,
                 'cooling': is_cooling,
                 'cool_remaining_sec': cool_rem or None,
                 'rate_limited_models': rate_models,

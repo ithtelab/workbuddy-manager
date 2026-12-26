@@ -10,10 +10,12 @@ import time
 import weakref
 
 from .. import config, db, upstreamsvc
-from . import wb2api
+from . import accountcache, wb2api
 
 _task: asyncio.Task | None = None
 MIN_WAIT, MAX_WAIT = 300, 21600
+# 与随包上游的 0045 保护策略一致。独立目录组没有自己的上游进程。
+_REPEAT_WINDOW, _REVIEW_THRESHOLD = 300, 3
 # 页面每 30 秒心跳一次，后台采集循环也是 30 秒。缓存略短于心跳，既能让同一
 # 时间窗内的多个标签页共享一次分组状态拉取，又不会把暂停/恢复状态压太久。
 WARNINGS_CACHE_TTL = 20.0
@@ -154,7 +156,7 @@ async def paused_targets(directory: Path | str | None) -> set[str]:
     protected = {r['uid'] for r in db.query('''SELECT DISTINCT uid FROM account_risk_events
         WHERE scope=? AND (pause_until>? OR needs_review=1)''', (scope, int(time.time())))}
     group = _group(directory)
-    if group is None:
+    if group is None or upstreamsvc.uses_local_group_pool(group):
         return protected
     status = await wb2api.get_status(base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
     if status.get('connected'):
@@ -178,9 +180,7 @@ async def paused(uid: str, directory: Path | str | None) -> bool:
 def paused_cached(uid: str, directory: Path | str | None) -> bool:
     """只读本端风险表判断暂停，不向上游拉状态。
 
-    分组账号池（issue #510）在同址分组里无法向上游查询本组账号，调用
-    `paused()` 会去问默认上游并把组外池的数据带进来；这里只认本端已有的
-    暂停记录，供直连前做本地闸门。新预警由面板心跳照常写入本表。
+    分组账号池（issue #510）直连前只需按目录和 uid 查询，不必枚举全部分组。
     """
     if not uid:
         return False
@@ -193,17 +193,70 @@ def paused_cached(uid: str, directory: Path | str | None) -> bool:
     return row is not None
 
 
+def local_pauses(directory: Path | str) -> dict[str, dict]:
+    """同址分组的 /status 一次读出本目录所有生效中的暂停。"""
+    initialize()
+    rows = db.query('''SELECT uid,pause_until,needs_review,failures,last_failure_at
+        FROM account_risk_events WHERE scope=? AND operation='token_refresh' AND http_status=429
+        AND ts=last_failure_at AND (pause_until>? OR needs_review=1)''',
+        (scope_of(directory), int(time.time())))
+    return {row['uid']: {
+        'paused': True, 'until': row['pause_until'], 'needs_review': bool(row['needs_review']),
+        'failures': row['failures'], 'last_failure_at': row['last_failure_at'],
+        'retry_after_sec': max(0, row['pause_until'] - row['last_failure_at']),
+    } for row in rows}
+
+
+def _pause_local(group: dict, account: dict, ident: str, ts: int, wait: int, *,
+                 replay: bool, inserted: bool) -> bool:
+    """管理端自己选号的分组在本目录内执行限时暂停，不向共享网关发送 UID。"""
+    scope, uid = scope_of(group['auth_dir']), account['uid']
+    with db._lock:
+        row = db.query_one('''SELECT pause_until,needs_review,failures,last_failure_at
+            FROM account_risk_events WHERE scope=? AND uid=? AND operation='token_refresh'
+            AND http_status=429 ORDER BY last_failure_at DESC LIMIT 1''', (scope, uid))
+        if row is None:
+            return False
+        until, review, failures, last = row
+        now = int(time.time())
+        # 已处理、过期或乱序的日志不能延长暂停，也不能撤销一次人工恢复。
+        if replay and (not inserted or ts <= last or ts + wait <= now):
+            return bool(review or until > now)
+        if not review and ts >= until:
+            # 只计到期后短时间内再次触发的轮次。并发收到的 429 仅延长截止时间。
+            failures = failures + 1 if until and ts <= until + _REPEAT_WINDOW else 1
+            review = failures >= _REVIEW_THRESHOLD
+        until = max(until, ts + wait)
+        db.execute('''UPDATE account_risk_events SET pause_until=?,needs_review=?,failures=?,
+            last_failure_at=?,protection_active=1 WHERE scope=? AND uid=?
+            AND operation='token_refresh' AND http_status=429''',
+            (until, int(review), failures, max(last, ts), scope, uid))
+        db.execute("UPDATE account_risk_events SET acknowledged=0,action_error='' WHERE id=?", (ident,))
+    _clear_warnings_cache()
+    accountcache.invalidate(group['id'])
+    return True
+
+
 async def pause_refresh(uid: str, directory: Path | str | None, *, ts: int | None = None,
                         retry_after: int = MIN_WAIT, detail: str = '') -> bool:
     now = int(time.time()) if ts is None else ts
-    account = next((a for a in wb2api.list_auth_accounts(Path(scope_of(directory))) if a.get('uid') == uid), None)
+    group = _group(directory)
+    local_group = upstreamsvc.uses_local_group_pool(group)
+    path = Path(scope_of(directory))
+    account = next((a for a in wb2api.list_auth_accounts(path) if a.get('uid') == uid), None)
+    if account is None and local_group:
+        # 同址分组还兼容 uid 位于顶层的旧格式，保护范围要与本地选号一致。
+        from . import grouppool
+        account = next((a for a in grouppool._load_group_accounts(path) if a['uid'] == uid), None)
     if account is None:
         return False
     ident, inserted = record(directory, account, 'token_refresh', 429, now, detail=detail)
-    group = _group(directory)
     if group is None:
         db.execute('UPDATE account_risk_events SET action_error=? WHERE id=?', ('group_unavailable', ident))
         return False
+    wait = max(MIN_WAIT, min(MAX_WAIT, retry_after))
+    if local_group:
+        return _pause_local(group, account, ident, now, wait, replay=ts is not None, inserted=inserted)
     if ts is not None:
         status = await wb2api.get_status(base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
         live = next((a for a in status.get('accounts') or [] if str(a.get('uid')) == uid), {})
@@ -214,7 +267,7 @@ async def pause_refresh(uid: str, directory: Path | str | None, *, ts: int | Non
             return is_risk_pause(live)
     else:
         db.execute('UPDATE account_risk_events SET acknowledged=0 WHERE id=?', (ident,))
-    ok, _, code, payload = await wb2api.set_refresh_risk(uid, max(MIN_WAIT, min(MAX_WAIT, retry_after)),
+    ok, _, code, payload = await wb2api.set_refresh_risk(uid, wait,
         base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
     if ok and isinstance(payload.get('refresh_risk'), dict):
         observe_pause(directory, {**account, **payload})
@@ -368,7 +421,10 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
         if not group or not group.get('auth_dir'):
             continue
         scope = scope_of(group['auth_dir'])
-        status = await wb2api.get_status(base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
+        local_group = upstreamsvc.uses_local_group_pool(group)
+        # 共享网关只加载默认账号目录，导入它的快照会把同 UID 的预警串到别组。
+        status = {'connected': True} if local_group else await wb2api.get_status(
+            base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
         known = status.get('connected') is True
         if not known:
             failed_groups.append(group['name'])
@@ -390,7 +446,7 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
         seen_paused: set[str] = set()
         visible = []
         for row in rows:
-            risk = (pool.get(row['uid'], {}).get('refresh_risk') or {}) if known else {
+            risk = (pool.get(row['uid'], {}).get('refresh_risk') or {}) if known and not local_group else {
                 'until': row['pause_until'], 'needs_review': bool(row['needs_review']),
                 'failures': row['failures'], 'last_failure_at': row['last_failure_at']}
             token_warning = row['operation'] == 'token_refresh' and row['http_status'] == 429
@@ -458,25 +514,36 @@ async def resume(ident: str) -> tuple[bool, str]:
     group = _group(row['scope'])
     if group is None:
         return False, '分组不可用'
-    ok, message, _, payload = await wb2api.clear_refresh_risk(row['uid'], base_url=group['base_url'],
-        api_key=upstreamsvc.forward_api_key(group))
-    if not ok:
-        return False, message
-    if is_risk_pause(payload):
-        return False, '暂停尚未解除'
-    db.execute('''UPDATE account_risk_events SET pause_until=0,needs_review=0,protection_active=0
+    if row['operation'] != 'token_refresh' or row['http_status'] != 429:
+        return False, '该预警不对应令牌刷新暂停'
+    if not upstreamsvc.uses_local_group_pool(group):
+        ok, message, _, payload = await wb2api.clear_refresh_risk(row['uid'], base_url=group['base_url'],
+            api_key=upstreamsvc.forward_api_key(group))
+        if not ok:
+            return False, message
+        if is_risk_pause(payload):
+            return False, '暂停尚未解除'
+    db.execute('''UPDATE account_risk_events SET pause_until=0,needs_review=0,protection_active=0,failures=0
         WHERE scope=? AND uid=?''', (row['scope'], row['uid']))
     _clear_warnings_cache()
+    accountcache.invalidate(group['id'])
     return True, ''
 
 
-async def note_refresh_success(uid: str, directory: Path | str | None) -> None:
+async def note_refresh_success(uid: str, directory: Path | str | None, *, local_only: bool = False) -> None:
     initialize()
     if not db.query_one('SELECT id FROM account_risk_events WHERE scope=? AND uid=? AND failures>0 LIMIT 1',
                         (scope_of(directory), uid)):
         return
     group = _group(directory)
-    if group:
+    if group and upstreamsvc.uses_local_group_pool(group):
+        # 旧请求的迟到成功不能冲掉另一请求刚设置的暂停或人工复核。
+        db.execute('''UPDATE account_risk_events SET failures=0,pause_until=0,protection_active=0
+            WHERE scope=? AND uid=? AND operation='token_refresh' AND http_status=429
+            AND needs_review=0 AND pause_until<=?''', (scope_of(directory), uid, int(time.time())))
+        _clear_warnings_cache()
+        accountcache.invalidate(group['id'])
+    elif group and not local_only:
         await wb2api._admin_account_call(uid, 'refresh-risk/success', base_url=group['base_url'],
             api_key=upstreamsvc.forward_api_key(group))
 
