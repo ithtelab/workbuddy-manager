@@ -26,7 +26,7 @@ import time
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db, security, upstreamsvc
@@ -452,117 +452,25 @@ async def studio_video_content(task_id: str, request: Request,
         return err
     assert task_id is not None
     upstream = _upstream()
-    url = f'{upstream["base_url"]}/v1/videos/{quote(task_id, safe="")}/content'
-    headers = gateway._upstream_headers(upstream)
-    headers['Accept-Encoding'] = 'identity'
     ip = client_ip(request)
     ua = request.headers.get('user-agent')
-    slot_err = media._acquire_media_slot(None)
-    if slot_err:
-        return slot_err
-    started = time.time()
-    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
-    resp = None
-    try:
-        settled_before = db.studio_video_log_settled(task_id)
-        if not settled_before:
-            # 与公共 content 路由一致：先查任务拿 completed/failed 与 usage，
-            # 明确的任务号冲突会中止下载，普通查询失败仍可取成品。
+
+    async def preflight(client: object) -> bool:
+        if not db.studio_video_log_settled(task_id):
             await media._query_video_task(client, upstream, None, ip, ua, task_id, studio=True)
-            settled_before = db.studio_video_log_settled(task_id)
-        req = client.build_request('GET', url, headers=headers)
-        resp = await client.send(req, stream=True)
-    except Exception as exc:  # noqa: BLE001
-        media._media_slots.release(None)
-        await client.aclose()
-        if isinstance(exc, media._VideoTaskMismatch):
-            return exc.response()
-        return gateway._unavailable_response()
+            return db.studio_video_log_settled(task_id)
+        return True
 
-    status_code = int(resp.status_code)
-    try:
-        declared = int(resp.headers.get('content-length') or 0)
-    except (TypeError, ValueError):
-        declared = 0
-    if status_code >= 400:
-        try:
-            payload, response_raw = await media._read_video_receipt(resp, task_id)
-            _note_studio_video_error(task_id, status_code,
-                                     int((time.time() - started) * 1000), ip, ua,
-                                     media._error_text(payload, response_raw))
-            response = media._error_response(resp, payload, response_raw)
-        except media._VideoTaskMismatch as exc:
-            response = exc.response()
-        except media._UpstreamPayloadTooLarge:
-            response = gateway._oai_error('上游视频错误响应过大', 502, 'api_error', 'upstream_response_too_large')
-        finally:
-            await resp.aclose()
-            await client.aclose()
-            media._media_slots.release(None)
-        return response
-    if declared > 0 and media.VIDEO_CONTENT_MAX_BYTES and declared > media.VIDEO_CONTENT_MAX_BYTES:
-        await resp.aclose()
-        await client.aclose()
-        media._media_slots.release(None)
-        return gateway._oai_error(
-            f'视频成品超过 {media.VIDEO_CONTENT_MAX_BYTES // 1024 // 1024} MB 转发上限',
-            502, 'api_error', 'video_too_large',
-        )
-    response_headers = media._video_content_headers(resp, task_id, declared)
-    if response_headers is None:
-        await resp.aclose()
-        await client.aclose()
-        media._media_slots.release(None)
-        return gateway._oai_error('上游视频内容类型不受支持', 502, 'api_error', 'invalid_video_content')
+    def note_error(status: int, latency: int, error: str | None) -> None:
+        _note_studio_video_error(task_id, status, latency, ip, ua, error)
 
-    error_text: str | None = None
+    def settle(latency: int) -> None:
+        _observe_studio_video(ip=ip, ua=ua, payload={'status': 'completed'},
+                              fallback_id=task_id, status=200, latency=latency)
 
-    async def generator():
-        nonlocal error_text
-        streamed = 0
-        too_large = False
-        clean_complete = False
-        try:
-            async for chunk in resp.aiter_bytes():
-                if await request.is_disconnected():
-                    error_text = 'client disconnected'
-                    break
-                if media.VIDEO_CONTENT_MAX_BYTES:
-                    streamed += len(chunk)
-                    if streamed > media.VIDEO_CONTENT_MAX_BYTES:
-                        too_large = True
-                        error_text = (
-                            f'视频成品实际字节超过 '
-                            f'{media.VIDEO_CONTENT_MAX_BYTES // 1024 // 1024} MB 转发上限'
-                        )
-                        _note_studio_video_error(task_id, 502,
-                                                 int((time.time() - started) * 1000),
-                                                 ip, ua, error_text)
-                        raise media._VideoContentTooLarge(error_text)
-                if status_code >= 400 and error_text is None:
-                    error_text = chunk.decode('utf-8', errors='replace')[:500]
-                yield chunk
-            clean_complete = not too_large and error_text is None
-        finally:
-            await resp.aclose()
-            await client.aclose()
-            media._media_slots.release(None)
-            if status_code == 200 and clean_complete and not settled_before:
-                # 内容口只回字节、不回 usage；能取到字节至少说明任务已完成。
-                try:
-                    db.settle_studio_video_log(
-                        ts=int(time.time()), key_id=None, ip=db._clean(ip, 64),
-                        model='', mapped_model='', task_id=task_id,
-                        task_status='completed', status=200,
-                        latency_ms=int((time.time() - started) * 1000),
-                        ua=db._clean(ua, 512), error=None,
-                        prompt_tokens=0, completion_tokens=0, credit=None,
-                        account=None, account_expected=0,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning('结算测试台视频下载失败（不影响响应）: %s', exc)
-
-    return StreamingResponse(generator(), status_code=status_code, headers=response_headers)
+    return await media._download_video_content(request, task_id, upstream, key_id=None,
+                                               preflight=preflight, note_error=note_error,
+                                               settle=settle)
 
 
 @router.post('/images')

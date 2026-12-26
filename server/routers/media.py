@@ -13,6 +13,8 @@ allowlist、分组 Key 路由、上游选择、错误封装与请求日志全部
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from email import policy
 from email.parser import BytesParser
 import json
@@ -22,10 +24,11 @@ import time
 from urllib.parse import quote
 import uuid
 
+import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .. import db, keysvc, upstreamsvc
+from .. import config, db, keysvc, upstreamsvc
 from ..config import _env_int
 from ..services import grouppool, upstreamtimeout
 from . import gateway
@@ -44,6 +47,9 @@ VIDEO_TASK_RESPONSE_MAX_BYTES = max(
     1024, _env_int('WB_GATEWAY_VIDEO_TASK_RESPONSE_MAX_BYTES', 1024 * 1024))
 # 只限制视频成品转发字节数，不把视频读进内存；0 表示不限制。
 VIDEO_CONTENT_MAX_BYTES = max(0, _env_int('WB_GATEWAY_VIDEO_CONTENT_MAX_MB', 256)) * 1024 * 1024
+
+# 网络断开后关闭连接也可能卡住；限制每次屏蔽取消的清理时间。
+_VIDEO_CLOSE_TIMEOUT_SECONDS = 5
 
 # 每 Key 未结算视频槽位与进程内媒体并发。0 = 对应限制关闭。
 VIDEO_TASK_MAX_PENDING = max(0, _env_int('WB_GATEWAY_VIDEO_MAX_PENDING', 3))
@@ -798,13 +804,32 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
         return gateway._unavailable_response()
 
 
+async def _close_video_source(source: object) -> None:
+    # ASGI 断开时每次 await 都可能再次被取消。普通关闭错误不覆盖原来的回执或异常。
+    with anyio.move_on_after(_VIDEO_CLOSE_TIMEOUT_SECONDS, shield=True) as cleanup:
+        try:
+            await source.aclose()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('关闭视频下载连接失败（%s）', type(exc).__name__)
+    if cleanup.cancel_called:
+        logger.warning('关闭视频下载连接超时')
+
+
+async def _open_video_source(client: object, url: str, headers: dict, resources: AsyncExitStack):
+    req = client.build_request('GET', url, headers=headers)
+    resp = await client.send(req, stream=True)
+    resources.push_async_callback(_close_video_source, resp)
+    return resp
+
+
 async def _query_video_task(client: object, upstream: dict, key: dict | None, ip: str,
                             ua: str | None, task_id: str, *, studio: bool = False) -> None:
     url = f'{upstream["base_url"]}/v1/videos/{quote(task_id, safe="")}'
     started = time.time()
     latency = int((time.time() - started) * 1000)
     try:
-        async with client.stream('GET', url, headers=gateway._upstream_headers(upstream)) as resp:
+        async with AsyncExitStack() as resources:
+            resp = await _open_video_source(client, url, gateway._upstream_headers(upstream), resources)
             payload, raw = await _read_video_receipt(resp, task_id)
             latency = int((time.time() - started) * 1000)
             if int(resp.status_code) >= 400:
@@ -836,7 +861,7 @@ async def _query_video_task(client: object, upstream: dict, key: dict | None, ip
     except _UpstreamPayloadTooLarge as exc:
         logger.warning('视频任务 %s 查询响应超限：%s', task_id, exc)
     except Exception as exc:  # noqa: BLE001
-        logger.debug('视频任务 %s 对账查询失败：%s', task_id, exc)
+        logger.debug('视频任务 %s 对账查询失败：%s', task_id, gateway._upstream_diagnostic(exc, upstream))
 
 
 async def _proxy_video_task(request: Request, task_id: str) -> Response:
@@ -905,6 +930,114 @@ def _video_content_headers(resp: object, task_id: str, declared: int) -> dict[st
     return headers
 
 
+class _VideoStreamingResponse(StreamingResponse):
+    """从预检接手上游响应、客户端和并发槽。退出栈中的每个回调只执行一次。"""
+
+    def __init__(self, content, *, resources: AsyncExitStack, **kwargs):
+        super().__init__(self._stream(content), **kwargs)
+        self._resources = resources.pop_all()
+
+    async def _stream(self, content):
+        async with self._resources:
+            async for chunk in content:
+                yield chunk
+
+    async def __call__(self, scope, receive, send):
+        # 发送响应头失败时生成器还没开始，发送正文失败时也可能停在 yield。
+        async with self._resources:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                await self.body_iterator.aclose()
+
+
+async def _watch_video_disconnect(request: Request, scope: anyio.CancelScope) -> None:
+    # GET 下载没有待解析的请求体。返回 StreamingResponse 后由框架接管断开监听。
+    while True:
+        message = await request.receive()
+        if message['type'] == 'http.disconnect':
+            scope.cancel()
+            return
+
+
+async def _download_video_content(request: Request, task_id: str, upstream: dict, *,
+                                  key_id: int | None,
+                                  preflight: Callable[[object], Awaitable[bool]],
+                                  note_error: Callable[[int, int, str | None], None],
+                                  settle: Callable[[int], None]) -> Response:
+    """公共接口和测试台共用下载生命周期，各自保留任务归属校验与结算。"""
+    async with AsyncExitStack() as resources:
+        slot_err = _acquire_media_slot(key_id)
+        if slot_err:
+            return slot_err
+        resources.callback(_media_slots.release, key_id)
+        started = time.time()
+        # 预检和等待成品响应头时 Starlette 尚未开始监听断开，不能占着槽位等上游超时。
+        async with anyio.create_task_group() as watcher:
+            watcher.start_soon(_watch_video_disconnect, request, watcher.cancel_scope)
+            try:
+                headers = gateway._upstream_headers(upstream)
+                headers['Accept-Encoding'] = 'identity'
+                url = f'{upstream["base_url"]}/v1/videos/{quote(task_id, safe="")}/content'
+                timeout = upstreamtimeout.read_timeout_seconds()
+                client = (config.http_client(timeout, connect=5) if key_id is None
+                          else grouppool.upstream_client(upstream, timeout, connect=5))
+                resources.push_async_callback(_close_video_source, client)
+                settled_before = await preflight(client)
+                resp = await _open_video_source(client, url, headers, resources)
+                status_code = int(resp.status_code)
+                if status_code >= 400:
+                    payload, raw = await _read_video_receipt(resp, task_id)
+                    note_error(status_code, int((time.time() - started) * 1000), _error_text(payload, raw))
+                    return _error_response(resp, payload, raw)
+            except _VideoTaskMismatch as exc:
+                return exc.response()
+            except _UpstreamPayloadTooLarge:
+                return gateway._oai_error('上游视频错误响应过大', 502, 'api_error', 'upstream_response_too_large')
+            except Exception:  # noqa: BLE001
+                return gateway._unavailable_response()
+            finally:
+                disconnected = watcher.cancel_scope.cancel_called
+                watcher.cancel_scope.cancel()
+        if disconnected:
+            return Response(status_code=499)
+
+        try:
+            declared = int(resp.headers.get('content-length') or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        if VIDEO_CONTENT_MAX_BYTES and declared > VIDEO_CONTENT_MAX_BYTES:
+            return gateway._oai_error(
+                f'视频成品超过 {VIDEO_CONTENT_MAX_BYTES // 1024 // 1024} MB 转发上限',
+                502, 'api_error', 'video_too_large',
+            )
+        response_headers = _video_content_headers(resp, task_id, declared)
+        if response_headers is None:
+            return gateway._oai_error('上游视频内容类型不受支持', 502, 'api_error', 'invalid_video_content')
+
+        async def generator():
+            streamed = 0
+            async for chunk in resp.aiter_bytes():
+                if await request.is_disconnected():
+                    return
+                # Content-Length 可能缺失或被伪报，真正的上限必须按实际转发字节计。
+                streamed += len(chunk)
+                if VIDEO_CONTENT_MAX_BYTES and streamed > VIDEO_CONTENT_MAX_BYTES:
+                    error = f'视频成品实际字节超过 {VIDEO_CONTENT_MAX_BYTES // 1024 // 1024} MB 转发上限'
+                    note_error(502, int((time.time() - started) * 1000), error)
+                    if key_id is not None:
+                        logger.warning('视频任务 %s 转发超限，已停止：%s', task_id, error)
+                        db.record_video_task_error(key_id, task_id, error)
+                    raise _VideoContentTooLarge(error)
+                yield chunk
+            # 只有完整转发完毕才能用成品下载补结算。断开、取消和中途异常均不会执行到这里。
+            if status_code == 200 and not settled_before:
+                settle(int((time.time() - started) * 1000))
+
+        return _VideoStreamingResponse(generator(), resources=resources, status_code=status_code,
+                                       headers=response_headers)
+
+
 async def _proxy_video_content(request: Request, task_id: str) -> Response:
     task_id, err = _safe_task_id(task_id)
     if err:
@@ -917,107 +1050,24 @@ async def _proxy_video_content(request: Request, task_id: str) -> Response:
     upstream, upstream_err = _video_task_upstream(key['id'], task_id)
     if upstream_err:
         return upstream_err
-    slot_err = _acquire_media_slot(key['id'])
-    if slot_err:
-        return slot_err
     ua = request.headers.get('user-agent')
-    headers = gateway._upstream_headers(upstream)
-    headers['Accept-Encoding'] = 'identity'
-    url = f'{upstream["base_url"]}/v1/videos/{quote(task_id, safe="")}/content'
-    started = time.time()
-    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
-    resp = None
-    try:
-        settled_before = db.video_task_settled(key['id'], task_id)
-        if not settled_before:
+
+    async def preflight(client: object) -> bool:
+        if not db.video_task_settled(key['id'], task_id):
             await _preflight_video_task(client, upstream, key, ip, ua, task_id)
-        req = client.build_request('GET', url, headers=headers)
-        resp = await client.send(req, stream=True)
-    except Exception as exc:  # noqa: BLE001
-        _media_slots.release(key['id'])
-        await client.aclose()
-        if isinstance(exc, _VideoTaskMismatch):
-            return exc.response()
-        return gateway._unavailable_response()
+            return db.video_task_settled(key['id'], task_id)
+        return True
 
-    status_code = int(resp.status_code)
-    try:
-        declared = int(resp.headers.get('content-length') or 0)
-    except (TypeError, ValueError):
-        declared = 0
-    if status_code >= 400:
-        try:
-            payload, raw = await _read_video_receipt(resp, task_id)
-            _note_video_error(key=key, ip=ip, ua=ua, task_id=task_id, status=status_code,
-                              latency=int((time.time() - started) * 1000),
-                              error=_error_text(payload, raw))
-            response = _error_response(resp, payload, raw)
-        except _VideoTaskMismatch as exc:
-            response = exc.response()
-        except _UpstreamPayloadTooLarge:
-            response = gateway._oai_error('上游视频错误响应过大', 502, 'api_error', 'upstream_response_too_large')
-        finally:
-            await resp.aclose()
-            await client.aclose()
-            _media_slots.release(key['id'])
-        return response
-    if declared > 0 and VIDEO_CONTENT_MAX_BYTES and declared > VIDEO_CONTENT_MAX_BYTES:
-        await resp.aclose()
-        await client.aclose()
-        _media_slots.release(key['id'])
-        return gateway._oai_error(
-            f'视频成品超过 {VIDEO_CONTENT_MAX_BYTES // 1024 // 1024} MB 转发上限',
-            502, 'api_error', 'video_too_large',
-        )
-    response_headers = _video_content_headers(resp, task_id, declared)
-    if response_headers is None:
-        await resp.aclose()
-        await client.aclose()
-        _media_slots.release(key['id'])
-        return gateway._oai_error('上游视频内容类型不受支持', 502, 'api_error', 'invalid_video_content')
+    def note_error(status: int, latency: int, error: str | None) -> None:
+        _note_video_error(key=key, ip=ip, ua=ua, task_id=task_id,
+                          status=status, latency=latency, error=error)
 
-    error_text: str | None = None
+    def settle(latency: int) -> None:
+        _settle_video(key=key, ip=ip, model='', mapped='', task_id=task_id,
+                      task_status='completed', status=200, latency=latency, ua=ua, usage={})
 
-    async def generator():
-        nonlocal error_text
-        streamed = 0
-        clean_complete = False
-        too_large = False
-        try:
-            async for chunk in resp.aiter_bytes():
-                if await request.is_disconnected():
-                    error_text = 'client disconnected'
-                    break
-                # Content-Length 可能缺失或被伪报，真正的上限必须按实际转发字节计。
-                if VIDEO_CONTENT_MAX_BYTES:
-                    streamed += len(chunk)
-                    if streamed > VIDEO_CONTENT_MAX_BYTES:
-                        too_large = True
-                        error_text = (
-                            f'视频成品实际字节超过 {VIDEO_CONTENT_MAX_BYTES // 1024 // 1024} MB 转发上限'
-                        )
-                        logger.warning('视频任务 %s 转发超限，已停止：%s', task_id, error_text)
-                        _note_video_error(
-                            key=key, ip=ip, ua=ua, task_id=task_id, status=502,
-                            latency=int((time.time() - started) * 1000), error=error_text,
-                        )
-                        db.record_video_task_error(key['id'], task_id, error_text)
-                        raise _VideoContentTooLarge(error_text)
-                yield chunk
-            clean_complete = not too_large and error_text is None
-        finally:
-            await resp.aclose()
-            await client.aclose()
-            _media_slots.release(key['id'])
-            if status_code == 200 and clean_complete and not settled_before:
-                # 内容口只回字节、不回 usage；成功取完整字节至少说明任务已完成。
-                _settle_video(
-                    key=key, ip=ip, model='', mapped='', task_id=task_id,
-                    task_status='completed', status=200,
-                    latency=int((time.time() - started) * 1000), ua=ua, usage={},
-                )
-
-    return StreamingResponse(generator(), status_code=status_code, headers=response_headers)
+    return await _download_video_content(request, task_id, upstream, key_id=key['id'],
+                                         preflight=preflight, note_error=note_error, settle=settle)
 
 
 @router.post('/v1/images/generations')
