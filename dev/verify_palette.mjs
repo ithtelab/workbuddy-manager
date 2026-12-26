@@ -54,8 +54,27 @@ await page.route('**/api/system/check-update*', (r) => r.fulfill({json: {has_any
 
 await page.goto(`${BASE}/login`, {waitUntil: 'domcontentloaded'});
 await page.locator('button[type=submit]:enabled').waitFor({state: 'visible'});
-await page.fill('#username', 'admin');
-await page.fill('#password', PASS);
+// 校验错误的对象数组不能原样渲染，且不能把 input 原值显示在错误提示中。
+await page.locator('button[type=submit]').click();
+step(await page.locator('#username:focus').count() === 1, '空表单聚焦缺失的账号');
+await page.route('**/api/login', (r) => r.fulfill({
+  status: 422,
+  json: {detail: [{msg: '示例校验错误', input: 'do-not-render'}]},
+}), {times: 1});
+await page.fill('#username', 'example');
+await page.fill('#password', 'example');
+await page.locator('button[type=submit]').click();
+await page.getByRole('alert').filter({hasText: '示例校验错误'}).waitFor();
+step(!(await page.locator('body').innerText()).includes('do-not-render'), '校验失败只显示错误说明');
+// 模拟无 input 事件的密码管理器，然后触发两次语言重渲染。
+await page.locator('#username').evaluate((el) => { el.value = 'admin'; });
+await page.locator('#password').evaluate((el, value) => { el.value = value; }, PASS);
+for (const language of ['English', '简体中文']) {
+  await page.getByRole('combobox').click();
+  await page.getByRole('option', {name: language}).click();
+}
+step((await page.inputValue('#username')) === 'admin' && (await page.inputValue('#password')) === PASS,
+     '切换语言保留浏览器自动填充的内容');
 await Promise.all([page.waitForURL(/dashboard/, {timeout: 10000}),
                    page.click('button[type=submit]')]);
 await page.waitForTimeout(1500);

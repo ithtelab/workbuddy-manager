@@ -107,6 +107,17 @@ export const http = axios.create({
   timeout: 60000,
 });
 
+// FastAPI 校验失败时 detail 是数组，网关的 error 也可能是对象。
+// 只向 UI 交付文案，避免把对象当成 React 子元素或将原始 input（可能是密码）拼进提示。
+function errorMessage(value: unknown): string {
+  if (typeof value === 'string') return value;
+  const item = Array.isArray(value) ? value[0] : value;
+  if (!item || typeof item !== 'object') return '';
+  if ('msg' in item && typeof item.msg === 'string') return item.msg;
+  if ('message' in item && typeof item.message === 'string') return item.message;
+  return '';
+}
+
 /**
  * 统一抽取后端错误信息。
  *
@@ -125,12 +136,12 @@ export const http = axios.create({
  * 偏偏在这条路径上漏出英文，而且对用户没有任何指导意义。
  */
 export function errText(e: unknown): string {
-  const ax = e as AxiosError<{detail?: string; error?: string}>;
+  const ax = e as AxiosError<string | {detail?: unknown; error?: unknown}>;
   const d = ax?.response?.data;
-  const raw = (typeof d === 'string' ? d : d?.detail || d?.error) || '';
+  const raw = typeof d === 'string' ? d : errorMessage(d?.detail) || errorMessage(d?.error);
   if (raw) return tp(raw);
   if (ax?.response?.status === 403) return t('error.forbidden');
-  const fallback = ax?.message || '';
+  const fallback = errorMessage(ax?.message);
   return fallback ? tp(fallback) : tp('请求失败');
 }
 
@@ -141,8 +152,13 @@ http.interceptors.response.use(
       // 会话失效：清掉缓存的登录态，避免仍显示管理员入口。
       // `hadSession` 决定要不要说「会话已过期」：首次访问本来就没有会话，
       // 那是「请登录」而不是「过期了」（用户会以为面板坏了）。
-      const hadSession = !!window.sessionStorage.getItem('wb-me');
-      window.sessionStorage.removeItem('wb-me');
+      let hadSession = false;
+      try {
+        hadSession = !!window.sessionStorage.getItem('wb-me');
+        window.sessionStorage.removeItem('wb-me');
+      } catch {
+        // 禁用存储时仍要处理 401，并将原始错误交还登录页或公开页。
+      }
       const path = window.location.pathname;
       // **公开页不跳登录页**：红包抽奖页就是给没账号的人看的（同事朋友收到链接
       // 直接打开），而它自己也会加载 /api/me（根 layout 的 AuthProvider 一挂载
