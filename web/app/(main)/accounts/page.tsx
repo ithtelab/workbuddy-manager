@@ -85,6 +85,7 @@ import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {AddAccountDialog} from '@/components/common/accounts/AddAccountDialog';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
+import {AccountInviteButton} from '@/components/common/accounts/AccountInviteButton';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
@@ -1484,6 +1485,7 @@ export default function AccountsPage() {
         >
           <StickyNote className={'h-3.5 w-3.5 ' + (a.note ? 'text-amber-600 dark:text-amber-400' : '')} />
         </Button>
+        <AccountInviteButton account={a} />
         {/* 手写权重（issue #187）：上游选号的乘数，默认 1。
             与备注同一类「账号元数据」，所以挨着放；但它是**写上游账号文件**的，
             改完要重载上游才生效——弹窗里写清了这一点。设过权重（≠1）时图标染成
