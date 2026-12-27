@@ -739,6 +739,8 @@ class AutoExportBackoffTest(unittest.TestCase):
         workdir = _tmp.mkdtemp()
         env = dict(os.environ)
         env['WB_DATA_DIR'] = workdir
+        # 子进程只能使用这次测试的临时目录，不能继承宿主机另行设置的库路径。
+        env.pop('WB_DB', None)
         env['PYTHONPATH'] = os.environ.get('PYTHONPATH', '')
         code = '\n'.join([
             'from server import db',
