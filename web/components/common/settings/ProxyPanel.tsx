@@ -3,6 +3,7 @@
 import {useCallback, useEffect, useState} from 'react';
 import {
   Activity,
+  AlertTriangle,
   Copy,
   Globe,
   Loader2,
@@ -18,14 +19,15 @@ import {accountApi, errText, proxyApi} from '@/lib/api';
 import {useAuth} from '@/lib/auth-context';
 import {RichText} from '@/lib/i18n/rich-text';
 import {useI18n} from '@/lib/i18n/provider';
+import {RELOAD_SCHEDULED_EVENT} from '@/lib/reload-state';
 import {notify} from '@/lib/toast';
-import type {ProxyProbe, ProxyRoute, ProxySettings, ProxyPool, RouteAccount} from '@/lib/types';
+import type {ProxyProbe, ProxyRoute, ProxyRouteReload, ProxySettings, ProxyPool, RouteAccount} from '@/lib/types';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {EmptyState} from '@/components/common/layout/EmptyState';
+import {ProxyRouteDialog, type RouteDraft} from './ProxyRouteDialog';
 import {Badge} from '@/components/ui/badge';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
-import {Label} from '@/components/ui/label';
 import {Switch} from '@/components/ui/switch';
 import {Textarea} from '@/components/ui/textarea';
 import {
@@ -66,15 +68,14 @@ export function ProxyPanel() {
   const {t} = useI18n();
   const {isAdmin} = useAuth();
   const [routes, setRoutes] = useState<ProxyRoute[]>([]);
+  const [reloadHint, setReloadHint] = useState<ProxyRouteReload['reload_hint']>();
   const [pool, setPool] = useState<ProxyPool | null>(null);
   const [settings, setSettings] = useState<ProxySettings | null>(null);
   const [probes, setProbes] = useState<Record<string, ProxyProbe>>({});
   const [testing, setTesting] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [editing, setEditing] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [editor, setEditor] = useState<{route?: ProxyRoute} | null>(null);
   const [importing, setImporting] = useState<string | null>(null);
-  const [form, setForm] = useState({name: '', url: '', weight: '100', enabled: true});
   const [globalForm, setGlobalForm] = useState({http: '', update: '', enabled: true});
   const [query, setQuery] = useState('');
   const [intervalText, setIntervalText] = useState<string | null>(null);
@@ -119,20 +120,24 @@ export function ProxyPanel() {
     }
   }
 
-  async function submitRoute() {
-    const url = form.url.trim();
-    if (!url) {
-      notify.warn(t('settings.proxyUrlRequired'));
-      return;
+  function showReloadResult(result: ProxyRouteReload) {
+    if (result.reload_scheduled) {
+      setReloadHint(undefined);
+      window.dispatchEvent(new Event(RELOAD_SCHEDULED_EVENT));
+    } else if (result.reload_hint) {
+      setReloadHint(result.reload_hint);
     }
+  }
+
+  async function submitRoute({name, url, weight, enabled}: RouteDraft) {
     setSaving(true);
     try {
-      const body = {url, weight: Number(form.weight || 100), enabled: form.enabled};
-      if (editing) await proxyApi.update(editing, body);
-      else await proxyApi.create(form.name.trim(), url, body.weight, form.enabled);
+      const result = editor?.route
+        ? await proxyApi.update(editor.route.name, {url, weight, enabled})
+        : await proxyApi.create(name, url, weight, enabled);
+      showReloadResult(result);
       notify.ok(t('settings.proxySaved'));
-      setEditing(null);
-      setCreating(false);
+      setEditor(null);
       await load();
     } catch (e) {
       notify.err(errText(e));
@@ -173,8 +178,13 @@ export function ProxyPanel() {
   async function remove(name: string, force: boolean) {
     try {
       const result = await proxyApi.remove(name, force);
-      notify.ok(t('settings.proxyDeleted'), result.bound_cleared
-        ? t('settings.proxyDeletedBound', {count: String(result.bound_cleared)}) : '');
+      showReloadResult(result);
+      if (result.bound_failed) {
+        notify.warn(t('settings.proxyDeleted'), t('settings.proxyDeletePartial', {count: String(result.bound_failed)}));
+      } else {
+        notify.ok(t('settings.proxyDeleted'), result.bound_cleared
+          ? t('settings.proxyDeletedBound', {count: String(result.bound_cleared)}) : '');
+      }
       await load();
     } catch (e) {
       notify.err(errText(e));
@@ -186,6 +196,7 @@ export function ProxyPanel() {
     setSaving(true);
     try {
       const result = await proxyApi.import(importing);
+      showReloadResult(result);
       notify.ok(t('settings.proxyImportDone', {count: String(result.imported)}),
                 result.problems.length
                   ? t('settings.proxyImportProblems', {count: String(result.problems.length)})
@@ -256,7 +267,7 @@ export function ProxyPanel() {
   async function autoAssign() {
     if (!autoFor) return;
     const count = Number(autoCount || 0);
-    if (!Number.isInteger(count) || count <= 0) {
+    if (!Number.isInteger(count) || count <= 0 || count > 1000) {
       notify.warn(t('settings.proxyAutoAssignBadCount'));
       return;
     }
@@ -308,6 +319,7 @@ export function ProxyPanel() {
   // 这里配得再好聊天也不会走代理（issue #379 的误解来源）。
   const boundTotal = routes.reduce((n, r) => n + (r.bound || 0), 0);
   const showChatScopeWarn = !!settings?.http_configured && boundTotal === 0;
+  const assignable = accounts.filter((a) => !a.proxy && !a.file.endsWith('.disabled')).length;
 
   return (
     <div className="space-y-4">
@@ -382,10 +394,7 @@ export function ProxyPanel() {
               {t('settings.proxyImport')}
             </Button>
             <Button size="sm" className="h-8 rounded-full"
-                    onClick={() => {
-                      setForm({name: '', url: '', weight: '100', enabled: true});
-                      setCreating(true);
-                    }}>
+                    onClick={() => setEditor({})}>
               <Plus className="mr-1.5 h-3.5 w-3.5" />
               {t('settings.proxyAdd')}
             </Button>
@@ -394,6 +403,18 @@ export function ProxyPanel() {
         <div className="mb-3 text-[11px] leading-4 text-muted-foreground">
           <RichText text={t('settings.proxyRoutesDesc')} />
         </div>
+        {reloadHint && (
+          <div role="alert" className="mb-3 flex items-start gap-2 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs leading-5 text-amber-800 dark:text-amber-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span className="min-w-0 flex-1">
+              {reloadHint === 'manual' ? t('settings.proxyReloadManual') : t('settings.proxyReloadUnknown')}
+            </span>
+            <Button variant="ghost" size="sm" className="h-6 shrink-0 px-2 text-xs"
+                    onClick={() => setReloadHint(undefined)}>
+              {t('settings.applyDismiss')}
+            </Button>
+          </div>
+        )}
 
         {shown.length === 0 ? (
           routes.length === 0 ? (
@@ -411,9 +432,9 @@ export function ProxyPanel() {
             </EmptyState>
           )
         ) : (
-          <div className="overflow-hidden rounded-2xl bg-background/60">
-            <Table>
-              <TableHeader>
+          <div className="@container overflow-hidden rounded-2xl bg-background/60">
+            <Table className="@max-3xl:block">
+              <TableHeader className="@max-3xl:sr-only">
                 <TableRow>
                   <TableHead className="w-20 text-xs">{t('settings.proxyWeight')}</TableHead>
                   <TableHead className="w-24 text-xs">{t('settings.proxyColStatus')}</TableHead>
@@ -424,13 +445,14 @@ export function ProxyPanel() {
                   </TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody>
+              <TableBody className="@max-3xl:block">
                 {shown.map((route) => {
                   const result = probes[route.name] || (route.probe
                     ? {ok: route.probe.ok, ms: route.probe.ms, error: route.probe.error} : undefined);
                   return (
-                    <TableRow key={route.name}>
-                      <TableCell className="text-xs tabular-nums text-muted-foreground">
+                    <TableRow key={route.name} className="@max-3xl:grid @max-3xl:grid-cols-[1fr_auto] @max-3xl:items-center @max-3xl:gap-x-2 @max-3xl:gap-y-3 @max-3xl:p-3 @max-3xl:[&>td]:min-w-0 @max-3xl:[&>td]:p-0">
+                      <TableCell className="text-xs tabular-nums text-muted-foreground @max-3xl:text-left">
+                        <span aria-hidden="true" className="mr-1 @3xl:hidden">{t('settings.proxyWeight')}</span>
                         {route.weight}
                       </TableCell>
                       <TableCell className="text-[11px]">
@@ -454,12 +476,9 @@ export function ProxyPanel() {
                           </span>
                         )}
                       </TableCell>
-                      <TableCell className="max-w-[24rem]">
-                        <span className="flex items-center gap-1.5">
-                          <span className={'truncate font-mono text-[11px] ' + (route.enabled
-                            ? 'text-muted-foreground' : 'text-muted-foreground/50 line-through')}>
-                            {route.name} · {route.masked}
-                          </span>
+                      <TableCell className="max-w-[24rem] @max-3xl:col-span-2 @max-3xl:row-start-1 @max-3xl:max-w-none">
+                        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="min-w-0 truncate font-medium" title={route.name}>{route.name}</span>
                           {!route.enabled && (
                             <Badge variant="secondary" className="text-[10px]">
                               {t('settings.proxyDisabledBadge')}
@@ -476,17 +495,24 @@ export function ProxyPanel() {
                               {t('settings.proxySharedBadge')}
                             </Badge>
                           )}
-                          <Button variant="ghost" size="icon" className="h-6 w-6 rounded-md"
+                          <Button variant="ghost" size="icon" className="ml-auto size-7 rounded-lg @max-3xl:size-9"
                                   title={t('settings.proxyCopy')}
+                                  aria-label={t('settings.proxyCopy')}
                                   onClick={() => void copyRoute(route)}>
-                            <Copy className="h-3 w-3" />
+                            <Copy className="size-3.5" />
                           </Button>
                         </span>
+                        <span className="block truncate text-left font-mono text-xs text-muted-foreground" title={route.masked}>
+                          {route.masked}
+                        </span>
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="@max-3xl:col-span-2">
                         <span className="flex flex-wrap items-center gap-1">
+                          {route.bound > 0 && (
+                            <span aria-hidden="true" className="mr-1 text-xs text-muted-foreground @3xl:hidden">{t('settings.proxyBound')}</span>
+                          )}
                           {(route.bound_names || []).map((n) => (
-                            <Badge key={n} variant="secondary" className="text-[10px]">{n}</Badge>
+                            <Badge key={n} variant="secondary" className="min-w-0 text-[10px]"><span className="truncate">{n}</span></Badge>
                           ))}
                           {route.bound > (route.bound_names || []).length && (
                             <Badge variant="outline" className="text-[10px]">
@@ -500,32 +526,33 @@ export function ProxyPanel() {
                           )}
                         </span>
                       </TableCell>
-                      <TableCell className="pr-4">
-                        <div className="flex justify-end gap-1">
+                      <TableCell className="pr-4 @max-3xl:col-span-2">
+                        <div className="flex justify-end gap-1 @max-3xl:justify-between @max-3xl:border-t @max-3xl:border-border/70 @max-3xl:pt-2 @max-3xl:[&_button]:h-10 @max-3xl:[&_button]:flex-1 @max-3xl:[&_button]:rounded-xl @max-3xl:[&_svg]:size-4">
                           <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md"
                                   title={t('settings.proxyAutoAssign')}
+                                  aria-label={t('settings.proxyAutoAssign')}
+                                  disabled={!route.enabled || bindLoading}
                                   onClick={() => {
                                     setAutoFor(route);
                                     setAutoCount('10');
-                                    // 「可分配 N 台」来自账号绑定列表：没打开过绑定管理时
-                                    // accounts 还是空的，这里补拉一次，否则永远显示 0。
-                                    if (!accounts.length) void refreshBindings();
+                                    setAccounts([]);
+                                    void refreshBindings().then((ok) => {
+                                      if (!ok) setAutoFor(null);
+                                    });
                                   }}>
                             <Users className="h-3.5 w-3.5" />
                           </Button>
                           <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md"
                                   title={t('settings.proxyTest')}
+                                  aria-label={t('settings.proxyTest')}
                                   disabled={testing === route.name}
                                   onClick={() => void probe(route.name)}>
                             <Activity className="h-3.5 w-3.5" />
                           </Button>
                           <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md"
                                   title={t('common.edit')}
-                                  onClick={() => {
-                                    setForm({name: route.name, url: route.masked,
-                                             weight: String(route.weight), enabled: route.enabled});
-                                    setEditing(route.name);
-                                  }}>
+                                  aria-label={t('common.edit')}
+                                  onClick={() => setEditor({route})}>
                             <Pencil className="h-3.5 w-3.5" />
                           </Button>
                           <ConfirmDialog destructive
@@ -539,7 +566,8 @@ export function ProxyPanel() {
                                          onConfirm={() => remove(route.name, route.bound > 0)}
                                          trigger={
                                            <Button variant="ghost" size="icon"
-                                                   className="h-7 w-7 rounded-md"
+                                                   className="h-7 w-7 rounded-md text-destructive"
+                                                   aria-label={t('common.delete')}
                                                    title={t('common.delete')}>
                                              <Trash2 className="h-3.5 w-3.5" />
                                            </Button>
@@ -567,7 +595,7 @@ export function ProxyPanel() {
           <RichText text={t('settings.proxyGlobalDesc')} />
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Input className="h-9 min-w-[16rem] flex-1 bg-background font-mono text-xs"
+          <Input className="h-9 min-w-0 flex-1 basis-64 bg-background font-mono text-xs"
                  placeholder={t('settings.proxyGlobalPlaceholder')}
                  value={globalForm.http}
                  onChange={(e) => setGlobalForm({...globalForm, http: e.target.value})} />
@@ -608,7 +636,7 @@ export function ProxyPanel() {
           <RichText text={t('settings.proxyUpdateDesc')} />
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Input className="h-9 min-w-[16rem] flex-1 bg-background font-mono text-xs"
+          <Input className="h-9 min-w-0 flex-1 basis-64 bg-background font-mono text-xs"
                  placeholder="http://user:pass@host:7890"
                  value={globalForm.update}
                  onChange={(e) => setGlobalForm({...globalForm, update: e.target.value})} />
@@ -629,86 +657,28 @@ export function ProxyPanel() {
       </div>
 
       {/* 新增 / 编辑线路 */}
-      <Dialog open={creating || editing !== null}
-              onOpenChange={(open) => {
-                if (!open) {
-                  setCreating(false);
-                  setEditing(null);
-                }
-              }}>
-        <DialogContent className="max-w-xl">
-          <DialogHeader>
-            <DialogTitle>{editing ? t('settings.proxyEdit') : t('settings.proxyAdd')}</DialogTitle>
-            <DialogDescription>{t('settings.proxyDialogDesc')}</DialogDescription>
-          </DialogHeader>
-          <DialogBody className="space-y-2.5">
-            <div className="rounded-2xl bg-muted/40 px-3 py-2">
-              <Label className="text-xs">{t('settings.proxyName')}</Label>
-              <Input className="mt-1 h-8 bg-background" value={form.name}
-                     disabled={editing !== null}
-                     placeholder={t('settings.proxyNamePlaceholder')}
-                     onChange={(e) => setForm({...form, name: e.target.value})} />
-            </div>
-            <div className="rounded-2xl bg-muted/40 px-3 py-2">
-              <Label className="text-xs">{t('settings.proxyUrl')}</Label>
-              <Input className="mt-1 h-8 bg-background font-mono text-xs" value={form.url}
-                     placeholder="socks5://user:pass@host:10000"
-                     onChange={(e) => setForm({...form, url: e.target.value})} />
-              <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                {t('settings.proxyUrlHint')}
-              </p>
-            </div>
-            <div className="flex items-center gap-3 rounded-2xl bg-muted/40 px-3 py-2">
-              <div className="flex-1">
-                <Label className="text-xs">{t('settings.proxyWeight')}</Label>
-                <Input className="mt-1 h-8 w-28 bg-background text-right tabular-nums"
-                       value={form.weight}
-                       onChange={(e) => setForm({...form, weight: e.target.value})} />
-              </div>
-              <div className="flex items-center gap-2 pt-4">
-                <Switch checked={form.enabled}
-                        aria-label={t('settings.proxyInPool')}
-                        onCheckedChange={(v) => setForm({...form, enabled: v})} />
-                <span className="text-xs text-muted-foreground">
-                  {t('settings.proxyInPool')}
-                </span>
-              </div>
-            </div>
-            <p className="text-[11px] leading-4 text-muted-foreground">
-              {t('settings.proxyWeightHint')}
-            </p>
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="ghost" className="rounded-full"
-                    onClick={() => {
-                      setCreating(false);
-                      setEditing(null);
-                    }}>
-              {t('common.cancel')}
-            </Button>
-            <Button className="rounded-full" disabled={saving} onClick={() => void submitRoute()}>
-              {t('common.save')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {editor && (
+        <ProxyRouteDialog route={editor.route} saving={saving}
+                          onClose={() => setEditor(null)} onSave={submitRoute} />
+      )}
 
       {/* 导入 */}
       <Dialog open={importing !== null} onOpenChange={(open) => !open && setImporting(null)}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-lg grid-cols-[minmax(0,1fr)]">
           <DialogHeader>
             <DialogTitle>{t('settings.proxyImportTitle')}</DialogTitle>
             <DialogDescription>{t('settings.proxyImportDesc')}</DialogDescription>
           </DialogHeader>
           <DialogBody>
-            <div className="rounded-2xl bg-muted/40 px-3 py-2">
-              <Textarea className="min-h-40 bg-background font-mono text-xs"
+            <div className="px-6 py-1">
+              <Textarea className="min-h-40 rounded-xl border-input bg-background font-mono text-xs"
+                        aria-label={t('settings.proxyImportTitle')}
                         value={importing ?? ''}
                         placeholder={t('settings.proxyImportPlaceholder')}
                         onChange={(e) => setImporting(e.target.value)} />
             </div>
           </DialogBody>
-          <DialogFooter>
+          <DialogFooter className="flex-wrap">
             <Button variant="ghost" className="rounded-full" onClick={() => setImporting(null)}>
               {t('common.cancel')}
             </Button>
@@ -721,34 +691,36 @@ export function ProxyPanel() {
 
       {/* 自动分配 N 台 */}
       <Dialog open={autoFor !== null} onOpenChange={(open) => !open && setAutoFor(null)}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-md grid-cols-[minmax(0,1fr)]">
           <DialogHeader>
             <DialogTitle>
               {t('settings.proxyBindingsTitle', {name: autoFor?.name || ''})}
             </DialogTitle>
             <DialogDescription>{t('settings.proxyAutoAssignDesc')}</DialogDescription>
           </DialogHeader>
-          <DialogBody className="space-y-2.5">
-            <div className="flex items-center gap-2 rounded-2xl bg-muted/40 px-3 py-2">
-              <span className="text-xs font-medium">{t('settings.proxyAutoAssign')}</span>
-              <Input className="h-8 w-20 rounded-full bg-background text-center text-xs tabular-nums"
-                     value={autoCount} onChange={(e) => setAutoCount(e.target.value)} />
-              <span className="text-xs text-muted-foreground">
-                {t('settings.proxyAutoAssignUnit')}
-              </span>
+          <DialogBody>
+            <div className="space-y-3 px-6 py-1">
+              <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-muted/40 px-3 py-2">
+                <span className="text-xs font-medium">{t('settings.proxyAutoAssign')}</span>
+                <Input inputMode="numeric" aria-label={t('settings.proxyAutoAssignUnit')}
+                       className="h-8 w-20 rounded-full bg-background text-center text-xs tabular-nums"
+                       value={autoCount} onChange={(e) => setAutoCount(e.target.value)} />
+                <span className="text-xs text-muted-foreground">
+                  {t('settings.proxyAutoAssignUnit')}
+                </span>
+              </div>
+              <p className="text-xs leading-5 text-muted-foreground">
+                {bindLoading
+                  ? t('settings.proxyBindingsLoading')
+                  : t('settings.proxyAutoAssignHint', {count: String(assignable)})}
+              </p>
             </div>
-            <p className="text-[11px] leading-4 text-muted-foreground">
-              {bindLoading
-                ? t('settings.proxyBindingsLoading')
-                : t('settings.proxyAutoAssignHint', {count: String(
-                  accounts.filter((a) => !a.proxy).length)})}
-            </p>
           </DialogBody>
-          <DialogFooter>
+          <DialogFooter className="flex-wrap">
             <Button variant="ghost" className="rounded-full" onClick={() => setAutoFor(null)}>
               {t('common.cancel')}
             </Button>
-            <Button className="rounded-full" disabled={saving} onClick={() => void autoAssign()}>
+            <Button className="rounded-full" disabled={saving || bindLoading || !assignable} onClick={() => void autoAssign()}>
               {t('settings.proxyAutoAssignRun')}
             </Button>
           </DialogFooter>
@@ -757,44 +729,46 @@ export function ProxyPanel() {
 
       {/* 绑定管理：逐行「默认（跟随策略）/ 某条线路」 */}
       <Dialog open={bindOpen} onOpenChange={(open) => !open && setBindOpen(false)}>
-        <DialogContent className="max-w-2xl">
+        <DialogContent className="max-w-2xl grid-cols-[minmax(0,1fr)]">
           <DialogHeader>
             <DialogTitle>{t('settings.proxyBindingsManagerTitle')}</DialogTitle>
             <DialogDescription>{t('settings.proxyBindingsManagerDesc')}</DialogDescription>
           </DialogHeader>
-          <DialogBody className="max-h-[min(26rem,calc(100dvh-12rem))] space-y-1.5 overflow-y-auto">
-            {bindLoading ? (
-              <div className="flex items-center justify-center gap-2 rounded-2xl bg-muted/40 py-8 text-xs text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {t('settings.proxyBindingsLoading')}
-              </div>
-            ) : accounts.length === 0 ? (
-              <div className="rounded-2xl bg-muted/40 py-8 text-center text-xs text-muted-foreground">
-                {t('settings.proxyBindingsEmpty')}
-              </div>
-            ) : accounts.map((row) => (
-              <div key={row.file}
-                   className="flex items-center gap-3 rounded-xl bg-muted/40 px-3 py-2">
-                <span className="min-w-0 flex-1 truncate text-xs">
-                  {row.nickname || row.uid}
-                </span>
-                <Select value={row.proxy || '__pool__'}
-                        onValueChange={(v) => void assign(row, v)}>
-                  <SelectTrigger className="h-8 w-56 rounded-full bg-background text-xs" aria-label={t('settings.proxyBindingFor', {name: row.nickname || row.uid})}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__pool__">{t('settings.proxyFollowPool')}</SelectItem>
-                    <SelectItem value="__direct__">{t('settings.proxyDirectOnly')}</SelectItem>
-                    {routes.map((r) => (
-                      <SelectItem key={r.name} value={r.name}>{r.name}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            ))}
+          <DialogBody className="max-h-[min(26rem,calc(100dvh-12rem))]">
+            <div className="space-y-2 px-6 py-1">
+              {bindLoading ? (
+                <div className="flex items-center justify-center gap-2 rounded-2xl bg-muted/40 py-8 text-xs text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  {t('settings.proxyBindingsLoading')}
+                </div>
+              ) : accounts.length === 0 ? (
+                <div className="rounded-2xl bg-muted/40 py-8 text-center text-xs text-muted-foreground">
+                  {t('settings.proxyBindingsEmpty')}
+                </div>
+              ) : accounts.map((row) => (
+                <div key={row.file}
+                     className="flex flex-col gap-2 rounded-xl bg-muted/40 sm:flex-row sm:items-center sm:gap-3 px-3 py-2">
+                  <span className="min-w-0 flex-1 truncate text-xs">
+                    {row.nickname || row.uid}
+                  </span>
+                  <Select value={row.proxy || '__pool__'}
+                          onValueChange={(v) => void assign(row, v)}>
+                    <SelectTrigger className="h-8 w-full min-w-0 rounded-xl bg-background text-xs sm:w-56" aria-label={t('settings.proxyBindingFor', {name: row.nickname || row.uid})}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__pool__">{t('settings.proxyFollowPool')}</SelectItem>
+                      <SelectItem value="__direct__">{t('settings.proxyDirectOnly')}</SelectItem>
+                      {routes.filter((r) => !['__pool__', '__direct__'].includes(r.name)).map((r) => (
+                        <SelectItem key={r.name} value={r.name}>{r.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ))}
+            </div>
           </DialogBody>
-          <DialogFooter>
+          <DialogFooter className="flex-wrap">
             <Button variant="ghost" className="rounded-full" onClick={() => setBindOpen(false)}>
               {t('common.close')}
             </Button>

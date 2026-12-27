@@ -66,9 +66,12 @@ export function UpdatePanel() {
   const t = useT();
   const {isAdmin} = useAuth();
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const restartRequired = !!status?.restart_required && !status.running;
+  const selfManaged = !!status?.upstream_self_managed;
   const [busy, setBusy] = useState(false);
   const [versions, setVersions] = useState<{manager: string; upstream_connected: boolean; upstream_accounts: number | null} | null>(null);
   const [check, setCheck] = useState<UpdateCheck | null>(null);
+  const updateBoth = !!check?.manager.upstream_changed && !selfManaged;
   const [checking, setChecking] = useState(false);
   /**
    * 结果横幅是否已被关闭。用「是否正在运行」的边沿来复位：
@@ -216,11 +219,13 @@ export function UpdatePanel() {
     try {
       const r = await systemApi.checkUpdate(true);
       setCheck(r);
-      if (r.has_any) {
+      if (restartRequired) {
+        notify.warn(t('updatePanel.restartNeeded'), t('updatePanel.restartNeededHint'));
+      } else if (r.has_any) {
         notify.warn(t('updatePanel.newVersion'), describeAvailable(r, t));
       } else if (r.manager.upstream_changed) {
         notify.warn(t('updatePanel.upstreamNoticeTitle'),
-          t('updatePanel.upstreamOnlyChanged'));
+          selfManaged ? t('updatePanel.selfManaged') : t('updatePanel.upstreamOnlyChanged'));
       } else if (r.manager.error || r.upstream.error) {
         // **失败不能说成结论**（issue #204）：403/网络失败时旧缓存会回退，
         // 以前这里照样弹「已是最新」，把一次失败说成了"没有新版本"。
@@ -234,7 +239,7 @@ export function UpdatePanel() {
     } finally {
       setChecking(false);
     }
-  }, [t]);
+  }, [restartRequired, selfManaged, t]);
 
   const saveGh = useCallback(async (token: string) => {
     setGhBusy(true);
@@ -350,7 +355,7 @@ export function UpdatePanel() {
             <Server className="h-4 w-4" />
             {t('updatePanel.currentVersion')}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="outline"
               size="sm"
@@ -420,8 +425,19 @@ export function UpdatePanel() {
         )}
       </div>
 
+      {restartRequired && (
+        <div role="alert" className="flex items-start gap-2.5 rounded-[20px] border border-amber-500/30 bg-amber-500/10 p-4">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="min-w-0 flex-1 space-y-1 text-xs leading-5">
+            <div className="font-medium">{t('updatePanel.restartNeeded')}</div>
+            <div>{t('updatePanel.restartNeededHint')}</div>
+            {isAdmin && <div className="text-muted-foreground">{t('updatePanel.restartLogHint')}</div>}
+          </div>
+        </div>
+      )}
+
       {/* 新版本提醒 */}
-      {check?.has_any && !status?.running && (
+      {check?.has_any && !status?.running && !restartRequired && (
         <div className="rounded-[20px] border border-blue-500/40 bg-blue-500/10 p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
@@ -450,7 +466,7 @@ export function UpdatePanel() {
                 {check.manager.has_update && check.manager.upstream_changed && (
                   <div className="flex items-start gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>{t('updatePanel.upstreamChanged')}</span>
+                    <span>{selfManaged ? t('updatePanel.selfManaged') : t('updatePanel.upstreamChanged')}</span>
                   </div>
                 )}
                 {/* 产物未就位：版本可见但没有 .tar.gz 时点更新只会拿到 404。先说清楚、
@@ -475,10 +491,10 @@ export function UpdatePanel() {
                   // 产物未就位时不放行：这条路必然以 404 收场，让用户点了再失败只是把
                   // 同一条信息换个地方说（见上方提示）。
                   disabled={!isAdmin || busy || running || check.manager.assets_ready === false
-                    || (!!check.manager.upstream_changed && status?.can_update_upstream === false)}
+                    || (updateBoth && status?.can_update_upstream === false)}
                   title={check.manager.assets_ready === false
                     ? t('updatePanel.assetsPending')
-                    : check.manager.upstream_changed && status?.can_update_upstream === false
+                    : updateBoth && status?.can_update_upstream === false
                       ? t('updatePanel.dockerNote')
                       : undefined}
                   onClick={async () => {
@@ -487,7 +503,7 @@ export function UpdatePanel() {
                       // 本次发布带了不同的上游：一起更新，避免「面板升了、上游没升」
                       // 的版本错配（issue #217）。否则维持原来的只换面板。
                       const r = await systemApi.startUpdate(
-                        check.manager.upstream_changed ? 'both' : 'manager');
+                        updateBoth ? 'both' : 'manager');
                       notify.ok(t('updatePanel.updateStarted'), r.message);
                       await load();
                     } catch (e) {
@@ -498,7 +514,7 @@ export function UpdatePanel() {
                   }}
                 >
                   <DownloadCloud />
-                  {check.manager.upstream_changed
+                  {updateBoth
                     ? t('updatePanel.updateBoth') : t('updatePanel.updateManager')}
                 </Button>
               )}
@@ -508,11 +524,11 @@ export function UpdatePanel() {
       )}
 
       {check && !check.manager.has_update && check.manager.upstream_changed
-        && !status?.running && (
+        && !status?.running && !restartRequired && (
         <div className="flex items-start gap-2 rounded-[20px] border border-amber-500/30 bg-amber-500/10 px-4 py-3">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
           <span className="text-[11px] leading-4 text-muted-foreground">
-            {t('updatePanel.upstreamOnlyChanged')}
+            {selfManaged ? t('updatePanel.selfManaged') : t('updatePanel.upstreamOnlyChanged')}
           </span>
         </div>
       )}
@@ -640,7 +656,7 @@ export function UpdatePanel() {
               {t('updatePanel.autoUnsupported')}
             </div>
           )}
-          <div className="mt-3 grid gap-3 sm:grid-cols-3">
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="space-y-1">
               <Label className="text-[11px] text-muted-foreground">{t('updatePanel.autoInterval')}</Label>
               <Input
@@ -677,15 +693,15 @@ export function UpdatePanel() {
                 />
               </div>
             </div>
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <Label className="text-[11px] text-muted-foreground">{t('updatePanel.autoTarget')}</Label>
               <Select value={autoForm.target}
                       onValueChange={(v) => setAutoForm({...autoForm, target: v as AutoUpdateConfig['target']})}>
-                <SelectTrigger className="h-8 w-full bg-background text-xs" aria-label={t('updatePanel.autoTarget')}>
+                <SelectTrigger className="h-auto min-h-8 w-full bg-background text-left text-xs whitespace-normal *:data-[slot=select-value]:min-w-0" aria-label={t('updatePanel.autoTarget')}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="auto">{t('updatePanel.autoTargetAuto')}</SelectItem>
+                  <SelectItem value="auto">{selfManaged ? t('updatePanel.autoTargetManaged') : t('updatePanel.autoTargetAuto')}</SelectItem>
                   <SelectItem value="manager">{t('updatePanel.autoTargetManager')}</SelectItem>
                 </SelectContent>
               </Select>
@@ -698,7 +714,7 @@ export function UpdatePanel() {
                   String(Math.floor(Math.abs(auto!.server_tz_offset_minutes) / 60)).padStart(2, '0')}:${
                   String(Math.abs(auto!.server_tz_offset_minutes) % 60).padStart(2, '0')}`,
               })}
-              {autoForm.target === 'auto' && !auto!.docker_ok && (
+              {autoForm.target === 'auto' && !selfManaged && !auto!.docker_ok && (
                 <> {t('updatePanel.autoNoDocker')}</>
               )}
             </div>
@@ -743,7 +759,8 @@ export function UpdatePanel() {
       )}
 
       {check && !check.has_any && !check.manager.upstream_changed
-        && !check.manager.error && !status?.running && (
+        && !check.manager.error && !check.upstream.error && !status?.running
+        && !restartRequired && !status?.version_mismatch && (
         <div className="flex items-center gap-2 rounded-[20px] border border-emerald-500/30 bg-emerald-500/10 px-4 py-3">
           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
           <span className="text-xs">{t('updatePanel.allUpToDate')}</span>
@@ -770,7 +787,7 @@ export function UpdatePanel() {
         </div>
       )}
 
-      {done && (
+      {done && !restartRequired && (
         <div
           className={
             'flex items-start gap-2.5 rounded-[20px] border p-4 ' +
@@ -793,7 +810,7 @@ export function UpdatePanel() {
                 ? (status?.duration ? t('updatePanel.doneDuration', {n: status.duration}) : '') +
                   t('updatePanel.doneRestart') +
                   (status?.integrity?.status === 'digest' ? t('updatePanel.doneVerified') : '')
-                : t('updatePanel.failedDetail')}
+                : status?.version_mismatch ? t('updatePanel.versionMismatch') : t('updatePanel.failedDetail')}
             </div>
 
           </div>
@@ -827,11 +844,12 @@ export function UpdatePanel() {
         <div className="mb-3 text-[11px] leading-4 text-muted-foreground">
           {t('updatePanel.oneClickUpdateDesc')}
         </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div className={selfManaged ? 'grid gap-2' : 'grid grid-cols-1 gap-2 sm:grid-cols-2'}>
           {TARGETS.map((target, i) => {
             // 能否更新上游取决于**能否操作 docker**（后端按实际能力判定），
             // 而不是"是否在容器里"：容器挂了 docker.sock 就能做这些事。
             // 不可用时直接禁用并说明替代做法，而不是让用户点了才失败。
+            if (selfManaged && target.id !== 'manager') return null;
             const blocked = status?.can_update_upstream === false && target.id !== 'manager';
             const text = blocked
               ? t('updatePanel.dockerBlocked')
@@ -867,7 +885,7 @@ export function UpdatePanel() {
             );
           })}
         </div>
-        {status?.can_update_upstream === false && (
+        {status?.can_update_upstream === false && !selfManaged && (
           <p className="mt-2 text-[11px] leading-4 text-muted-foreground">
             <RichText text={t('updatePanel.dockerNote')} />
           </p>
@@ -978,7 +996,7 @@ export function UpdatePanel() {
                 </Badge>
               )}
               {/* 清除上次更新的结果与日志。更新进行中不给入口（后端也会拒绝）。 */}
-              {!running && (logText || hasResult) && (
+              {!running && !restartRequired && (logText || hasResult) && (
                 <ConfirmDialog
                   title={t('updatePanel.clearResultTitle')}
                   description={t('updatePanel.clearResultDesc')}

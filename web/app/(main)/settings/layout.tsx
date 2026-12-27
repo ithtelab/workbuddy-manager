@@ -65,6 +65,7 @@ import {WatchdogPanel} from '@/components/common/settings/WatchdogPanel';
 import {WeComPanel} from '@/components/common/settings/WeComPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
+import {RELOAD_SCHEDULED_EVENT} from '@/lib/reload-state';
 import {CopyButton} from '@/components/ui/copy-button';
 import {Button} from '@/components/ui/button';
 import {Badge} from '@/components/ui/badge';
@@ -1037,6 +1038,15 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const upstashConfigured = !!cfg?.upstash?.url;
 
   /** 保存 Upstash 配置（token 留空表示保持原值） */
+  function reportSaved(saved: UpstreamConfig, title: string) {
+    if (saved?.reload_hint) {
+      notify.warn(t('settings.savedManualStep'), saved.reload_hint);
+      return;
+    }
+    if (saved?.reload_scheduled) window.dispatchEvent(new Event(RELOAD_SCHEDULED_EVENT));
+    notify.ok(title, saved?.reload_scheduled ? t('settings.applying') : undefined);
+  }
+
   async function saveUpstash() {
     if (!upstashForm.url.trim()) {
       notify.err(t('settings.upstashUrlRequired'));
@@ -1044,14 +1054,13 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     }
     setUpstashBusy(true);
     try {
-      await settingsApi.saveUpstream({
+      const saved = await settingsApi.saveUpstream({
         upstash: {
           url: upstashForm.url.trim(),
           ...(upstashForm.token.trim() ? {token: upstashForm.token.trim()} : {}),
         },
       });
-      notify.ok(t('settings.upstashSaved'), t('settings.applying'));
-      // （Upstash 属于上游外部依赖，改完无需重启上游容器）
+      reportSaved(saved, t('settings.upstashSaved'));
       setUpstashForm((f) => ({...f, token: ''}));
       await reload();
     } catch (e) {
@@ -1101,13 +1110,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       // 段内有改动时才带该段：只改顶层键时不要顺手回写整段
       if (Object.keys(patch).length) body[def?.section ?? group] = patch;
       const saved = await settingsApi.saveUpstream(body);
-      // 容器部署下无法自动重载上游（需 docker 命令，而容器刻意不挂 docker 套接字），
-      // 后端会带回 reload_hint —— 如实转达，不让人以为改完就生效了
-      if (saved?.reload_hint) {
-        notify.warn(t('settings.savedManualStep'), saved.reload_hint);
-      } else {
-        notify.ok(t('settings.saved'), t('settings.applying'));
-      }
+      reportSaved(saved, t('settings.saved'));
       await reload();
     } catch (e) {
       notify.err(errText(e));
@@ -1135,8 +1138,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     }
     setBusy(true);
     try {
-      await settingsApi.saveUpstream({[field]: parsed});
-      notify.ok(t('settings.saved'), t('settings.applying'));
+      const saved = await settingsApi.saveUpstream({[field]: parsed});
+      reportSaved(saved, t('settings.saved'));
       await reload();
     } catch (e) {
       notify.err(errText(e));
@@ -1668,9 +1671,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   onConfirm={async () => {
                     setUpstashBusy(true);
                     try {
-                      await settingsApi.saveUpstream({upstash: {clear: true}});
+                      const saved = await settingsApi.saveUpstream({upstash: {clear: true}});
                       setUpstashForm({url: '', token: ''});
-                      notify.ok(t('settings.upstashCleared'), t('settings.applyingShort'));
+                      reportSaved(saved, t('settings.upstashCleared'));
                       await reload();
                     } catch (e) {
                       notify.err(errText(e));

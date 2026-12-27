@@ -7,6 +7,7 @@ import {Button} from '@/components/ui/button';
 import {settingsApi} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
 import {
+  RELOAD_SCHEDULED_EVENT,
   reloadPhase,
   reloadPollDelay,
   type ReloadPhase,
@@ -33,15 +34,18 @@ import {
 export function UpstreamReloadNotice() {
   const t = useT();
   const [state, setState] = useState<ReloadStateLike | null>(null);
-  const [dismissed, setDismissed] = useState(false);
+  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   /** 进入页面后第一次读到的 `last_at`。用来判断「期间有没有真的重载过」 */
   const baseline = useRef<number | null>(null);
 
   useEffect(() => {
     let alive = true;
+    let sequence = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     const tick = async () => {
+      if (timer) clearTimeout(timer);
+      const request = ++sequence;
       // 标签页在后台时不问：重载是分钟级的事，回到前台再对齐就够，
       // 没必要让一个看不见的页面持续发请求（与 use-heartbeat 同一取舍）。
       if (document.hidden) {
@@ -56,7 +60,7 @@ export function UpstreamReloadNotice() {
         // 打包票；也不能报错，因为这只是个状态提示，不是用户发起的操作。
         next = null;
       }
-      if (!alive) return;
+      if (!alive || request !== sequence) return;
       if (next) {
         if (baseline.current === null) baseline.current = next.last_at;
         setState(next);
@@ -65,9 +69,11 @@ export function UpstreamReloadNotice() {
       timer = setTimeout(tick, reloadPollDelay(phase));
     };
 
-    tick();
+    window.addEventListener(RELOAD_SCHEDULED_EVENT, tick);
+    void tick();
     return () => {
       alive = false;
+      window.removeEventListener(RELOAD_SCHEDULED_EVENT, tick);
       if (timer) clearTimeout(timer);
     };
   }, []);
@@ -76,7 +82,7 @@ export function UpstreamReloadNotice() {
     ? reloadPhase(state, baseline.current ?? state.last_at)
     : 'idle';
   if (phase === 'idle') return null;
-  if (phase === 'failed' && dismissed) return null;
+  if (phase === 'failed' && dismissedAt === state?.last_at) return null;
 
   if (phase === 'applying') {
     return (
@@ -107,7 +113,7 @@ export function UpstreamReloadNotice() {
     );
   }
 
-  // 失败：把上游（docker / 脚本）的原样输出带出来 —— 那是唯一能定位问题的东西。
+  // 失败时管理员可见脱敏后的重启详情，只读用户只显示结果。
   // 措辞上不说「保存失败」：配置**已经写进去了**，失败的是让它生效的那一步，
   // 两者的处理方式完全不同。
   return (
@@ -118,7 +124,7 @@ export function UpstreamReloadNotice() {
       className="flex items-start gap-2.5 rounded-[16px] border border-amber-500/30 bg-amber-500/[0.07] px-3.5 py-2 text-[11px]"
     >
       <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-      <div className="flex-1 space-y-1">
+      <div className="min-w-0 flex-1 space-y-1">
         <div className="font-medium">{t('settings.applyFailed')}</div>
         {state?.last_message ? (
           <div className="break-all text-muted-foreground">{state.last_message}</div>
@@ -130,7 +136,7 @@ export function UpstreamReloadNotice() {
         size="sm"
         className="h-6 shrink-0 rounded-full px-2 text-[11px] text-amber-700 hover:text-amber-800 dark:text-amber-300 dark:hover:text-amber-200"
         aria-label={t('settings.applyDismiss')}
-        onClick={() => setDismissed(true)}
+        onClick={() => setDismissedAt(state?.last_at ?? null)}
       >
         <X className="h-3 w-3" />
       </Button>
