@@ -68,13 +68,16 @@ docker pull ghcr.io/ithtelab/workbuddy2api:<版本>
 # latest 指向最近一次发布；长期跑建议钉版本号（理由同管理端镜像）
 ```
 
-要跑多个上游（分组 / 多号池）时，把各自目录里 compose 的 `build: .` 换成 `image:`
-即可，端口与卷不变：
+要跑多个上游（分组 / 多号池）时，把各自目录里 compose 的 `build: .` 换成 `image:`，
+端口与卷不变。下面的示例沿用全套 Compose 的镜像配置，建议将 `WB_UPSTREAM_IMAGE`
+设为与管理端同版本的完整镜像名。线路热加载和带权重的线路表需要 2.12.0 或更新的上游。
+若要让上游识别停用的线路，或让独立签到、余额查询工具读取带权重的线路表，
+请升级到 2.13.2 或更新版本。
 
 ```yaml
 services:
   wb2api:
-    image: ghcr.io/ithtelab/workbuddy2api:2.8.0
+    image: ${WB_UPSTREAM_IMAGE:-ghcr.io/ithtelab/workbuddy2api:latest}
     container_name: workbuddy2api
     restart: unless-stopped
     environment:
@@ -87,7 +90,7 @@ services:
       - ./config.json:/app/config.json:ro
 ```
 
-三点要知道：
+使用时请注意以下几点。
 
 - 镜像里**不带**真实配置（只有 `config.example.json`），`config.json` 必须自己挂；
   首次使用可从发布包的 `upstream/config.example.json` 复制一份再改。
@@ -99,6 +102,41 @@ services:
 - 镜像自带 `dev.workbuddy.upstream-id` label，面板读运行中容器的这个 label 判断
   「镜像部署且与本次发布同源」，同源时不会提示「随包上游与本机不一致」。读不到
   label 的旧镜像（≤ 2.8.2）仍按部署目录的 `.upstream-id` 判定，行为不变。
+
+### 代理线路与配置挂载
+
+上例把 `config.json` 单独挂给上游。管理端保存线路时用新文件原子替换旧文件，容器
+可能仍指向旧文件。典型现象是「设置 → 代理」测试通过，聊天却持续报
+`503 no_healthy_account`，且上游日志提示「没有配置任何线路」或找不到绑定的线路。
+
+在**管理端**通过 `WB2API_CONFIG_MOUNT` 指明**上游容器**的挂载方式（#594）。
+此变量只影响保存线路后的处理，不更改卷挂载，也不授予 Docker 权限。
+如果管理端也在容器里，请给管理端挂载可写的配置目录。只挂一个文件会妨碍
+原子替换，表现为保存时就报错，重启上游无法解决写入失败。
+
+| 值 | 适用情况 | 保存线路表后 |
+|---|---|---|
+| `auto`（默认） | 上游用 Docker，管理端可执行 `docker inspect` | 根据挂载信息选择下列处理方式。无法确认时提示核对。 |
+| `file` | 单独挂载 `config.json`，例如上面的 `./config.json:/app/config.json:ro` | 有权限时合并连续改动，安排重启 `WB2API_CONTAINER` 指定的上游容器。 |
+| `directory` | 挂载整个配置目录，例如 `docker-compose.full.yml` 中的 `/conf` | 由配套上游约每 5 秒检查文件变化，不需要挂载 Docker 套接字。 |
+
+已部署的全套 Compose 如果沿用旧文件，可在管理端 `environment` 中补上
+`WB2API_CONFIG_MOUNT: directory`。请在下次升级镜像时一起应用，单纯
+[重启容器不会更新环境变量](https://docs.docker.com/reference/cli/docker/compose/restart/)。
+仅修改代理池策略、批量绑定或自动分配账号，不触发线路表重启。
+
+**保存后仍报错时**，在宿主机查看上游的[实际挂载](https://docs.docker.com/engine/storage/bind-mounts/)。
+以下命令使用默认容器名，多个实例请逐一核对。确认读取的是管理端写入的同一个文件，
+并排除上游用 `WB2A_PROXIES` 覆盖了文件配置的情况。
+
+```bash
+docker inspect --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' workbuddy2api
+```
+
+如果单文件挂载在升级前就已失效，或管理端未能自动重启，请有权限的管理员在宿主机
+执行一次 `docker restart workbuddy2api`。仅升级管理端不会重新挂载上游的文件。
+到上游日志核对「出口线路已加载」或「出口线路表已热重载」中的线路名，再重试聊天。
+使用旧版上游时还需确认它支持[代理线路](../docs/account-proxy-routes.md)。
 
 ### 完全不准备上游源码：一条命令起全套
 
@@ -134,12 +172,13 @@ docker compose -f docker-compose.full.yml up -d
   `127.0.0.1:7864`（同样要放在反向代理之后）。
 - 用这个文件后，上游升级 = 改 `WB_UPSTREAM_IMAGE` 的版本号再 `up -d`；
   面板「一键更新」里的上游源码同步那一步对镜像部署无效，这是预期行为。
-- 默认**不挂 `docker.sock`**：请求日志的「账号回填」依赖 `docker logs`，自动重载
-  上游与界面一键更新也需要它。需要这些功能时，取消 `docker-compose.full.yml` 里
+- 默认**不挂 `docker.sock`**。本配置共享整个目录，代理线路表会自动热加载，无需此权限。
+  请求日志的「账号回填」依赖 `docker logs`，从面板重启上游容器也需要 Docker 权限。
+  如需这些功能，取消 `docker-compose.full.yml` 里
   `docker.sock` 挂载那一行的注释并重建管理端容器
   （`docker compose -f docker-compose.full.yml up -d workbuddy-manager`）；
   入口脚本会自动把 socket 的属组授予业务进程，不必手工填 `DOCKER_GID`。
-  不挂时这些功能会如实降级 —— 账号列保持空白，其余功能不受影响。
+  未挂载时，请求日志的账号列可能留空，需重启容器的配置变更请在宿主机上操作。
 
 **可选：桌面端账号切换**（默认关闭）。要用账号页的切换按钮，在 `.env` 里设置
 `WB_DESKTOP_AUTH_HOST` 为宿主 auth 目录（full compose 已预置挂载，未设置时挂
@@ -452,9 +491,13 @@ location /workbuddy-manager/ {
 
 | 模式 | 作用 | 适用场景 |
 |---|---|---|
-| **全部更新** | 上游 + 管理端 | 常规升级 |
-| **仅上游** | 只更新 workbuddy2api | 上游有修复 / 新模型 |
-| **仅管理端** | 只更新本控制台 | 界面或管理功能升级 |
+| **全部更新** | 上游 + 管理端 | 管理端可操作 Docker 且负责维护上游源码 |
+| **仅管理端** | 更新控制台 | 管理功能升级，或使用自管的原生上游 |
+
+使用 Docker 上游时，即使选择「仅管理端」，更新器检测到随包上游有变化或本机
+缺少上游标记，仍可能同步源码并重建容器。需要保留自管上游时，在管理端环境中设置
+`WB_SYNC_UPSTREAM=0` 并选择「仅管理端」。新版更新器在 `WB2API_MODE=native`
+或 `systemd` 时会保留自管上游，请自行维护上游二进制。
 
 更新在后台执行，页面实时显示进度与日志；期间服务可能短暂重启
 （页面会自动重连）。**账号授权、上游配置、密钥与日志数据都会保留。**
@@ -478,7 +521,47 @@ cd /opt/workbuddy-manager
 sudo /opt/workbuddy-manager/venv/bin/python deploy/update.py --target both
 ```
 
-`--target` 取值为 `manager` / `upstream` / `both`。
+`--target` 取值为 `manager` / `upstream` / `both`。原生上游只支持更新管理端。
+独立脚本不自动读取管理端的 `.env`，请在原服务的运行环境中明确设置 `WB2API_MODE`。
+下例适用于从发布包安装的管理端和 `native` 上游。自管的 systemd 上游请改用
+`WB2API_MODE=systemd`。若未找到 `server/deploy/update.py`，可使用根目录的
+`deploy/update.py`。
+
+```bash
+cd /opt/workbuddy-manager
+WB2API_MODE=native WB_SYNC_UPSTREAM=0 ./venv/bin/python server/deploy/update.py --target manager
+```
+
+### 宿主机上的管理端重启
+
+`WB_RUN_MODE` 控制管理端更新后如何重启。`auto`（默认）先识别容器，`host`
+指定在宿主机运行。两者在宿主机上均会识别运行中的 systemd 或已配置的 OpenRC。
+也可以设 `WB_RUN_MODE=systemd` 或 `WB_RUN_MODE=openrc` 指定服务管理器。
+
+- systemd 默认重启 `workbuddy-web`。
+- [OpenRC](https://docs.alpinelinux.org/openrc.html) 需要可用的 `rc-service`。
+  更新器依次查找可执行的 `/etc/init.d/workbuddy-manager` 和 `/etc/init.d/workbuddy-web`。
+  已有的 Alpine 部署可直接使用自己的服务脚本。
+- 使用其他服务名时，请设置 `WB_SERVICE_NAME`，只填管理端服务名。上游仍按
+  `WB2API_MODE` 单独管理。
+
+**首次从 v2.13.1 或更早版本升级**时，执行重启的仍是旧更新器。自管上游请先设
+`WB_SYNC_UPSTREAM=0`，选择「仅管理端」。如果日志确认管理端文件已替换，最后
+仅因找不到 `systemctl` 报错（返回 127），请在宿主机以有权限的账号手动重启
+管理端。以下命令适用于服务名为 `workbuddy-manager` 的 OpenRC 部署（#595）。
+
+```bash
+rc-service workbuddy-manager restart
+rc-service workbuddy-manager status
+```
+
+重新打开面板，在「设置 → 系统更新」确认运行版本。面板下次更新会优先使用随
+`server/` 替换的 `server/deploy/update.py`。设置了 `WB_SYNC_DEPLOY=0` 时，
+根目录的 `deploy/update.py` 仍可能是旧版。
+
+新版更新器在文件已替换、仍需手动重启时会提示管理员，命令行返回 `2`。
+请核对服务名和重启权限，按提示重启并确认运行版本。如果下载、依赖安装或
+文件替换阶段失败，请先排除对应错误。
 
 ### 国内网络：用镜像加速更新
 

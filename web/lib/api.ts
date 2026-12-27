@@ -25,6 +25,7 @@ import type {
   ProxyPool,
   RouteBindingsResponse,
   ProxyRoute,
+  ProxyRouteReload,
   ProxyRouteList,
   ProxySettings,
   CreatedApiToken,
@@ -979,21 +980,21 @@ export const proxyApi = {
   routes: (upstreamId?: number | null) =>
     get<ProxyRouteList>('/api/proxy-routes' + groupQs(upstreamId)),
   create: (name: string, url: string, weight?: number, enabled?: boolean) =>
-    post<ProxyRoute>('/api/proxy-routes', {name, url, weight, enabled}),
-  update: (name: string, body: {url?: string; new_name?: string; weight?: number},
+    post<ProxyRoute & ProxyRouteReload>('/api/proxy-routes', {name, url, weight, enabled}),
+  update: (name: string, body: {url?: string; new_name?: string; weight?: number; enabled?: boolean},
            upstreamId?: number | null) =>
-    put<ProxyRoute>(`/api/proxy-routes/${encodeURIComponent(name)}` + groupQs(upstreamId), body),
+    put<ProxyRoute & ProxyRouteReload & {bound_failed?: number}>(`/api/proxy-routes/${encodeURIComponent(name)}` + groupQs(upstreamId), body),
   remove: (name: string, force: boolean, upstreamId?: number | null) => {
     // 查询串自己拼：groupQs 只负责分组参数，force 是这条接口特有的
     const qs = new URLSearchParams();
     if (upstreamId) qs.set('upstream_id', String(upstreamId));
     if (force) qs.set('force', '1');
     const query = qs.toString();
-    return del<{name: string; bound_cleared: number}>(
+    return del<ProxyRouteReload & {name: string; bound_cleared: number; bound_failed?: number}>(
       `/api/proxy-routes/${encodeURIComponent(name)}${query ? `?${query}` : ''}`);
   },
   import: (text: string) =>
-    post<{imported: number; problems: string[]}>('/api/proxy-routes/import', {text}),
+    post<ProxyRouteReload & {imported: number; problems: string[]}>('/api/proxy-routes/import', {text}),
   probe: (name: string) => post<ProxyProbe>('/api/proxy-routes/probe', {name}),
   /** 绑定管理：全部账号 + 各自绑定的线路（空 = 跟随池策略） */
   bindings: (upstreamId?: number | null) =>

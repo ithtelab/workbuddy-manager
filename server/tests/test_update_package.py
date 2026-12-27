@@ -257,6 +257,32 @@ class StartUpdateFromPackageTest(_Base):
         self.assertNotIn('WB_UPDATE_PACKAGE', got['env'],
                          '从 GitHub 更新的那条路不该被上传的包影响')
 
+    def test_service_autodetection_and_explicit_override(self) -> None:
+        """#595：面板不可把 systemd 默认名当成用户配置传给 OpenRC。"""
+        with mock.patch.dict(os.environ, {'WB_RUN_MODE': 'openrc'}), \
+             mock.patch.object(config, 'WB2API_MODE', 'systemd'):
+            os.environ.pop('WB_SERVICE_NAME', None)
+            auto = self._spawn_env(target='manager')
+            self.assertTrue(auto['ok'], auto['message'])
+            self.assertNotIn('WB_SERVICE_NAME', auto['env'])
+            self.assertEqual(auto['env']['WB_RUN_MODE'], 'openrc')
+            self.assertEqual(auto['env']['WB2API_MODE'], 'systemd')
+            self.assertEqual(auto['env']['WB_UPDATE_RUNNING_VERSION'], server_main.app.version)
+            updater.LOCK_FILE.unlink(missing_ok=True)
+            os.environ['WB_SERVICE_NAME'] = 'wb-team'
+            custom = self._spawn_env(target='manager')
+            self.assertTrue(custom['ok'], custom['message'])
+            self.assertEqual(custom['env']['WB_SERVICE_NAME'], 'wb-team')
+
+    def test_non_docker_upstream_gets_actionable_refusal(self) -> None:
+        with mock.patch.object(config, 'WB2API_MODE', 'systemd'):
+            for target in ('upstream', 'both'):
+                got = self._spawn_env(target=target)
+                self.assertFalse(got['ok'])
+                self.assertIn('仅更新管理端', got['message'])
+                self.assertNotIn('docker compose', got['message'])
+                self.assertNotIn('argv', got)
+
 
 class OfflineUpdaterTest(unittest.TestCase):
     """更新器侧：指定离线包时不联网、按包内版本走。"""

@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * 「设置 → 计费价格」：DeepSeek 官方价目表（issue #380）。
+ * 「设置 → 计费价格」：内置和自定义模型参考价。
  *
  * 这一页回答三个问题：
  *   1. **现在用的是哪一版价目**、上次核对官方价是什么时候（超过 90 天标黄）；
@@ -18,6 +18,7 @@ import {useCallback, useEffect, useState} from 'react';
 import {AlertTriangle, ExternalLink, Loader2, RefreshCw, Save, Trash2} from 'lucide-react';
 
 import {settingsApi} from '@/lib/api';
+import {useAuth} from '@/lib/auth-context';
 import {fmtMoney} from '@/lib/format';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
@@ -25,48 +26,86 @@ import type {PricingInfo, PricingVersion} from '@/lib/types';
 import {Button} from '@/components/ui/button';
 import {Textarea} from '@/components/ui/textarea';
 
+function priceSource(value?: string) {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+  } catch {
+    // 管理员填入的非网址来源不渲染为外链。
+  }
+  return undefined;
+}
+
 /** 一条版本的价格表（元 / 百万 tokens）。 */
 function VersionTable({version}: {version: PricingVersion}) {
   const t = useT();
   const rows = Object.entries(version.models ?? {});
+  const columns = {
+    cache_hit: t('pricing.colCacheHit'),
+    cache_miss: t('pricing.colCacheMiss'),
+    output: t('pricing.colOutput'),
+  };
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full min-w-[520px] text-xs">
-        <thead>
-          <tr className="text-left text-[11px] text-muted-foreground">
-            <th className="py-1 pr-3 font-normal">{t('pricing.colModel')}</th>
-            <th className="py-1 pr-3 font-normal">{t('pricing.colCacheHit')}</th>
-            <th className="py-1 pr-3 font-normal">{t('pricing.colCacheMiss')}</th>
-            <th className="py-1 pr-3 font-normal">{t('pricing.colOutput')}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map(([name, rate]) => (
-            <tr key={name} className="border-t border-border/40">
-              <td className="py-1.5 pr-3 font-mono text-[11px]">
-                {name}
-                {rate.label && <span className="ml-1 text-muted-foreground">{rate.label}</span>}
-              </td>
-              {(['cache_hit', 'cache_miss', 'output'] as const).map((field) => (
-                <td key={field} className="whitespace-nowrap py-1.5 pr-3 tabular-nums">
-                  {rate[field]?.peak != null ? fmtMoney(rate[field]?.peak) : '—'}
-                  <span className="text-muted-foreground">
-                    {' / '}
-                    {rate[field]?.off_peak != null ? fmtMoney(rate[field]?.off_peak) : '—'}
-                  </span>
-                </td>
+    <>
+      <div className="@container overflow-x-auto">
+        <table className="w-full text-xs @max-xl:block" aria-label={t('pricing.tableTitle')}>
+          <thead className="@max-xl:sr-only">
+            <tr className="text-left text-[11px] text-muted-foreground">
+              <th className="py-1 pr-3 font-normal">{t('pricing.colModel')}</th>
+              {Object.entries(columns).map(([field, label]) => (
+                <th key={field} scope="col" className="py-1 pr-3 font-normal">{label}</th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
-      <p className="mt-2 text-[10px] text-muted-foreground">{t('pricing.rateHint')}</p>
-    </div>
+          </thead>
+          <tbody className="@max-xl:block">
+            {rows.map(([name, rate]) => (
+              <tr key={name} className="border-t border-border/40 @max-xl:block @max-xl:py-2">
+                <th scope="row" className="py-1.5 pr-3 text-left font-normal [overflow-wrap:anywhere] @max-xl:block @max-xl:pr-0">
+                  <span className="font-mono text-[11px]">{name}</span>
+                  {rate.label && rate.label.toLowerCase() !== name.toLowerCase() && (
+                    <span className="ml-1 text-muted-foreground">{rate.label}</span>
+                  )}
+                  {rate.effective_from && (
+                    <span className="block text-[11px] text-muted-foreground">
+                      {t('pricing.fromDate', {date: rate.effective_from})}
+                    </span>
+                  )}
+                  {priceSource(rate.source) && (
+                    <a href={priceSource(rate.source)} target="_blank" rel="noreferrer"
+                       className="inline-flex items-center gap-1 text-[11px] text-muted-foreground underline underline-offset-2">
+                      {t('pricing.source')} <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </th>
+                {(['cache_hit', 'cache_miss', 'output'] as const).map((field) => (
+                  <td key={field} className="py-1.5 pr-3 tabular-nums @max-xl:flex @max-xl:flex-wrap @max-xl:justify-between @max-xl:gap-x-2 @max-xl:py-1 @max-xl:pr-0">
+                    <span aria-hidden="true" className="text-muted-foreground @xl:hidden">{columns[field]}</span>
+                    <span className="whitespace-nowrap">
+                      {rate[field]?.peak != null ? fmtMoney(rate[field]?.peak) : '—'}
+                      <span className="text-muted-foreground">
+                        {' / '}
+                        {rate[field]?.off_peak != null ? fmtMoney(rate[field]?.off_peak) : '—'}
+                      </span>
+                    </span>
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-2 text-[11px] leading-5 text-muted-foreground">{t('pricing.rateHint')}</p>
+      {!version.overridden && version.models?.['kimi-k3.2-flash'] && (
+        <p className="mt-1 text-[11px] leading-5 text-muted-foreground">{t('pricing.kimiHint')}</p>
+      )}
+    </>
   );
 }
 
 export function PricingPanel() {
   const t = useT();
+  const {isAdmin} = useAuth();
   const [info, setInfo] = useState<PricingInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -152,7 +191,8 @@ export function PricingPanel() {
 
   if (!info) return null;
 
-  const active = info.versions[info.versions.length - 1];
+  const active = info.active;
+  const source = priceSource(active?.source);
   const stale = active?.age_days != null && active.age_days > info.stale_after_days;
 
   return (
@@ -165,6 +205,11 @@ export function PricingPanel() {
           </span>
         </div>
         <p className="text-muted-foreground">{t('pricing.desc')}</p>
+        {info.override_invalid && (
+          <p role="alert" className="mt-2 rounded-xl bg-amber-500/10 p-2 text-amber-800 dark:text-amber-200">
+            {t('pricing.invalidStored')}
+          </p>
+        )}
         <div className="mt-3 space-y-1">
           <div>
             {t('pricing.activeVersion')}：<span className="font-mono">{active?.effective_from || '—'}</span>
@@ -178,9 +223,9 @@ export function PricingPanel() {
             {t('pricing.verifiedAt')}：{active?.verified_at || '—'}
             {active?.age_days != null && ` (${t('pricing.ageDays', {n: active.age_days})})`}
           </div>
-          {active?.source && (
+          {source && (
             <a
-              href={active.source}
+              href={source}
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-1 text-muted-foreground underline-offset-2 hover:underline"
@@ -210,33 +255,36 @@ export function PricingPanel() {
         {active && <VersionTable version={active} />}
       </div>
 
-      <div className="rounded-[20px] bg-muted p-5">
-        <div className="mb-2 text-sm font-medium">{t('pricing.overrideTitle')}</div>
-        <p className="mb-3 text-[11px] leading-5 text-muted-foreground">{t('pricing.overrideDesc')}</p>
-        <Textarea
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          spellCheck={false}
-          placeholder={'{\n  "versions": [\n    {"effective_from": "2026-12-01", "models": {...}}\n  ]\n}'}
-          className="min-h-[160px] font-mono text-[11px]"
-        />
-        <div className="mt-3 flex flex-wrap gap-2">
-          <Button size="sm" className="rounded-full" disabled={saving} onClick={() => void save()}>
-            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-            {t('common.save')}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="rounded-full"
-            disabled={saving || !info.has_override}
-            onClick={() => void clear()}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            {t('pricing.clearOverride')}
-          </Button>
+      {isAdmin && (
+        <div className="rounded-[20px] bg-muted p-5">
+          <div className="mb-2 text-sm font-medium">{t('pricing.overrideTitle')}</div>
+          <p className="mb-3 text-[11px] leading-5 text-muted-foreground">{t('pricing.overrideDesc')}</p>
+          <Textarea
+            aria-label={t('pricing.overrideTitle')}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            spellCheck={false}
+            placeholder={'{\n  "versions": [\n    {"effective_from": "2026-12-01", "models": {...}}\n  ]\n}'}
+            className="min-h-[160px] font-mono text-[11px]"
+          />
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Button size="sm" className="rounded-full" disabled={saving} onClick={() => void save()}>
+              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              {t('common.save')}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="rounded-full"
+              disabled={saving || !info.has_override}
+              onClick={() => void clear()}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t('pricing.clearOverride')}
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

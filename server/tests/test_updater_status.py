@@ -13,7 +13,9 @@ KillMode=control-group 会把更新进程（连同一个 cgroup 里的所有进�
 """
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -65,6 +67,97 @@ class UpdateLanded(unittest.TestCase):
     def test_no_evidence_is_failure(self) -> None:
         self._at('v1.0.4')
         self.assertFalse(updater._update_landed({'logs': []}))
+
+
+class PendingRestart(unittest.TestCase):
+    """#595：更新后旧进程仍提供轮询，磁盘版本和运行版本需要分别判断。"""
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.marker = self.root / '.version'
+        self.marker.write_text('v2.0.0\n', encoding='utf-8')
+        (self.root / 'server').mkdir()
+        (self.root / 'server' / 'main.py').write_text("    version='2.0.0',\n", encoding='utf-8')
+        self.enterContext(mock.patch.object(updater.config, 'ROOT', self.root))
+        self.enterContext(mock.patch.object(updater, 'STATUS_FILE', self.root / 'status.json'))
+        self.enterContext(mock.patch.object(updater, 'LOCK_FILE', self.root / 'update.lock'))
+        self.enterContext(mock.patch.object(updater, '_running_upstream_id', return_value=''))
+        self.enterContext(mock.patch.object(updater, 'can_control_docker', return_value=False))
+        updater.STATUS_FILE.write_text(json.dumps({
+            'running': False, 'ok': True, 'restart_required': True,
+            'target_version': '2.0.0', 'restart_requested_at': 100.5,
+        }), encoding='utf-8')
+
+    def test_polling_old_process_preserves_installed_marker(self) -> None:
+        with mock.patch.object(updater, '_LOADED_AT', 100.0), \
+                mock.patch.object(updater, '_app_version', return_value='1.0.0'):
+            status = updater.read_status()
+        self.assertEqual(status['version'], 'v1.0.0')
+        self.assertTrue(status['restart_required'])
+        self.assertEqual(self.marker.read_text().strip(), 'v2.0.0')
+
+    def test_only_new_process_running_target_clears_pending_restart(self) -> None:
+        with mock.patch.object(updater, '_app_version', return_value='2.0.0'):
+            with mock.patch.object(updater, '_LOADED_AT', 100.0):
+                self.assertTrue(updater.read_status()['restart_required'], '同版本重装仍须重启')
+            with mock.patch.object(updater, '_LOADED_AT', 101.0):
+                status = updater.read_status()
+                self.assertFalse(status['restart_required'])
+                self.assertIn('服务已重启', status['step'])
+
+    def test_successful_command_does_not_prove_old_service_reloaded(self) -> None:
+        state = json.loads(updater.STATUS_FILE.read_text(encoding='utf-8'))
+        state.update(restart_required=False, step='更新完成（服务已重启）')
+        updater.STATUS_FILE.write_text(json.dumps(state), encoding='utf-8')
+        with mock.patch.object(updater, '_LOADED_AT', 100.0), \
+             mock.patch.object(updater, '_app_version', return_value='1.0.0'):
+            self.assertTrue(updater.read_status()['restart_required'])
+
+    def test_started_from_wrong_directory_does_not_report_success(self) -> None:
+        with mock.patch.object(updater, '_LOADED_AT', 102.0), \
+                mock.patch.object(updater, '_app_version', return_value='1.0.0'), \
+                mock.patch.object(updater.config, 'WB2API_MODE', 'native'):
+            status = updater.read_status()
+        self.assertFalse(status['ok'])
+        self.assertFalse(status['restart_required'])
+        self.assertTrue(status['version_mismatch'])
+        self.assertTrue(status['upstream_self_managed'])
+        self.assertIn('启动目录', status['step'])
+
+    def test_legacy_only_missing_systemctl_can_recover_after_manual_restart(self) -> None:
+        # v2.13.1 更新器在重启前已写过一次 ok=true，但收尾又落成失败。
+        rows = [
+            {'level': 'info', 'text': '管理端已更新到 v2.0.0，重启服务以生效'},
+            {'level': 'info', 'text': '$ systemctl restart workbuddy-web'},
+            {'level': 'error', 'text': "命令不存在: [Errno 2] No such file or directory: 'systemctl'"},
+            {'level': 'error', 'text': '更新失败：重启服务失败（systemctl 返回 127）。新代码已就位，'
+                                       '请在服务器上手动执行：systemctl restart workbuddy-web'},
+            {'level': 'info', 'text': '更新未完成，请检查上方日志'},
+        ]
+        state = {'running': False, 'ok': False, 'target': 'manager', 'finished_at': 100,
+                 'target_version': '2.0.0', 'logs': rows}
+
+        def read(logs, version='2.0.0', loaded=101):
+            updater.STATUS_FILE.write_text(json.dumps({**state, 'logs': logs}), encoding='utf-8')
+            with mock.patch.object(updater, '_LOADED_AT', loaded), \
+                 mock.patch.object(updater, '_app_version', return_value=version):
+                return updater.read_status()
+
+        status = read(rows)
+        self.assertTrue(status['ok'])
+        self.assertEqual(status['logs'], rows)
+        self.assertFalse(read(rows, version='1.0.0')['ok'])
+        self.assertFalse(read(rows, loaded=99)['ok'])
+        self.assertFalse(read(rows[1:])['ok'])
+        self.assertFalse(read([{'level': 'error', 'text': '安装失败'}, *rows])['ok'])
+        self.assertFalse(read([*rows[:3], {'level': 'error', 'text':
+                              rows[3]['text'].replace('127', '1')}, rows[-1]])['ok'])
+
+    def test_stale_marker_still_heals_when_loaded_code_matches_disk(self) -> None:
+        self.marker.write_text('v1.0.0\n', encoding='utf-8')
+        with mock.patch.object(updater, '_app_version', return_value='2.0.0'):
+            self.assertEqual(updater.current_version(), 'v2.0.0')
+        self.assertEqual(self.marker.read_text().strip(), 'v2.0.0')
 
 
 class VersionCompare(unittest.TestCase):

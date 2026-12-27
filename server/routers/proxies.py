@@ -14,13 +14,16 @@
 """
 from __future__ import annotations
 
+import asyncio
 import os
+from collections.abc import Callable
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from .. import config, db, security
 from ..iputil import client_ip
 from ..services import proxyroutes as routesvc
+from ..services import reload
 from . import accounts as accounts_router
 
 router = APIRouter(prefix='/api', tags=['proxies'])
@@ -29,11 +32,13 @@ router = APIRouter(prefix='/api', tags=['proxies'])
 def _auth_dir(upstream_id: int | None):
     """当前分组的账号目录（绑定计数与改名/删除时的重绑都要按分组来）。
 
-    复用账号路由里的 `_group` / `_group_dir`：分组语义只有那一份实现，
-    在这里重写一遍迟早会和它漂移（多分组最容易出的错就是「忘了带分组」）。
+    没有关联目录时拒绝请求。服务层读接口用 None 表示全部分组，不能把它当空目录。
     """
     group = accounts_router._group(upstream_id)          # noqa: SLF001 —— 同仓库内复用
-    return accounts_router._group_dir(group)             # noqa: SLF001
+    directory = accounts_router._require_dir(group)      # noqa: SLF001
+    if not group.get('is_default') and not directory.is_dir():
+        raise HTTPException(status_code=409, detail='该分组的账号目录不可用，请检查挂载')
+    return directory
 
 
 def _wrap(exc: routesvc.RouteError) -> HTTPException:
@@ -42,6 +47,19 @@ def _wrap(exc: routesvc.RouteError) -> HTTPException:
 
 def _masked(value: str) -> str:
     return routesvc.mask_url(value) if value else ''
+
+
+async def _write_route(action: Callable[..., dict], *args, **kwargs) -> dict:
+    """文件读写在线程中执行，重载调度必须在请求的事件循环内执行（#419、#594）。"""
+    try:
+        result = await asyncio.to_thread(action, *args, **kwargs)
+    except routesvc.RouteError as exc:
+        raise _wrap(exc) from exc
+    if result.pop('changed', True):
+        result.update(await reload.proxy_routes_changed())
+    else:
+        result['reload_scheduled'] = False
+    return result
 
 
 @router.get('/proxy-routes')
@@ -71,70 +89,63 @@ def list_proxy_routes(upstream_id: int | None = Query(None),
 
 
 @router.post('/proxy-routes')
-def create_proxy_route(request: Request, body: dict = Body(...),
-                       user: dict = Depends(security.require_session_admin)) -> dict:
-    try:
-        item = routesvc.upsert(body.get('name'), body.get('url'), allow_overwrite=False)
-    except routesvc.RouteError as exc:
-        raise _wrap(exc) from exc
-    security.audit(user, 'create_proxy_route', item['name'],
-                   f'地址 {item["masked"]}；来源 {client_ip(request)}')
+async def create_proxy_route(request: Request, body: dict = Body(...),
+                             user: dict = Depends(security.require_session_admin)) -> dict:
+    item = await _write_route(routesvc.upsert, body.get('name'), body.get('url'),
+                              weight=body.get('weight'), enabled=body.get('enabled'),
+                              allow_overwrite=False)
+    await asyncio.to_thread(security.audit, user, 'create_proxy_route', item['name'],
+                            f'地址 {item["masked"]}；来源 {client_ip(request)}')
     return item
 
 
 @router.put('/proxy-routes/{name}')
-def update_proxy_route(name: str, request: Request, body: dict = Body(...),
-                       upstream_id: int | None = Query(None),
-                       user: dict = Depends(security.require_session_admin)) -> dict:
+async def update_proxy_route(name: str, request: Request, body: dict = Body(...),
+                             upstream_id: int | None = Query(None),
+                             user: dict = Depends(security.require_session_admin)) -> dict:
     """改地址，或改名（改名会把绑定它的账号一起改过去）。"""
     new_name = str(body.get('new_name') or '').strip()
-    try:
-        if new_name and new_name != name:
-            result = routesvc.rename(name, new_name, auth_dir=_auth_dir(upstream_id))
-            item = routesvc.describe(result['name'], routesvc.routes()[result['name']])
-            item['bound'] = routesvc.bound_counts(_auth_dir(upstream_id)).get(result['name'], 0)
-            security.audit(user, 'rename_proxy_route', f'{name} → {result["name"]}',
-                           f'同步 {result["bound_updated"]} 台账号的绑定；'
-                           f'来源 {client_ip(request)}')
-            return {**item, 'bound_updated': result['bound_updated']}
-        item = routesvc.upsert(name, body.get('url'), weight=body.get('weight'),
-                               enabled=body.get('enabled'))
-    except routesvc.RouteError as exc:
-        raise _wrap(exc) from exc
-    security.audit(user, 'update_proxy_route', item['name'],
-                   f'地址 {item["masked"]}；来源 {client_ip(request)}')
+    if new_name and new_name != name:
+        auth_dir = await asyncio.to_thread(_auth_dir, upstream_id)
+        item = await _write_route(routesvc.rename, name, new_name, auth_dir=auth_dir)
+        counts = await asyncio.to_thread(routesvc.bound_counts, auth_dir)
+        item['bound'] = counts.get(item['name'], 0)
+        await asyncio.to_thread(security.audit, user, 'rename_proxy_route',
+                                f'{name} → {item["name"]}',
+                                f'同步 {item["bound_updated"]} 台账号的绑定，失败 {item["bound_failed"]} 台；'
+                                f'来源 {client_ip(request)}')
+        return item
+    item = await _write_route(routesvc.upsert, name, body.get('url'), weight=body.get('weight'),
+                              enabled=body.get('enabled'))
+    await asyncio.to_thread(security.audit, user, 'update_proxy_route', item['name'],
+                            f'地址 {item["masked"]}；来源 {client_ip(request)}')
     return item
 
 
 @router.delete('/proxy-routes/{name}')
-def delete_proxy_route(name: str, request: Request, force: bool = Query(False),
-                       upstream_id: int | None = Query(None),
-                       user: dict = Depends(security.require_session_admin)) -> dict:
+async def delete_proxy_route(name: str, request: Request, force: bool = Query(False),
+                             upstream_id: int | None = Query(None),
+                             user: dict = Depends(security.require_session_admin)) -> dict:
     """删除线路。仍被账号绑着时要带 force（界面会先把账号数摆出来让人确认）。"""
-    try:
-        result = routesvc.delete(name, auth_dir=_auth_dir(upstream_id),
-                                 clear_bindings=force)
-    except routesvc.RouteError as exc:
-        raise _wrap(exc) from exc
-    security.audit(user, 'delete_proxy_route', name,
-                   f'清掉 {result["bound_cleared"]} 台账号的绑定；来源 {client_ip(request)}')
+    auth_dir = await asyncio.to_thread(_auth_dir, upstream_id)
+    result = await _write_route(routesvc.delete, name, auth_dir=auth_dir, clear_bindings=force)
+    await asyncio.to_thread(security.audit, user, 'delete_proxy_route', name,
+                            f'清掉 {result["bound_cleared"]} 台账号的绑定，失败 {result["bound_failed"]} 台；'
+                            f'来源 {client_ip(request)}')
     return result
 
 
 @router.post('/proxy-routes/import')
-def import_proxy_routes(request: Request, body: dict = Body(...),
-                        user: dict = Depends(security.require_session_admin)) -> dict:
+async def import_proxy_routes(request: Request, body: dict = Body(...),
+                              user: dict = Depends(security.require_session_admin)) -> dict:
     """批量导入：每行 `名字=地址`；逐行报问题，能导的先导进去。"""
     text = str(body.get('text') or '')
     if not text.strip():
         raise HTTPException(status_code=400, detail='没有可导入的内容')
-    try:
-        result = routesvc.import_routes(text)
-    except routesvc.RouteError as exc:
-        raise _wrap(exc) from exc
-    security.audit(user, 'import_proxy_routes', '',
-                   f'导入 {result["imported"]} 条，问题 {len(result["problems"])} 条；'
-                   f'来源 {client_ip(request)}')
+    result = await _write_route(routesvc.import_routes, text)
+    await asyncio.to_thread(security.audit, user, 'import_proxy_routes', '',
+                            f'导入 {result["imported"]} 条，问题 {len(result["problems"])} 条；'
+                            f'来源 {client_ip(request)}')
     return result
 
 
@@ -162,10 +173,11 @@ def list_bindings(upstream_id: int | None = Query(None),
     与参考项目的 `get_all_account_bindings` 同一个用途：一个弹窗里把「谁走哪条」
     看全，逐行改。每行保存走既有的 `PUT /api/accounts/{file}/proxy`。
     """
-    rows = routesvc.account_rows(_auth_dir(upstream_id))
+    auth_dir = _auth_dir(upstream_id)
+    rows = routesvc.account_rows(auth_dir)
     return {
-        'accounts': rows,
-        'routes': [item['name'] for item in routesvc.list_routes(_auth_dir(upstream_id))],
+        'accounts': [{key: row[key] for key in ('file', 'uid', 'nickname', 'proxy')} for row in rows],
+        'routes': sorted(routesvc.routes()),
         'pool': routesvc.pool_settings(),
     }
 
@@ -176,12 +188,12 @@ def bind_route_accounts(name: str, request: Request, body: dict = Body(...),
                         user: dict = Depends(security.require_session_admin)) -> dict:
     """批量绑定 / 解绑：`{"files": [...], "bound": true|false}`。"""
     files = body.get('files')
-    if not isinstance(files, list) or not files:
+    if (not isinstance(files, list) or not files
+            or not all(isinstance(f, str) and f for f in files)):
         raise HTTPException(status_code=400, detail='没有选择账号')
-    bound = bool(body.get('bound', True))
+    bound = body.get('bound', True)
     try:
-        result = routesvc.set_binding(name, [str(f) for f in files],
-                                      auth_dir=_auth_dir(upstream_id), bound=bound)
+        result = routesvc.set_binding(name, files, auth_dir=_auth_dir(upstream_id), bound=bound)
     except routesvc.RouteError as exc:
         raise _wrap(exc) from exc
     security.audit(user, 'bind_proxy_route' if bound else 'unbind_proxy_route', name,
@@ -199,13 +211,15 @@ def auto_assign_route_accounts(name: str, request: Request, body: dict = Body(..
     和「绑定抽屉手动勾选」是同一件事的两条路：批量场景（导入了 5 条住宅代理、手上
     100 个号）手动勾太慢，这里按数量一次分完；挑完仍可在抽屉里增删。
     """
-    try:
-        count = int(body.get('count') or 0)
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail='数量必须是整数') from exc
+    count = body.get('count')
+    if isinstance(count, str) and count.strip().isdecimal():
+        try:
+            count = int(count)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail='数量必须是正整数') from exc
     try:
         result = routesvc.auto_assign(name, count, auth_dir=_auth_dir(upstream_id),
-                                     include_bound=bool(body.get('include_bound')))
+                                      include_bound=body.get('include_bound', False))
     except routesvc.RouteError as exc:
         raise _wrap(exc) from exc
     security.audit(user, 'auto_assign_proxy_route', name,

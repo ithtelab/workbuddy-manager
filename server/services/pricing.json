@@ -1,5 +1,5 @@
 {
-  "_note": "DeepSeek 官方价目表（issue #380）。改价时**追加一条 version**，不要改旧的：历史调用按它自己的时间戳去找当时生效的那一版，改旧版会让已发生的账跟着变。单价单位：元 / 百万 tokens。",
+  "_note": "模型参考价目表。调价时追加版本，保持历史单价不变。新模型可单独指定 effective_from、verified_at 和 source，避免追溯到旧价目生效日。单价单位为元 / 百万 tokens。",
   "currency": "CNY",
   "versions": [
     {
@@ -35,6 +35,16 @@
           "cache_hit": {"peak": 0.3, "off_peak": 0.15},
           "cache_miss": {"peak": 9.0, "off_peak": 4.5},
           "output": {"peak": 27.0, "off_peak": 13.5}
+        },
+        "kimi-k3.2-flash": {
+          "label": "Kimi-K3.2-Flash",
+          "effective_from": "2026-12-22",
+          "verified_at": "2026-12-27",
+          "source": "https://platform.kimi.com/docs/pricing/chat",
+          "source_note": "从官方价格指南所标日期开始估算。按普通输入和默认 5 分钟缓存写入计价，未单列 1 小时缓存写入。https://www.kimi.com/resources/kimi-k3-2-flash-pricing",
+          "cache_hit": {"peak": 0.04, "off_peak": 0.04},
+          "cache_miss": {"peak": 2.0, "off_peak": 2.0},
+          "output": {"peak": 8.0, "off_peak": 8.0}
         }
       }
     }
@@ -45,6 +55,7 @@
     "deepseek-v4.1-flash": "deepseek-flash",
     "deepseek-v4-flash": "deepseek-flash",
     "deepseek-v4-flash-vision-exp": "deepseek-flash",
-    "deepseek-v4-pro": "deepseek-v4-pro"
+    "deepseek-v4-pro": "deepseek-v4-pro",
+    "kimi-k3.2-flash": "kimi-k3.2-flash"
   }
 }

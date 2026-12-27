@@ -298,6 +298,12 @@ export interface UpstreamStatus {
   error?: string;
 }
 
+/** 线路表写入后的重载结果。不把“已保存”当成上游已经切换。 */
+export interface ProxyRouteReload {
+  reload_scheduled: boolean;
+  reload_hint?: 'manual' | 'unknown';
+}
+
 export interface ProxyRoute {
   name: string;
   scheme: string;
@@ -1166,6 +1172,7 @@ export interface UpstashConfig {
 }
 
 export interface UpstreamConfig {
+  reload_scheduled?: boolean;
   /** 是否成功读取到上游配置文件；false 时前端应提示并禁止保存 */
   available?: boolean;
   /**
@@ -1370,10 +1377,15 @@ export interface UpdateStatus {
    * 而挂载 docker.sock 会把宿主 root 权限交给容器内进程，是本项目刻意不做的事。
    */
   can_update_upstream?: boolean;
+  /** 原生或 systemd 管理的上游由宿主机自行维护。 */
+  upstream_self_managed?: boolean;
   /** 是否正在更新 */
   running: boolean;
   /** 上次更新是否成功（null = 未运行过） */
   ok: boolean | null;
+  /** 文件已就位，服务仍待重启。旧版更新器不返回此字段。 */
+  restart_required?: boolean;
+  version_mismatch?: boolean;
   step: string;
   logs: UpdateLogLine[];
   /** 当前部署版本 */
@@ -2196,6 +2208,9 @@ export interface WatchdogQqTest extends WatchdogQqBotsResult {
 
 /* ── 计费价目（issue #380）──────────────────────────────── */
 export interface PricingModelRate {
+  effective_from?: string;
+  verified_at?: string;
+  source?: string;
   cache_hit?: {peak?: number; off_peak?: number};
   cache_miss?: {peak?: number; off_peak?: number};
   output?: {peak?: number; off_peak?: number};
@@ -2227,10 +2242,11 @@ export interface PricingInfo {
   currency: string;
   money_unit: string;
   versions: PricingVersion[];
-  active: Record<string, unknown> | null;
+  active: PricingVersion | null;
   is_peak_now: boolean;
   override: Record<string, unknown> | null;
   has_override: boolean;
+  override_invalid?: boolean;
   missing_holiday_years: number[];
   stale_after_days: number;
   aliases: Record<string, string>;

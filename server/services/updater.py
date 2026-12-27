@@ -28,6 +28,9 @@ from .errtext import err_text
 logger = logging.getLogger(__name__)
 
 STATUS_FILE = config.DATA_DIR / 'update-status.json'
+# 更新进程可能被服务重启一并终止。即便离线重装的是同一版本，也要等新进程
+# 加载后才能认定已经重启，不能只比较版本号。
+_LOADED_AT = time.time()
 # docker 可用性缓存（(时间, 布尔)）。每次探测要跑 docker info（~50ms），
 # 而状态接口会被前端轮询，加 30 秒缓存避免频繁探测。
 _docker_ok_cache: tuple[float, bool] | None = None
@@ -154,7 +157,7 @@ def in_container() -> bool:
     mode = (os.environ.get('WB_RUN_MODE') or 'auto').strip().lower()
     if mode in ('docker', 'container'):
         return True
-    if mode in ('systemd', 'host'):
+    if mode in ('systemd', 'openrc', 'host'):
         return False
     if Path('/.dockerenv').exists():
         return True
@@ -227,6 +230,48 @@ def is_running() -> bool:
     return False
 
 
+def _legacy_missing_systemctl(status: dict) -> bool:
+    """识别旧更新器的 #595 终态。只认换包完成后唯一的故障为找不到 systemctl。"""
+    if (status.get('ok') is not False or status.get('target') not in ('manager', 'both')
+            or 'restart_required' in status):
+        return False
+    rows = [row for row in status.get('logs') or [] if isinstance(row, dict)]
+    errors = [str(row.get('text')) for row in rows if row.get('level') == 'error']
+    installed = f"管理端已更新到 v{status.get('target_version')}，重启服务以生效"
+    return (len(errors) == 2 and errors[0].startswith('命令不存在: ') and 'systemctl' in errors[0]
+            and re.fullmatch(r'更新失败：重启服务失败（systemctl 返回 127）。新代码已就位，'
+                             r'请在服务器上手动执行：systemctl restart [\w.@:+-]+', errors[1]) is not None
+            and any(row.get('text') == installed for row in rows)
+            and rows[-1].get('text') == '更新未完成，请检查上方日志')
+
+
+def _reconcile_restart(status: dict) -> None:
+    """服务重启后，原更新进程通常已不在。保留故障日志，只修正返回给面板的结果。"""
+    if status.get('running') or not status.get('target_version'):
+        return
+    if status.get('ok') and status.get('restart_requested_at'):
+        requested = float(status['restart_requested_at'])
+        # 即使命令返回 0，提供这次查询的如果还是旧进程，也不能说已生效。
+        if _LOADED_AT <= requested:
+            if not status.get('restart_required'):
+                status.update(restart_required=True, step='新代码已就位，等待服务重启')
+            return
+    elif _legacy_missing_systemctl(status):
+        requested = float(status.get('finished_at') or 0)
+    else:
+        return
+    # 必须是新的进程实际加载了目标版，不能用磁盘上的 .version 作证。
+    target = str(status['target_version']).strip().lstrip('vV')
+    if 0 < requested < _LOADED_AT:
+        running_version = _app_version().strip().lstrip('vV')
+        if target == running_version:
+            status.update(ok=True, restart_required=False, step='更新完成（服务已重启）')
+        elif status.get('ok') and running_version not in ('', '0.0.0'):
+            # 服务虽已重启，仍可能从旧安装目录启动或已由管理员回滚。
+            status.update(ok=False, restart_required=False, version_mismatch=True,
+                          step='重启后运行版本与安装目标不一致，请核对服务的启动目录')
+
+
 def read_status() -> dict:
     """读取进度；附上当前版本与是否正在运行。"""
     container = in_container()
@@ -246,6 +291,7 @@ def read_status() -> dict:
         # 「能否更新上游」按**实际能力**判定（能否操作 docker），不按是否容器：
         # 容器挂了 docker.sock 就能（与宿主部署等价），宿主没装 docker 就不能。
         'can_update_upstream': can_control_docker(),
+        'upstream_self_managed': config.WB2API_MODE in ('native', 'systemd'),
     }
 
     if STATUS_FILE.is_file():
@@ -273,6 +319,7 @@ def read_status() -> dict:
                     else:
                         status['ok'] = False
                         status['step'] = '更新进程异常中断'
+                _reconcile_restart(status)
         except Exception:  # noqa: BLE001
             pass
 
@@ -297,12 +344,7 @@ def read_status() -> dict:
 
 
 def current_version() -> str:
-    """当前部署版本。
-
-    以代码里的版本号为准，`.version` 标记只作部署痕迹：
-    两者不一致时说明旧版更新流程没能替换标记（代码已换、标记还是旧的），
-    此时采信代码并顺手把标记纠正过来，避免界面一直显示旧版本。
-    """
+    """返回运行版本。只有磁盘代码与运行版本一致时才修复过期的 .version。"""
     code = _app_version()
     marker = config.ROOT / '.version'
     marker_ver = ''
@@ -316,9 +358,13 @@ def current_version() -> str:
         return str(v or '').strip().lstrip('vV')
 
     if code and code != '0.0.0' and norm(code) != norm(marker_ver):
-        # 自愈：把标记对齐到实际代码版本
+        # 旧进程在等待重启时仍会被轮询。先确认磁盘上的代码版本与进程一致，
+        # 才能修复过期标记，避免把已经安装的新版写回旧版（#595）。
         try:
-            marker.write_text(f'v{norm(code)}\n', encoding='utf-8')
+            source = (config.ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+            installed = re.search(r"""^\s*version\s*=\s*['"]([^'"]+)['"]""", source, re.M)
+            if installed and norm(installed.group(1)) == norm(code):
+                marker.write_text(f'v{norm(code)}\n', encoding='utf-8')
         except Exception:  # noqa: BLE001
             pass
         return f'v{norm(code)}'
@@ -594,6 +640,8 @@ def start_update(target: str, *, source: str = 'release') -> tuple[bool, str]:
             )
     if unsupported_reason():
         return False, unsupported_reason()
+    if target in ('upstream', 'both') and config.WB2API_MODE != 'docker':
+        return False, '上游由宿主机自行管理，请手动更新上游或选择「仅更新管理端」。'
     if target in ('upstream', 'both') and not can_control_docker():
         # 重建上游容器需要操作宿主 docker。判定按**实际能力**（能否跑通
         # docker info），而不是"是否在容器里"：容器挂了 docker.sock 就完全
@@ -618,6 +666,8 @@ def start_update(target: str, *, source: str = 'release') -> tuple[bool, str]:
     # 清理上次状态，避免前端读到旧进度
     STATUS_FILE.unlink(missing_ok=True)
 
+    # 只继承显式设置的 WB_SERVICE_NAME。更新器会按宿主机的服务管理器
+    # 选择默认名，提前填 workbuddy-web 会导致 OpenRC 自动识别失效。
     env = dict(os.environ)
     # 面板「设置 → 代理」里配的出口代理 / 更新代理交给更新器：它是个独立进程，
     # 只认环境变量（update.py 自己的下载只认 http/https，非 http 的写法那边会
@@ -644,7 +694,8 @@ def start_update(target: str, *, source: str = 'release') -> tuple[bool, str]:
         'WB_MANAGER_PORT': str(config.PORT),
         'WB_DATA_DIR': str(config.DATA_DIR),
         'WB_UPDATE_STATUS': str(STATUS_FILE),
-        'WB_SERVICE_NAME': os.environ.get('WB_SERVICE_NAME', 'workbuddy-web'),
+        'WB2API_MODE': config.WB2API_MODE,
+        'WB_UPDATE_RUNNING_VERSION': _app_version(),
         # 子进程 stdio 与默认编码强制 UTF-8：中文 Windows 上重定向 stdout 的
         # 默认编码是 cp936（GBK），print('✓'/'⚠️') 会 UnicodeEncodeError 直接
         # 杀死更新进程（2026-09-26 实测：验签通过后即在 ✓ 日志行中断）。
@@ -711,6 +762,9 @@ def clear_status() -> tuple[bool, str]:
     if _lock_active():
         # 运行中清状态会让前端把「正在更新」看丢；等它结束（或锁过期）再清。
         return False, '更新正在进行中，等它结束后再清除'
+    if STATUS_FILE.is_file() and read_status().get('restart_required'):
+        # 自动更新依赖此状态避免重复安装。新进程确认运行版本后才允许清除。
+        return False, '新版已安装，请先重启管理端服务再清除更新记录'
     for f in (STATUS_FILE, LOG_FILE):
         try:
             f.unlink(missing_ok=True)

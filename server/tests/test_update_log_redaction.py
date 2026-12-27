@@ -47,7 +47,7 @@ class UpdateStatusVisibilityTest(unittest.TestCase):
 
     def _call(self, role: str) -> dict:
         with mock.patch.object(updater, 'read_status', return_value={
-            'running': False, 'version': '2.2.1',
+            'running': False, 'version': '2.2.1', 'restart_required': True,
             'upstream_dir': '/private/service', 'pid': 123, 'command_output': 'private',
             'integrity': {'status': 'digest', 'digest': 'abc', 'source': '/private/file'},
             'logs': ['开始更新', '代理 http://u:p@1.2.3.4:7890 连不上'],
@@ -64,6 +64,7 @@ class UpdateStatusVisibilityTest(unittest.TestCase):
         self.assertEqual(status['integrity'], {'status': 'digest', 'digest': 'abc'})
         # 非日志字段仍可见：只读账号也需要知道「是否在更新 / 当前版本」
         self.assertEqual(status['version'], '2.2.1')
+        self.assertIs(status['restart_required'], True)
 
     def test_admin_keeps_logs(self) -> None:
         status = self._call('admin')

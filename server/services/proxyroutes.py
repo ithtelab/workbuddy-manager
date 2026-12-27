@@ -29,6 +29,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from .. import config
 from . import wb2api
+from .filelock import file_lock, upstream_config_lock
 from .tencent import _atomic_write_json
 
 # 线路名会出现在账号文件与界面上：限字母、数字与 . _ -（1~32 位）。
@@ -36,7 +37,7 @@ NAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,32}$')
 
 SCHEMES = ('http', 'https', 'socks5', 'socks5h')
 MASK = '***'
-# 一次批量导入的上限：导入是「每条一次读+写配置」，粘贴错文件不该变成几千次写盘。
+# 批量导入的上限，避免误贴大文件塞满线路表。
 MAX_IMPORT = 200
 
 
@@ -91,10 +92,13 @@ def routes() -> dict[str, str]:
     return config.proxy_routes()
 
 
-def validate_name(name: object) -> str:
+def validate_name(name: object, *, existing: bool = False) -> str:
     value = str(name or '').strip()
     if not NAME_RE.match(value):
         raise RouteError('线路名只能是字母、数字与 . _ -（1~32 位）')
+    # 直连和跟随代理池是账号选项，不能与真实线路同名。旧配置仍允许删除或改名。
+    if not existing and value in config.RESERVED_PROXY_ROUTES:
+        raise RouteError('该名称由系统保留，请换一个线路名')
     return value
 
 
@@ -103,6 +107,8 @@ def normalize_url(url: object) -> str:
     value = str(url or '').strip()
     if not value:
         raise RouteError('代理地址不能为空')
+    if any(c in value for c in '\r\n\t'):
+        raise RouteError('代理地址不能包含换行或制表符')
     try:
         parts = urlsplit(value)
         port = parts.port
@@ -112,13 +118,23 @@ def normalize_url(url: object) -> str:
         raise RouteError('代理地址要以 http:// https:// socks5:// 或 socks5h:// 开头')
     if not parts.hostname:
         raise RouteError('代理地址缺少主机名')
+    # 保存后可能立即重启上游。两端解析器对空格和错误转义的容忍程度不同，
+    # 在落盘前拒绝 Go 无法解析的主机名，提示中不回显包含密码的原始地址。
+    if (any(c.isspace() or ord(c) < 32 or c in '<>"{}|\\^`' for c in parts.hostname)
+            or '%' in parts.hostname and not re.fullmatch(r'[^%:]*:[^%]+%25[\w.-]+', parts.hostname)):
+        raise RouteError('代理主机名含空格、无效字符或错误的转义')
     if not port:
         raise RouteError('代理地址缺少端口')
-    netloc = f'{_quote_userinfo(parts)}@{parts.hostname}' if parts.username is not None \
-        else parts.hostname
-    if port != {'http': 80, 'https': 443}.get(parts.scheme):
-        netloc = f'{netloc}:{port}'
+    # 校验要求端口，保存后也要能从脱敏串再次提交（包括 HTTP 80 和 HTTPS 443）。
+    host = _host(parts.hostname)
+    netloc = f'{_quote_userinfo(parts)}@{host}' if parts.username is not None else host
+    netloc = f'{netloc}:{port}'
     return urlunsplit((parts.scheme, netloc, '', '', ''))
+
+
+def _host(host: str) -> str:
+    """urlsplit.hostname 不含 IPv6 两侧的方括号，重组 URL 时需要补回。"""
+    return f'[{host}]' if ':' in host else host
 
 
 def _restore_placeholder(text: str) -> str:
@@ -143,14 +159,15 @@ def mask_url(url: str) -> str:
     """脱敏：保留协议、用户名、主机与端口，密码换成 `***`。"""
     try:
         parts = urlsplit(url)
+        port = parts.port
     except ValueError:
         return MASK
     if not parts.password:
         return url
     user = _restore_placeholder(quote(unquote(parts.username or ''), safe=''))
-    netloc = f'{user}:{MASK}@{parts.hostname}'
-    if parts.port:
-        netloc = f'{netloc}:{parts.port}'
+    netloc = f'{user}:{MASK}@{_host(parts.hostname or "")}'
+    if port:
+        netloc = f'{netloc}:{port}'
     return urlunsplit((parts.scheme, netloc, '', '', ''))
 
 
@@ -193,14 +210,14 @@ def describe(name: str, url: str, *, weight: int = 100, enabled: bool = True) ->
 def keep_secret(url: str, stored: str) -> str:
     """把 `***` 占位换回已知的那份密码（改地址不必重输密码）。
 
-    传入的地址里密码是 `***` 或空、而 `stored`（已存的那份完整地址）有密码时，
-    沿用后者；否则原样返回。线路表与面板设置两处都用它。
+    只有密码字段明确保留 `***` 才复用原密码。完整粘贴无认证地址或清空密码时，
+    不得把旧凭据带给新地址。仅修改权重、开关而未提交地址时由 upsert 保留原值。
     """
     try:
         incoming = urlsplit(url)
     except ValueError:
         return url
-    if incoming.password and incoming.password != MASK:
+    if incoming.password != MASK:
         return url
     if not stored:
         # 没存过：`***` 无从还原，直接当作没有密码。
@@ -213,8 +230,11 @@ def keep_secret(url: str, stored: str) -> str:
         return url.replace(f':{MASK}@', '@')
     user = quote(unquote(incoming.username or known.username or ''), safe='')
     secret = quote(unquote(known.password), safe='')
-    host = incoming.hostname or known.hostname or ''
-    port = incoming.port or known.port
+    host = _host(incoming.hostname or known.hostname or '')
+    try:
+        port = incoming.port or known.port
+    except ValueError:
+        return url  # 交由 normalize_url 统一给出格式错误
     netloc = f'{user}:{secret}@{host}' + (f':{port}' if port else '')
     return urlunsplit((incoming.scheme or known.scheme, netloc, '', '', ''))
 
@@ -226,7 +246,7 @@ def list_routes(auth_dir: Path | None = None) -> list[dict]:
     accounts = account_rows(auth_dir)
     out: list[dict] = []
     for name, url in sorted(routes().items()):
-        bound = [a for a in accounts if a['proxy'] == name]
+        bound = [a for a in accounts if a['proxy'] == name and name != config.DIRECT_ROUTE]
         item = describe(name, url, weight=weights.get(name, 100),
                         enabled=enabled.get(name, True))
         item['bound'] = len(bound)
@@ -235,49 +255,98 @@ def list_routes(auth_dir: Path | None = None) -> list[dict]:
     return out
 
 
+def _stored_url(entry: object) -> str:
+    url = entry.get('url') if isinstance(entry, dict) else entry
+    return url if isinstance(url, str) and url.strip() else ''
+
+
+def _route_url(raw_url: str, stored: str) -> str:
+    # 兼容曾自动移除默认端口的旧配置。提交原脱敏串不应更改地址。
+    if stored and raw_url == mask_url(stored):
+        return stored
+    if MASK in raw_url and not stored:
+        raise RouteError('地址里还有 ***，请粘贴完整地址')
+    return normalize_url(keep_secret(raw_url, stored))
+
+
+def _update_entry(table: dict, name: str, url: str, *,
+                  weight: object = None, enabled: object = None) -> dict:
+    """仅修改内存里的表。相同内容不替换文件，批量导入也只落盘一次。"""
+    current = table.get(name)
+    fields = current if isinstance(current, dict) else {}
+    clean_weight = _validate_weight(fields.get('weight') if weight in (None, '') else weight)
+    if enabled in (None, ''):
+        clean_enabled = fields.get('enabled', True) is not False
+    elif isinstance(enabled, bool):
+        clean_enabled = enabled
+    else:
+        raise RouteError('启用状态必须是 true 或 false')
+    changed = (url != _stored_url(current)
+               or clean_weight != fields.get('weight', 100)
+               or clean_enabled is not fields.get('enabled', True))
+    if changed:
+        if clean_weight == 100 and clean_enabled and not isinstance(current, dict):
+            table[name] = url
+        else:
+            table[name] = {**fields, 'url': url, 'weight': clean_weight, 'enabled': clean_enabled}
+    return {**describe(name, url, weight=clean_weight, enabled=clean_enabled), 'changed': changed}
+
+
+@upstream_config_lock()
 def upsert(name: object, url: object, *, weight: object = None,
            enabled: object = None, allow_overwrite: bool = True) -> dict:
     clean_name = validate_name(name)
-    raw_url = str(url or '')
-    stored = routes().get(clean_name, '')
-    if MASK in raw_url and not stored:
-        # 没存过密码时 `***` 无从还原：与其存成一条「没密码」的记录（调用时才失败、
-        # 报错还看不出原因），不如当场说清楚。
-        raise RouteError('地址里还有 ***，请粘贴完整地址')
-    clean_url = normalize_url(keep_secret(raw_url, stored))
     cfg = _load()
     table = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
     if clean_name in table and not allow_overwrite:
         raise RouteError(f'线路 {clean_name!r} 已存在', 409)
-    current = table.get(clean_name)
-    clean_weight = _validate_weight(
-        weight if weight is not None
-        else (current.get('weight') if isinstance(current, dict) else None))
-    if enabled is None:
-        clean_enabled = bool(current.get('enabled', True)) if isinstance(current, dict) else True
-    else:
-        clean_enabled = bool(enabled)
-    # 权重 100 + 启用 + 原本是字符串写法 → 保持字符串：老配置改动最小、肉眼也好读。
-    if clean_weight == 100 and clean_enabled and not isinstance(current, dict):
-        table[clean_name] = clean_url
-    else:
-        table[clean_name] = {'url': clean_url, 'weight': clean_weight,
-                             'enabled': clean_enabled}
-    cfg['proxies'] = table
-    _save(cfg)
-    return describe(clean_name, clean_url, weight=clean_weight, enabled=clean_enabled)
+    stored = _stored_url(table.get(clean_name))
+    # 只改权重或启用状态时沿用原地址，即使该地址没有密码。
+    clean_url = stored if url is None and stored else _route_url(str(url or ''), stored)
+    item = _update_entry(table, clean_name, clean_url, weight=weight, enabled=enabled)
+    if item['changed']:
+        cfg['proxies'] = table
+        _save(cfg)
+    return item
 
 
 def _validate_weight(weight: object) -> int:
     if weight in (None, ''):
         return 100
+    if (isinstance(weight, bool) or (isinstance(weight, float) and not weight.is_integer())
+            or (isinstance(weight, str) and not weight.strip().isdecimal())):
+        raise RouteError('权重必须是 1~1000 的整数')
     try:
         value = int(weight)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise RouteError('权重必须是 1~1000 的整数') from exc
     if not 1 <= value <= 1000:
         raise RouteError('权重必须在 1~1000 之间（越大越常被选中）')
     return value
+
+
+def _affected_accounts(name: str, auth_dir: Path | None) -> list[dict]:
+    """线路表全局共享，删除或改名只能处理本次选中目录内的绑定。"""
+    if name == config.DIRECT_ROUTE:
+        return []
+    if name == config.DEFAULT_ACCOUNT_PROXY:
+        raise RouteError('这条线路是新账号的默认出口，请先调整 WB_DEFAULT_ACCOUNT_PROXY', 409)
+    selected = (auth_dir or config.AUTH_DIR).resolve()
+    for directory in _auth_dirs(None):
+        if directory.resolve() != selected and bindings(name, directory):
+            raise RouteError('其他分组仍有账号绑定这条线路，请先在对应分组解除绑定再操作', 409)
+    return bindings(name, selected)
+
+
+def _sync_bindings(accounts: list[dict], new_name: str) -> int:
+    """配置已经保存。单个账号失败时报告数量，不用旧快照覆盖其他账号的新选择。"""
+    failed = 0
+    for account in accounts:
+        try:
+            _write_binding(account, new_name)
+        except (OSError, ValueError):
+            failed += 1
+    return failed
 
 
 def delete(name: object, *, auth_dir: Path | None = None,
@@ -287,73 +356,105 @@ def delete(name: object, *, auth_dir: Path | None = None,
     不默认清绑定的理由：绑定被悄悄清掉 = 那些账号的出口**换了**（改成跟随池策略），
     而出口换了在风控眼里是特征变化 —— 这种事要让用户点过一次确认。
     """
-    clean_name = validate_name(name)
-    if clean_name not in routes():
-        raise RouteError(f'线路 {clean_name!r} 不存在', 404)
-    bound = bindings(clean_name, auth_dir)
+    clean_name = validate_name(name, existing=True)
+    bound = _affected_accounts(clean_name, auth_dir)
     if bound and not clear_bindings:
         names = '、'.join(a['nickname'] or a['uid'] for a in bound[:3])
         more = f' 等 {len(bound)} 台' if len(bound) > 3 else ''
         raise RouteError(f'仍有账号绑着这条线路（{names}{more}）——'
                          f'确认删除会让它们改为跟随池策略', 409)
-    cfg = _load()
-    table = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
-    table.pop(clean_name, None)
-    cfg['proxies'] = table
-    _save(cfg)
-    cleared = 0
-    for account in bound:
-        try:
-            _write_binding(account['file'], Path(account['dir']), '')
-            cleared += 1
-        except (OSError, ValueError):
-            continue
-    return {'name': clean_name, 'bound_cleared': cleared}
+    with upstream_config_lock():
+        cfg = _load()
+        table = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
+        if clean_name not in table:
+            raise RouteError(f'线路 {clean_name!r} 不存在', 404)
+        del table[clean_name]
+        cfg['proxies'] = table
+        _save(cfg)
+    failed = _sync_bindings(bound, '')
+    return {'name': clean_name, 'bound_cleared': len(bound) - failed, 'bound_failed': failed}
 
 
 def rename(old: object, new: object, *, auth_dir: Path | None = None) -> dict:
     """改名：绑着它的账号一并改到新名字上（不改的话那些账号会直接失败）。"""
-    clean_old = validate_name(old)
+    clean_old = validate_name(old, existing=True)
     clean_new = validate_name(new)
     if clean_old == clean_new:
-        return {'name': clean_new, 'old_name': clean_old, 'bound_updated': 0}
-    cfg = _load()
-    table = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
-    if clean_old not in table:
-        raise RouteError(f'线路 {clean_old!r} 不存在', 404)
-    if clean_new in table:
-        raise RouteError(f'线路 {clean_new!r} 已存在', 409)
-    table[clean_new] = table.pop(clean_old)
-    cfg['proxies'] = table
-    _save(cfg)
-    updated = 0
-    for account in bindings(clean_old, auth_dir):
-        try:
-            _write_binding(account['file'], Path(account['dir']), clean_new)
-            updated += 1
-        except (OSError, ValueError):
-            continue
-    return {'name': clean_new, 'old_name': clean_old, 'bound_updated': updated}
+        return {'name': clean_new, 'old_name': clean_old, 'bound_updated': 0,
+                'bound_failed': 0, 'changed': False}
+    bound = _affected_accounts(clean_old, auth_dir)
+    with upstream_config_lock():
+        cfg = _load()
+        table = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
+        if clean_old not in table:
+            raise RouteError(f'线路 {clean_old!r} 不存在', 404)
+        if clean_new in table:
+            raise RouteError(f'线路 {clean_new!r} 已存在', 409)
+        current = table.pop(clean_old)
+        fields = current if isinstance(current, dict) else {}
+        url = _stored_url(current)
+        if not url:
+            raise RouteError('原线路地址为空，请先修正地址', 409)
+        item = describe(clean_new, url,
+                        weight=_validate_weight(fields.get('weight')),
+                        enabled=fields.get('enabled', True))
+        table[clean_new] = current
+        cfg['proxies'] = table
+        _save(cfg)
+    failed = _sync_bindings(bound, clean_new)
+    return {**item, 'old_name': clean_old, 'bound_updated': len(bound) - failed,
+            'bound_failed': failed}
 
 
-def _write_binding(filename: str, directory: Path, name: str) -> None:
+def _write_binding(row: dict, name: str) -> None:
     """把账号的绑定写回账号文件（空串 = 解除绑定，跟随池策略）。
 
     顺带清掉上一版留下的 `proxy_pool`（那版按「多绑」设计，字段留着会让人以为
     还有效）；`proxy_session` **保留**：旧版 `{account}` 模板地址还靠它认会话名，
     清掉就等于给那个账号换一个出口 IP。
     """
-    wb2api.set_account_proxy(filename, name, directory)
-    path = directory / filename
-    try:
-        raw = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
-        raise RouteError(f'账号文件读取失败：{exc}') from exc
-    if not isinstance(raw, dict):
-        raise RouteError('账号文件格式异常')
-    if 'proxy_pool' in raw:
+    directory = Path(row['dir'])
+    path = directory / row['file']
+    with file_lock(path):
+        raw = wb2api.read_account_file(row['file'], directory)
+        # 选中后账号可能被替换或手动改绑。检查与写入共用账号文件锁，
+        # 不能让稍早开始的自动分配覆盖刚刚确认的绑定。
+        uid = str((raw.get('account') or {}).get('uid', ''))
+        if uid != row['uid'] or str(raw.get('proxy') or '') != row['proxy']:
+            raise RouteError('账号或绑定已变更，请刷新后重试', 409)
+        if name:
+            raw['proxy'] = name
+        else:
+            raw.pop('proxy', None)
         raw.pop('proxy_pool', None)
         _atomic_write_json(path, raw)
+
+
+def _binding_route(name: object, *, bound: bool) -> str:
+    clean_name = validate_name(name)
+    enabled = config.proxy_route_enabled()
+    if clean_name not in enabled:
+        raise RouteError(f'线路 {clean_name!r} 不存在', 404)
+    if bound and not enabled[clean_name]:
+        raise RouteError('这条线路已停用，请先启用后再分配账号', 409)
+    return clean_name
+
+
+def _bind_rows(name: str, rows: list[dict], *, bound: bool = True) -> dict:
+    """保留选中账号的目录、文件名和身份快照，不按文件名重新匹配其他目录。"""
+    changed = 0
+    skipped: list[str] = []
+    for row in rows:
+        if bound and row['proxy'] == name:
+            continue
+        if not bound and row['proxy'] != name:
+            continue
+        try:
+            _write_binding(row, name if bound else '')
+            changed += 1
+        except (OSError, ValueError):
+            skipped.append(f'{row["nickname"] or row["uid"]}：账号已变更或写入失败，请刷新后核对')
+    return {'updated': changed, 'skipped': skipped, 'name': name, 'bound': bound}
 
 
 def set_binding(name: object, files: list[str], *, auth_dir: Path | None = None,
@@ -362,51 +463,39 @@ def set_binding(name: object, files: list[str], *, auth_dir: Path | None = None,
 
     每个账号最多一条：绑定就是覆盖它原来的那条（界面上「默认（跟随策略）」即解除）。
     """
-    clean_name = validate_name(name)
-    if clean_name not in routes():
-        raise RouteError(f'线路 {clean_name!r} 不存在', 404)
-    wanted = {str(f) for f in files}
-    changed = 0
-    skipped: list[str] = []
-    for row in account_rows(auth_dir):
-        if row['file'] not in wanted:
-            continue
-        try:
-            _write_binding(row['file'], Path(row['dir']), clean_name if bound else '')
-            changed += 1
-        except (OSError, ValueError, RouteError) as exc:  # noqa: BLE001
-            skipped.append(f'{row["nickname"] or row["uid"]}: {exc}')
-    return {'updated': changed, 'skipped': skipped, 'name': clean_name, 'bound': bound}
+    if not isinstance(bound, bool):
+        raise RouteError('bound 必须是 true 或 false')
+    clean_name = _binding_route(name, bound=bound)
+    wanted = set(files)
+    rows = [row for row in account_rows(auth_dir or config.AUTH_DIR) if row['file'] in wanted]
+    return _bind_rows(clean_name, rows, bound=bound)
 
 
 def auto_assign(name: object, count: int, *, auth_dir: Path | None = None,
                 include_bound: bool = False) -> dict:
     """把 N 台账号自动绑到这条线路（挑人规则写死在这里，别让它漂移）。
 
-    挑人顺序：
-      1. **没绑任何线路的账号优先**（跟随池策略的那些，最该先安排上）；
-      2. 其次按「昵称 → uid」稳定排序 —— 顺序稳定才不会每次挑到不同的一批
-         （挑到不同批次就意味着给那几台换了出口，是风控特征）。
-    已经绑着这条线路的账号不算候选（`count` 是「再绑几台」而不是「一共几台」）。
+    默认只选未绑定、未手动停用的账号，数量不足也不改动其他账号的出口。
+    仅显式 include_bound=true 时才允许按昵称、uid 顺序补入其他线路的账号。
+    已经绑着这条线路的账号不算候选（count 是「再绑几台」）。
     """
-    clean_name = validate_name(name)
-    if clean_name not in routes():
-        raise RouteError(f'线路 {clean_name!r} 不存在', 404)
+    if not isinstance(include_bound, bool):
+        raise RouteError('include_bound 必须是 true 或 false')
     if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
         raise RouteError('要分配的数量必须是正整数')
     if count > 1000:
         raise RouteError('一次最多分配 1000 台（再多请分批，避免误操作）')
 
-    rows = [row for row in account_rows(auth_dir) if row['proxy'] != clean_name]
-    if not include_bound:
-        rows = [row for row in rows if not row['proxy']] + \
-               [row for row in rows if row['proxy']]
+    clean_name = _binding_route(name, bound=True)
+    directory = auth_dir or config.AUTH_DIR
+    rows = [row for row in account_rows(directory)
+            if not row['file'].endswith('.disabled') and row['proxy'] != clean_name
+            and (include_bound or not row['proxy'])]
     rows.sort(key=lambda row: (0 if not row['proxy'] else 1,
                                row['nickname'] or row['uid'], row['uid']))
-    picked = [row['file'] for row in rows[:count]]
-    result = set_binding(clean_name, picked, auth_dir=auth_dir) if picked else {
-        'updated': 0, 'skipped': [], 'name': clean_name, 'bound': True}
-    remaining = len([row for row in account_rows(auth_dir) if not row['proxy']])
+    result = _bind_rows(clean_name, rows[:count])
+    remaining = sum(1 for row in account_rows(directory)
+                    if not row['proxy'] and not row['file'].endswith('.disabled'))
     return {**result, 'requested': count, 'candidates': len(rows),
             'unbound_left': remaining}
 
@@ -457,16 +546,16 @@ def account_rows(auth_dir: Path | None = None) -> list[dict]:
 
 def bindings(name: str, auth_dir: Path | None = None) -> list[dict]:
     """哪些账号绑在这条线路上。"""
-    return [{'file': row['file'], 'uid': row['uid'], 'nickname': row['nickname'],
-             'dir': row['dir']}
-            for row in account_rows(auth_dir) if row['proxy'] == name]
+    if name == config.DIRECT_ROUTE:
+        return []  # 清理旧的同名配置时不能误改明确指定直连的账号。
+    return [row for row in account_rows(auth_dir) if row['proxy'] == name]
 
 
 def bound_counts(auth_dir: Path | None = None) -> dict[str, int]:
     """线路名 → 绑定账号数（列表页一次算完，避免每行查一次目录）。"""
     out: dict[str, int] = {}
     for row in account_rows(auth_dir):
-        if row['proxy']:
+        if row['proxy'] and row['proxy'] != config.DIRECT_ROUTE:
             out[row['proxy']] = out.get(row['proxy'], 0) + 1
     return out
 
@@ -479,6 +568,7 @@ def parse_import(text: str) -> tuple[dict[str, dict], list[str]]:
     """
     ok: dict[str, dict] = {}
     problems: list[str] = []
+    stored = routes()
     for lineno, raw_line in enumerate(str(text or '').splitlines(), 1):
         line = raw_line.strip()
         if not line or line.startswith('#'):
@@ -490,7 +580,7 @@ def parse_import(text: str) -> tuple[dict[str, dict], list[str]]:
         name, url = match.group(1), match.group(2).strip()
         try:
             clean_name = validate_name(name)
-            clean_url = normalize_url(keep_secret(url, routes().get(clean_name, '')))
+            clean_url = _route_url(url, stored.get(clean_name, ''))
         except RouteError as exc:
             problems.append(f'第 {lineno} 行：{exc}')
             continue
@@ -500,15 +590,22 @@ def parse_import(text: str) -> tuple[dict[str, dict], list[str]]:
     return ok, problems
 
 
+@upstream_config_lock()
 def import_routes(text: str) -> dict:
     table, problems = parse_import(text)
     if len(table) > MAX_IMPORT:
-        # 每条导入都要读+写一次上游配置：粘贴一个别的大文件进来会变成几千次写盘，
-        # 而且线路表本身也不该有这么多条（选线路时是人眼看的下拉）。
         raise RouteError(f'一次最多导入 {MAX_IMPORT} 条（这次有 {len(table)} 条），请分批')
-    for name, entry in table.items():
-        upsert(name, entry['url'])
-    return {'imported': len(table), 'problems': problems}
+    changed = False
+    if table:
+        cfg = _load()
+        entries = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
+        for name, entry in table.items():
+            if _update_entry(entries, name, entry['url'])['changed']:
+                changed = True
+        if changed:
+            cfg['proxies'] = entries
+            _save(cfg)
+    return {'imported': len(table), 'problems': problems, 'changed': changed}
 
 
 def pool_settings() -> dict:

@@ -1,0 +1,456 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index 77d5245..036be4c 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -331,7 +331,7 @@ func applyEnv(c *Config) {
+ 		c.ReasoningAsContent = &on
+ 	}
+ 	if v := strings.TrimSpace(os.Getenv("WB2A_PROXIES")); v != "" {
+-		var table map[string]string
++		var table ProxyTable
+ 		if err := json.Unmarshal([]byte(v), &table); err == nil {
+ 			c.Proxies = table
+ 		}
+@@ -443,15 +443,16 @@ func (c *Config) normalize() error {
+ 			}
+ 			u, err := url.Parse(v)
+ 			if err != nil {
+-				return fmt.Errorf("proxies[%s]: %w", n, err)
++				// url.Parse 的错误包含原始地址，可能带有认证信息。
++				return fmt.Errorf("proxies[%s]: 地址格式错误", n)
+ 			}
+ 			switch strings.ToLower(u.Scheme) {
+ 			case "http", "https", "socks5", "socks5h":
+ 			default:
+ 				return fmt.Errorf("proxies[%s]: 不支持的协议 %q（只能是 http/https/socks5/socks5h）", n, u.Scheme)
+ 			}
+-			if u.Host == "" {
+-				return fmt.Errorf("proxies[%s]: 地址缺少主机名（%q）", n, v)
++			if u.Hostname() == "" {
++				return fmt.Errorf("proxies[%s]: 地址缺少主机名", n)
+ 			}
+ 			clean[n] = v
+ 		}
+diff --git a/cmd/server/proxies_json.go b/cmd/server/proxies_json.go
+index 167b4fb..ac98294 100644
+--- a/cmd/server/proxies_json.go
++++ b/cmd/server/proxies_json.go
+@@ -1,42 +1,6 @@
+ package main
+ 
+-// 线路表的 JSON 兼容：值可以是地址字符串，也可以是面板「设置 → 代理」写出的
+-// {url, weight, enabled} 对象（issue #379）。
+-//
+-// 面板侧的 weight / enabled 是**池**的调度参数，只有面板自己用；上游只认地址。
+-// 但面板在权重非 100 或停用线路时会写成对象形，上游原来的 map[string]string
+-// 解析会直接失败：整份 config.json 读不进来，启动时上游起不来，热重载时也只能
+-// 跳过。这里兼容两种写法：对象只取 url，其余键忽略。
++import "workbuddy2api/internal/upstream"
+ 
+-import (
+-	"encoding/json"
+-	"fmt"
+-	"strings"
+-)
+-
+-// ProxyTable 线路名 → 地址；JSON 值兼容字符串与 {url,...} 对象。
+-type ProxyTable map[string]string
+-
+-func (t *ProxyTable) UnmarshalJSON(raw []byte) error {
+-	var table map[string]json.RawMessage
+-	if err := json.Unmarshal(raw, &table); err != nil {
+-		return err
+-	}
+-	out := make(ProxyTable, len(table))
+-	for name, value := range table {
+-		var text string
+-		if err := json.Unmarshal(value, &text); err == nil {
+-			out[name] = strings.TrimSpace(text)
+-			continue
+-		}
+-		var obj struct {
+-			URL string `json:"url"`
+-		}
+-		if err := json.Unmarshal(value, &obj); err != nil {
+-			return fmt.Errorf("proxies[%s]: %w", name, err)
+-		}
+-		out[name] = strings.TrimSpace(obj.URL)
+-	}
+-	*t = out
+-	return nil
+-}
++// 让服务启动、配置热重载和独立命令遵循同一套线路规则。
++type ProxyTable = upstream.ProxyTable
+diff --git a/cmd/server/proxy_reload_test.go b/cmd/server/proxy_reload_test.go
+index 7496f83..211923f 100644
+--- a/cmd/server/proxy_reload_test.go
++++ b/cmd/server/proxy_reload_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 
+ 	"workbuddy2api/internal/upstream"
+@@ -14,6 +15,7 @@ import (
+ // issue #379：面板改 config.json 的 proxies 段后，上游不重启也要能解析新线路；
+ // 解析失败时保留旧表。
+ func TestReloadProxyConfig(t *testing.T) {
++	t.Setenv("WB2A_PROXIES", "")
+ 	upstream.ConfigureProxies(nil)
+ 	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
+ 
+@@ -72,7 +74,8 @@ func TestProxyTableAcceptsObjectAndString(t *testing.T) {
+ 		Proxies ProxyTable `json:"proxies"`
+ 	}
+ 	raw := `{"proxies":{"a":"http://a.example:8080",` +
+-		`"b":{"url":"socks5h://user:pass@b.example:1080","weight":30,"enabled":false}}}`
++		`"b":{"url":"socks5h://user:pass@b.example:1080","weight":30},` +
++		`"off":{"url":"http://off.example:8080","enabled":false}}}`
+ 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+ 		t.Fatalf("对象形线路表解析失败：%v", err)
+ 	}
+@@ -80,6 +83,88 @@ func TestProxyTableAcceptsObjectAndString(t *testing.T) {
+ 		t.Errorf("字符串形地址不对：%q", got)
+ 	}
+ 	if got := cfg.Proxies["b"]; got != "socks5h://user:pass@b.example:1080" {
+-		t.Errorf("对象形地址不对：%q", got)
++		t.Error("对象形地址不对")
++	}
++	if _, ok := cfg.Proxies["off"]; ok {
++		t.Error("停用的线路仍被加载")
++	}
++}
++
++func TestReloadLastRouteDisabledAndRestored(t *testing.T) {
++	t.Setenv("WB2A_PROXIES", "")
++	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
++	path := filepath.Join(t.TempDir(), "config.json")
++	load := func(value string) {
++		t.Helper()
++		if err := os.WriteFile(path, []byte(`{"proxies":{"only":`+value+`}}`), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if !reloadProxyConfig(path) {
++			t.Fatal("重载失败")
++		}
++	}
++	checkDisabled := func() {
++		t.Helper()
++		if len(upstream.RouteNames()) != 0 {
++			t.Fatal("最后一条线路已停用，应清空线路表")
++		}
++		if tr, err := upstream.TransportFor("only"); err == nil || tr != nil {
++			t.Fatal("绑定停用线路不得沿用旧连接或改为直连")
++		}
++	}
++	load(`"http://original.example:8080"`)
++	first, err := upstream.TransportFor("only")
++	if err != nil || first == nil {
++		t.Fatal("新线路不可用")
++	}
++	load(`{"url":"http://original.example:8080","enabled":false}`)
++	checkDisabled()
++	load(`{"url":"http://new.example:8080","enabled":true}`)
++	restored, err := upstream.TransportFor("only")
++	if err != nil || restored == nil || restored == first {
++		t.Fatal("重新启用时应创建新连接池")
++	}
++	t.Setenv("WB2A_PROXIES", `{"only":{"url":"http://env.example:8080","enabled":false}}`)
++	load(`"http://original.example:8080"`)
++	checkDisabled()
++}
++
++func TestInvalidProxyConfigHidesAddress(t *testing.T) {
++	t.Setenv("WB2A_PROXIES", "")
++	path := filepath.Join(t.TempDir(), "config.json")
++	for _, value := range []string{
++		`{"url":"http://user:secret@host:badport"}`,
++		`{"url":"http://user:secret@"}`,
++		`{"url":"http://user:secret@host","enabled":"false"}`,
++	} {
++		cfg := `{"proxies":{"ok":"http://ok.example:80","broken":` + value + `}}`
++		if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := Load(path); err == nil || strings.Contains(err.Error(), "secret") {
++			t.Fatal("无效配置应返回不含代理凭据的错误")
++		}
++	}
++}
++
++func TestPanelProxyTemplatesDoNotPreventStartup(t *testing.T) {
++	t.Setenv("WB2A_PROXIES", "")
++	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
++	path := filepath.Join(t.TempDir(), "config.json")
++	cfg := `{"proxies":{
++		"legacy":"socks5://demo_{account}:secret@gw.example:10000",
++		"encoded":{"url":"socks5://demo_%7baccount%7D:secret@gw.example:10000","weight":30},
++		"normal":"http://user:pw%7Baccount%7D@ok.example:80"
++	}}`
++	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if !reloadProxyConfig(path) || strings.Join(upstream.RouteNames(), ",") != "normal" {
++		t.Fatal("模板不能影响普通线路加载，也不能误判密码里的字面值")
++	}
++	for _, name := range []string{"legacy", "encoded"} {
++		if tr, err := upstream.TransportFor(name); err == nil || tr != nil {
++			t.Fatalf("上游不能直接使用模板线路 %s 或回落直连", name)
++		}
+ 	}
+ }
+diff --git a/internal/upstream/proxy_route_test.go b/internal/upstream/proxy_route_test.go
+index f4848da..3ed4483 100644
+--- a/internal/upstream/proxy_route_test.go
++++ b/internal/upstream/proxy_route_test.go
+@@ -76,6 +76,41 @@ func TestTransportForUnknownRouteFails(t *testing.T) {
+ 	}
+ }
+ 
++func TestCacheRouteTransportAfterReload(t *testing.T) {
++	const old = "http://old.example:80"
++	const fresh = "http://new.example:80"
++	ConfigureProxies(map[string]string{"route": old})
++	t.Cleanup(func() { ConfigureProxies(nil) })
++	// 模拟旧调用已读到地址、还没缓存时，另一个协程先重载了线路表。
++	for _, table := range []map[string]string{nil, {"route": fresh}} {
++		ConfigureProxies(table)
++		if tr, err := cacheRouteTransport("route", old, newTransport()); err == nil || tr != nil {
++			t.Fatal("旧线路已移除或更换地址，不能缓存过期的连接池")
++		}
++	}
++	first, err := TransportFor("route")
++	if err != nil || first == nil {
++		t.Fatal("新配置应可加载")
++	}
++	again, err := cacheRouteTransport("route", fresh, newTransport())
++	if err != nil || again != first {
++		t.Fatal("并发创建连接池只应保留同一份")
++	}
++}
++
++func TestInvalidRouteDoesNotExposeCredentials(t *testing.T) {
++	ConfigureProxies(map[string]string{
++		"port": "http://user:secret@host:badport",
++		"host": "http://user:secret@:8080",
++	})
++	t.Cleanup(func() { ConfigureProxies(nil) })
++	for _, name := range []string{"port", "host"} {
++		if tr, err := TransportFor(name); err == nil || tr != nil || strings.Contains(err.Error(), "secret") {
++			t.Fatalf("%s 地址非法，必须返回不含凭据的错误", name)
++		}
++	}
++}
++
+ func TestTransportForRejectsBadAddress(t *testing.T) {
+ 	ConfigureProxies(map[string]string{
+ 		"bad-scheme": "ftp://x.example:21",
+diff --git a/internal/upstream/routes_file.go b/internal/upstream/routes_file.go
+index 8b23bd2..46e0f1c 100644
+--- a/internal/upstream/routes_file.go
++++ b/internal/upstream/routes_file.go
+@@ -3,6 +3,7 @@ package upstream
+ import (
+ 	"encoding/json"
+ 	"fmt"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -22,6 +23,53 @@ import (
+ // defaultConfigPath 容器内默认配置位置（与 docker-compose 的 -config 入参一致）。
+ const defaultConfigPath = "/app/conf/config.json"
+ 
++// ProxyTable 解码面板的地址字符串和 {url, weight, enabled} 对象。
++// 权重只供面板分配使用。停用的线路从可用表中移除，已绑定账号明确报错。
++type ProxyTable map[string]string
++
++func (t *ProxyTable) UnmarshalJSON(raw []byte) error {
++	var table map[string]json.RawMessage
++	if err := json.Unmarshal(raw, &table); err != nil {
++		return err
++	}
++	out := make(ProxyTable, len(table))
++	for name, value := range table {
++		var addr string
++		if err := json.Unmarshal(value, &addr); err != nil {
++			var obj struct {
++				URL     string          `json:"url"`
++				Enabled json.RawMessage `json:"enabled"`
++			}
++			if err := json.Unmarshal(value, &obj); err != nil {
++				return fmt.Errorf("proxies[%s]: 需要地址字符串或包含 url 的对象", name)
++			}
++			switch string(obj.Enabled) {
++			case "", "true":
++				addr = obj.URL
++			case "false":
++				continue
++			default:
++				return fmt.Errorf("proxies[%s]: enabled 必须是布尔值", name)
++			}
++		}
++		if addr = strings.TrimSpace(addr); addr != "" && !panelProxyTemplate(addr) {
++			out[name] = addr
++		}
++	}
++	*t = out
++	return nil
++}
++
++// 旧版用户名中的 {account} 仅面板能展开。Go 端不可把它当作真实凭据，
++// 也不能让一条模板线路阻断其余配置。仅为识别转义花括号，绝不改写原地址。
++func panelProxyTemplate(addr string) bool {
++	if !strings.ContainsAny(addr, "{%") {
++		return false
++	}
++	u, err := url.Parse(strings.ReplaceAll(addr, "{account}", "%7Baccount%7D"))
++	return err == nil && u.User != nil && strings.Contains(u.User.Username(), "{account}")
++}
++
+ // ConfigPathFromEnv 返回独立二进制应读取的 config.json 路径（不保证文件存在）。
+ //
+ // 解析顺序：$WB2A_CONFIG → 当前目录 config.json → /app/conf/config.json。
+@@ -51,7 +99,7 @@ func LoadRoutesFromFile(path string) ([]string, error) {
+ 		return nil, fmt.Errorf("读取配置 %s: %w", path, err)
+ 	}
+ 	var doc struct {
+-		Proxies map[string]string `json:"proxies"`
++		Proxies ProxyTable `json:"proxies"`
+ 	}
+ 	if err := json.Unmarshal(raw, &doc); err != nil {
+ 		return nil, fmt.Errorf("解析配置 %s: %w", path, err)
+@@ -75,7 +123,7 @@ func LoadRoutesAndLog(logf func(string, ...any)) []string {
+ 	case err != nil:
+ 		logf("出口线路未加载：%v（绑了线路的账号会显式报错，未绑的走默认出口）", err)
+ 	case len(names) == 0:
+-		logf("出口线路：config.json 未配置 proxies 段，全部账号走默认出口")
++		logf("出口线路：没有已启用的线路，显式绑定线路的账号会报错")
+ 	default:
+ 		logf("出口线路已加载：%d 条（%s）", len(names), strings.Join(names, ", "))
+ 	}
+diff --git a/internal/upstream/routes_file_test.go b/internal/upstream/routes_file_test.go
+index b90e861..6aa98b0 100644
+--- a/internal/upstream/routes_file_test.go
++++ b/internal/upstream/routes_file_test.go
+@@ -1,8 +1,10 @@
+ package upstream
+ 
+ import (
++	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ )
+ 
+@@ -44,6 +46,46 @@ func TestLoadRoutesFromFileLoadsProxies(t *testing.T) {
+ 	}
+ }
+ 
++func TestLoadRoutesMixedProxyTable(t *testing.T) {
++	p := writeJSON(t, "config.json", `{"proxies":{
++		"basic":"http://basic.example:80",
++		"weighted":{"url":"  http://user:secret@weighted.example:80  ","weight":30},
++		"paused":{"url":"http://paused.example:80","enabled":false},
++		"legacy":{"url":"socks5://demo_{account}:secret@gw.example:10000"},
++		"encoded":"socks5://demo_%7Baccount%7D:secret@gw.example:10000",
++		"blank":{"url":"  "}
++	}}`)
++	t.Setenv("WB2A_CONFIG", p)
++	t.Cleanup(func() { ConfigureProxies(nil) })
++	var logs strings.Builder
++	names := LoadRoutesAndLog(func(format string, args ...any) { fmt.Fprintf(&logs, format, args...) })
++	if strings.Join(names, ",") != "basic,weighted" || strings.Contains(logs.String(), "secret") {
++		t.Fatal("独立命令只应加载启用的有效线路，日志不得包含凭据")
++	}
++	for _, name := range names {
++		if tr, err := TransportFor(name); err != nil || tr == nil {
++			t.Fatalf("线路 %s 未能加载", name)
++		}
++	}
++	for _, name := range []string{"paused", "blank", "legacy", "encoded"} {
++		if tr, err := TransportFor(name); err == nil || tr != nil {
++			t.Fatalf("不可用线路 %s 不能走默认出口", name)
++		}
++	}
++}
++
++func TestLoadRoutesRejectsBadProxyFieldWithoutReplacingTable(t *testing.T) {
++	ConfigureProxies(map[string]string{"old": "http://old.example:80"})
++	t.Cleanup(func() { ConfigureProxies(nil) })
++	p := writeJSON(t, "config.json", `{"proxies":{"ok":"http://ok.example:80","bad":{"url":7}}}`)
++	if _, err := LoadRoutesFromFile(p); err == nil {
++		t.Fatal("错误类型的地址应报错")
++	}
++	if got := strings.Join(RouteNames(), ","); got != "old" {
++		t.Fatal("解析失败不应部分替换线路表")
++	}
++}
++
+ // 没有 proxies 段不算错误：纯直连部署必须零回归。
+ func TestLoadRoutesFromFileWithoutProxies(t *testing.T) {
+ 	p := writeJSON(t, "config.json", `{"listen": ":7863"}`)
+diff --git a/internal/upstream/transport.go b/internal/upstream/transport.go
+index 9d55252..4622266 100644
+--- a/internal/upstream/transport.go
++++ b/internal/upstream/transport.go
+@@ -197,7 +197,7 @@ func normalizeProxyURL(raw string) (*url.URL, error) {
+ 	}
+ 	u, err := url.Parse(v)
+ 	if err != nil {
+-		return nil, fmt.Errorf("invalid proxy address: %w", err)
++		return nil, fmt.Errorf("invalid proxy address")
+ 	}
+ 	switch strings.ToLower(u.Scheme) {
+ 	case "socks5", "socks5h", "http", "https":
+@@ -205,8 +205,8 @@ func normalizeProxyURL(raw string) (*url.URL, error) {
+ 	default:
+ 		return nil, fmt.Errorf("unsupported proxy scheme %q (want http/https/socks5/socks5h)", u.Scheme)
+ 	}
+-	if u.Host == "" {
+-		return nil, fmt.Errorf("proxy address has no host: %q", v)
++	if u.Hostname() == "" {
++		return nil, fmt.Errorf("proxy address has no host")
+ 	}
+ 	return u, nil
+ }
+@@ -232,9 +232,9 @@ func TransportFor(name string) (*http.Transport, error) {
+ 	if !ok {
+ 		if known == 0 {
+ 			return nil, fmt.Errorf("账号绑定了出口线路 %q，但上游没有配置任何线路"+
+-				"（config.json 的 proxies 段）", name)
++				"（config.json 的 proxies 段），请检查线路是否已启用", name)
+ 		}
+-		return nil, fmt.Errorf("未知的出口线路 %q（config.json 的 proxies 里没有它）", name)
++		return nil, fmt.Errorf("未知的出口线路 %q（config.json 的 proxies 中未配置或已停用）", name)
+ 	}
+ 	if cached != nil {
+ 		return cached, nil
+@@ -265,12 +265,23 @@ func TransportFor(name string) (*http.Transport, error) {
+ 			tr.Proxy = http.ProxyURL(u)
+ 		}
+ 	}
++	return cacheRouteTransport(name, addr, tr)
++}
++
++// 构造连接池时不持锁。若配置在此期间更换，不能把旧池写回新表。
++func cacheRouteTransport(name, addr string, tr *http.Transport) (*http.Transport, error) {
+ 	routes.mu.Lock()
++	defer routes.mu.Unlock()
++	if routes.table[name] != addr {
++		return nil, fmt.Errorf("出口线路 %q 已变更，请重试", name)
++	}
++	if cached := routes.cache[name]; cached != nil {
++		return cached, nil
++	}
+ 	if routes.cache == nil {
+ 		routes.cache = map[string]*http.Transport{}
+ 	}
+ 	routes.cache[name] = tr
+-	routes.mu.Unlock()
+ 	return tr, nil
+ }
+ 

@@ -5,7 +5,7 @@ import datetime
 import json
 import time
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from .. import config, db, inflight, security
 from ..services import pricing, wb2api
@@ -356,7 +356,10 @@ def rebuild_usage(user: dict = Depends(security.require_admin)) -> dict:
     与 /repair-usage 的区别：repair 只补缺口（增量、幂等），
     本接口是**重建**——会替换 usage_daily 的内容，能删除此前多出来的行。
     """
-    return db.rebuild_usage_from_logs()
+    try:
+        return db.rebuild_usage_from_logs()
+    except db.UsageRebuildBusy as exc:
+        raise HTTPException(status_code=409, detail='重建期间数据发生变化，已保留原统计。请稍后重试。') from exc
 
 
 @router.get('/daily')

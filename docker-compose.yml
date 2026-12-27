@@ -83,6 +83,8 @@ services:
       #   - 同网络（推荐）：http://workbuddy2api:7863
       #   - 用宿主机 Docker 网关：http://host.docker.internal:7863
       WB2API_BASE: http://host.docker.internal:7863
+      # 上游容器的 config.json 挂载方式。auto 自动探测，file 单文件，directory 整个目录。
+      WB2API_CONFIG_MOUNT: ${WB2API_CONFIG_MOUNT:-auto}
       # 可选：子路径部署前缀，必须与上面 build.args.BASE_PATH 完全一致（留空则都不填）。
       # 服务端用它补回响应里漏掉的站内地址，并在反代保留前缀时把前缀剥掉。
       # 详见 deploy/README.md 的「子路径部署」。
@@ -202,8 +204,8 @@ services:
       #   chown -R 10001:10001 ../workbuddy2api/auths
       # （10001 是上游容器内进程的 uid，管理端也用同一 uid，见 Dockerfile）
       #
-      # 若你**不想**让管理端碰上游仓库（例如上游由别人维护），改成只挂 config.json
-      # 与 auths/ 两条子路径即可：此时「更新上游」会不可用，界面会如实提示。
+      # 管理端保存配置需要原子替换 config.json，必须能写所在目录。请勿给管理端
+      # 单独绑定这个文件。若只共享数据目录，可参考 docker-compose.full.yml 的布局。
       - ../workbuddy2api:/opt/workbuddy2api
       # docker 控制套接字：**默认不挂**（opt-in）。
       #

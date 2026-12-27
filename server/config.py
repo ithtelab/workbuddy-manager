@@ -41,6 +41,8 @@ WB2API_BASE = _env('WB2API_BASE', 'http://127.0.0.1:7863').rstrip('/')
 WB2API_KEY = _env('WB2API_KEY', '')
 WB2API_CONTAINER = _env('WB2API_CONTAINER', 'workbuddy2api')
 WB2API_MODE = _env('WB2API_MODE', 'docker').lower()  # docker | native | systemd
+# 上游容器挂载配置的方式。auto 查实际挂载，file / directory 供无法探测的部署指定。
+WB2API_CONFIG_MOUNT = _env('WB2API_CONFIG_MOUNT', 'auto').lower()
 # systemd 模式（宿主机直跑上游二进制、由 systemd 托管）下上游的 unit 名
 WB2API_SERVICE = _env('WB2API_SERVICE', 'workbuddy2api')
 
@@ -377,8 +379,9 @@ def proxy_route_weights() -> dict[str, int]:
 
 
 def proxy_route_enabled() -> dict[str, bool]:
-    """线路名 → 是否启用（池里只挑启用的；停用的线路仍可被账号显式绑定）。"""
-    return {name: entry['enabled'] for name, entry in _raw_routes().items()}
+    """旧配置中的保留名仍可在管理页清理，不能再作为代理线路使用。"""
+    return {name: entry['enabled'] and name not in RESERVED_PROXY_ROUTES
+            for name, entry in _raw_routes().items()}
 
 
 def proxy_pool_config() -> dict:
@@ -406,7 +409,8 @@ def proxy_pool_config() -> dict:
 
 def pool_routes() -> dict[str, str]:
     """池里**可供自动挑选**的线路（启用中）。"""
-    return {name: entry['url'] for name, entry in _raw_routes().items() if entry['enabled']}
+    return {name: entry['url'] for name, entry in _raw_routes().items()
+            if entry['enabled'] and name not in RESERVED_PROXY_ROUTES}
 
 
 def _validate_route(name: str, url: str) -> None:
@@ -538,6 +542,7 @@ def _render_for(auth: dict, url: str) -> str:
 # （它写在账号文件顶层 proxy 字段里，两边都读；改一处必须同时改另一处）。
 # 上游对它的语义是「绕过进程级环境代理」，面板这边对应「绕过代理池与全局上游代理」。
 DIRECT_ROUTE = '__direct__'
+RESERVED_PROXY_ROUTES = frozenset({DIRECT_ROUTE, '__pool__', '.', '..'})
 
 
 def resolve_account_proxy(auth: dict) -> str | None:

@@ -56,6 +56,9 @@ export type ReloadStateLike = {
 
 export const RELOAD_PHASES = ['applying', 'ok', 'failed', 'idle'] as const;
 
+/** 保存操作已成功调度重启。让设置面板立即刷新，不等下一轮空闲轮询。 */
+export const RELOAD_SCHEDULED_EVENT = 'workbuddy:reload-scheduled';
+
 export type ReloadPhase = (typeof RELOAD_PHASES)[number];
 
 /** 应用中的轮询间隔：这是一件**正在发生**的事，要跟紧（容器重启通常几秒到几十秒） */

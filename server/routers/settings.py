@@ -1,9 +1,9 @@
 """上游配置、模型映射与管理端用户。"""
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
-import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
@@ -29,7 +29,7 @@ async def save_upstream(body: dict, request: Request,
     # 必须是 async：同步路由会被 FastAPI 放进线程池执行，那里没有事件循环，
     # 无法调度后台重载任务（request_restart 将拿不到 running loop）。
     try:
-        result = wb2api.save_upstream_config(body)
+        result = await asyncio.to_thread(wb2api.save_upstream_config, body)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -38,33 +38,35 @@ async def save_upstream(body: dict, request: Request,
     # 顶层标量（如 reasoning_as_content）不属于任何段，单独列出——否则日志会显示
     # 「段=」，看起来像什么都没改。
     sections = ','.join(sorted(k for k in body if isinstance(body.get(k), dict)))
+    # 审计保留开关的值，不将未识别的标量（例如误填的连接凭据）复制进日志。
     top_keys = ','.join(sorted(
-        f'{k}={body[k]}' for k in body
-        if not isinstance(body.get(k), dict) and k != 'listen'
+        f'{k}={v}' if isinstance(v, bool) else k
+        for k, v in body.items() if not isinstance(v, dict) and k != 'listen'
     ))
     security.audit(user, 'update_upstream', '',
                    f'段={sections}' + (f'；顶层={top_keys}' if top_keys else '')
                    + f'；来源 {client_ip(request)}')
-    # 上游只在启动时读 config.json，保存后自动重载使其生效
-    result['reload_scheduled'] = reload.request_restart()
-    # 无法自动重载上游时（没装 docker / 容器没挂 docker.sock），要如实告诉
-    # 用户去宿主机重启，而不是让他以为改完就生效了。
-    #
-    # 判据是**实际能力**而非"是否容器"：容器挂了 docker.sock 就能自动重载
-    # （与宿主部署等价），宿主没装 docker 反而不能。
-    if not updater.can_control_docker():
+    # 只有 Docker 路径才依赖容器控制权限。原生脚本和 systemd 有各自的重启入口。
+    if config.WB2API_MODE == 'docker' and not await asyncio.to_thread(updater.can_control_docker):
         result['reload_scheduled'] = False
         result['reload_hint'] = (
-            '配置已写入，但当前环境无法操作 docker，不会自动重启上游容器。'
-            '请在宿主机执行 docker compose restart wb2api（上游目录下）使其生效。'
+            '配置已写入，当前环境无法控制 Docker。请在宿主机重启上游容器。'
+            '使用 Compose 时请按实际服务名执行 docker compose restart <上游服务名>。'
         )
+    else:
+        result['reload_scheduled'] = reload.request_restart()
+        if not result['reload_scheduled']:
+            result['reload_hint'] = '配置已写入，未能安排自动重载，请手动重启上游服务。'
     return result
 
 
 @router.get('/upstream/reload-state')
 def reload_state(user: dict = Depends(security.current_user)) -> dict:
     """上游重载状态，供前端展示「正在应用配置」。"""
-    return reload.state()
+    state = reload.state()
+    # 失败时可能包含上游进程的输出、宿主路径和代理地址。只读账号仅需结果。
+    message = updater.redact_credentials(state.get('last_message') or '') if user.get('role') == 'admin' else ''
+    return {**state, 'last_message': message}
 
 
 class UpstashTestIn(BaseModel):
@@ -130,65 +132,10 @@ def get_pricing(user: dict = Depends(security.current_user)) -> dict:
 
 
 def _validate_pricing(body: Any) -> dict | None:
-    """校验覆盖价目：结构不对就 400，别把坏数据落库。
-
-    只拦「落库后一定算错」的形态：版本列表里每一条都得有可解析的
-    `effective_from` 和至少一个模型；单价必须是数字。宁可拒绝，也不要存进去
-    之后让整张费用表变成「—」——那种故障没有报错，只有沉默。
-    """
-    if body in (None, {}, []):
-        return None
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail='价目表必须是 JSON 对象')
-    versions = body.get('versions')
-    if versions is None:
-        return None
-    if not isinstance(versions, list):
-        raise HTTPException(status_code=400, detail='versions 必须是数组')
-    clean_versions: list[dict] = []
-    for idx, item in enumerate(versions):
-        if not isinstance(item, dict):
-            raise HTTPException(status_code=400, detail=f'第 {idx + 1} 条价目不是对象')
-        start = str(item.get('effective_from') or '').strip()
-        try:
-            time.strptime(start, '%Y-%m-%d')
-        except ValueError:
-            raise HTTPException(
-                status_code=400,
-                detail=f'第 {idx + 1} 条价目的 effective_from 不是 YYYY-MM-DD：{start!r}',
-            ) from None
-        models = item.get('models')
-        if not isinstance(models, dict) or not models:
-            raise HTTPException(status_code=400,
-                                detail=f'第 {idx + 1} 条价目没有 models')
-        for name, table in models.items():
-            if not isinstance(table, dict):
-                raise HTTPException(status_code=400,
-                                    detail=f'{name} 的价目不是对象')
-            for field in ('cache_hit', 'cache_miss', 'output'):
-                band = table.get(field)
-                if band is None:
-                    continue
-                if not isinstance(band, dict):
-                    raise HTTPException(status_code=400,
-                                        detail=f'{name}.{field} 必须是 {{peak, off_peak}}')
-                for key, val in band.items():
-                    if key not in ('peak', 'off_peak'):
-                        raise HTTPException(status_code=400,
-                                            detail=f'{name}.{field} 只能有 peak / off_peak')
-                    if not isinstance(val, (int, float)) or isinstance(val, bool) or val < 0:
-                        raise HTTPException(status_code=400,
-                                            detail=f'{name}.{field}.{key} 必须是非负数字')
-            if 'cache_miss' not in table or 'output' not in table:
-                raise HTTPException(status_code=400,
-                                    detail=f'{name} 至少要给 cache_miss 与 output 两档价')
-        clean_versions.append(item)
-    out = {'versions': clean_versions}
-    if isinstance(body.get('model_aliases'), dict):
-        out['model_aliases'] = body['model_aliases']
-    if body.get('currency'):
-        out['currency'] = str(body['currency'])
-    return out
+    try:
+        return pricing.validate_override(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.put('/settings/pricing')

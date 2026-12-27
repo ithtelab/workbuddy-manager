@@ -1,4 +1,4 @@
-"""按 DeepSeek 官方价目估算每次调用的费用（issue #380）。
+"""按模型的公开参考价估算每次调用的费用（issue #380、PR #593）。
 
 ## 这个模块解决什么
 
@@ -13,15 +13,16 @@
    `pricing.json` 里**一串带 `effective_from` 的版本**：每笔费用按它自己的
    `ts` 去找**当时生效**的那一版。改价 = 追加一条新版本，上个月的账不受影响。
 
-2. **峰值/空闲两档差一倍，不能拍成平摊。**
-   官方规则：北京时间周一至周五（不含中国法定节假日）9:00-12:00、14:00-18:00
+2. **按模型选择时段单价。**
+   DeepSeek 规则：北京时间周一至周五（不含中国法定节假日）9:00-12:00、14:00-18:00
    为高峰，其余时段（含周末、节假日全天）为空闲，空闲价是高峰价的一半。
    判定必须用**北京时间**而不是服务器本地时区——容器里通常是 UTC，直接用
-   `localtime` 会把高峰窗口整体错开 8 小时，误差正好是一倍。
+   `localtime` 会把高峰窗口整体错开 8 小时，误差正好是一倍。全天同价的模型
+   （例如 Kimi K3.2 Flash）在两个时段填相同的单价。
 
 3. **未知模型返回 `None`，绝不返回 0。**
    本项目的既有口径是「没数据」与「是 0」必须分开（见 request_logs 的
-   cache 三列）。没收录价目的模型（glm / kimi / minimax …）算不出费用，
+   cache 三列）。没收录价目的模型（glm / minimax …）算不出费用，
    返回 `None`，界面显示「—」；返回 0 会让用户以为这些调用不要钱。
 
 ## 缓存口径
@@ -40,7 +41,10 @@
 """
 from __future__ import annotations
 
+import copy
 import json
+import re
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -61,7 +65,9 @@ except Exception:  # noqa: BLE001
 _lock = threading.RLock()
 _builtin: dict | None = None
 _override: dict | None = None
+_invalid_override: dict | None = None
 _override_loaded = False
+_generation = 0
 
 MONEY_UNIT = '元'
 
@@ -81,28 +87,117 @@ def _read_builtin() -> dict:
         return _builtin
 
 
+def _price_date(value: Any, label: str) -> str:
+    """日期会按字典序比较，月份、日期需补零。"""
+    try:
+        day = datetime.strptime(str(value or '').strip(), '%Y-%m-%d')
+    except ValueError:
+        raise ValueError(f'{label} 不是有效的 YYYY-MM-DD 日期') from None
+    return day.date().isoformat()
+
+
+def _validate_schedule(item: dict) -> None:
+    for field in ('peak_days', 'peak_windows', 'holidays'):
+        if item.get(field) is None:
+            continue  # 沿用上一版
+        value = item[field]
+        if field == 'peak_days':
+            if not isinstance(value, list) or not all(type(d) is int and 1 <= d <= 7 for d in value):
+                raise ValueError('peak_days 必须是由 1 到 7 的整数构成的数组')
+        elif field == 'peak_windows':
+            if not isinstance(value, list) or not all(
+                    isinstance(w, list) and len(w) == 2 and all(type(h) is int for h in w)
+                    and 0 <= w[0] < w[1] <= 24 for w in value):
+                raise ValueError('peak_windows 必须是整点时段数组，例如 [[9,12],[14,18]]')
+        else:
+            if not isinstance(value, dict):
+                raise ValueError('holidays 必须按年份提供节假日日期数组')
+            for year, days in value.items():
+                if (not isinstance(year, str) or not re.fullmatch('[0-9]{4}', year)
+                        or not isinstance(days, list)):
+                    raise ValueError('holidays 必须以四位年份为键，日期数组为值')
+                dates = [_price_date(day, 'holidays') for day in days]
+                if any(day[:4] != year for day in dates):
+                    raise ValueError(f'holidays 的 {year} 年日期与年份不符')
+                value[year] = dates
+
+
+def validate_override(body: Any) -> dict | None:
+    """新录入和已保存的价目共用校验，避免无效配置影响统计和用量重建。"""
+    if body in (None, {}, []):
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get('versions'), list):
+        raise ValueError('价目表必须是含有 versions 数组的对象')
+    data = copy.deepcopy(body)
+    for idx, item in enumerate(data['versions'], start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f'第 {idx} 条价目不是对象')
+        item['effective_from'] = _price_date(item.get('effective_from'), f'第 {idx} 条价目的 effective_from')
+        _validate_schedule(item)
+        models = item.get('models')
+        if not isinstance(models, dict) or not models:
+            raise ValueError(f'第 {idx} 条价目没有 models')
+        for name, table in models.items():
+            if not isinstance(table, dict):
+                raise ValueError(f'{name} 的价目不是对象')
+            if 'effective_from' in table:
+                table['effective_from'] = _price_date(table['effective_from'], f'{name}.effective_from')
+            if 'label' in table and not isinstance(table['label'], str):
+                raise ValueError(f'{name}.label 必须是字符串')
+            for field in ('cache_hit', 'cache_miss', 'output'):
+                band = table.get(field)
+                if field == 'cache_hit' and band is None:
+                    continue
+                if not isinstance(band, dict) or not band or band.keys() - {'peak', 'off_peak'}:
+                    raise ValueError(f'{name}.{field} 必须提供 peak 或 off_peak 单价')
+                for key, val in band.items():
+                    if (type(val) not in (int, float) or not 0 <= val <= sys.float_info.max):
+                        raise ValueError(f'{name}.{field}.{key} 必须是有限的非负数字')
+    aliases = data.get('model_aliases', {})
+    if not isinstance(aliases, dict) or not all(isinstance(v, str) and v.strip() for v in aliases.values()):
+        raise ValueError('model_aliases 必须映射到模型名称')
+    return {k: data[k] for k in ('versions', 'model_aliases', 'currency') if k in data}
+
+
 def _read_override() -> dict | None:
     """管理员覆盖的价目（存在 settings 表里）。
 
     延迟导入 db：db 反过来要 import pricing 算费用，顶层互相 import 会成环。
     第一次读之后缓存在进程内；保存覆盖时由 `set_override` 直接刷新缓存。
     """
-    global _override, _override_loaded
-    with _lock:
-        if not _override_loaded:
-            _override_loaded = True
-            try:
-                from .. import db
-                raw = db.get_setting('pricing_override')
-                _override = raw if isinstance(raw, dict) else None
-            except Exception:  # noqa: BLE001
-                _override = None
-        return _override
+    global _override, _invalid_override, _override_loaded
+    # 写日志时会在数据库锁内查价。反向持价目锁读数据库会造成冷启动死锁。
+    from .. import db
+    while True:
+        with _lock:
+            if _override_loaded:
+                return _override
+            generation = _generation
+        try:
+            raw = db.get_setting('pricing_override')
+        except Exception:  # noqa: BLE001
+            # 数据库暂时不可用时回落内置价，下次读取重试。
+            return None
+        try:
+            validated = validate_override(raw)
+            rejected = None
+        except ValueError:
+            # 旧版可能已存下错误的节假日或峰谷规则。保留原文供管理员修正。
+            validated = None
+            rejected = raw if isinstance(raw, dict) else None
+        with _lock:
+            if generation != _generation:
+                continue  # 查询期间发生了清缓存，不能复活旧配置。
+            if not _override_loaded:
+                _override = validated
+                _invalid_override = rejected
+                _override_loaded = True
+            return _override
 
 
 def set_override(data: dict | None) -> None:
     """保存（或清除）管理员覆盖的价目。data 与 pricing.json 同构。"""
-    global _override, _override_loaded
+    global _override, _invalid_override, _override_loaded
     from .. import db
     if data:
         db.set_setting('pricing_override', data)
@@ -110,15 +205,18 @@ def set_override(data: dict | None) -> None:
         db.set_setting('pricing_override', None)
     with _lock:
         _override = data or None
+        _invalid_override = None
         _override_loaded = True
 
 
 def invalidate() -> None:
     """丢掉进程内缓存（测试与「重建用量」后调用）。"""
-    global _builtin, _override, _override_loaded
+    global _builtin, _override, _invalid_override, _override_loaded, _generation
     with _lock:
+        _generation += 1
         _builtin = None
         _override = None
+        _invalid_override = None
         _override_loaded = False
 
 
@@ -128,7 +226,9 @@ def _merged() -> dict:
     over = _read_override()
     if not over:
         return base
-    versions = list(base.get('versions') or []) + list(over.get('versions') or [])
+    versions = list(base.get('versions') or []) + [
+        {**v, 'overridden': True} for v in (over.get('versions') or [])
+    ]
     versions.sort(key=lambda v: str(v.get('effective_from') or ''))
     # 只改价格的版本可以只写 `models`：峰谷时段、工作日、节假日这些「规则」
     # 从更早的版本继承下来。否则管理员在面板里只改单价，新版本就会因为缺少
@@ -169,7 +269,13 @@ def version_for(ts: float | None = None) -> dict | None:
     for v in _merged().get('versions') or []:
         if str(v.get('effective_from') or '') <= day:
             chosen = v
-    return dict(chosen) if chosen else None
+    if not chosen:
+        return None
+    # 后增模型的参考日期独立于整份价目。只过滤本次快照，保留原始版本和用户覆盖表。
+    return {**chosen, 'models': {
+        key: model for key, model in (chosen.get('models') or {}).items()
+        if isinstance(model, dict) and str(model.get('effective_from') or '') <= day
+    }}
 
 
 def _local_date(ts: float | None = None) -> str:
@@ -283,7 +389,8 @@ def unit_prices(model: str | None, ts: float | None = None) -> dict | None:
         'output': out,
         'peak': peak,
         'band': band,
-        'version': str(version.get('effective_from') or ''),
+        'version': max(str(version.get('effective_from') or ''),
+                       str(table.get('effective_from') or '')),
         'model': key,
         'currency': currency(),
     }
@@ -299,6 +406,15 @@ def cost_of(model: str | None,
     prices = unit_prices(model, ts)
     if not prices:
         return None
+    return cost_with_prices(prices, prompt_tokens, completion_tokens, cache_hit, cache_miss)
+
+
+def cost_with_prices(prices: dict,
+                     prompt_tokens: int | None,
+                     completion_tokens: int | None,
+                     cache_hit: int | None = None,
+                     cache_miss: int | None = None) -> float:
+    """按已选好的单价计算单次费用，重建统计时可复用同小时、同模型的单价。"""
     pt = max(0, int(prompt_tokens or 0))
     ct = max(0, int(completion_tokens or 0))
     hit = max(0, int(cache_hit or 0)) if cache_hit is not None else 0
@@ -337,7 +453,7 @@ def describe(ts: float | None = None) -> dict:
             'peak_windows': v.get('peak_windows') or [],
             'peak_days': v.get('peak_days') or [],
             'holiday_years': sorted((v.get('holidays') or {}).keys()),
-            'overridden': bool(over and v in (over.get('versions') or [])),
+            'overridden': bool(v.get('overridden')),
         }
         try:
             verified = datetime.strptime(item['verified_at'], '%Y-%m-%d').replace(tzinfo=_TZ)
@@ -345,18 +461,22 @@ def describe(ts: float | None = None) -> dict:
         except Exception:  # noqa: BLE001
             item['age_days'] = None
         out_versions.append(item)
+        # 同一天覆盖版排在内置版之后。不要把将来的版本提前显示为当前价目。
+        if active and item['effective_from'] == active.get('effective_from'):
+            active.update(age_days=item['age_days'], overridden=item['overridden'],
+                          holiday_years=item['holiday_years'])
     return {
         'currency': currency(),
         'money_unit': MONEY_UNIT,
         'versions': out_versions,
         'active': active,
         'is_peak_now': is_peak(ts),
-        'override': over,
-        'has_override': bool(over),
+        'override': over or _invalid_override,
+        'has_override': bool(over or _invalid_override),
+        'override_invalid': bool(_invalid_override),
         'missing_holiday_years': missing_holiday_years(ts),
         # 价目表超过这个天数没核对过就在界面上标黄，避免悄悄用旧价算下去
         'stale_after_days': 90,
         'aliases': merged.get('model_aliases') or {},
-        'priced_models': sorted({m for v in merged.get('versions') or []
-                                 for m in (v.get('models') or {})}),
+        'priced_models': sorted((active or {}).get('models') or {}),
     }

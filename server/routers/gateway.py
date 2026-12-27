@@ -743,6 +743,7 @@ def _account_fields(resp: object) -> dict:
             'account_expected': getattr(resp, 'wb_group_account', None) is None}
 
 
+@db.recording_usage()
 def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False) -> None:
     """记录调用日志与用量。
 
@@ -844,7 +845,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
                 # 「整段输入按未命中价」，长对话会高估好几倍。
                 db.bump_usage(key['id'], model_clean, pt, ct, credit, realm=realm,
                               cache_hit=cache_hit, cache_miss=cache_miss,
-                              ts=log_ts)
+                              ts=log_ts, mapped_model=mapped_clean)
         except Exception as exc:  # noqa: BLE001
             logger.warning('累计用量失败（不影响请求）: %s', exc)
 

@@ -483,6 +483,7 @@ def _video_read_timeout(body: dict) -> float:
     return max(timeout, wait + 30.0)
 
 
+@db.recording_usage()
 def _settle_video(*, key: dict, ip: str, model: str, mapped: str, task_id: str,
                   task_status: str, status: int, latency: int, ua: str | None,
                   usage: dict, error: str | None = None, account: str | None = None) -> None:
@@ -500,6 +501,7 @@ def _settle_video(*, key: dict, ip: str, model: str, mapped: str, task_id: str,
         if row:
             model = row['model'] or model
             mapped = row['mapped_model'] or mapped
+        model, mapped = db._clean(model, 128), db._clean(mapped, 128)
         claimed = db.settle_video_request_log(
             key_id=key['id'], ip=ip, model=model, mapped_model=mapped, task_id=task_id,
             task_status=task_status, status=status, latency_ms=latency, ua=ua,
@@ -514,13 +516,14 @@ def _settle_video(*, key: dict, ip: str, model: str, mapped: str, task_id: str,
             # token/credit，请求数不重复加。
             if not (pt or ct or credit):
                 return
-            if not db.enrich_video_request_log_usage(key['id'], task_id, pt, ct, credit):
+            delta = db.enrich_video_request_log_usage(key['id'], task_id, pt, ct, credit)
+            if delta is None:
                 return
+            ts, pt, ct, credit = delta
         total = pt + ct
         keysvc.touch(key, ip, total, credit)
-        db.bump_usage(key['id'], db._clean(mapped or model, 128), pt, ct, credit,
-                      realm=db.realm_of_model(db._clean(mapped or model, 128)), ts=ts,
-                      count_request=count_request)
+        db.bump_usage(key['id'], model, pt, ct, credit, mapped_model=mapped,
+                      realm=db.realm_of_model(mapped or model), ts=ts, count_request=count_request)
     except Exception as exc:  # noqa: BLE001
         logger.warning('补记视频任务用量失败（不影响请求）: %s', exc)
 
