@@ -22,8 +22,10 @@ router = APIRouter(prefix='/api/system', tags=['system'])
 # 更新器会把状态文件的字段合并到进度里。只读响应只挑选界面需要的字段，
 # 避免旧版本或将来新增的诊断数据（进程号、路径、命令输出等）一起透出。
 _VIEWER_UPDATE_FIELDS = (
-    'available', 'running', 'ok', 'step', 'version', 'updater_found', 'upstream_id',
-    'in_container', 'can_update_upstream', 'started_at', 'finished_at', 'duration',
+    'available', 'running', 'ok', 'restart_required', 'version_mismatch', 'step',
+    'version', 'updater_found', 'upstream_id',
+    'in_container', 'can_update_upstream', 'upstream_self_managed',
+    'started_at', 'finished_at', 'duration',
 )
 
 

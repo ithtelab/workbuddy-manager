@@ -193,7 +193,8 @@ def check_due(cfg: dict, state: dict, now: float) -> bool:
 
 
 def decide(cfg: dict, check: dict, *, hour: int, running: bool, state: dict,
-           now: float, docker_ok: bool, busy: bool = False) -> tuple[str, str, str]:
+           now: float, docker_ok: bool, busy: bool = False,
+           restart_version: str = '') -> tuple[str, str, str]:
     """根据一次检测结果决定动作。返回 (action, target, reason)。
 
     action：
@@ -211,6 +212,8 @@ def decide(cfg: dict, check: dict, *, hour: int, running: bool, state: dict,
         return 'wait', '', f'发现 {latest}，但发布产物还没就位'
     if running:
         return 'wait', '', '已有更新任务正在执行'
+    if restart_version and restart_version.lstrip('vV') == latest.lstrip('vV'):
+        return 'wait', '', f'{latest} 已安装，等待手动重启管理端'
     if (state.get('last_attempt_version') == latest
             and now - float(state.get('last_attempt_at') or 0) < RETRY_SAME_VERSION_SECONDS):
         return 'wait', '', f'{latest} 上次自动更新未成功，24 小时内不再自动重试'
@@ -284,10 +287,13 @@ def run_once(now: float | None = None, *, force: bool = False) -> dict:
         failed = bool(manager.get('error') or manager.get('stale'))
         state['next_check_at'] = now + (
             ERROR_RETRY_SECONDS if failed else cfg['interval_hours'] * 3600)
-    running = bool(updater.read_status().get('running'))
+    status = updater.read_status()
+    # 即使距安装已过一天或安装由管理员手动发起，也不要再触发同一版的重启。
+    restart_version = str(status.get('target_version') or '') if status.get('restart_required') else ''
     hour = time.localtime(now).tm_hour
     action, target, reason = decide(
-        cfg, check, hour=hour, running=running, state=state, now=now,
+        cfg, check, hour=hour, running=bool(status.get('running')), state=state, now=now,
+        restart_version=restart_version,
         docker_ok=updater.can_control_docker() if cfg['target'] == 'auto' else False,
         busy=_tasks_busy())
 

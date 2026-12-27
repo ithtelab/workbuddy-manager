@@ -97,7 +97,7 @@ class UpdateEndToEndTest(unittest.TestCase):
 
     def _make_release(self, name: str, *, version: str = '9.9.9',
                       deploy_diff: bool = True,
-                      upstream: bool = False) -> tuple[Path, str]:
+                      upstream: bool = False, upstream_id: str = '') -> tuple[Path, str]:
         """打一个真实发布包，返回 (tar.gz, 'sha256:…') —— 摘要是发布页会给的那份。"""
         stage = Path(tempfile.mkdtemp(dir=self.dir)) / f'workbuddy-manager-v{version}'
         (stage / 'server').mkdir(parents=True)
@@ -123,6 +123,8 @@ class UpdateEndToEndTest(unittest.TestCase):
                 'services:\n  wb2api:\n    build: .\n    ports:\n      - "7863:7863"\n',
                 encoding='utf-8')
             (stage / 'upstream' / 'VERSION.txt').write_text('from-package\n', encoding='utf-8')
+            if upstream_id:
+                (stage / 'upstream' / '.upstream-id').write_text(upstream_id, encoding='utf-8')
 
         pkg = Path(tempfile.mkdtemp(dir=self.dir)) / f'workbuddy-manager-v{version}.tar.gz'
         subprocess.run(['tar', 'czf', str(pkg), '-C', str(stage.parent), stage.name],
@@ -515,6 +517,99 @@ class UpdateEndToEndTest(unittest.TestCase):
         rep = _Rep()
         mod.update_manager(rep)   # 不应抛
         self.assertIn('当前已是最新版本', rep.text())
+
+    def test_host_install_and_restart_outcomes(self) -> None:
+        """#595：真实换包并核验退出码、终态。仅服务命令和依赖安装使用替身。"""
+        pkg, digest = self._make_release('openrc', upstream=True, upstream_id='a' * 64)
+        rc = ['rc-service', 'workbuddy-manager', 'restart']
+        systemd = ['systemctl', 'restart', 'workbuddy-web']
+        for cmd, outcome, mode in [(rc, 0, 'native'), (rc, 1, 'native'),
+                                   (rc, PermissionError('denied'), 'native'),
+                                   (systemd, 127, 'systemd'), (None, None, 'native')]:
+            with self.subTest(cmd=cmd, outcome=outcome):
+                inst = self._make_install('openrc')
+                up = self._make_upstream_dir('openrc')
+                mod = self._load(inst, WB_RUN_MODE='host', WB2API_MODE=mode, WB_UPSTREAM_DIR=up)
+                self._wire_release(mod, pkg, digest)
+                mod.install_requirements = mock.Mock()
+                mod.update_upstream = mock.Mock(side_effect=AssertionError('不应对自管上游执行更新'))
+                # 只替换脚本持有的 os，避免修改全局 os.name 影响 Windows 上的 pathlib。
+                mod.os = mock.Mock(wraps=os)
+                mod.os.name = 'posix'
+                mod.os.environ = os.environ
+                mod._host_restart_command = lambda: cmd
+                calls = []
+
+                def restart(argv, **kwargs):
+                    calls.append(argv)
+                    state = json.loads(mod.STATUS_FILE.read_text(encoding='utf-8'))
+                    self.assertTrue(state['restart_required'], '命令可能终止更新器，执行前必须落盘')
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome, ''
+
+                mod.run = restart
+                with mock.patch.object(sys, 'argv', ['update.py', '--target', 'manager']):
+                    code = mod.main()
+                self.assertEqual(calls, [cmd] if cmd else [])
+                state = json.loads(mod.STATUS_FILE.read_text(encoding='utf-8'))
+                self.assertEqual((inst / '.version').read_text().strip(), 'v9.9.9')
+                self.assertFalse(state['running'])
+                self.assertTrue(state['ok'])
+                self.assertEqual(state['restart_required'], outcome != 0)
+                self.assertEqual(code, 0 if outcome == 0 else 2)
+                logs = '\n'.join(e['text'] for e in state['logs'])
+                self.assertIn('保留自管上游', logs)
+                mod.update_upstream.assert_not_called()
+                if code == 2:
+                    self.assertIn('等待手动重启', state['step'])
+                    self.assertNotIn('更新失败', logs)
+                    self.assertNotIn('服务已重启', logs)
+                    if cmd:
+                        self.assertIn('手动执行：' + ' '.join(cmd), logs)
+                if cmd != systemd:
+                    self.assertNotIn('systemctl restart', logs)
+
+    def test_docker_manager_still_syncs_different_upstream(self) -> None:
+        inst = self._make_install('docker-sync')
+        pkg, digest = self._make_release('docker-sync', upstream=True, upstream_id='a' * 64)
+        mod = self._load(inst, WB_RUN_MODE='host', WB2API_MODE='docker',
+                         WB_UPSTREAM_DIR=self._make_upstream_dir('docker-sync'))
+        mod.update_upstream = mock.Mock()
+        with mock.patch.dict(os.environ, {'WB_SYNC_UPSTREAM': '1'}):
+            ok, rep = self._run_update(mod, pkg, digest)
+        self.assertTrue(ok, rep.text())
+        mod.update_upstream.assert_called_once_with(rep)
+
+    def test_retry_pending_release_only_restarts_service(self) -> None:
+        inst = self._make_install('pending')
+        pkg, digest = self._make_release('pending', version='1.0.0')
+        mod = self._load(inst, WB_RUN_MODE='openrc')
+        self._wire_release(mod, pkg, digest, '1.0.0')
+        mod._release_root = mock.Mock(side_effect=AssertionError('已安装，不得重复下载'))
+        mod.os = mock.Mock(wraps=os)
+        mod.os.environ = os.environ
+        mod.os.name = 'posix'
+        mod.restart_service = mock.Mock(return_value=False)
+        rep = _Rep()
+        with mock.patch.dict(os.environ, {'WB_UPDATE_RUNNING_VERSION': '0.9.0'}):
+            mod.update_manager(rep)
+        mod.restart_service.assert_called_once_with(rep)
+        self.assertTrue(rep.state['restart_required'])
+        self.assertNotIn('当前已是最新版本', rep.text())
+
+    def test_explicit_upstream_target_rejected_before_writing_native_tree(self) -> None:
+        for target in ('upstream', 'both'):
+            inst = self._make_install('self-managed')
+            mod = self._load(inst, WB2API_MODE='native')
+            mod._release_root = mock.Mock(side_effect=AssertionError('不应下载或解压'))
+            with mock.patch.object(sys, 'argv', ['update.py', '--target', target]):
+                self.assertEqual(mod.main(), 1)
+            mod._release_root.assert_not_called()
+            state = json.loads(mod.STATUS_FILE.read_text(encoding='utf-8'))
+            self.assertFalse(state['ok'])
+            self.assertTrue(any('--target manager' in row['text'] for row in state['logs']))
+            self.assertEqual((inst / '.version').read_text().strip(), 'v1.0.0')
 
     def test_fallback_path_refuses_without_digest(self) -> None:
         """拿不到发布页摘要（免 API 的回退路径）时默认拒绝安装。

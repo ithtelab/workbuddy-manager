@@ -73,6 +73,7 @@ UPSTREAM_DIR = Path(os.environ.get('WB_UPSTREAM_DIR') or '/opt/workbuddy2api')
 UPSTREAM_PORT = int(os.environ.get('WB_UPSTREAM_PORT') or 7863)
 # 上游容器名（与上游 compose 的 container_name 一致；面板侧 WB2API_CONTAINER 同名）
 UPSTREAM_CONTAINER = os.environ.get('WB2API_CONTAINER') or 'workbuddy2api'
+WB2API_MODE = (os.environ.get('WB2API_MODE') or '').strip().lower() or 'docker'
 MANAGER_PORT = int(os.environ.get('WB_MANAGER_PORT') or 7864)
 MANAGER_REPO = os.environ.get('WB_MANAGER_REPO') or 'ithtelab/workbuddy-manager'
 
@@ -258,15 +259,17 @@ def is_mirrored(url: str) -> bool:
     return bool(GITHUB_MIRROR) and bool(url) and url.startswith(GITHUB_MIRROR)
 
 
-SERVICE_NAME = os.environ.get('WB_SERVICE_NAME') or 'workbuddy-web'
+# 空值表示自动选服务名。不能提前填 systemd 的默认名，OpenRC 的服务可能叫
+# workbuddy-manager。显式指定的服务名无论如何都不回退到其他服务。
+SERVICE_NAME = (os.environ.get('WB_SERVICE_NAME') or '').strip()
 DATA_DIR = Path(os.environ.get('WB_DATA_DIR') or INSTALL_DIR / 'data')
 STATUS_FILE = Path(os.environ.get('WB_UPDATE_STATUS') or DATA_DIR / 'update-status.json')
-# 运行形态：systemd（宿主机安装）或 docker（容器内运行）。
+# 运行形态：宿主机（systemd、OpenRC 等）或 docker（容器内运行）。
 #
 # 为什么必须区分「重启方式」：容器里没有 systemd，`systemctl restart` 只会失败。
 # 容器自身的重启必须由**外部**（compose 的 restart 策略）完成——容器里无法重启
 # 自己，这是 Docker 的模型决定的，不是缺功能。
-# 取 auto：能探测到容器就按容器处理，否则按 systemd。
+# 取 auto：识别容器后再探测宿主机的服务管理器。
 RUN_MODE = (os.environ.get('WB_RUN_MODE') or 'auto').strip().lower()
 
 STEP_TIMEOUT = int(os.environ.get('WB_UPDATE_STEP_TIMEOUT') or 900)
@@ -828,6 +831,11 @@ def update_upstream(rep: Reporter) -> None:
     部署，包内 `upstream/` 都是唯一更新源。管理端与上游共用同一次下载与
     解压（`--target both` 不会下两遍）。
     """
+    if WB2API_MODE != 'docker':
+        # 与面板一致：上游同步会直接写入源码并重建 Docker 容器。自管上游
+        # 的目录可能就是正在运行的安装目录，连提前拷贝源码也不允许。
+        raise RuntimeError('上游由宿主机自行管理，请手动更新上游。'
+                           '仅更新管理端请使用 --target manager。')
     rep.step('同步随包上游')
 
     new_root, _info = _release_root(rep)
@@ -1833,7 +1841,14 @@ def update_manager(rep: Reporter) -> None:
 
     current = read_local_version()
     if not info.get('local_package') and current and tag and current == tag.lstrip('v'):
-        rep.log(f'当前已是最新版本（{tag}）')
+        running = os.environ.get('WB_UPDATE_RUNNING_VERSION', '').strip().lstrip('vV')
+        if running and running != '0.0.0' and running != current:
+            # 上次已换包但服务没能重启。面板再次请求同一版本时只重试
+            # 重启，不能因为磁盘版本相同就清掉待重启提示。
+            rep.log(f'管理端已安装 {tag}，仍在运行 v{running}，重试重启服务')
+            _restart_after_install(rep)
+        else:
+            rep.log(f'当前已是最新版本（{tag}）')
         return
     if info.get('local_package'):
         # 离线包是用户**显式指定**的：即使版本号与当前相同也继续装（重装/修复
@@ -1862,7 +1877,10 @@ def update_manager(rep: Reporter) -> None:
     except OSError:
         pass
     if new_up_id and new_up_id != local_up_id:
-        if os.environ.get('WB_SYNC_UPSTREAM', '').strip() == '0':
+        if WB2API_MODE != 'docker':
+            rep.log('随包上游标识与本机不一致或本机标识缺失。保留自管上游，'
+                    '请按原部署方式检查并手动更新上游。', 'warn')
+        elif os.environ.get('WB_SYNC_UPSTREAM', '').strip() == '0':
             rep.log('本次发布包含上游更新，但 WB_SYNC_UPSTREAM=0：只更新面板，'
                     '上游保持现状。', 'warn')
         else:
@@ -1976,17 +1994,33 @@ def update_manager(rep: Reporter) -> None:
     # 拿旧 latest 跟新版本比较，出现「v1.0.5 → v1.0.4」这类把降级当更新的提示，
     # 也会让刚发布的新版本最长 6 小时才被发现。
     _clear_version_cache(rep)
+    _restart_after_install(rep)
 
+
+def _restart_after_install(rep: Reporter) -> None:
     # 先把终态落盘，再重启：systemd 默认 KillMode=control-group，restart 会连同
     # 本进程一起终止（start_new_session 只脱离终端会话，并未脱离 service 的 cgroup），
     # 若等重启之后再写状态就永远写不到了。容器形态同样会终止本进程（交给编排层拉起）。
+    container = in_container()
+    host_service = not container and os.name != 'nt'
+    if host_service:
+        # 此时只确定安装成功。先记待重启，服务管理器若连同更新进程一起
+        # 杀掉，新进程会核对运行版本再清掉这条提示（#595）。
+        rep.state.update(restart_required=True, restart_requested_at=time.time(),
+                         step='新代码已就位，等待服务重启')
     rep.finish(True)
-    if in_container():
+    if container:
         # 容器：置退出标记后结束自己，由 compose 的 restart 策略用新代码拉起。
         # 不能只 return——那时更新进程会正常退出，而**管理端主进程仍在跑旧代码**
         # （它是另一个进程），结果是「更新完成」但界面还是旧版。
         _exit_for_restart(rep)
-    restart_service(rep)
+    restarted = restart_service(rep)
+    if host_service:
+        if restarted:
+            rep.state['restart_required'] = False
+            rep.step('更新完成（服务已重启）')
+        else:
+            rep.step('新代码已就位，等待手动重启')
 
 
 def in_container() -> bool:
@@ -1997,7 +2031,7 @@ def in_container() -> bool:
     """
     if RUN_MODE in ('docker', 'container'):
         return True
-    if RUN_MODE in ('systemd', 'host'):
+    if RUN_MODE in ('systemd', 'openrc', 'host'):
         return False
     if Path('/.dockerenv').exists():
         return True
@@ -2010,43 +2044,59 @@ def in_container() -> bool:
     return False
 
 
-def restart_service(rep: Reporter) -> None:
-    """重启使新代码生效。
+def _host_restart_command() -> list[str] | None:
+    """为宿主机选一条可执行的重启命令，不猜测其他服务名或跨管理器重试。"""
+    # 服务名会用于 /etc/init.d/ 路径、命令参数和管理员可复制的日志。
+    if SERVICE_NAME and not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.@:+-]*', SERVICE_NAME):
+        return None
+    # Alpine 也可能安装了 systemctl 兼容工具，仅 PATH 里有命令不代表在用 systemd。
+    if RUN_MODE == 'systemd' or (RUN_MODE != 'openrc' and os.path.isdir('/run/systemd/system')):
+        if shutil.which('systemctl'):
+            return ['systemctl', 'restart', SERVICE_NAME or 'workbuddy-web']
+        return None
 
-    两种运行形态的重启方式**本质不同**，必须分开处理：
+    # 守护进程的 PATH 可能不含 /sbin。
+    rc = next((cmd for cmd in ('rc-service', '/sbin/rc-service', '/usr/sbin/rc-service')
+               if shutil.which(cmd)), None)
+    if rc:
+        for name in ([SERVICE_NAME] if SERVICE_NAME else ['workbuddy-manager', 'workbuddy-web']):
+            script = f'/etc/init.d/{name}'
+            if os.path.isfile(script) and os.access(script, os.X_OK):
+                return [rc, name, 'restart']
+    return None
 
-      * systemd（宿主机安装）：`systemctl restart`。注意该操作会连同本更新进程
-        一起终止（systemd 默认 KillMode=control-group），所以**必须先写好终态**
-        （调用方已 rep.finish(True) 在前）。
-      * 容器：**无法自我重启**——容器里没有 systemd，也不能重启自己所在的容器
-        （除非挂载了 docker.sock，而那等于把宿主 root 权限交给容器，是更糟的
-        选择）。容器由 compose 的 `restart: unless-stopped` 策略在进程退出后
-        自动拉起，因此这里的做法是**主动结束进程**，让编排层把新代码加载起来。
 
-    所以容器形态下这里不是"失败"，而是"交给外部"——日志要写清楚，否则用户会
-    以为更新没生效。
-    """
+def restart_service(rep: Reporter) -> bool:
+    """返回宿主机重启命令是否成功。容器与 Windows 沿用各自的启动方式。"""
     if in_container():
         rep.log('检测到容器环境：新代码已就位，正在退出进程以便容器重启策略拉起…')
         rep.log('（容器无法自我重启；compose 的 restart 策略会在进程退出后')
         rep.log('  用新代码重新启动。若长时间未恢复，请在宿主机执行：')
         rep.log('  docker compose restart workbuddy-manager）')
-        return
+        return False
     if os.name == 'nt':
         # Windows 原生部署（deploy/windows-native）：没有 systemd，也不该在这里
         # 报一次「systemctl 重启失败」——那时新代码其实已经就位，用户看到的却是一次
         # 失败的更新（还可能去查一个 Windows 上根本不存在的服务）。如实说明怎么做。
         rep.log('Windows 原生部署：新代码已就位。请关闭当前面板窗口，'
                 '重新执行启动脚本（start-workbuddy-manager.cmd）。')
-        return
-    rc, _ = run(['systemctl', 'restart', SERVICE_NAME], rep=rep, check=False)
+        return False
+    cmd = _host_restart_command()
+    if cmd is None:
+        rep.log('未找到可用的管理端服务。请按原启动方式手动重启管理端，'
+                '并检查 WB_RUN_MODE 与 WB_SERVICE_NAME。', 'warn')
+        return False
+    try:
+        rc, _ = run(cmd, rep=rep, check=False)
+    except OSError as exc:
+        rep.log(f'无法启动重启命令（{exc}）。请在服务器上手动执行：{" ".join(cmd)}', 'warn')
+        return False
     if rc != 0:
-        # 服务降权为专用账号后，没有 polkit 授权的机器上会走到这里：
-        # 新代码已落盘，只差重启这一步，所以提示必须给出可直接照做的命令。
-        raise RuntimeError(
-            f'重启服务失败（systemctl 返回 {rc}）。新代码已就位，'
-            f'请在服务器上手动执行：systemctl restart {SERVICE_NAME}')
+        rep.log(f'自动重启未完成（{cmd[0]} 返回 {rc}）。'
+                f'请在服务器上手动执行：{" ".join(cmd)}', 'warn')
+        return False
     rep.log('服务已重启')
+    return True
 
 
 # 等待 PID 1 退出的上限。uvicorn 的 --timeout-graceful-shutdown 设为 20 秒，
@@ -2214,6 +2264,10 @@ def main() -> int:
         # 解压出来的发布包活到本次更新结束（两条路径共用），在这里回收
         _cleanup_release_cache()
 
+    if ok and rep.state.get('restart_required'):
+        rep.log('安装已完成，手动重启管理端后生效', 'warn')
+        rep.finish(True)
+        return 2
     rep.log('更新完成' if ok else '更新未完成，请检查上方日志')
     rep.finish(ok)
     return 0 if ok else 1

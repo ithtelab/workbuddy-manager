@@ -405,10 +405,65 @@ class RestartStepOnWindows(unittest.TestCase):
                       '没有告诉 Windows 用户「新代码已就位，重启面板即可」')
 
     def test_posix_still_restarts_via_systemd(self) -> None:
-        text, calls = self._run_restart(in_container=False, nt=False)
-        self.assertEqual(calls, [('systemctl', 'restart', worker.SERVICE_NAME)],
-                         'POSIX 分支被改坏了：不再走 systemctl')
+        with mock.patch.object(worker, 'RUN_MODE', 'auto'), \
+             mock.patch.object(worker, 'SERVICE_NAME', ''), \
+             mock.patch.object(worker.os.path, 'isdir', return_value=True), \
+             mock.patch.object(worker.shutil, 'which', return_value='/usr/bin/systemctl'):
+            text, calls = self._run_restart(in_container=False, nt=False)
+        self.assertEqual(calls, [('systemctl', 'restart', 'workbuddy-web')])
         self.assertIn('已重启', text)
+
+
+class HostRestartCommand(unittest.TestCase):
+    """#595：宿主机探测只选有根据的服务，不调用本机的任何服务管理器。"""
+
+    def _command(self, *, mode='auto', name='', systemd=False, tools=('rc-service',),
+                 scripts=('workbuddy-manager',), executable=True):
+        files = {f'/etc/init.d/{s}' for s in scripts}
+        with mock.patch.object(worker, 'RUN_MODE', mode), \
+             mock.patch.object(worker, 'SERVICE_NAME', name), \
+             mock.patch.object(worker.os.path, 'isdir', return_value=systemd), \
+             mock.patch.object(worker.os.path, 'isfile', side_effect=files.__contains__), \
+             mock.patch.object(worker.os, 'access', return_value=executable), \
+             mock.patch.object(worker.shutil, 'which', side_effect=tools.__contains__):
+            return worker._host_restart_command()
+
+    def test_openrc_auto_and_host(self):
+        for mode in ('auto', 'host'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self._command(mode=mode, tools=('rc-service', 'systemctl')),
+                                 ['rc-service', 'workbuddy-manager', 'restart'])
+        self.assertEqual(self._command(scripts=('workbuddy-web',)),
+                         ['rc-service', 'workbuddy-web', 'restart'])
+        self.assertEqual(self._command(tools=('/sbin/rc-service',)),
+                         ['/sbin/rc-service', 'workbuddy-manager', 'restart'])
+
+    def test_active_systemd_and_explicit_overrides(self):
+        tools = ('systemctl', 'rc-service')
+        self.assertEqual(self._command(systemd=True, tools=tools),
+                         ['systemctl', 'restart', 'workbuddy-web'])
+        self.assertEqual(self._command(mode='systemd', tools=tools, name='wb@team.service'),
+                         ['systemctl', 'restart', 'wb@team.service'])
+        self.assertEqual(self._command(mode='openrc', systemd=True, tools=tools,
+                                       name='wb-local', scripts=('wb-local', 'workbuddy-manager')),
+                         ['rc-service', 'wb-local', 'restart'])
+        with mock.patch.object(worker, 'RUN_MODE', 'openrc'), \
+             mock.patch.dict(os.environ, {'WB_RUN_MODE': 'openrc'}), \
+             mock.patch.object(pathlib.Path, 'exists', return_value=True):
+            self.assertFalse(updater.in_container())
+            self.assertFalse(worker.in_container())
+
+    def test_missing_service_or_tool_cannot_restart_another_service(self):
+        self.assertIsNone(self._command(name='missing'))
+        self.assertIsNone(self._command(scripts=()))
+        self.assertIsNone(self._command(executable=False))
+        self.assertIsNone(self._command(tools=()))
+        self.assertIsNone(self._command(mode='openrc', tools=('systemctl',)))
+        self.assertIsNone(self._command(mode='systemd', tools=('rc-service',)))
+        for name in ('../invalid', '--help', 'invalid name', 'bad;name'):
+            with self.subTest(name=name):
+                self.assertIsNone(self._command(name=name, scripts=(name,)))
+                self.assertIsNone(self._command(name=name, systemd=True, tools=('systemctl',)))
 
 
 class ClearStatusTest(unittest.TestCase):
@@ -455,6 +510,16 @@ class ClearStatusTest(unittest.TestCase):
         self.assertFalse(ok, '更新进行中却允许清除')
         self.assertIn('进行中', msg)
         self.assertTrue(updater.STATUS_FILE.exists(), '被拒绝时不该动状态文件')
+
+    def test_waiting_for_restart_keeps_state_until_service_recovers(self) -> None:
+        updater.STATUS_FILE.write_text('{"ok":true,"running":false,"restart_required":true}',
+                                       encoding='utf-8')
+        updater.LOG_FILE.write_text('restart instructions', encoding='utf-8')
+        ok, msg = updater.clear_status()
+        self.assertFalse(ok)
+        self.assertIn('重启', msg)
+        self.assertTrue(updater.STATUS_FILE.is_file())
+        self.assertTrue(updater.LOG_FILE.is_file())
 
     def test_stale_lock_does_not_block_clearing(self) -> None:
         """崩溃遗留的死 pid 锁不该拦住清除（那正是最需要清的现场）。"""

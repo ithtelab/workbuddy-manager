@@ -184,6 +184,36 @@ class RunOnceTest(unittest.TestCase):
         self.check_mock.assert_called_with(force=False)
         self.start_mock.assert_called_once_with('manager')
 
+    def test_installed_version_waits_for_restart_even_after_retry_delay(self) -> None:
+        self.settings[autoupdate.CONFIG_KEY] = _cfg()
+        now = self._now_at_hour(4)
+        self.settings[autoupdate.STATE_KEY] = {
+            'last_attempt_version': 'v9.9.9', 'last_attempt_at': now - 25 * 3600,
+        }
+        autoupdate.updater.read_status.return_value = {
+            'ok': True, 'restart_required': True, 'target_version': '9.9.9',
+        }
+        state = autoupdate.run_once(now)
+        self.start_mock.assert_not_called()
+        self.assertEqual(state['last_action'], 'wait')
+        self.assertIn('等待手动重启', state['last_message'])
+        # 新进程已加载目标版，应恢复正常巡检。
+        autoupdate.updater.current_version.return_value = 'v9.9.9'
+        autoupdate.updater.read_status.return_value = {'ok': True, 'restart_required': False}
+        self.check_mock.return_value = _check(has_update=False)
+        state = autoupdate.run_once(now + 300)
+        self.assertEqual(state['last_action'], 'none')
+        self.assertEqual(state['pending_version'], '')
+        self.start_mock.assert_not_called()
+
+    def test_older_pending_version_does_not_block_newer_release(self) -> None:
+        self.settings[autoupdate.CONFIG_KEY] = _cfg()
+        autoupdate.updater.read_status.return_value = {
+            'ok': True, 'restart_required': True, 'target_version': '9.9.8',
+        }
+        autoupdate.run_once(self._now_at_hour(4))
+        self.start_mock.assert_called_once_with('manager')
+
     def test_failed_check_retries_in_an_hour_not_after_interval(self) -> None:
         # 间隔最大 168 小时：一次网络抖动不能让自动更新停摆一周。
         self.settings[autoupdate.CONFIG_KEY] = _cfg(interval_hours=168)
