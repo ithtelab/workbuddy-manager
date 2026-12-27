@@ -137,7 +137,9 @@ class RestartBehaviorTest(unittest.TestCase):
             def __init__(self): self.lines = []
             def log(self, m, level='info'): self.lines.append((level, m))
 
-        with mock.patch.object(mod, 'run', side_effect=lambda cmd, **k: (calls.append(cmd), (0, ''))[1]):
+        # 测试指定的是有 systemctl 的宿主机，执行测试的系统也可能是 Alpine。
+        with mock.patch.object(mod.shutil, 'which', return_value='/usr/bin/systemctl'), \
+             mock.patch.object(mod, 'run', side_effect=lambda cmd, **k: (calls.append(cmd), (0, ''))[1]):
             mod.restart_service(Rep())
         if os.name == 'nt':
             # Windows 没有 systemd，宿主形态在这里走的是 Windows 分支（如实提示

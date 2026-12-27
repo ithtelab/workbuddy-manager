@@ -45,6 +45,8 @@ services:
       WB_DATA_DIR: /opt/workbuddy/manager
       WB_AUTH_DIR: /opt/workbuddy/workbuddy2api/auths
       WB_UPSTREAM_CONFIG: /opt/workbuddy/workbuddy2api/config.json
+      # 上游挂载整个 /conf 目录，代理线路表靠热加载生效，无需管理端访问 Docker。
+      WB2API_CONFIG_MOUNT: directory
       # 用**服务名**而不是 host.docker.internal：两个容器在同一个 compose 网络里，
       # 服务名就是稳定地址，也不依赖宿主端口是否发布。
       WB2API_BASE: http://workbuddy2api:7863

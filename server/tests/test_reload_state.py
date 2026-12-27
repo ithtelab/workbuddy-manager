@@ -17,12 +17,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _ROOT = Path(__file__).resolve().parents[2]
 _WEB = _ROOT / 'web'
@@ -35,6 +37,45 @@ _VERIFY = _ROOT / 'dev' / 'verify_state_honesty.mjs'
 
 _NODE = shutil.which('node')
 _MIN_MAJOR = 22
+
+
+class ReloadApiTest(unittest.TestCase):
+    def test_private_restart_details_are_restricted(self) -> None:
+        from server.routers import settings
+
+        raw = {'last_ok': False, 'last_message': '/srv/example http://user:secret@host:8080'}
+        with patch.object(settings.reload, 'state', return_value=raw):
+            viewer = settings.reload_state({'role': 'viewer'})
+            admin = settings.reload_state({'role': 'admin'})
+        self.assertEqual(viewer, {'last_ok': False, 'last_message': ''})
+        self.assertEqual(admin['last_message'], '/srv/example http://***@host:8080')
+
+    def test_save_uses_actual_service_and_does_not_schedule_impossible_restart(self) -> None:
+        from server.routers import settings as st
+
+        for mode in ('native', 'systemd', 'docker'):
+            with self.subTest(mode=mode), patch.object(st.config, 'WB2API_MODE', mode), \
+                    patch.object(st.updater, 'can_control_docker', return_value=False) as docker, \
+                    patch.object(st.wb2api, 'save_upstream_config', return_value={}), \
+                    patch.object(st.security, 'audit') as audit, \
+                    patch.object(st, 'client_ip', return_value='127.0.0.1'), \
+                    patch.object(st.reload, 'request_restart', return_value=True) as restart:
+                result = asyncio.run(st.save_upstream(
+                    {'reasoning_as_content': True, 'unexpected': 'private-value'},
+                    None, {'role': 'admin'}))
+                self.assertNotIn('private-value', audit.call_args.args[-1])
+                self.assertIn('reasoning_as_content=True', audit.call_args.args[-1])
+                if mode == 'docker':
+                    docker.assert_called_once()
+                    restart.assert_not_called()
+                    self.assertFalse(result['reload_scheduled'])
+                    self.assertIn('docker compose', result['reload_hint'])
+                else:
+                    docker.assert_not_called()
+                    restart.assert_called_once()
+                    self.assertTrue(result['reload_scheduled'])
+                    self.assertNotIn('reload_hint', result)
+
 
 # 组件里扫出的文案键（`t('settings.apply*')`）
 _KEY_RE = re.compile(r"t\('(settings\.apply[A-Za-z]+)'\)")

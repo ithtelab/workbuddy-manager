@@ -33,3 +33,12 @@ def file_lock(path: Path):
         lock = _LOCKS.setdefault(key, threading.RLock())
     with lock:
         yield
+
+
+@contextmanager
+def upstream_config_lock():
+    """上游设置和代理线路共用同一文件。锁住完整的读改写，否则并发保存会互相覆盖。"""
+    from .. import config
+
+    with file_lock(config.UPSTREAM_CONFIG):
+        yield

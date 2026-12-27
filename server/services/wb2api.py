@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .. import config
-from .filelock import file_lock
+from .filelock import file_lock, upstream_config_lock
 from . import realm as _realm
 from .errtext import err_text
 from .realm import realm_of, supports_checkin
@@ -1673,6 +1673,7 @@ def models_source(items: list) -> str:
 # 「保存配置后自动重载」都**静默失效**（不报错、不重试），调用方也一直挂着。
 # 60 秒对启停一个本地进程足够宽裕（正常是秒级）。
 _NATIVE_RESTART_TIMEOUT = 60
+_DOCKER_RESTART_TIMEOUT = 60
 
 
 def _kill_quietly(proc) -> None:
@@ -1739,18 +1740,23 @@ async def restart_container(container: str | None = None) -> tuple[bool, str]:
 
 async def _docker_restart(name: str) -> tuple[bool, str]:
     """`docker restart <name>`。抽出来是因为「默认上游」与「分组」都要用它。"""
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             'docker', 'restart', name,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, err = await proc.communicate()
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=_DOCKER_RESTART_TIMEOUT)
         if proc.returncode == 0:
             return True, f'容器 {name} 已重启'
         return False, (err.decode(errors='ignore').strip() or f'docker 退出码 {proc.returncode}')
     except FileNotFoundError:
         return False, _NO_DOCKER_HINT
+    except asyncio.TimeoutError:
+        if proc is not None:
+            _kill_quietly(proc)
+        return False, f'docker restart 超过 {_DOCKER_RESTART_TIMEOUT} 秒未返回，请在宿主机核对容器状态'
     except Exception as exc:  # noqa: BLE001
         return False, str(exc)
 
@@ -2286,6 +2292,7 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
     return out
 
 
+@upstream_config_lock()
 def save_upstream_config(patch: dict) -> dict:
     """仅允许改写 schedule / pool / cooldown / features / upstash 等非敏感段。
 
@@ -2376,8 +2383,7 @@ def save_upstream_config(patch: dict) -> dict:
     # 并发的网关请求可能读到半截文件（api_key / 代理线路回退为空），进程崩溃还会
     # 留下坏配置。与账号文件同一套 tmp + os.replace。
     from .tencent import _atomic_write_json
-    with file_lock(path):
-        _atomic_write_json(path, cfg)
+    _atomic_write_json(path, cfg)
     # 保存后立即让 realm 的配置缓存失效：否则 global.enabled / 两个 base 的改动
     # 最长要 10 秒后才生效，用户会以为没保存成功
     _realm.invalidate()

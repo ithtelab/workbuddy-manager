@@ -10,18 +10,23 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest import mock
 
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from server import config, db, security
-from server.routers import accounts, proxies
-from server.services import proxyroutes
+from server.routers import proxies
+from server.services import proxyroutes, reload, wb2api
 
 ADMIN = {'username': 'admin', 'role': 'admin'}
 
@@ -41,6 +46,7 @@ class _Base(unittest.TestCase):
             'proxies': {'px-a': 'socks5://user:secret@eu.example.dev:10000'},
         }, ensure_ascii=False), encoding='utf-8')
         for name, value in (('AUTH_DIR', self.auth_dir), ('UPSTREAM_CONFIG', self.cfg),
+                            ('WB2API_CONFIG_MOUNT', 'directory'),
                             ('DEFAULT_ACCOUNT_PROXY', ''), ('HTTP_PROXY', '')):
             patch = mock.patch.object(config, name, value)
             patch.start()
@@ -84,6 +90,39 @@ class _Base(unittest.TestCase):
 
 
 class ProxyRoutesApiTest(_Base):
+    def test_rejects_invalid_proxy_host_before_replacing_config(self) -> None:
+        before = self.cfg.read_bytes()
+        for host in ('bad name', 'bad%ww', 'bad\tname', 'bad|name'):
+            with self.subTest(host=host):
+                url = f'http://u:private-pw@{host}:8080'
+                result = self.client.post('/api/proxy-routes', json={'name': 'test', 'url': url})
+                self.assertEqual(result.status_code, 400)
+                self.assertNotIn('private-pw', result.text)
+        self.assertEqual(before, self.cfg.read_bytes())
+
+    def test_reserved_names_cannot_be_created_or_imported(self) -> None:
+        for name in ('__pool__', '__direct__', '.', '..'):
+            with self.subTest(name=name):
+                result = self.client.post('/api/proxy-routes', json={
+                    'name': name, 'url': 'http://example.invalid:8080'})
+                self.assertEqual(result.status_code, 400)
+                renamed = self.client.put('/api/proxy-routes/px-a', json={'new_name': name})
+                self.assertEqual(renamed.status_code, 400)
+                imported = self.client.post('/api/proxy-routes/import',
+                                            json={'text': name + '=http://example.invalid:8080'})
+                self.assertEqual(imported.json()['imported'], 0)
+                self.assertNotIn(name, self._routes())
+
+    def test_removing_legacy_reserved_name_keeps_direct_choice(self) -> None:
+        config_data = json.loads(self.cfg.read_text(encoding='utf-8'))
+        config_data['proxies']['__direct__'] = 'http://example.invalid:8080'
+        self.cfg.write_text(json.dumps(config_data), encoding='utf-8')
+        self._account('workbuddy-force.json', 'forced', 'forced', '__direct__')
+        result = self.client.delete('/api/proxy-routes/__direct__?force=1')
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn('__direct__', self._routes())
+        self.assertEqual(self._account_proxy('workbuddy-force.json'), '__direct__')
+
     def test_list_masks_credentials(self) -> None:
         body = self.client.get('/api/proxy-routes').json()
         route = body['routes'][0]
@@ -158,6 +197,35 @@ class ProxyRoutesApiTest(_Base):
         self.assertEqual(self._routes()['px-a'],
                          'socks5://user:brand-new@eu.example.dev:10000')
 
+    def test_edit_without_url_keeps_credentials_but_new_address_clears_them(self) -> None:
+        """只改权重不动凭据。粘贴不含认证的新地址时，不能把原密码带过去。"""
+        endpoint = '/api/proxy-routes/px-a'
+        original = self._routes()['px-a']
+        response = self.client.put(endpoint, json={'weight': 50})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self._routes()['px-a']['url'], original)
+        replacement = 'https://new.example.dev:443'
+        response = self.client.put(endpoint, json={'url': replacement})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self._routes()['px-a'], {'url': replacement, 'weight': 50, 'enabled': True})
+        self.assertEqual(response.json()['masked'], replacement)
+
+    def test_edit_can_remove_password_while_keeping_username(self) -> None:
+        response = self.client.put('/api/proxy-routes/px-a',
+                                   json={'url': 'socks5://user:@eu.example.dev:10000'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self._routes()['px-a'], 'socks5://user@eu.example.dev:10000')
+
+    def test_import_reuses_only_explicitly_masked_password(self) -> None:
+        for url, expected in (
+            ('http://u:***@example.dev:8080', 'http://u:secret@example.dev:8080'),
+            ('http://other.example.dev:8080', 'http://other.example.dev:8080'),
+        ):
+            response = self.client.post('/api/proxy-routes/import', json={'text': f'px-a={url}'})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['imported'], 1)
+            self.assertEqual(self._routes()['px-a'], expected)
+
     def test_rename_follows_bound_accounts(self) -> None:
         response = self.client.put('/api/proxy-routes/px-a',
                                    json={'new_name': 'px-cn', 'url': ''})
@@ -210,6 +278,255 @@ class ProxyRoutesApiTest(_Base):
         self.assertEqual(rows[0]['action'], 'create_proxy_route')
         self.assertEqual(rows[0]['target'], 'px-b')
         self.assertNotIn('pw', rows[0]['detail'], '审计详情里出现了密码')
+
+
+class ProxyReloadTest(_Base):
+    """#594：配置文件原子替换后，只重启单文件挂载的上游。测试绝不调用本机 Docker。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch.object(config, 'WB2API_MODE', 'docker'))
+        self.enterContext(mock.patch.object(config, 'WB2API_CONFIG_MOUNT', 'auto'))
+        self.enterContext(mock.patch.object(config, 'WB2API_CONTAINER', 'upstream-test'))
+        self.inspect = self.enterContext(mock.patch.object(reload.subprocess, 'run'))
+        self.inspect.return_value.stdout = b'[{"Destination":"/app/config.json","RW":false}]'
+        self.control = self.enterContext(mock.patch.object(reload.updater, 'can_control_docker',
+                                                           return_value=True))
+
+        def schedule():
+            self.assertTrue(asyncio.get_running_loop().is_running(), '线程池内无法提交重载（#419）')
+            return True
+
+        self.schedule = self.enterContext(mock.patch.object(reload, 'request_restart',
+                                                            side_effect=schedule))
+
+    def test_create_edit_rename_and_delete(self) -> None:
+        created = self.client.post('/api/proxy-routes', json={
+            'name': 'px-b', 'url': 'http://h:8080', 'weight': 30, 'enabled': False})
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(self._routes()['px-b'],
+                         {'url': 'http://h:8080', 'weight': 30, 'enabled': False})
+        cmd = self.inspect.call_args.args[0]
+        self.assertEqual(cmd[:2], ['docker', 'inspect'])
+        self.assertIn('{{json .Mounts}}', cmd)
+        self.assertEqual(cmd[-1], 'upstream-test')
+        self.assertLessEqual(self.inspect.call_args.kwargs['timeout'], 8)
+        edited = self.client.put('/api/proxy-routes/px-b', json={'weight': 50})
+        renamed = self.client.put('/api/proxy-routes/px-b', json={'new_name': 'px-c'})
+        self.assertEqual(renamed.json()['weight'], 50)
+        self.assertFalse(renamed.json()['enabled'])
+        self.assertEqual(self._routes()['px-c']['url'], 'http://h:8080')
+        deleted = self.client.delete('/api/proxy-routes/px-c')
+        for response in (created, edited, renamed, deleted):
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()['reload_scheduled'])
+            self.assertNotIn('reload_hint', response.json())
+        self.assertEqual(self.schedule.call_count, 4)
+
+    def test_binding_failure_is_reported_after_config_was_saved(self) -> None:
+        for rename in (False, True):
+            with self.subTest(rename=rename):
+                name = 'px-rename' if rename else 'px-delete'
+                created = self.client.post('/api/proxy-routes', json={'name': name, 'url': 'http://h:80'})
+                self.assertEqual(created.status_code, 200, created.text)
+                self._account('workbuddy-two.json', 'uid-2', '小李', name)
+                url = '/api/proxy-routes/' + name
+                with mock.patch.object(proxyroutes, '_write_binding', side_effect=OSError('PRIVATE_VALUE')):
+                    response = (self.client.put(url, json={'new_name': 'renamed'}) if rename
+                                else self.client.delete(url + '?force=1'))
+                body = response.json()
+                self.assertTrue(body['reload_scheduled'])
+                self.assertEqual(body['bound_failed'], 1)
+                self.assertEqual(body['bound_updated' if rename else 'bound_cleared'], 0)
+                self.assertNotIn(name, self._routes())
+                self.assertEqual(self._account_proxy('workbuddy-two.json'), name)
+                self.assertNotIn('PRIVATE_VALUE', response.text)
+                audit = db.query('SELECT detail FROM audit_logs ORDER BY id DESC LIMIT 1')[0]['detail']
+                self.assertIn('失败 1 台', audit)
+                self.assertNotIn('PRIVATE_VALUE', audit)
+
+    def test_batch_atomic_and_idempotent(self) -> None:
+        text = 'x=http://h:80\ny=http://h:8081\nz=http://name:***@h:8080'
+        with mock.patch.object(proxyroutes, '_save', wraps=proxyroutes._save) as save:
+            for scheduled in (True, False):
+                body = self.client.post('/api/proxy-routes/import', json={'text': text}).json()
+                self.assertEqual(body['imported'], 2)
+                self.assertEqual(len(body['problems']), 1)
+                self.assertEqual(body['reload_scheduled'], scheduled)
+            save.assert_called_once()
+        self.assertTrue({'x', 'y'}.issubset(self._routes()))
+        self.assertNotIn('z', self._routes())
+        self.schedule.assert_called_once_with()
+        self.inspect.assert_called_once()
+
+    def test_validates_weight_and_enabled_before_write(self) -> None:
+        before = self.cfg.read_bytes()
+        for weight in (1.5, False, True, '2.5', '1_0', 10**80, 0, 1001):
+            with self.subTest(weight=weight):
+                response = self.client.put('/api/proxy-routes/px-a', json={'weight': weight})
+                self.assertEqual(response.status_code, 400, response.text)
+        overflow = self.client.put('/api/proxy-routes/px-a', content='{"weight":1e999}',
+                                   headers={'content-type': 'application/json'})
+        self.assertEqual(overflow.status_code, 400, overflow.text)
+        for enabled in ('false', 0, 1, {}, []):
+            response = self.client.post('/api/proxy-routes', json={
+                'name': 'px-b', 'url': 'http://h:80', 'enabled': enabled})
+            self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(self.cfg.read_bytes(), before)
+        self.schedule.assert_not_called()
+        self.inspect.assert_not_called()
+
+    def test_default_port_and_masked_ipv6_round_trip(self) -> None:
+        created = self.client.post('/api/proxy-routes', json={
+            'name': 'web', 'url': 'https://u:pw@[::1]:443', 'enabled': False, 'weight': 1})
+        self.assertEqual(created.json()['masked'], 'https://u:***@[::1]:443')
+        again = self.client.put('/api/proxy-routes/web',
+                                json={'url': created.json()['masked'], 'enabled': '', 'weight': None})
+        self.assertFalse(again.json()['reload_scheduled'])
+        self.assertFalse(again.json()['enabled'])
+        self.assertEqual(again.json()['weight'], 1)
+        self.schedule.assert_called_once_with()
+        moved = self.client.put('/api/proxy-routes/web',
+                                json={'url': 'https://u:***@[::2]:443', 'weight': 1000})
+        self.assertTrue(moved.json()['reload_scheduled'])
+        self.assertEqual(self._routes()['web']['url'], 'https://u:pw@[::2]:443')
+        self.assertEqual(self._routes()['web']['weight'], 1000)
+
+    def test_no_reload_for_unchanged_failed_or_unrelated_writes(self) -> None:
+        masked = self.client.get('/api/proxy-routes').json()['routes'][0]['masked']
+        with mock.patch.object(proxyroutes, '_save') as save:
+            same = self.client.put('/api/proxy-routes/px-a', json={'url': masked})
+            self.assertFalse(same.json()['reload_scheduled'])
+            skipped = self.client.post('/api/proxy-routes/import', json={'text': '# only'})
+            self.assertFalse(skipped.json()['reload_scheduled'])
+            save.assert_not_called()
+        with mock.patch.object(proxyroutes, '_atomic_write_json', side_effect=OSError('full')):
+            self.assertEqual(self.client.put('/api/proxy-routes/px-a', json={'weight': 9}).status_code,
+                             409)
+        self.assertEqual(self.client.delete('/api/proxy-routes/px-a').status_code, 409)
+        self.assertEqual(self.client.put('/api/proxy-routes/px-a', json={'weight': 0}).status_code, 400)
+        self.assertEqual(self.client.post('/api/proxy-routes/px-a/auto-assign',
+                                          json={'count': 1}).json()['updated'], 1)
+        self.assertEqual(self.client.post('/api/proxy-routes/px-a/accounts',
+                                          json={'files': ['workbuddy-two.json'], 'bound': False}
+                                          ).json()['updated'], 1)
+        self.assertEqual(self.client.put('/api/settings/proxy-pool', json={'enabled': True}).status_code,
+                         200)
+        self.inspect.assert_not_called()
+        self.schedule.assert_not_called()
+
+    def test_custom_source_directory_and_nested_file(self) -> None:
+        for weight, mounts, needed in (
+            (1, [{'Destination': '/conf'}], False),
+            (2, [{'Source': str(self.cfg.parent), 'Destination': '/elsewhere'}], False),
+            (3, [{'Source': str(self.cfg), 'Destination': '/custom/settings.json'}], True),
+            (4, [{'Destination': '/app'}, {'Destination': '/app/config.json'}], True),
+        ):
+            with self.subTest(mounts=mounts):
+                self.inspect.return_value.stdout = json.dumps(mounts).encode()
+                body = self.client.put('/api/proxy-routes/px-a', json={'weight': weight}).json()
+                self.assertEqual(body['reload_scheduled'], needed)
+                self.assertNotIn('reload_hint', body)
+        self.assertEqual(self.schedule.call_count, 2)
+
+    def test_unknown_mounts_and_no_socket_never_claim_success(self) -> None:
+        self.inspect.side_effect = [
+            subprocess.CalledProcessError(1, 'docker', stderr=b'secret'),
+            FileNotFoundError(), subprocess.TimeoutExpired('docker', 4),
+            mock.Mock(stdout=b'not json'), mock.Mock(stdout=b'null'), mock.Mock(stdout=b'[]')]
+        for weight in range(1, 7):
+            body = self.client.put('/api/proxy-routes/px-a', json={'weight': weight}).json()
+            self.assertFalse(body['reload_scheduled'])
+            self.assertEqual(body['reload_hint'], 'unknown')
+            self.assertEqual(self._routes()['px-a']['weight'], weight)
+            self.assertNotIn('secret', str(body))
+        self.schedule.assert_not_called()
+
+    def test_explicit_file_requires_control_and_loop(self) -> None:
+        config.WB2API_CONFIG_MOUNT = 'file'
+        self.control.return_value = False
+        body = self.client.put('/api/proxy-routes/px-a', json={'weight': 3}).json()
+        self.assertFalse(body['reload_scheduled'])
+        self.assertEqual(body['reload_hint'], 'manual')
+        self.schedule.assert_not_called()
+        self.control.return_value = True
+        self.schedule.side_effect = None
+        self.schedule.return_value = False
+        body = self.client.put('/api/proxy-routes/px-a', json={'weight': 4}).json()
+        self.assertEqual(body['reload_hint'], 'manual')
+        self.schedule.return_value = True
+        body = self.client.put('/api/proxy-routes/px-a', json={'weight': 5}).json()
+        self.assertTrue(body['reload_scheduled'])
+        self.inspect.assert_not_called()
+
+    def test_hot_reload_needs_no_docker_access(self) -> None:
+        for i, mode in enumerate(('docker', 'native', 'systemd'), start=1):
+            config.WB2API_MODE = mode
+            config.WB2API_CONFIG_MOUNT = 'directory' if mode == 'docker' else 'file'
+            body = self.client.put('/api/proxy-routes/px-a', json={'weight': i}).json()
+            self.assertFalse(body['reload_scheduled'])
+            self.assertNotIn('reload_hint', body)
+        self.inspect.assert_not_called()
+        self.schedule.assert_not_called()
+        self.control.assert_not_called()
+
+    def test_concurrent_settings_and_route_edits_preserve_both(self) -> None:
+        start = Barrier(5, timeout=10)
+
+        def edit(i: int):
+            start.wait()
+            if i:
+                proxyroutes.upsert(f'route-{i}', 'http://h:8080')
+            else:
+                wb2api.save_upstream_config({'reasoning_as_content': True})
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(edit, range(5)))
+        cfg = json.loads(self.cfg.read_text(encoding='utf-8'))
+        self.assertTrue(cfg['reasoning_as_content'])
+        self.assertEqual(set(cfg['proxies']), {'px-a', 'route-1', 'route-2', 'route-3', 'route-4'})
+        self.assertEqual(cfg['api_key'], 'wbk_keep-me')
+
+    def test_compose_mount_defaults(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        standalone = yaml.safe_load((root / 'docker-compose.yml').read_text(encoding='utf-8'))
+        full = yaml.safe_load((root / 'docker-compose.full.yml').read_text(encoding='utf-8'))
+        self.assertEqual(standalone['services']['workbuddy-manager']['environment']
+                         ['WB2API_CONFIG_MOUNT'], '${WB2API_CONFIG_MOUNT:-auto}')
+        self.assertEqual(full['services']['workbuddy-manager']['environment']
+                         ['WB2API_CONFIG_MOUNT'], 'directory')
+        self.assertTrue(any(v.endswith(':/conf') for v in full['services']['workbuddy2api']['volumes']))
+
+
+class DockerProxyReloadWorkerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_reports_failure_and_later_reload_still_works(self) -> None:
+        # 锁住队列，先提交两次修改再放行，验证合并与第二次保存的恢复路径。
+        lock = asyncio.Lock()
+        self.enterContext(mock.patch.multiple(
+            reload, _lock=lock, _worker=None, _pending=False, COALESCE_SECONDS=0,
+            _state={**reload.state(), 'restart_count': 0}))
+        self.enterContext(mock.patch.multiple(
+            config, WB2API_MODE='docker', WB2API_CONTAINER='upstream-test', WB2API_CONFIG_MOUNT='file'))
+        self.enterContext(mock.patch.object(reload.updater, 'can_control_docker', return_value=True))
+        self.enterContext(mock.patch.object(wb2api, '_DOCKER_RESTART_TIMEOUT', 0.05))
+        hung = mock.Mock(communicate=asyncio.Event().wait)
+        done = mock.Mock(returncode=0, communicate=mock.AsyncMock(return_value=(b'', b'')))
+        child = self.enterContext(mock.patch.object(asyncio, 'create_subprocess_exec',
+                                                     side_effect=[hung, done]))
+        async with lock:
+            for _ in range(2):
+                self.assertTrue((await reload.proxy_routes_changed())['reload_scheduled'])
+        await asyncio.wait_for(reload._worker, timeout=5)
+        hung.kill.assert_called_once_with()
+        child.assert_awaited_once()
+        state = reload.state()
+        self.assertFalse(state['running'] or state['pending'])
+        self.assertFalse(state['last_ok'])
+        self.assertIn('docker restart', state['last_message'])
+        self.assertTrue((await reload.proxy_routes_changed())['reload_scheduled'])
+        await asyncio.wait_for(reload._worker, timeout=5)
+        self.assertTrue(reload.state()['last_ok'])
+        self.assertEqual(reload.state()['restart_count'], 2)
 
 
 class ProxySettingsApiTest(_Base):
@@ -314,7 +631,6 @@ class ProxyWriteFailureTest(_Base):
     """
 
     def test_readonly_config_reports_409_with_path(self) -> None:
-        from server.services.proxyroutes import RouteError
         real = proxyroutes._atomic_write_json
 
         def boom(path, payload):

@@ -20,7 +20,7 @@ from unittest import mock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from server import config, db, security
+from server import config, db, security, upstreamsvc
 from server.routers import proxies
 from server.services import proxyroutes as pr
 
@@ -39,7 +39,7 @@ class _Base(unittest.TestCase):
         self.cfg = self.root / 'config.json'
         self._write_config({'px-a': A, 'px-b': B})
         for name, value in (('AUTH_DIR', self.auth_dir), ('UPSTREAM_CONFIG', self.cfg),
-                            ('HTTP_PROXY', '')):
+                            ('HTTP_PROXY', ''), ('WB2API_CONFIG_MOUNT', 'directory')):
             patch = mock.patch.object(config, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -136,6 +136,16 @@ class PriorityOrderTest(_Base):
 
 
 class StrategyTest(_Base):
+    def test_legacy_reserved_names_are_never_pool_candidates(self) -> None:
+        self._write_config({'__direct__': A, '__pool__': A, 'px-b': B})
+        self._pool()
+        self._account('workbuddy-a.json', 'uid-aaa', '账号A', proxy='__direct__')
+        self.assertEqual(config.pool_routes(), {'px-b': B})
+        self.assertEqual(config.resolve_account_proxy(self._auth('workbuddy-b.json')), B)
+        self.assertEqual(config.resolve_account_proxy(self._auth('workbuddy-a.json')), '')
+        self.assertEqual(pr.bound_counts(self.auth_dir), {})
+        self.assertEqual(pr.pool_settings()['routes_enabled'], 1)
+
     def test_priority_prefers_the_heaviest_weight(self) -> None:
         self._write_config({'px-a': {'url': A, 'weight': 10}, 'px-b': {'url': B, 'weight': 500}})
         self._pool(strategy='priority')
@@ -175,6 +185,116 @@ class StrategyTest(_Base):
 
 
 class BindingApiTest(_Base):
+    def test_auto_assign_limits_to_unbound_active_accounts(self) -> None:
+        self._account('workbuddy-b.json', 'uid-bbb', '账号B', proxy='px-b')
+        self._account('workbuddy-c.json', 'uid-ccc', '账号C', proxy='__direct__')
+        self._account('workbuddy-d.json.disabled', 'uid-ddd', '账号D')
+        url = '/api/proxy-routes/px-a/auto-assign'
+        result = self.client.post(url, json={'count': 10}).json()
+        self.assertEqual((result['updated'], result['candidates'], result['unbound_left']), (1, 1, 0))
+        self.assertEqual(self.client.post(url, json={'count': 10}).json()['updated'], 0)
+        self.assertEqual(self._read('workbuddy-a.json')['proxy'], 'px-a')
+        self.assertEqual(self._read('workbuddy-b.json')['proxy'], 'px-b')
+        self.assertEqual(self._read('workbuddy-c.json')['proxy'], '__direct__')
+        self.assertNotIn('proxy', self._read('workbuddy-d.json.disabled'))
+
+    def test_auto_assign_existing_route_requires_explicit_boolean(self) -> None:
+        self._account('workbuddy-b.json', 'uid-bbb', '账号B', proxy='px-b')
+        url = '/api/proxy-routes/px-a/auto-assign'
+        for option in ('false', 'true', 1, None):
+            self.assertEqual(self.client.post(url, json={'count': 10, 'include_bound': option}).status_code,
+                             400)
+        for count in (True, 1.5, -1, 0, 1001, '1.5'):
+            self.assertEqual(self.client.post(url, json={'count': count}).status_code, 400)
+        self.assertNotIn('proxy', self._read('workbuddy-a.json'))
+        self.assertEqual(self._read('workbuddy-b.json')['proxy'], 'px-b')
+        self.assertEqual(self.client.post(url, json={'count': 1, 'include_bound': True}).json()['updated'], 1)
+        self.assertEqual(self._read('workbuddy-a.json')['proxy'], 'px-a')
+        self.assertEqual(self._read('workbuddy-b.json')['proxy'], 'px-b')
+        self.assertEqual(self.client.post(url, json={'count': 1, 'include_bound': True}).json()['updated'], 1)
+        self.assertEqual(self._read('workbuddy-b.json')['proxy'], 'px-a')
+
+    def test_disabled_route_cannot_accept_assignments_but_can_be_unbound(self) -> None:
+        self._write_config({'px-a': {'url': A, 'enabled': False}})
+        self._account('workbuddy-b.json', 'uid-bbb', '账号B', proxy='px-a')
+        url = '/api/proxy-routes/px-a'
+        self.assertEqual(self.client.post(url + '/auto-assign', json={'count': 1}).status_code, 409)
+        response = self.client.post(url + '/accounts', json={'files': ['workbuddy-a.json']})
+        self.assertEqual(response.status_code, 409)
+        self.assertNotIn('proxy', self._read('workbuddy-a.json'))
+        unbind = self.client.post(url + '/accounts', json={'files': ['workbuddy-b.json'], 'bound': False})
+        self.assertEqual(unbind.json()['updated'], 1)
+
+    def test_unbind_ignores_other_routes_and_rejects_non_boolean(self) -> None:
+        self._account('workbuddy-b.json', 'uid-bbb', '账号B', proxy='px-b')
+        url = '/api/proxy-routes/px-a/accounts'
+        files = ['workbuddy-b.json']
+        self.assertEqual(self.client.post(url, json={'files': files, 'bound': 'false'}).status_code, 400)
+        self.assertEqual(self.client.post(url, json={'files': files, 'bound': False}).json()['updated'], 0)
+        self.assertEqual(self._read('workbuddy-b.json')['proxy'], 'px-b')
+
+    def test_stale_candidates_do_not_overwrite_new_choices(self) -> None:
+        snapshot = pr.account_rows(self.auth_dir)
+        self._account('workbuddy-a.json', 'uid-aaa', '账号A', proxy='__direct__')
+        self._account('workbuddy-b.json', 'new-account', '账号B')
+        with mock.patch.object(pr, 'account_rows', return_value=snapshot):
+            result = pr.auto_assign('px-a', 2, auth_dir=self.auth_dir)
+        self.assertEqual(result['updated'], 0)
+        self.assertEqual(len(result['skipped']), 2)
+        self.assertEqual(self._read('workbuddy-a.json')['proxy'], '__direct__')
+        self.assertNotIn('proxy', self._read('workbuddy-b.json'))
+
+    def test_missing_group_directory_does_not_select_all_groups(self) -> None:
+        for directory in ('', str(self.root / 'missing')):
+            group = upstreamsvc.create_upstream('其他', 'http://127.0.0.1:9900', auth_dir=directory)
+            qs = '?upstream_id=' + str(group['id'])
+            url = '/api/proxy-routes'
+            results = [
+                self.client.get(url + '/bindings' + qs),
+                self.client.post(url + '/px-a/accounts' + qs, json={'files': ['workbuddy-a.json']}),
+                self.client.post(url + '/px-a/auto-assign' + qs, json={'count': 1}),
+                self.client.put(url + '/px-a' + qs, json={'new_name': 'other'}),
+                self.client.delete(url + '/px-a' + qs + '&force=1'),
+            ]
+            self.assertEqual([r.status_code for r in results], [409] * len(results))
+        self.assertNotIn('proxy', self._read('workbuddy-a.json'))
+        self.assertEqual(config.proxy_routes(), {'px-a': A, 'px-b': B})
+
+    def test_configured_login_default_cannot_be_orphaned(self) -> None:
+        with mock.patch.object(config, 'DEFAULT_ACCOUNT_PROXY', 'px-a'):
+            url = '/api/proxy-routes/px-a'
+            self.assertEqual(self.client.put(url, json={'new_name': 'px-c'}).status_code, 409)
+            self.assertEqual(self.client.delete(url + '?force=1').status_code, 409)
+            self.assertEqual(config.proxy_routes(), {'px-a': A, 'px-b': B})
+
+    def test_same_filename_is_scoped_to_one_selected_group(self) -> None:
+        other = self.root / 'other'
+        other.mkdir()
+        group = upstreamsvc.create_upstream('其他', 'http://127.0.0.1:9900', auth_dir=str(other))
+        file = 'workbuddy-a.json'
+        peer = other / file
+        peer.write_text(json.dumps({'account': {'uid': 'other'}, 'auth': {'accessToken': 't'}}))
+        qs = '?upstream_id=' + str(group['id'])
+        # 不带目录的写操作只针对默认组。其他分组允许同名文件。
+        self.assertEqual(pr.auto_assign('px-a', 1)['updated'], 1)
+        self.assertEqual(pr.set_binding('px-b', [file, file])['updated'], 1)
+        self.assertEqual(self._read(file)['proxy'], 'px-b')
+        self.assertNotIn('proxy', json.loads(peer.read_bytes()))
+        url = '/api/proxy-routes/px-a'
+        self.assertEqual(self.client.post(url + '/auto-assign' + qs, json={'count': 1}).json()['updated'], 1)
+        self.assertEqual(json.loads(peer.read_bytes())['proxy'], 'px-a')
+        self.assertEqual(self._read(file)['proxy'], 'px-b')
+        self.assertNotIn('proxy', self._read('workbuddy-b.json'))
+        # 线路表是全局的，不能删除或改名令其他组的绑定悬空，force 也不能越组改绑。
+        self.assertEqual(self.client.delete(url + '?force=1').status_code, 409)
+        self.assertEqual(self.client.put(url, json={'new_name': 'px-c'}).status_code, 409)
+        self.assertEqual(json.loads(peer.read_bytes())['proxy'], 'px-a')
+        self.assertEqual(config.proxy_routes(), {'px-a': A, 'px-b': B})
+        renamed = self.client.put(url + qs, json={'new_name': 'px-c'})
+        self.assertEqual(renamed.json()['bound_updated'], 1)
+        self.assertEqual(json.loads(peer.read_bytes())['proxy'], 'px-c')
+        self.assertEqual(self._read(file)['proxy'], 'px-b')
+
     def test_bind_and_unbind_are_single_and_keep_other_fields(self) -> None:
         response = self.client.post('/api/proxy-routes/px-a/accounts',
                                     json={'files': ['workbuddy-a.json'], 'bound': True})
@@ -262,7 +382,7 @@ class BindingApiTest(_Base):
         self.assertEqual(result['unbound_left'], 0)
 
     def test_import_is_capped(self) -> None:
-        """一次导入有条数上限（每条都要写一次配置，粘贴错文件不该变成几千次写盘）。"""
+        """一次导入有条数上限，超过上限要在整批写入前拒绝。"""
         text = '\n'.join(f'px-{i}=socks5://u:pw@h{i}.example.dev:10000'
                          for i in range(pr.MAX_IMPORT + 1))
         bad = self.client.post('/api/proxy-routes/import', json={'text': text})
