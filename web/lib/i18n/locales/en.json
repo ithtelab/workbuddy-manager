@@ -1,4 +1,20 @@
 {
+  "modelPrompts": {
+    "title": "Model prompts",
+    "hint": "Match the exact model ID after alias mapping. Other models inherit the global settings. The paired upstream checks prompts and rules every 5 seconds. In Docker, mount the entire configuration directory.",
+    "add": "Add model",
+    "id": "Select or enter a model ID",
+    "mode": "Mode",
+    "append": "Append to client prompt",
+    "custom": "Replace client prompt",
+    "passthrough": "Pass through",
+    "remove": "Remove rule and inherit global settings",
+    "text": "Enter the prompt for this model",
+    "invalid": "Enter a valid model ID",
+    "duplicate": "Duplicate model ID",
+    "limit": "Up to 256 rules and 1 MiB of prompt text in total",
+    "required": "Enter a prompt up to 64 KiB"
+  },
   "risk": {
     "empty": "No warnings need attention.",
     "emptyHistory": "No warnings recorded.",

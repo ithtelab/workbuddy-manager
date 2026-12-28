@@ -33,6 +33,8 @@ import {t as tGlobal, tp as tpGlobal} from '@/lib/i18n';
 import {RichText} from '@/lib/i18n/rich-text';
 import {settingsApi, upstreamApi, errText} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
+import {ModelPromptRules} from '@/components/settings/ModelPromptRules';
+import {readRules, encodeRules, type PromptRow} from '@/lib/model-prompts';
 import {UpstreamEndpoints} from '@/components/settings/UpstreamEndpoints';
 import {AccountRiskReview} from '@/components/common/accounts/AccountRiskWarnings';
 import {hoursToText, parseHours} from '@/lib/upstream-schedule';
@@ -938,6 +940,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const [featText, setFeatText] = useState('');
   const [sessText, setSessText] = useState('');
   const [promptText, setPromptText] = useState('');
+  const [modelRules, setModelRules] = useState<PromptRow[]>([]);
+  const initialRules = useRef<PromptRow[]>([]);
   const [serverText, setServerText] = useState('');
   const [upText, setUpText] = useState('');
   const [globalText, setGlobalText] = useState('');
@@ -995,7 +999,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     setPoolText(JSON.stringify(cfg.pool ?? {}, null, 2));
     setFeatText(JSON.stringify(cfg.features ?? {}, null, 2));
     setSessText(JSON.stringify(cfg.session_sticky ?? {}, null, 2));
-    setPromptText(JSON.stringify(cfg.prompt ?? {}, null, 2));
+    const {models: rules, ...globalPrompt} = cfg.prompt ?? {};
+    initialRules.current = readRules(rules);
+    setModelRules(initialRules.current);
+    setPromptText(JSON.stringify(globalPrompt, null, 2));
     setServerText(JSON.stringify(cfg.server ?? {}, null, 2));
     setUpText(JSON.stringify(cfg.upstream ?? {}, null, 2));
     setGlobalText(JSON.stringify(cfg.global ?? {}, null, 2));
@@ -1076,6 +1083,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
   /** 是否有未保存的改动 */
   function isDirty(group: Group): boolean {
+    if (group === 'prompt' && modelRules !== initialRules.current) return true;
     const cur = form[group];
     const org = original.current[group];
     return Object.keys(cur).some((k) => cur[k] !== org[k]);
@@ -1085,7 +1093,15 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   async function saveGroup(group: Group) {
     const cur = form[group];
     const org = original.current[group];
-    const patch: Record<string, boolean | number | number[] | string> = {};
+    const patch: Record<string, unknown> = {};
+    if (group === 'prompt' && modelRules !== initialRules.current) {
+      try {
+        patch.models = encodeRules(modelRules, t);
+      } catch (error) {
+        notify.err(errText(error));
+        return;
+      }
+    }
     // 顶层键单独收：它们不属于任何段，必须放在请求体根上
     const topPatch: Record<string, boolean | number | number[] | string> = {};
     for (const k of Object.keys(cur)) {
@@ -1120,6 +1136,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }
 
   function resetGroup(group: Group) {
+    if (group === 'prompt') setModelRules(initialRules.current);
     setForm((prev) => ({...prev, [group]: {...original.current[group]}}));
   }
 
@@ -1545,6 +1562,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                     );
                   })}
                 </div>
+
+                {g.id === 'prompt' && isAdmin && (
+                  <ModelPromptRules rows={modelRules} onChange={setModelRules}
+                    models={models} disabled={!upstreamReady || busy} />
+                )}
 
                 {/* 危险项警示：填错会导致上游启动失败，单独占一行说明 */}
                 {g.fields.some((f) => 'caution' in f && f.caution) && (

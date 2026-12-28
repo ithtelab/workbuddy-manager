@@ -19,8 +19,9 @@ router = APIRouter(prefix='/api', tags=['settings'])
 
 # ── 上游配置 ─────────────────────────────────────────────
 @router.get('/settings/upstream')
-def get_upstream(user: dict = Depends(security.current_user)) -> dict:
-    return wb2api.load_upstream_config()
+def get_upstream(request: Request, user: dict = Depends(security.current_user)) -> dict:
+    session_admin = user.get('role') == 'admin' and getattr(request.state, 'token_id', None) is None
+    return wb2api.load_upstream_config(include_model_prompts=session_admin)
 
 
 @router.post('/settings/upstream')
@@ -46,6 +47,15 @@ async def save_upstream(body: dict, request: Request,
     security.audit(user, 'update_upstream', '',
                    f'段={sections}' + (f'；顶层={top_keys}' if top_keys else '')
                    + f'；来源 {client_ip(request)}')
+    # 提示词整段由上游监听。混合提交含其他段时仍走原有重载流程。
+    if body.keys() == {'prompt'} and isinstance(body['prompt'], dict):
+        state = await reload.watched_config_changed()
+        result['reload_scheduled'] = state['reload_scheduled']
+        if state.get('reload_hint') == 'manual':
+            result['reload_hint'] = '配置已写入。单文件挂载需要手动重启上游容器，改为挂载整个配置目录后可自动生效。'
+        elif state.get('reload_hint') == 'unknown':
+            result['reload_hint'] = '配置已写入，无法确认挂载方式。目录挂载会自动生效，单文件挂载请重启上游容器。'
+        return result
     # 只有 Docker 路径才依赖容器控制权限。原生脚本和 systemd 有各自的重启入口。
     if config.WB2API_MODE == 'docker' and not await asyncio.to_thread(updater.can_control_docker):
         result['reload_scheduled'] = False

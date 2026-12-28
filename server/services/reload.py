@@ -153,7 +153,11 @@ def _proxy_config_mount() -> str:
 
 
 async def proxy_routes_changed() -> dict:
-    """线路表已落盘。只有上游单独挂载配置文件时才需要重新挂载（#594）。
+    return await watched_config_changed()
+
+
+async def watched_config_changed() -> dict:
+    """上游监听的配置已落盘。只有单独挂载配置文件时才需要重新挂载（#594）。
 
     探测不占用事件循环；真正调度必须回到事件循环（#419）。探测失败不盲目
     重启，尤其不能把未挂 docker.sock 的目录挂载误报为重载失败。

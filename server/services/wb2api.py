@@ -2020,7 +2020,7 @@ def _mask(v: str) -> str:
     return v[:6] + '*' * max(0, len(v) - 10) + v[-4:] if len(v) > 12 else '******'
 
 
-def load_upstream_config() -> dict:
+def load_upstream_config(*, include_model_prompts: bool = False) -> dict:
     """读取 workbuddy2api 的 config.json，敏感字段一律掩码。
 
     读不到时返回 available=False 并附带原因，供前端明确提示并禁止保存，
@@ -2072,6 +2072,9 @@ def load_upstream_config() -> dict:
     for section in _EDITABLE_SECTIONS:
         if section in cfg and isinstance(cfg[section], dict):
             view[section] = cfg[section]
+    # 规则里直接包含提示词正文，仅向登录的会话管理员回显。
+    if not include_model_prompts and 'prompt' in view:
+        view['prompt'].pop('models', None)
 
     if 'api_key' in cfg:
         view['api_key_masked'] = _mask(str(cfg.get('api_key') or ''))
@@ -2195,6 +2198,38 @@ def _check_float(key: str, raw: object) -> float:
 _DURATION_RE = re.compile(r'^\d+\s*(s|m|h)$', re.IGNORECASE)
 
 
+def _model_prompts(raw: object) -> dict:
+    """与上游 internal/prompt.Rules.Validate 的 UTF-8 字节限制保持一致。"""
+    if not isinstance(raw, dict) or len(raw) > 256:
+        raise ValueError('prompt.models 必须是对象，最多 256 个模型')
+    rules = {}
+    total = 0
+    for model, rule in raw.items():
+        if (not isinstance(model, str) or not model or len(model.encode()) > 256
+                or re.search(r'[\s\x00]', model)):
+            raise ValueError('请使用不含空白、最多 256 字节的模型 ID')
+        if not isinstance(rule, dict) or rule.keys() - {'mode', 'text'}:
+            raise ValueError('模型规则仅支持 mode 和 text')
+        mode, text = rule.get('mode'), rule.get('text', '')
+        if mode not in ('passthrough', 'append', 'custom'):
+            raise ValueError('模型提示词模式无效')
+        if not isinstance(text, str) or '\x00' in text:
+            raise ValueError('提示词必须为文本')
+        if mode == 'passthrough':
+            if text:
+                raise ValueError('透传模式不接受提示词正文')
+            rules[model] = {'mode': mode}
+            continue
+        size = len(text.encode())
+        if not text.strip() or size > 65536:
+            raise ValueError('每个模型的提示词不能为空，最多 64 KiB')
+        total += size
+        if total > 1048576:
+            raise ValueError('模型提示词总大小不能超过 1 MiB')
+        rules[model] = {'mode': mode, 'text': text}
+    return rules
+
+
 def _sanitize_section(section: str, incoming: dict) -> dict:
     """校验并归一化要写入的字段，挡住会把配置写坏的非法值。
 
@@ -2218,6 +2253,8 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if not _DURATION_RE.match(raw.strip()):
                 raise ValueError(f'{key} 时长格式有误，应为 30s / 10m / 2h')
             out[key] = raw.strip()
+        elif section == 'prompt' and key == 'models':
+            out[key] = _model_prompts(raw)
         elif section == 'prompt' and key == 'mode':
             # 上游对非法值是**启动报错**（cmd/server/config.go:429
             # 「prompt.mode: %q 不是合法值」），所以这里必须拦——填错就保存成功、
@@ -2427,7 +2464,7 @@ def save_upstream_config(patch: dict) -> dict:
     #
     # 只在本次 patch **确实带了 prompt 段**时校验：老配置可能正停在
     # custom + 空文件（升级前留下的），用户改签到时不该被一个他没碰的字段拦住。
-    if isinstance(patch.get('prompt'), dict):
+    if isinstance(patch.get('prompt'), dict) and patch['prompt'].keys() != {'models'}:
         prompt_cfg = cfg.get('prompt')
         if isinstance(prompt_cfg, dict):
             mode = str(prompt_cfg.get('mode') or 'passthrough').strip().lower()
