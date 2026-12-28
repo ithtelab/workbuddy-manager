@@ -78,6 +78,50 @@ class SingleAccountSettingsTest(unittest.TestCase):
             self.assertEqual(self.read(), cfg)
         self.assertEqual(self.calls, [])
 
+    def test_expiring_first_is_opt_in_and_needs_a_gateway_restart(self) -> None:
+        original = self.read()
+        settings_pool = self.client.get(_SETTINGS).json()['pool']
+        self.assertIs(settings_pool['expiring_first'], False)
+        self.assertEqual(self.read(), original)
+        self.assertFalse(self.calls)
+        # 回显补出的 false 不应把仅修改单账号的操作变成整机重启。
+        settings_pool['single_account'] = True
+        self.assertFalse(self.client.post(_SETTINGS, json={'pool': settings_pool}).json()['reload_scheduled'])
+        self.restart.assert_not_called()
+        body = {'pool': {'expiring_first': True, 'expiring_soon': '168 H'},
+                'expected_expiring_first': False}
+        response = self.client.post(_SETTINGS, json=body)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()['reload_scheduled'])
+        self.restart.assert_called_once()
+        saved = self.client.get(_SETTINGS).json()['pool']
+        self.assertEqual(saved, {**original['pool'], 'expiring_first': True, 'expiring_soon': '168h',
+                                 'single_account': True})
+        self.assertIn('pool.expiring_first=True', self.audit.call_args.args[-1])
+        self.assertNotIn('expected_expiring_first', self.audit.call_args.args[-1])
+        before = self.path.read_bytes()
+        body['pool']['expiring_soon'] = '0'
+        self.assertEqual(self.client.post(_SETTINGS, json=body).status_code, 409)
+        self.user['role'] = 'viewer'
+        self.assertEqual(self.client.post(_SETTINGS, json=body).status_code, 403)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.restart.assert_called_once()
+
+    def test_expiry_options_reject_bad_values_and_case_collisions(self) -> None:
+        for field, bad_values in (
+                ('expiring_first', [None, 0, 1, [], 'false']),
+                ('EXPIRING_FIRST', [True]), ('Expiring_Soon', ['1h']),
+                ('expiring_soon', [False, None, [], '7d', '2562048h', '9.9h', '９s'])):
+            for bad in bad_values:
+                with self.subTest(field=field, bad=bad):
+                    self.assertEqual(self.client.post(_SETTINGS, json={'pool': {field: bad}}).status_code, 400)
+        self.write({'pool': {'Expiring_First': False}})
+        original = self.path.read_bytes()
+        self.assertEqual(self.client.post(_SETTINGS, json={'pool': {'expiring_first': True}}).status_code, 400)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.audit.assert_not_called()
+        self.restart.assert_not_called()
+
     def test_session_admin_roundtrip_preserves_unrelated_fields_without_restart(self) -> None:
         for value in (True, False):
             result = self.save(value, expected_single_account=not value)

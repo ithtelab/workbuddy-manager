@@ -66,6 +66,14 @@ class SessionDeadTest(_IsolatedDb):
         credits.note_session_failure('u1')
         self.assertEqual({'u1'}, credits.session_dead_uids())
 
+    def test_transient_read_failure_does_not_overwrite_existing_marks(self) -> None:
+        credits.note_session_failure('u1')
+        credits.note_session_failure('u1')
+        for options in ({'side_effect': OSError('temporary')}, {'return_value': 'not-json'}):
+            with self.subTest(options=options), mock.patch.object(db, 'get_setting', **options):
+                credits.note_session_failure('u2')
+            self.assertEqual({'u1'}, credits.session_dead_uids())
+
     def test_clear_on_success(self) -> None:
         credits.note_session_failure('u1')
         credits.note_session_failure('u1')
@@ -135,13 +143,14 @@ class SessionDeadTest(_IsolatedDb):
 
     def test_billing_http_rejection_cannot_clear_warning_with_cached_success(self) -> None:
         for enterprise in ('', 'group'):
-            uid = 'stale-body-' + enterprise
-            auth = {'uid': uid, 'access_token': 'at', 'enterprise_id': enterprise}
-            credits.note_session_failure(uid)
-            credits.note_session_failure(uid)
             data = {'Accounts': [{'CapacityRemain': 200}], 'limitNum': 200, 'credit': 0}
             for status in (401, 403, 429, 502):
                 with self.subTest(enterprise=enterprise, status=status):
+                    # 使用独立账号。一次 429 后不能立即用同一会话再请求来构造 502。
+                    uid = f'stale-body-{enterprise}-{status}'
+                    auth = {'uid': uid, 'access_token': 'at', 'enterprise_id': enterprise}
+                    credits.note_session_failure(uid)
+                    credits.note_session_failure(uid)
                     resp = mock.Mock(status_code=status)
                     resp.json.return_value = {'code': 0, 'data': data}
                     client = mock.AsyncMock()

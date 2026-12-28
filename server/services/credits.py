@@ -15,13 +15,18 @@
 """
 from __future__ import annotations
 
+import asyncio
 import datetime
 import hashlib
 import json
+import logging
+import math
 import os
 import re
+import sqlite3
 import time
 import uuid
+import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +64,49 @@ class _Checks:
 # 只让最后发起的查询修改登录标记和快照。重登/续期后忽略旧凭证的迟到结果，
 # 避免并发打开多个页面的一批 401 被当成多次独立确认。
 _pending_checks: dict[tuple[str, str], _Checks] = {}
+
+
+class _CreditWait(NamedTuple):
+    # 明确的服务端等待也约束管理员复核。普通失败只给页面心跳退避。
+    retry_at: float = 0
+    auto_at: float = 0
+    restricted: bool = False
+
+
+# 并发打开多个页面时，后一页等首个查询填入缓存或退避，不再同时发起相同请求。
+# 不跨事件循环使用 asyncio.Lock；没人使用的锁自动释放。
+_read_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+# 仅记录账单作用域、会话摘要和截止时间。账号目录、版本、企业或凭证变化后不复用。
+_waits: dict[tuple[str, str, bytes], _CreditWait] = {}
+_WAIT_LIMIT = 8192
+_WAIT_PREFIX = 'credits-retry:'
+
+
+def _wait_setting(scope: str, uid: str, credential: bytes) -> str:
+    # settings 只存毫秒截止时间。二次摘要不暴露账号、路径或能和别处日志关联的会话指纹。
+    return _WAIT_PREFIX + hashlib.sha256(json.dumps([scope, uid, credential.hex()]).encode()).hexdigest()
+
+
+def _save_wait(key: str, until: float) -> None:
+    """各面板进程合并服务端明确的等待，不依赖定时清理。只在收到等待时写库。"""
+    now = int(time.time() * 1000)
+    deadline = math.ceil(until * 1000)
+    if not now < deadline <= now + 86_401_000:
+        return
+    try:
+        with db._lock, db.connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key GLOB ? AND CAST(value AS INTEGER)<=?",
+                         (_WAIT_PREFIX + '*', now))
+            cur = conn.execute('''INSERT INTO settings(key, value)
+                SELECT ?, ? WHERE EXISTS (SELECT 1 FROM settings WHERE key=?)
+                   OR (SELECT COUNT(*) FROM settings WHERE key GLOB ?) < ?
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                WHERE CAST(settings.value AS INTEGER) < CAST(excluded.value AS INTEGER)''',
+                               (key, str(deadline), key, _WAIT_PREFIX + '*', _WAIT_LIMIT))
+            if not cur.rowcount and not conn.execute('SELECT 1 FROM settings WHERE key=?', (key,)).fetchone():
+                logging.getLogger(__name__).warning('账单等待记录已达上限，本次等待仅在当前进程生效')
+    except (OSError, sqlite3.Error):
+        logging.getLogger(__name__).warning('无法保存账单等待记录，本次等待仅在当前进程生效')
 
 
 class _Restriction(NamedTuple):
@@ -133,6 +181,30 @@ def cached_credits(uid: str, *, scope: str | None = None,
     if not 0 <= time.time() - item.at <= TTL_SECONDS:
         return None
     return item.ok, item.credits, item.message, item.expiries
+
+
+def cached_expiring_credits(account: dict) -> tuple[int | float, list[dict]] | None:
+    """给本地分组排序。只核对已经解析的账号和内存账单，不触发查账或续期。"""
+    uid, filename = str(account.get('uid') or ''), account.get('file')
+    if (not uid or uid not in _cache or not isinstance(filename, str) or not filename or filename.endswith('.disabled')
+            or not account.get('_risk_auth_dir') or not account.get('access_token')
+            or _billing_realm(account) is None or _locally_expired(account)
+            or any(account.get(k) for k in ('is_expired', 'needs_relogin', 'invalid_reason', 'auth_status',
+                                            'disabled', 'manual_disabled', 'disabled_by_panel'))):
+        return None
+    scope = _billing_scope(account)
+    credential = session_fingerprint(filename, account).encode()
+    with db._lock:
+        wait = _waits.get((scope, uid, credential))
+        if wait and wait.auto_at > time.time():
+            return None
+        hit = cached_credits(uid, scope=scope, credential=credential)
+        if not hit or not hit[0] or not hit[3]:
+            return None
+        value = hit[1]
+        if type(value) not in (int, float) or value <= 0 or (isinstance(value, float) and not math.isfinite(value)):
+            return None
+        return value, [entry.copy() for entry in hit[3] if isinstance(entry, dict)]
 
 
 def cache_age(uid: str, *, scope: str | None = None) -> int | None:
@@ -345,18 +417,21 @@ def _is_upstream_401(message: str) -> bool:
 
 
 def _session_dead_raw() -> dict:
+    return _read_session_dead() or {}
+
+
+def _read_session_dead() -> dict | None:
     """原始标记表。at 在待确认时记首次失败时间，确认时改为首次置位时间。"""
     try:
         raw = db.get_setting(_SESSION_DEAD_KEY)
-    except Exception:  # noqa: BLE001
-        return {}
-    if isinstance(raw, str) and raw.strip():
-        try:
+        if isinstance(raw, str):
             raw = json.loads(raw)
-        except Exception:  # noqa: BLE001
-            return {}
-    if not isinstance(raw, dict):
+    except Exception:  # noqa: BLE001
+        return None
+    if raw is None:
         return {}
+    if not isinstance(raw, dict):
+        return None
     out: dict = {}
     default = session_scope()
     for k, v in raw.items():
@@ -490,7 +565,10 @@ def note_session_failure(uid: str, auth_dir: str | Path | None = None, *, sessio
         return
     key = f'{session_scope(auth_dir)}:{uid}'
     with db._lock:
-        marks = _session_dead_raw()
+        # 读取失败不能当作空表，避免一次临时故障抹掉其它账号的确认记录。
+        marks = _read_session_dead()
+        if marks is None:
+            return
         rec = marks.get(key)
         now = time.time()
         n = 0
@@ -620,6 +698,40 @@ def billing_restricted(account: dict, auth_dir: str | Path | None, *, owner: str
     return 'access_token' not in account or _credit_identity(account) == record.identity
 
 
+def _credit_hold(auth: dict, setting: str) -> str:
+    """不在换证途中或已明确要求等待时用旧凭证查账。没有等待文件时不创建锁。"""
+    filename = auth.get('_credit_file')
+    if not filename:
+        return ''
+    from . import renew, wb2api
+    from .filelock import RefreshLockBusy, refresh_lock, refresh_lock_path
+    from .refreshwait import RefreshWait
+    directory = Path(auth.get('_risk_auth_dir') or config.AUTH_DIR)
+    try:
+        retry_at = db.get_setting(setting, 0)
+        if type(retry_at) is not int or not 0 <= retry_at <= int(time.time() * 1000) + 86_401_000:
+            return '无法确认账单等待时间，已跳过积分查询'
+        remaining = math.ceil(retry_at / 1000 - time.time())
+        if remaining > 0:
+            return f'账单服务暂不可用，请在 {remaining} 秒后再查积分'
+        path = wb2api._safe_file(filename, directory)
+        try:
+            refresh_lock_path(path).with_suffix('.wait').lstat()
+        except FileNotFoundError:
+            return ''
+        with refresh_lock(path):
+            raw = wb2api.read_account_file_any(filename, directory)
+            record = RefreshWait(path).read(renew._account_payload(raw, directory))
+    except RefreshLockBusy:
+        return '账号正在续期，请稍后再查积分'
+    except (OSError, ValueError, RecursionError, sqlite3.Error):
+        return '暂时无法确认续期状态，已跳过积分查询'
+    if record.get('state') == 'unsaved':
+        return '换发的凭证未能保存，请先检查账号目录'
+    wait = math.ceil(record.get('until', 0) / 1000 - time.time())
+    return f'正在等待续期，请在 {wait} 秒后再查积分' if wait > 0 else ''
+
+
 async def get_credits(
     auth: dict,
     *,
@@ -633,6 +745,18 @@ async def get_credits(
     到期列表见 tencent.fetch_credits 的说明。
     真实查询成功且 record=True 时，顺带比对余额并记录积分变动流水。
     """
+    if not force and auth.get('_auto_credits') and _billing_realm(auth) is not None:
+        key = asyncio.get_running_loop(), _billing_scope(auth), str(auth.get('uid') or '')
+        with db._lock:
+            lock = _read_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await _query_credits(auth, force, nickname, record)
+    return await _query_credits(auth, force, nickname, record)
+
+
+async def _query_credits(
+    auth: dict, force: bool, nickname: str, record: bool,
+) -> tuple[bool, int | float | None, str, bool, int | None, list[dict]]:
     version = _billing_realm(auth)
     unavailable = (False, None, upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'], False, None, [])
     if version is None:
@@ -654,26 +778,67 @@ async def get_credits(
     if session is None:
         return changed
     credential = session.encode() if session else _credit_identity(auth)
+    request_key = scope, uid, credential
     with db._lock:
         if not force:
             hit = cached_credits(uid, scope=scope, credential=credential)
             if hit is not None:
                 ok, credits, message, expiries = hit
                 return ok, credits, f'{message}（缓存）', True, cache_age(uid, scope=scope), expiries
+            if auth.get('_skip_credits') or (auth.get('_auto_credits') and _locally_expired(auth)):
+                return False, None, '账号当前不可用，已跳过自动积分查询', False, None, []
+        wait = _waits.get(request_key)
+        if wait:
+            automatic = auth.get('_auto_credits') and not force
+            remaining = math.ceil((wait.auto_at if automatic else wait.retry_at) - time.time())
+            if remaining > 0:
+                if automatic and wait.restricted:
+                    return False, None, '查询失败 account_restricted（上次查账受限，请先人工核实）', False, None, []
+                return False, None, f'账单服务暂不可用，请在 {remaining} 秒后再查积分', False, None, []
         checks = _pending_checks.setdefault(key, _Checks())
         checks.started += 1
         checks.active += 1
         checks.published = None
         ticket = checks.started
     try:
+        setting = _wait_setting(*request_key) if session else ''
+        if setting:
+            hold = await asyncio.to_thread(_credit_hold, auth, setting)
+            if hold:
+                return False, None, hold, False, None, []
+            if (_pending_checks.get(key) is not checks or _credit_session(auth) != session
+                    or _billing_realm(auth) != version or _billing_scope(auth) != scope):
+                return changed
         # 只在网络请求两端加锁。签到、导入等操作会摘掉原批次，后续请求另起一批。
-        ok, credits, message, expiries = await tencent.fetch_credits(auth)
+        timing: dict[str, int] = {}
+        ok, credits, message, expiries = await tencent.fetch_credits(dict(auth, _credit_timing=timing))
+        deadline = time.time() + timing.get('retry_after', 0)
+        if setting and timing:
+            await asyncio.to_thread(_save_wait, setting, deadline)
         if _billing_realm(auth) != version:
             return unavailable
         if (_credit_session(auth) != session or session_scope(directory) != owner
                 or _billing_scope(auth) != scope):
             return changed
         with db._lock:
+            # 乱序响应只能延长服务端明确的等待。旧会话及同会话较早的普通失败不能拦住新结果。
+            current = _pending_checks.get(key) is checks and ticket == checks.started
+            restricted = not ok and current and restricted_message(message)
+            if not ok and (timing or restricted or (current and auth.get('_auto_credits'))):
+                now = time.time()
+                previous = _waits.get(request_key, _CreditWait())
+                if previous.auto_at <= now:
+                    previous = _CreditWait()
+                retry_at = max(previous.retry_at, deadline)
+                # 政策限制不靠后台反复探测。保留手动核验，自动暂停最长与本地重登告警一致。
+                auto_at = max(previous.auto_at, retry_at, now + (_SESSION_DEAD_TTL if restricted else TTL_SECONDS))
+                if request_key not in _waits and len(_waits) >= _WAIT_LIMIT:
+                    for old, wait in list(_waits.items()):
+                        if wait.auto_at <= now:
+                            _waits.pop(old, None)
+                    if len(_waits) >= _WAIT_LIMIT:
+                        _waits.pop(next(iter(_waits)))
+                _waits[request_key] = _CreditWait(retry_at, auto_at, restricted or previous.restricted)
             if _pending_checks.get(key) is not checks:
                 return False, None, '账号或余额已变更，请刷新列表后重试', False, None, []
             if ticket != checks.started:
@@ -699,6 +864,10 @@ async def get_credits(
                     note_session_failure(uid, directory, session=session)
                 invalidate(uid, auth_dir=directory)
             else:
+                if (prior := _waits.get(request_key)) and prior.retry_at > time.time():
+                    _waits[request_key] = _CreditWait(prior.retry_at, prior.retry_at)
+                else:
+                    _waits.pop(request_key, None)
                 _clear_restriction(key)
                 _clear_mark(owner, uid)
                 now = time.time()

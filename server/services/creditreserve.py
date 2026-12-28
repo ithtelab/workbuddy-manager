@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from collections import Counter
 from collections.abc import Iterable
+from functools import lru_cache
 
 CREDIT_RESERVE_MAX = 1_000_000
 CREDIT_RESERVE_CONFLICT = '同一 UID 有多个启用的账号文件，请移出或停用重复文件后再设置保留积分'
@@ -26,11 +29,14 @@ class _RepeatedKeys(dict):
     repeated: set[str]
 
 
+_ALIASES = {
+    'uid': 'user_id', 'enterpriseId': 'enterprise_id',
+    'accessToken': 'access_token', 'refreshToken': 'refresh_token',
+    'expiresAt': 'expires_at', 'expiresIn': 'expires_in', 'refresh_succeeded_at': 'refreshSucceededAt',
+}
+_CANONICAL = {key: field for field, alias in _ALIASES.items() for key in (field, alias)}
 _IDENTITY_KEYS = frozenset({
-    'accounts', 'account', 'auth', 'uid', 'user_id', 'enterpriseId', 'enterprise_id',
-    'accessToken', 'access_token', 'refreshToken', 'refresh_token', 'device_token',
-    'expiresAt', 'expires_at', 'expiresIn', 'expires_in', 'refresh_succeeded_at',
-    'refreshSucceededAt', 'domain', 'realm', 'proxy', 'proxy_session',
+    'accounts', 'account', 'auth', 'device_token', 'domain', 'realm', 'proxy', 'proxy_session', *_CANONICAL,
 })
 _FOLDED_IDENTITY_KEYS = frozenset(key.casefold() for key in _IDENTITY_KEYS)
 
@@ -60,10 +66,101 @@ def validate_account_keys(raw: object) -> None:
             raise ValueError('账号身份或凭证字段重复或大小写不正确')
 
 
-def load_account_json(text: str | bytes) -> object:
+def _stored_time(value: object, *, duration: bool = False) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        value = int(value)
+    if type(value) is not int or value < 0:
+        return -1
+    if not duration and value >= 10**12:
+        value //= 1000
+    return value if value <= 253402300799 else -1
+
+
+def _older_mirror(raw: dict, values: dict[str, set], conflicts: list[str]) -> bool:
+    # v2.16.0 的部分旧文件只更新了标准嵌套凭证，导出工具留下的别名可能没有同步。
+    # 只有明确的先后证据才能采纳两端都首选的整套凭证。不能从旧字段补齐缺项。
+    from .realm import stored_realm
+    from .tencent import _valid_refresh_token
+
+    account, auth = raw.get('account'), raw.get('auth')
+    if 'account' not in raw and 'auth' not in raw and conflicts == ['refresh_succeeded_at']:
+        # 旧版扁平续期已同步双令牌和有效期，唯独漏写了顶层 refreshSucceededAt。
+        account = auth = raw
+    if not isinstance(account, dict) or not isinstance(auth, dict):
+        return False
+    if not (isinstance(account.get('uid'), str) and account['uid'].strip()
+            and _valid_refresh_token(auth.get('accessToken')) and _valid_refresh_token(auth.get('refreshToken'))):
+        return False
+    stored_realm(raw)
+    issued, expires = _stored_time(raw.get('refresh_succeeded_at')), _stored_time(auth.get('expiresAt'))
+    if not (0 < issued <= time.time() and issued < expires):
+        return False
+    stamps, deadlines = values['refresh_succeeded_at'], values['expiresAt']
+    return (max(stamps) == issued and max(deadlines) == expires
+            and (min(stamps) < issued or min(deadlines) < issued))
+
+
+@lru_cache(maxsize=8)
+def _conflict_hint(field: str) -> str:
+    # 同一轮列表和巡检可能多次读取。仅记录固定字段名，不把文件名、UID 或凭证放入日志。
+    message = (f'账号文件的 {field} 存在冲突，已暂停读取。请先备份，再核对顶层、account 和 auth '
+               '中的同名或别名字段，保留同一账号最近一次完整登录的内容。')
+    logging.getLogger(__name__).warning(message)
+    return message
+
+
+def _check_stored_aliases(raw: dict) -> None:
+    values: dict[str, set] = {}
+    for source in (raw, raw.get('account'), raw.get('auth')):
+        if not isinstance(source, dict):
+            continue
+        for key, value in source.items():
+            field = _CANONICAL.get(key)
+            if not field or value in (None, ''):
+                continue
+            if field in ('expiresAt', 'expiresIn', 'refresh_succeeded_at'):
+                value = _stored_time(value, duration=field == 'expiresIn')
+                if value == 0:  # 旧文件中的 0 表示未知。
+                    continue
+            elif field in ('uid', 'enterpriseId') and type(value) is int:
+                value = str(value)
+            elif not isinstance(value, str):
+                value = -1
+            values.setdefault(field, set()).add(value)
+    conflicts = [field for field in _ALIASES if len(values.get(field, ())) > 1]
+    if not conflicts:
+        return
+    if ('uid' in conflicts or 'enterpriseId' in conflicts or any(-1 in group for group in values.values())
+            or not _older_mirror(raw, values, conflicts)):
+        raise ValueError(_conflict_hint(conflicts[0]))
+
+
+def sync_credential_aliases(raw: dict, auth: dict, fields: dict) -> None:
+    """只同步已有的兼容字段，不在新的位置复制凭证。"""
+    # 只有 RT 换发但 AT 失效时仅写 RT。完整续期也修正沿用旧 RT 时残留的别名。
+    refreshed = 'refresh_succeeded_at' in fields
+    values = {key: auth[key] for key in ('accessToken', 'refreshToken', 'expiresAt')
+              if _ALIASES[key] in fields or (refreshed and auth.get(key))}
+    if refreshed:
+        issued = _stored_time(fields['refresh_succeeded_at'])
+        values['refresh_succeeded_at'] = fields['refresh_succeeded_at']
+        values['expiresIn'] = max(0, _stored_time(auth.get('expiresAt')) - issued) if issued > 0 else 0
+    if 'domain' in fields:
+        values['domain'] = fields['domain']
+    for source in (raw, raw.get('auth'), raw.get('account')):
+        if isinstance(source, dict):
+            for key in source:
+                field = _CANONICAL.get(key, key)
+                if field in values and source[key] not in (None, ''):
+                    source[key] = values[field]
+
+
+def load_account_json(text: str | bytes, *, upload: bool = False) -> object:
     """读取单个账号或上传包。数组和 accounts 包装下的每个条目由导入端分别校验。"""
     raw = json.loads(text, object_pairs_hook=_account_object)
     validate_account_keys(raw)
+    if not upload and isinstance(raw, dict):
+        _check_stored_aliases(raw)
     return raw
 
 

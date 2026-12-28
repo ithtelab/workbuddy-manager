@@ -23,6 +23,7 @@ def _settings_view(result: dict) -> dict:
     if result.get('available') and isinstance(result.get('pool', {}), dict):
         pool = result.setdefault('pool', {})
         pool.setdefault('single_account', False)
+        pool.setdefault('expiring_first', False)
     return result
 
 
@@ -117,12 +118,14 @@ async def save_upstream(body: dict, request: Request,
     top_keys = ','.join(sorted(
         f'{k}={v}' if isinstance(v, bool) else k
         for k, v in body.items() if not isinstance(v, dict)
-        and k not in ('listen', 'expected_single_account', 'expected_prompt_revision')
+        and k not in ('listen', 'expected_single_account', 'expected_expiring_first', 'expected_prompt_revision')
     ))
     single = body.get('pool', {}).get('single_account')
+    expiring = body.get('pool', {}).get('expiring_first')
     security.audit(user, 'update_upstream', '',
                    f'段={sections}' + (f'；顶层={top_keys}' if top_keys else '')
                    + (f'；pool.single_account={single}' if isinstance(single, bool) else '')
+                   + (f'；pool.expiring_first={expiring}' if isinstance(expiring, bool) else '')
                    + f'；来源 {client_ip(request)}')
     result.update(await _settings_reload(body, result.pop('_watched_only', False)))
     return _settings_view(result)

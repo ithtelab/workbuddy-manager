@@ -1,0 +1,426 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index c9afd0d6a18e4429c19fe9b333a625c643f002d3..28a171fb036df29a3395460096e73e1201116b31 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -193,6 +193,8 @@ type Config struct {
+ 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到查余额时，到期时间在此窗口内
+ 		// 的积分被标记为"快过期"，选号优先消耗（issue:积分过期）。空/0 = 禁用分桶。
+ 		ExpiringSoon string `json:"expiring_soon"`
++		// ExpiringFirst 仅在首次分配时优先消耗最早到期的积分。默认关闭。
++		ExpiringFirst bool `json:"expiring_first"`
+ 		// CostExploreInterval costTier 条件探索窗口（issue #136 方案 a′）：tier 0
+ 		// 垄断层存在且 tier 1 有成员时，距上次探索 ≥ 窗口则本次 pick 生效层切
+ 		// tier 1-only（探索=搭车改道，零新增上游请求；成功即毕业，失败走既有
+@@ -299,7 +301,7 @@ func decodeConfig(raw []byte) (*Config, error) {
+ 		if err := json.Unmarshal(raw, c); err != nil {
+ 			return nil, fmt.Errorf("parse config: %w", err)
+ 		}
+-		if err := validateSingleAccount(raw); err != nil {
++		if err := validatePoolFlags(raw); err != nil {
+ 			return nil, err
+ 		}
+ 		if err := validatePromptShape(raw, "config"); err != nil {
+@@ -554,9 +556,9 @@ func (c *Config) normalize() error {
+ 	if c.Pool.IdleWeightMax <= 0 {
+ 		c.Pool.IdleWeightMax = 5.0
+ 	}
+-	// 快过期窗口：空值回落默认 168h（Default 已置；此兜底覆盖显式 ""）；显式 "0"/负值 = 禁用分桶。
++	// 缺省时 Default 已设置 168h。显式留空与 "0" 一样关闭临期分桶。
+ 	if c.Pool.ExpiringSoon == "" {
+-		c.Pool.ExpiringSoon = "168h"
++		c.Pool.ExpiringSoon = "0"
+ 	}
+ 	if c.ExpiringSoonDur, err = time.ParseDuration(c.Pool.ExpiringSoon); err != nil {
+ 		return fmt.Errorf("pool.expiring_soon: %w", err)
+diff --git a/cmd/server/expiring_soon_test.go b/cmd/server/expiring_soon_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6da3610c320292fdd450d128bb519c56e360408c
+--- /dev/null
++++ b/cmd/server/expiring_soon_test.go
+@@ -0,0 +1,64 @@
++package main
++
++import (
++	"testing"
++	"time"
++)
++
++func TestExpiringSoonExplicitEmptyDisables(t *testing.T) {
++	t.Setenv("WB2A_EXPIRING_SOON", "")
++	for _, tc := range []struct {
++		raw  string
++		want time.Duration
++	}{
++		{`{}`, 168 * time.Hour},
++		{`{"pool":{}}`, 168 * time.Hour},
++		{`{"pool":{"expiring_soon":""}}`, 0},
++		{`{"pool":{"expiring_soon":"0"}}`, 0},
++		{`{"pool":{"expiring_soon":"-1h"}}`, 0},
++		{`{"pool":{"expiring_soon":"72h"}}`, 72 * time.Hour},
++	} {
++		cfg, err := decodeConfig([]byte(tc.raw))
++		if err != nil {
++			t.Fatalf("decode %s: %v", tc.raw, err)
++		}
++		if cfg.ExpiringSoonDur != tc.want {
++			t.Errorf("decode %s: want %v, got %v", tc.raw, tc.want, cfg.ExpiringSoonDur)
++		}
++	}
++	if _, err := decodeConfig([]byte(`{"pool":{"expiring_soon":"7d"}}`)); err == nil {
++		t.Fatal("accepted invalid duration")
++	}
++	t.Setenv("WB2A_EXPIRING_SOON", "1h")
++	cfg, err := decodeConfig([]byte(`{"pool":{"expiring_soon":""}}`))
++	if err != nil || cfg.ExpiringSoonDur != time.Hour {
++		t.Fatalf("environment override lost, err=%v", err)
++	}
++}
++
++func TestExpiringFirstIsStrictlyOptIn(t *testing.T) {
++	for _, tc := range []struct {
++		raw  string
++		want bool
++	}{
++		{`{}`, false},
++		{`{"pool":{"single_account":true}}`, false},
++		{`{"pool":{"single_account":false,"expiring_first":true}}`, true},
++		{`{"pool":{"expiring_first":false}}`, false},
++	} {
++		cfg, err := decodeConfig([]byte(tc.raw))
++		if err != nil || cfg.Pool.ExpiringFirst != tc.want {
++			t.Errorf("decode %s, want expiring_first=%t, err=%v", tc.raw, tc.want, err)
++		}
++	}
++	for _, raw := range []string{
++		`{"pool":{"expiring_first":null}}`,
++		`{"pool":{"expiring_first":0}}`,
++		`{"pool":{"expiring_first":"true"}}`,
++		`{"pool":{"expiring_first":false,"EXPIRING_FIRST":true}}`,
++	} {
++		if _, err := decodeConfig([]byte(raw)); err == nil {
++			t.Errorf("accepted ambiguous config %s", raw)
++		}
++	}
++}
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index bdf4114cbbede1fdd51593ad30a025eb1a348df4..7b81266dbec065a5db97209787a86add75a012df 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -99,6 +99,7 @@ func main() {
+ 	}
+ 	p.SetCreditExhausted(cfg.CreditExhaustedDur) // 积分耗尽后的冷却时长（credit_exhausted，0 = 旧行为）               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+ 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
++	p.SetExpiryPolicy(cfg.ExpiringSoonDur, cfg.Pool.ExpiringFirst)
+ 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
+ 	stopSingleWatch := startSingleAccountConfig(*cfgPath, cfg, p, 2*time.Second)
+ 	defer stopSingleWatch()
+diff --git a/cmd/server/single_account_reload.go b/cmd/server/single_account_reload.go
+index d8db8efe1ecf0ab7d870e23cf607c7999036b7d9..2e2a3ff36f37316bf812e79e093f0832efd4fc47 100644
+--- a/cmd/server/single_account_reload.go
++++ b/cmd/server/single_account_reload.go
+@@ -11,20 +11,21 @@ import (
+ 	"workbuddy2api/internal/pool"
+ )
+ 
+-// encoding/json 会忽略写给 bool 的 null，重复键会覆盖前值。两者都可能意外关闭固定模式。
+-type singleAccountKey struct{ seen bool }
++// encoding/json 会忽略写给 bool 的 null，重复键会覆盖前值。
++type poolFlag struct{ seen bool }
+ 
+-func (k *singleAccountKey) UnmarshalJSON(b []byte) error {
++func (k *poolFlag) UnmarshalJSON(b []byte) error {
+ 	if k.seen || (string(b) != "true" && string(b) != "false") {
+-		return errors.New("pool.single_account 只能出现一次，且必须为布尔值")
++		return errors.New("pool.single_account 和 pool.expiring_first 各只能出现一次，且必须为布尔值")
+ 	}
+ 	k.seen = true
+ 	return nil
+ }
+ 
+-func validateSingleAccount(raw []byte) error {
++func validatePoolFlags(raw []byte) error {
+ 	type fields struct {
+-		Flag singleAccountKey `json:"single_account"`
++		SingleAccount poolFlag `json:"single_account"`
++		ExpiringFirst poolFlag `json:"expiring_first"`
+ 	}
+ 	// 旧配置可以缺键。显式 null 表示写入异常，不能当作有效的关闭指令。
+ 	doc := &struct {
+diff --git a/config.example.json b/config.example.json
+index 4240813b9acdd64490fe030e8b7ba800ca09efd9..edd458c56ed3bd384e3244db6b5caf17e53ca02d 100644
+--- a/config.example.json
++++ b/config.example.json
+@@ -83,6 +83,7 @@
+     "idle_weight_per_hour": 0.5,
+     "idle_weight_max": 5.0,
+     "expiring_soon": "168h",
++    "expiring_first": false,
+     "cost_explore_interval": "30m"
+   },
+   "session_sticky": {
+diff --git a/internal/scheduler/expiry_priority_test.go b/internal/scheduler/expiry_priority_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..208711956c5a59472d4f8ef53ea53f062a4a6233
+--- /dev/null
++++ b/internal/scheduler/expiry_priority_test.go
+@@ -0,0 +1,48 @@
++package scheduler
++
++import (
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestCheckinExpiryFirstUsesExistingBillingResponse(t *testing.T) {
++	var calls atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		switch r.URL.Path {
++		case "/v2/billing/meter/checkin-activity-status":
++			fmt.Fprint(w, openCheckinActivity)
++		case "/v2/billing/meter/daily-checkin":
++			fmt.Fprint(w, `{"code":0,"data":{}}`)
++		case "/billing/meter/get-user-resource-summary":
++			fmt.Fprintf(w, `{"code":0,"data":{"packages":[{"PackageCode":"known","CycleRemainCapacity":13,"CycleEndTime":%d}]}}`,
++				time.Now().Add(24*time.Hour).Unix())
++		default:
++			t.Errorf("unexpected request %s", r.URL.Path)
++			http.NotFound(w, r)
++		}
++	}))
++	defer srv.Close()
++	due := &auth.Auth{UID: "due", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
++	s := newKeepaliveScheduler(t, srv, due)
++	s.cfg.ExpiringSoonWindow = 7 * 24 * time.Hour
++	p := s.cfg.Pool
++	defer p.Close()
++	p.SetExpiryPolicy(s.cfg.ExpiringSoonWindow, true)
++	p.SetRandomSource(func(int64) int64 { return 0 })
++	out, err := s.CheckinAll()
++	if err != nil || len(out) != 1 || out[0].Status != CheckinOK || out[0].Credits == nil || *out[0].Credits != 13 || calls.Load() != 3 {
++		t.Fatalf("check-in calls=%d err=%v", calls.Load(), err)
++	}
++	p.Add(&auth.Auth{UID: "rich", AccessToken: "other"})
++	p.SetCredits("rich", 9999)
++	if p.WeightedPickAmong([]string{"rich", "due"}, "m") != "due" || p.PickExcludingForRealm(nil, "m", "cn") != due || calls.Load() != 3 {
++		t.Fatalf("did not use scheduled balance for both paths, calls=%d", calls.Load())
++	}
++}
+diff --git a/internal/scheduler/keepalive_window_test.go b/internal/scheduler/keepalive_window_test.go
+index 9a85ba21eb81a6f8dffc35acc92158dbe6b7c28b..f33e332c619e51139323b4f7b34b6b90fbb9b450 100644
+--- a/internal/scheduler/keepalive_window_test.go
++++ b/internal/scheduler/keepalive_window_test.go
+@@ -121,8 +121,8 @@ func TestKeepaliveRateLimitDoesNotCountSessionDead(t *testing.T) {
+ 	if st.Disabled {
+ 		t.Fatalf("429 不该累计 session_dead（%d 轮后账号被禁用）", pool.SessionDeadThreshold())
+ 	}
+-	if got, want := calls.Load(), int32(pool.SessionDeadThreshold()); got != want {
+-		t.Fatalf("每轮都应尝试刷新：实际 %d 次，期望 %d 次", got, want)
++	if got := calls.Load(); got != 1 || st.AuthFailures != 0 {
++		t.Fatalf("429 等待期间不能重复续期或增加会话失败：calls=%d failures=%d", got, st.AuthFailures)
+ 	}
+ }
+ 
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index 5aa7ce9ca2d89c4f041e5ba93b1ee4f918c733b0..4db00aca765dfee3daabd828e528e242ecf6870b 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -689,7 +689,8 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			failResourceN++
+ 			out = append(out, oc)
+ 			continue
+-		case !s.cfg.Pool.ApplyBalanceFor(a, remain, buckets.Expiring, current, balance):
++		case !s.cfg.Pool.ApplyBalanceFor(a, remain, buckets.Expiring, current,
++			balance.WithExpiry(buckets.FirstExpiryAt, buckets.FirstDayAmount)):
+ 			skipChanged(oc)
+ 			continue
+ 		default:
+diff --git a/internal/scheduler/task_session_guard_test.go b/internal/scheduler/task_session_guard_test.go
+index bdd616801669903468246d01d6909f245181011c..4dadc7872e9e9ec72eb1aeb6ba50280d279d5fea 100644
+--- a/internal/scheduler/task_session_guard_test.go
++++ b/internal/scheduler/task_session_guard_test.go
+@@ -63,7 +63,9 @@ func TestScheduledRefreshRejectionStopsCheckin(t *testing.T) {
+ 		body     string
+ 		failures int
+ 	}{
+-		{"rejected", 401, `{"code":401,"message":"unauthorized"}`, 1},
++		{"rejected", 401, `{"code":401,"message":"unauthorized"}`, 0},
++		{"broken", 200, `{"retry_after":120}`, 0},
++		{"proxy", 407, "", 0},
+ 		{"session", 401, `{"code":12153,"msg":"Offline user session not found"}`, 1},
+ 		{"forbidden", 403, `{"code":403,"msg":"forbidden"}`, 0},
+ 		{"gateway", 401, "<html>APISIX Bad Gateway</html>", 0},
+diff --git a/internal/server/expiry_priority_test.go b/internal/server/expiry_priority_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..185e3fd9b98218e83fdd4c7a6c548b09c60ab41b
+--- /dev/null
++++ b/internal/server/expiry_priority_test.go
+@@ -0,0 +1,46 @@
++package server
++
++import (
++	"net/http"
++	"testing"
++	"time"
++)
++
++func TestExpiringFirstNeverReplaysARefusal(t *testing.T) {
++	for _, api := range []struct{ path, body string }{
++		{policyChat, reserveChatBody}, {policySearch, reserveSearchBody},
++		{policyImage, policyImageBody}, {policyVideo, policyVideoBody},
++	} {
++		for _, status := range []int{401, 403, 429} {
++			calls := 0
++			uid := ""
++			client := policyClient(func(r *http.Request) *http.Response {
++				calls++
++				uid = r.Header.Get("X-User-Id")
++				res := policyReply(status, "", "")
++				if status == 429 {
++					res.Header.Set("Retry-After", "120")
++				}
++				return res
++			})
++			a, b := reserveAuth("rich", 0), reserveAuth("due", 0)
++			h := newSearchHandler(client, a, b)
++			p := h.cfg.Pool
++			p.SetExpiryPolicy(3*24*time.Hour, true)
++			p.SetCredits(a.UID, 10000)
++			p.SetRandomSource(func(int64) int64 { return 0 })
++			q, ok := p.BeginBalanceFor(b)
++			if !ok || !p.ApplyBalanceFor(b, 100, 30, b.AccessUnchanged(), q.WithExpiry(time.Now().Add(time.Hour).Unix(), 30)) {
++				t.Fatal("expiry setup")
++			}
++			res := postWithReserve(h, api.path, api.body)
++			if calls != 1 || uid != b.UID || res.Code < 400 {
++				t.Fatalf("%s refusal %d: calls=%d uid=%q status=%d", api.path, status, calls, uid, res.Code)
++			}
++			if status == 429 && (res.Code != 429 || res.Header().Get("Retry-After") == "") {
++				t.Fatalf("%s lost rate-limit details", api.path)
++			}
++			p.Close()
++		}
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 17c95f76ad06ec90832e661c4d0cade99c724fa7..9ea5c9e7f421a1174c9208671357b016fa821503 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -1010,12 +1010,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			origin := captureIdentity(acct)
+ 			if err := h.cfg.Upstream.RefreshTokenIfCurrent(acct, before, nil); err != nil {
+ 				st.uid, st.nick = acct.UID, acct.Nickname
++				var ue *upstream.Error
++				if errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate {
++					releaseHeld()
++					st.status = http.StatusTooManyRequests
++					setRetryAfter(w, ue.RetryAfter)
++					writeOpenAIError(w, st.status, "refresh_rate_limited", "Token refresh is rate limited. Please wait before retrying.")
++					return
++				}
+ 				if wait, _ := upstream.RefreshBackoff(err); wait > 0 {
+ 					releaseHeld()
+ 					st.status = http.StatusServiceUnavailable
+ 					setRetryAfter(w, wait)
+-					var ue *upstream.Error
+-					if errors.As(err, &ue) && ue.Kind == upstream.ErrAuthGateway {
++					if ue != nil && ue.Kind == upstream.ErrAuthGateway {
+ 						writeAuthFailure(w, ue)
+ 					} else {
+ 						writeOpenAIError(w, st.status, "refresh_unavailable", "Token refresh is temporarily unavailable. Please retry after the indicated delay.")
+@@ -1035,15 +1042,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 					return
+ 				}
+ 				shared := upstream.SharedRefreshFailure(err)
+-				var ue *upstream.Error
+-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate {
+-					releaseHeld()
+-					st.status = http.StatusTooManyRequests
+-					setRetryAfter(w, ue.RetryAfter)
+-					writeOpenAIError(w, st.status, "refresh_rate_limited", "Token refresh is rate limited. Please wait before retrying.")
+-					return
+-				}
+-				if errors.As(err, &ue) && upstream.StopAuthDispatch(ue.Kind) {
++				if ue != nil && upstream.StopAuthDispatch(ue.Kind) {
+ 					if !shared {
+ 						h.noteAuthFailure(acct, ue.Kind, true, origin)
+ 					}
+diff --git a/internal/server/refresh_dispatch_test.go b/internal/server/refresh_dispatch_test.go
+index edaf3982cbbd8729f54e600a17d098375d4deec5..76e92ec1febcfbf474f6591c25badca8fc8fd80a 100644
+--- a/internal/server/refresh_dispatch_test.go
++++ b/internal/server/refresh_dispatch_test.go
+@@ -64,6 +64,53 @@ func TestRefreshAmbiguousOrLimitedNeverDispatchesAnotherAccount(t *testing.T) {
+ 	}
+ }
+ 
++func TestRefreshAmbiguousResponseWaitsForTheSameSession(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		status       int
++		body         string
++		wantStatus   int
++		expectedWait string
++	}{
++		{"bare", 401, "", 503, "180"},
++		{"object", 401, "{}", 503, "180"},
++		{"unconfirmed", 401, `{"code":401}`, 503, "180"},
++		{"gateway", 401, "<html>login required</html>", 503, "180"},
++		{"proxy", 407, "", 503, "180"},
++		{"server", 503, "{}", 503, "180"},
++		{"business", 200, `{"code":503}`, 503, "180"},
++		{"missing", 200, "{}", 503, "180"},
++		{"malformed", 200, "{", 503, "180"},
++		{"limited", 429, `{"code":429}`, 429, "300"},
++		{"queue", 200, `{"code":6020}`, 429, "300"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a := reserveAuth("one", 0)
++			a.ExpiresAt, a.RefreshToken = 1, "test-refresh"
++			calls := 0
++			c := policyClient(func(r *http.Request) *http.Response {
++				if !strings.HasSuffix(r.URL.Path, "/token/refresh") {
++					t.Fatal("unexpected chat")
++				}
++				calls++
++				resp := policyReply(tc.status, tc.body, "")
++				resp.Header.Set("Retry-After", "180")
++				return resp
++			})
++			h := newSearchHandler(c, a)
++			for i := 0; i < 3; i++ {
++				resp := postWithReserve(h, policyChat, reserveChatBody)
++				if resp.Code != tc.wantStatus || resp.Header().Get("Retry-After") != tc.expectedWait || calls != 1 {
++					t.Fatalf("request %d got HTTP %d with wait %q, sent %d times", i, resp.Code, resp.Header().Get("Retry-After"), calls)
++				}
++			}
++			if st, _ := h.cfg.Pool.Status(a.UID); st.Disabled || st.AuthFailures != 0 || st.InFlight != 0 || st.ErrTotal != 0 || st.BreakerFails != 0 {
++				t.Fatal("one unconfirmed response penalized a session")
++			}
++		})
++	}
++}
++
+ func TestRefreshConcurrentLoginDoesNotResumeRejectedRequest(t *testing.T) {
+ 	raw := []byte(`{"uid":"one","accessToken":"previous","refreshToken":"previous-rt","expiresAt":1}`)
+ 	a, err := auth.Parse(raw)
+diff --git a/internal/server/upstream_policy_test.go b/internal/server/upstream_policy_test.go
+index b5f6d000d4ae4da32498853ae99b5d09590188c4..7a5e27830f6444bd386d21a90d8cf2f653daea5e 100644
+--- a/internal/server/upstream_policy_test.go
++++ b/internal/server/upstream_policy_test.go
+@@ -526,6 +526,10 @@ func TestCurrentModelRejectionNeverClearsItself(t *testing.T) {
+ 	h := newSearchHandler(up, a)
+ 	res := postWithReserve(h, policyChat, reserveChatBody)
+ 	st, _ := h.cfg.Pool.Status(a.UID)
++	var payload struct{ Error struct{ Code, Reason string } }
++	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil || payload.Error.Code != "no_healthy_account" || payload.Error.Reason != "model_missing" {
++		t.Fatalf("unexpected model block: %s", res.Body)
++	}
+ 	if res.Code != 503 || calls.Load() != 1 || len(st.RateLimitedModels) != 1 || res.Header().Get("Retry-After") != "" {
+ 		t.Fatalf("code=%d calls=%d wait=%s status=%+v", res.Code, calls.Load(), res.Header().Get("Retry-After"), st)
+ 	}

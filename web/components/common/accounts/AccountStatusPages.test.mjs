@@ -25,7 +25,9 @@ const sources = {
   '@/lib/async-state': compile('lib/async-state.ts'),
   '@/lib/use-async-data': compile('lib/use-async-data.ts'),
   '@/lib/format': compile('lib/format.ts'),
+  '@/lib/use-now': compile('lib/use-now.ts'),
   '@/lib/probe-batches': compile('lib/probe-batches.ts'),
+  '@/components/common/accounts/CreditCountdown': compile('components/common/accounts/CreditCountdown.tsx'),
   '@/components/common/accounts/ModelProbeDialog': compile('components/common/accounts/ModelProbeDialog.tsx'),
   '@/components/common/settings/SingleAccountField': compile('components/common/settings/SingleAccountField.tsx'),
   '@/components/common/accounts/CheckinStatusButton': compile('components/common/accounts/CheckinStatusButton.tsx'),
@@ -52,6 +54,7 @@ async function mount(t, page, services) {
   const globals = {window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true};
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, {value, configurable: true});
+  if (services.dailyGroup) display.setExpiryDailyGroup(true);
   const {createRoot} = await import('react-dom/client');
   const root = createRoot(document.getElementById('root'));
   t.after(async () => {
@@ -661,14 +664,82 @@ test('legacy file refresh timestamps drop older live balances when the uid and f
 });
 
 test('the dashboard rejects a different revision’s credit balance and restriction', async t => {
+  const response = withRevision(credit(777), 'old');
+  response.meta[account.uid].expiries = [{at: Math.floor(Date.now() / 1000) + 3600, amount: 777}];
   await mount(t, 'dashboard', {
     groups: [{id: null, name: 'main', is_default: true, auth_dir: '/auths'}],
     list: async () => ({accounts: [{...account, account_revision: 'new'}]}),
     status: async () => status,
-    credits: async () => withRevision(credit(777), 'old'),
+    credits: async () => response,
   });
-  assert.match(document.querySelector('[data-stat="dashboard.availableCredits"]').textContent, /^22/);
+  const card = document.querySelector('[data-stat="dashboard.availableCredits"]');
+  assert.match(card.textContent, /^22/);
+  assert.doesNotMatch(card.textContent, /777|credit\.expire/);
   assert.doesNotMatch(document.body.textContent, /777accounts.live/);
+});
+
+for (const dailyGroup of [false, true]) {
+  test(`dashboard advances without polling or replacing the balance (daily grouping ${dailyGroup})`, async t => {
+    const start = new Date(2026, 11, 28, 12).getTime();
+    t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: start});
+    const response = credit(650);
+    response.meta[account.uid].expiries = [
+      {at: start / 1000 - 1, amount: 111}, {at: start / 1000 + 1, amount: 222},
+      {at: start / 1000 + 10, amount: 333},
+    ];
+    let reads = 0;
+    await mount(t, 'dashboard', {
+      dailyGroup,
+      groups: [{id: null, name: 'main', is_default: true, auth_dir: '/auths'}],
+      list: async () => ({accounts: [account]}),
+      status: async () => status,
+      credits: async () => { reads++; return response; },
+    });
+    const card = () => document.querySelector('[data-stat="dashboard.availableCredits"]');
+    assert.match(card().textContent, dailyGroup ? /^650555 · / : /^650222 · /);
+    if (dailyGroup) {
+      const title = card().querySelector('[title^="credit.expiryTipTitle"]').title;
+      assert.match(title, /222 · /);
+      assert.match(title, /333 · /);
+      assert.doesNotMatch(title, /111 · /);
+    }
+    const initialReads = reads;
+    await act(async () => t.mock.timers.tick(1_000));
+    assert.match(card().textContent, /^650333 · /);
+    await act(async () => t.mock.timers.tick(9_000));
+    assert.match(card().textContent, /^650dashboard.unavailableCredits/);
+    assert.equal(reads, initialReads);
+  });
+}
+
+test('account countdown and tooltip drop expired batches when the tab becomes visible', async t => {
+  const start = new Date(2026, 11, 28, 12).getTime();
+  const now = t.mock.method(Date, 'now', () => start);
+  const response = credit(225);
+  response.meta[account.uid].expiries = [
+    {at: start / 1000 - 10, amount: 101}, {at: start / 1000 + 10, amount: 102},
+    {at: start / 1000 + 30, amount: 123},
+  ];
+  let reads = 0;
+  await mount(t, 'accounts', {
+    list: async () => ({accounts: [account]}), status: async () => status,
+    credits: async () => { reads++; return response; },
+  });
+  const badge = () => document.querySelector('tbody [title^="credit.expiryTipTitle"]');
+  assert.match(badge().textContent, /^225 · /);
+  assert.doesNotMatch(badge().title, /101 · /);
+  assert.match(badge().title, /102 · /);
+  assert.match(badge().title, /123 · /);
+  const resume = async elapsed => {
+    now.mock.mockImplementation(() => start + elapsed);
+    await act(async () => document.dispatchEvent(new window.Event('visibilitychange')));
+  };
+  await resume(10_000);
+  assert.match(badge().textContent, /^123 · /);
+  assert.doesNotMatch(badge().title, /102 · /);
+  await resume(30_000);
+  assert.equal(badge(), null);
+  assert.equal(reads, 1);
 });
 
 test('same-uid status for another edition and ambiguous upstream identities never prompt a relogin', async t => {

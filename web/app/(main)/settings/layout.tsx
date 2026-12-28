@@ -343,6 +343,13 @@ const POOL_FIELDS: Field[] = [
     def: '168h',
   },
   {
+    key: 'expiring_first',
+    kind: 'bool',
+    label: '临期积分优先',
+    desc: '新会话优先用最早到期、当天剩余最多的积分。只看近 5 分钟的余额记录，不额外查询。重启网关后生效。',
+    def: false,
+  },
+  {
     key: 'cost_explore_interval',
     kind: 'duration',
     label: '成本档位探索周期',
@@ -676,7 +683,8 @@ type FieldValue = boolean | number | string;
 type Fields = Record<string, FieldValue>;
 type PromptSnapshot = ReturnType<typeof promptSnapshot>;
 type Draft = {initial: Fields; fields: Fields; prompt?: PromptSnapshot; rows?: PromptRow[]};
-type JsonDraft = {text: string; prompt?: PromptSnapshot; single?: boolean};
+type SaveBasis = {prompt?: PromptSnapshot; single?: boolean; expiring?: boolean};
+type JsonDraft = SaveBasis & {text: string};
 
 function without<T extends object>(value: T, key: keyof T) {
   const next = {...value};
@@ -958,6 +966,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
         ...(prev[section] ?? {
           prompt: section === 'prompt' ? prompt : undefined,
           single: section === 'pool' ? latest.pool.single_account === true : undefined,
+          expiring: section === 'pool' ? latest.pool.expiring_first === true : undefined,
         }),
         text,
       },
@@ -1088,7 +1097,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }
 
   /** 表单和高级 JSON 都带上开始编辑时的版本。只有本次提交的草稿可以在确认后清除。 */
-  async function saveSection(body: Record<string, unknown>, before: {prompt?: PromptSnapshot; single?: boolean}) {
+  async function saveSection(body: Record<string, unknown>, before: SaveBasis) {
     const pool = body.pool;
     const single = pool && typeof pool === 'object' && 'single_account' in pool
       ? pool.single_account
@@ -1099,6 +1108,16 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
         return false;
       }
       body.expected_single_account = before.single;
+    }
+    const expiring = pool && typeof pool === 'object' && 'expiring_first' in pool
+      ? pool.expiring_first
+      : undefined;
+    if (expiring !== undefined) {
+      if (typeof expiring !== 'boolean') {
+        notify.err(t('creditPriority.booleanRequired'));
+        return false;
+      }
+      body.expected_expiring_first = before.expiring;
     }
     const changedPrompt = body.prompt as Record<string, unknown> | undefined;
     if (changedPrompt) {
@@ -1125,6 +1144,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     }
     if (single !== undefined && saved?.pool?.single_account !== single) {
       notify.err(t('singleAccount.readbackFailed'));
+      await reload();
+      return false;
+    }
+    if (expiring !== undefined && saved?.pool?.expiring_first !== expiring) {
+      notify.err(t('creditPriority.readbackFailed'));
       await reload();
       return false;
     }
@@ -1186,7 +1210,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       const def = GROUPS.find((g) => g.id === group);
       const body: Record<string, unknown> = {...topPatch};
       if (Object.keys(patch).length) body[def?.section ?? group] = patch;
-      if (await saveSection(body, {prompt: draft.prompt, single: org.single_account === true})) {
+      if (await saveSection(body, {
+        prompt: draft.prompt, single: org.single_account === true, expiring: org.expiring_first === true,
+      })) {
         setDrafts(prev => prev[group] === draft ? without(prev, group) : prev);
       }
     } catch (e) {
@@ -1215,7 +1241,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     setBusy(true);
     try {
       const draft = jsonDrafts[field];
-      const before = draft ?? {prompt, single: latest.pool.single_account === true};
+      const before = draft ?? {
+        prompt, single: latest.pool.single_account === true, expiring: latest.pool.expiring_first === true,
+      };
       if (await saveSection({[field]: parsed}, before)) {
         setJsonDrafts(prev => prev[field] === draft ? without(prev, field) : prev);
       }
@@ -1555,6 +1583,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                       );
                     }
                     const err = fieldError(f, form[g.id][f.key]);
+                    const expiry = f.key === 'expiring_first';
+                    const noWindow = /^(?:0+(?:\s*[smh])?)?$/i.test(String(form.pool.expiring_soon).trim());
+                    const notice = expiry && form.pool.expiring_first
+                      ? form.pool.single_account ? t('creditPriority.fixed') : noWindow ? t('creditPriority.noWindow') : ''
+                      : '';
                     const caution = 'caution' in f ? f.caution : undefined;
                     return (
                       <div
@@ -1567,6 +1600,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                             className="mt-0.5 block text-[11px] leading-4 text-muted-foreground"
                             text={f.key === 'cross_realm' && form.pool.single_account ? t('singleAccount.realmHint') : tp(f.desc)}
                           />
+                          {notice && (
+                            <p id="pool-priority-notice" role="status" className="mt-1 text-xs leading-5 text-amber-700 dark:text-amber-300">
+                              {notice}
+                            </p>
+                          )}
                           {f.kind !== 'bool' && err && (
                             <div className="mt-0.5 text-[10px] leading-3 text-destructive">{err}</div>
                           )}
@@ -1575,6 +1613,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                         {f.kind === 'bool' ? (
                           <Switch
                             aria-label={tp(f.label)}
+                            aria-describedby={notice ? 'pool-priority-notice' : undefined}
                             checked={!!form[g.id][f.key]}
                             disabled={disabled}
                             onCheckedChange={(v) => setField(g.id, f.key, v)}

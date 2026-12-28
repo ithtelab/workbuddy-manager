@@ -21,6 +21,7 @@ router = APIRouter(prefix='/api/upstreams', tags=['upstreams'])
 class _LocalPoolOptions(BaseModel):
     # PATCH 使用 exclude_unset，未提供开关时按原值保留。
     local_single_account: StrictBool = False
+    local_expiring_first: StrictBool = False
 
     @model_validator(mode='before')
     @classmethod
@@ -75,6 +76,7 @@ def _serialize(items: list[dict]) -> list[dict]:
         ) if k in item}
         row['local_group_pool'] = upstreamsvc.uses_local_group_pool(item)
         row['local_single_account'] = row['local_group_pool'] and item.get('local_single_account') is True
+        row['local_expiring_first'] = row['local_group_pool'] and item.get('local_expiring_first') is True
         raw_key = str(item.get('api_key') or '')
         row['has_key'] = bool(raw_key)
         row['api_key_masked'] = wb2api._mask(raw_key) if raw_key else ''
@@ -102,6 +104,7 @@ def create_upstream(body: UpstreamIn, request: Request,
             note=body.note, enabled=body.enabled,
             auth_dir=body.auth_dir, container=body.container,
             local_single_account=body.local_single_account,
+            local_expiring_first=body.local_expiring_first,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

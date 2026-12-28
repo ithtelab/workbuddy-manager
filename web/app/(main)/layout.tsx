@@ -9,6 +9,8 @@ import {LanguageToggle} from '@/components/common/layout/LanguageToggle';
 import {RealmToggle} from '@/components/common/layout/RealmToggle';
 import {RealmProvider} from '@/lib/realm-context';
 import {useAuth} from '@/lib/auth-context';
+import {useT} from '@/lib/i18n/provider';
+import {LoadError} from '@/components/common/states/LoadError';
 
 const MemoizedManagementBar = memo(ManagementBar);
 
@@ -17,13 +19,35 @@ export default function MainLayout({
 }: {
   children: React.ReactNode
 }) {
-  const {me, loading} = useAuth();
+  const {me, anonymous, verifyingIdentity, refresh} = useAuth();
   const router = useRouter();
+  const t = useT();
 
-  // 仅在确认未登录时跳转；不阻塞内容渲染，避免每次切页闪一下
   useEffect(() => {
-    if (!loading && !me) router.replace('/login');
-  }, [loading, me, router]);
+    if (anonymous) router.replace('/login');
+  }, [anonymous, router]);
+
+  // 首次校验尚未成功时不要启动受保护页面的请求，也不要凭旧缓存展示个人数据。
+  // 网络恢复后只重查当前会话，保留原来的路径、筛选条件和链接。
+  if (!me) {
+    return (
+      <main className="bg-background flex min-h-svh flex-col p-4 sm:p-6">
+        <div className="flex justify-end"><LanguageToggle /></div>
+        <div className="m-auto w-full max-w-sm py-6">
+          {verifyingIdentity || anonymous ? (
+            <p role="status" className="text-muted-foreground text-center text-sm">{t('common.loading')}</p>
+          ) : (
+            <LoadError
+              variant="page"
+              message={t('login.verifyFailed')}
+              hint={t('login.verifyHint')}
+              onRetry={() => void refresh()}
+            />
+          )}
+        </div>
+      </main>
+    );
+  }
 
   return (
     <RealmProvider>

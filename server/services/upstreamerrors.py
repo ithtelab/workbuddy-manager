@@ -28,9 +28,17 @@ AUTH_REASONS = {
     'auth_rejected': '401 auth rejected',
 }
 ACCOUNT_CHANGED = '请求期间账号凭证已变更，请稍后重试。'
+# 续期暂不可用只用于转发诊断，不纳入账号认证失败的判定。
+GATEWAY_MESSAGES = {
+    **AUTH_MESSAGES,
+    'account_changed': ACCOUNT_CHANGED,
+    'refresh_busy': '上游账号正在续期，请等待续期完成。',
+    'refresh_unavailable': '上游账号续期暂未完成，请检查续期结果和等待时间。',
+}
 POOL_MESSAGES = {
     'cooling': '当前账号正在冷却，请稍后重试。',
     'model_cooling': '当前模型正在冷却，请稍后重试。',
+    'model_missing': '11102: service info not found',
     'credit_exhausted': '当前账号积分已耗尽，请检查余额。',
     'reauth': '上游账号凭证不可用，请在管理端检查登录状态。',
     'paused': '账号已停用或处于保护性暂停，请检查账号状态。',
@@ -48,10 +56,8 @@ def pool_error(status: int, data: object) -> dict | None:
         return None
     source = data['error'] if isinstance(data.get('error'), dict) else data
     code, reason = str(source.get('code') or ''), str(source.get('reason') or '')
-    if code in AUTH_MESSAGES:
-        return {'type': 'api_error', 'code': code, 'message': AUTH_MESSAGES[code]}
-    if code == 'account_changed':
-        return {'type': 'api_error', 'code': code, 'message': ACCOUNT_CHANGED}
+    if code in GATEWAY_MESSAGES:
+        return {'type': 'api_error', 'code': code, 'message': GATEWAY_MESSAGES[code]}
     if code == 'no_healthy_account' and reason in POOL_MESSAGES:
         return {'type': 'api_error', 'code': code, 'reason': reason, 'message': POOL_MESSAGES[reason]}
     return None

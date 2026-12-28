@@ -47,6 +47,14 @@ func TestPanelRefreshInterop(t *testing.T) {
             t.Fatal("unexpected duplicate or wrong credential")
         }
         switch mode {
+        case "429":
+            reply := jsonResp(429, `{"code":429}`)
+            reply.Header = http.Header{"Retry-After":{"43200"}}
+            return reply, nil
+        case "ambiguous":
+            reply := jsonResp(401, `{}`)
+            reply.Header = http.Header{"Retry-After":{"741"}}
+            return reply, nil
         case "503":
             reply := jsonResp(503, `{"code":503}`)
             reply.Header = http.Header{"Retry-After":{"741"}}
@@ -71,7 +79,15 @@ func TestPanelRefreshInterop(t *testing.T) {
     err = c.RefreshToken(a)
     wait, cached := RefreshBackoff(err)
     switch mode {
-    case "503":
+    case "429", "read-throttle":
+        var ue *Error
+        read := mode == "read-throttle"
+        if !errors.As(err, &ue) || ue.Status != 429 || ue.Kind != ErrSoftRate ||
+            cached != read || (read && calls!=0) || (!read && calls!=1) ||
+            wait < 43100*time.Second || wait > 43201*time.Second {
+            t.Fatalf("lost shared throttle, calls=%d cached=%v wait=%v: %v", calls,cached,wait,err)
+        }
+    case "503", "ambiguous":
         if calls!=1 || cached || wait<740*time.Second { t.Fatalf("lost server wait: %v",err) }
     case "hold":
         if calls!=1 || err!=nil { t.Fatalf("lost successful refresh: %v",err) }
@@ -128,6 +144,10 @@ def run(source: Path, base: Path) -> None:
             calls.append(request.url.path)
             if mode == 'pending':
                 raise asyncio.CancelledError
+            if mode == '429':
+                return httpx.Response(429, headers={'Retry-After': '43200'}, json={'code': 429})
+            if mode == 'ambiguous':
+                return httpx.Response(401, headers={'Retry-After': '741'}, json={})
             if mode == '503':
                 return httpx.Response(503, headers={'Retry-After': '741'}, json={'code': 503})
             return httpx.Response(200, json={'accessToken': 'new-at', 'refreshToken': 'new-rt',
@@ -139,6 +159,7 @@ def run(source: Path, base: Path) -> None:
         with mock.patch.object(tencent, '_account_http_client', client), \
                 mock.patch.object(credits, 'credentials_changed'), \
                 mock.patch.object(accountrisk, 'paused', return_value=False), \
+                mock.patch.object(accountrisk, 'pause_refresh', return_value=False) as pause, \
                 mock.patch.object(accountrisk, 'note_refresh_success'):
             try:
                 result = asyncio.run(renew.refresh_and_save(path.name, path.parent,
@@ -146,9 +167,11 @@ def run(source: Path, base: Path) -> None:
             finally:
                 if len(calls) != (0 if mode == 'no-send' else 1):
                     raise AssertionError(f'incorrect dispatch count for {mode}')
+            assert pause.await_count == int(mode == '429')
             return result
 
-    for scenario in ('panel-lock', 'gateway-lock', 'panel-503', 'gateway-503', 'panel-unsaved',
+    for scenario in ('panel-lock', 'gateway-lock', 'panel-503', 'gateway-503',
+                     'panel-429', 'gateway-429', 'panel-ambiguous', 'gateway-ambiguous', 'panel-unsaved',
                      'gateway-unsaved', 'gateway-crash', 'panel-cancel'):
         path = base / scenario / 'workbuddy-shared.json'
         path.parent.mkdir()
@@ -176,6 +199,20 @@ def run(source: Path, base: Path) -> None:
             go('read-wait')
         elif scenario == 'gateway-503':
             go('503')
+            assert 700 < panel()[2]['refresh_wait'] <= 742
+        elif scenario == 'panel-429':
+            assert panel('429')[2]['retry_after'] == 43200
+            go('read-throttle')
+        elif scenario == 'gateway-429':
+            go('429')
+            fields = panel()[2]
+            assert fields['refresh_skipped'] and fields['refresh_throttled']
+            assert 43100 < fields['retry_after'] <= 43201
+        elif scenario == 'panel-ambiguous':
+            assert panel('ambiguous')[2]['refresh_wait'] == 741
+            go('read-wait')
+        elif scenario == 'gateway-ambiguous':
+            go('ambiguous')
             assert 700 < panel()[2]['refresh_wait'] <= 742
         elif scenario == 'panel-unsaved':
             with mock.patch.object(tencent, '_atomic_write_json', side_effect=OSError()):

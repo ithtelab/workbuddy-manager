@@ -24,7 +24,7 @@ def _key(auth: dict, state: str) -> str:
     parts = [auth.get('uid'), auth.get('enterprise_id'),
              auth.get('_stored_realm') or resolve_realm(auth.get('realm'), auth.get('domain') or ''),
              auth.get('refresh_token')]
-    if state in ('wait', 'gateway'):
+    if state in ('wait', 'gateway', 'throttle'):
         parts.append(auth.get('access_token'))
     digest = hashlib.sha256()
     for part in parts:
@@ -51,7 +51,7 @@ def _validate(record: dict) -> None:
     if state == 'unsaved' and until == step == 0:
         return
     if 0 < until <= int(time.time() * 1000) + 86_401_000 and (
-            (state == 'pending' and step == 0)
+            (state in ('pending', 'throttle') and step == 0)
             or (state in ('wait', 'gateway') and step in (60, 120, 240, 480, 960, 1800))):
         return
     raise ValueError('续期保护记录取值异常')

@@ -11,7 +11,7 @@
  */
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {collectScopedExpiries} from './dashboard-credits.ts';
+import {collectScopedExpiries, upcomingExpiries} from './dashboard-credits.ts';
 import {groupExpiriesByDay} from './display-prefs.ts';
 
 let failed = 0;
@@ -81,6 +81,34 @@ const dayList = collectScopedExpiries(dayAccounts, dayMeta);
 check('same local day sums only the selected packages', groupExpiriesByDay(dayList), [
   {at: noon, amount: 250},
 ]);
+check('an expired package drops out before the daily sum', groupExpiriesByDay(upcomingExpiries(dayList, noon)), [
+  {at: noon + 3600, amount: 200},
+]);
+check('when the final package expires no countdown remains', upcomingExpiries(dayList, noon + 7200), []);
+check('filtering does not mutate the original batches', dayList.length, 3);
+
+const valid = {at: noon + 1, amount: 0.25};
+const invalid = [
+  null, {}, {at: noon - 1, amount: 10}, {at: noon, amount: 10},
+  ...[noon + 0.5, (noon + 1) * 1000, NaN, Infinity, String(noon + 1)].map(at => ({at, amount: 10})),
+  ...[0, -1, NaN, Infinity, 1e100, true, '10'].map(amount => ({at: noon + 1, amount})),
+];
+check('malformed balances and timestamps never reach the badge',
+  upcomingExpiries([...invalid, valid], noon), [valid]);
+
+const chosen = {uid: 'same', creditKey: '2:same', account_revision: 'new'};
+const groupMeta = {
+  '1:same': {account_revision: 'new', expiries: [{at: noon, amount: 999}]},
+  '2:same': {account_revision: 'new', expiries: [null, valid]},
+};
+check('the selected group supplies its own revision and valid batches',
+  collectScopedExpiries([chosen], groupMeta), [valid]);
+check('a snapshot fallback cannot borrow expiry details',
+  collectScopedExpiries([{...chosen, creditRevisionMismatch: true}], groupMeta), []);
+for (const bad of [{account_revision: 'old'}, {account_revision: ''}, {auth_status: 'account_restricted'}]) {
+  check('rejected metadata ' + JSON.stringify(bad),
+    collectScopedExpiries([chosen], {'2:same': {...bad, expiries: [valid]}}), []);
+}
 
 check('empty account list yields nothing', collectScopedExpiries([], meta), []);
 check('missing metadata yields nothing', collectScopedExpiries([{uid: 'absent'}], meta), []);

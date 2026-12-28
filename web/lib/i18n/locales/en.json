@@ -128,6 +128,10 @@
     "legal": "Signing in confirms you are authorized to access this system; all actions are logged.",
     "emptySubmit": "Username or password is empty. If your browser auto-filled them, please type the password again manually.",
     "expiredHint": "Your session has expired. Please sign in again.",
+    "verifyFailed": "Couldn’t verify your session",
+    "verifyHint": "Check your connection or the panel service, then try again. You’ll stay on this page.",
+    "unconfirmedLogout": "Couldn’t confirm sign-out. Please try again.",
+    "unconfirmedRevoke": "Couldn’t confirm sign-out on all devices. Please try again.",
     "initialPwdHint": "First sign-in? The randomly generated initial password is in data/initial-admin-password.txt, or in the service log (journalctl -u workbuddy-web, look for the \"initial administrator account\" banner). This file is deleted automatically once you change the password."
   },
   "notFound": {
@@ -1051,6 +1055,10 @@
     "hintModelRate": "This model is rate limited. Check its cooldown on the Accounts page and wait until it resets.",
     "hintRestriction": "Check model limits, cooldowns, and the reason for any disabled account. Code 11140 alone does not confirm a ban.",
     "hintSession": "Check the session and renewal result on the Accounts page. Sign in again if the session has expired.",
+    "hintAuthGateway": "The upstream authentication service is unavailable. Check the sign-in status again later.",
+    "hintAuthRealm": "Check that the account’s edition is enabled and matches the upstream settings.",
+    "hintRefreshBusy": "The account is refreshing its credentials. Wait for it to finish. You don’t need to scan the code again.",
+    "hintRefreshUnavailable": "The refresh did not finish. Check the last result on the Accounts page for a waiting period or a problem saving credentials.",
     "hintRevoked": "The upstream service revoked the token. Sign in again even if the local expiry date is still in the future.",
     "hintAccountChanged": "The account credentials changed during this request. Check the account status and try again later.",
     "hintExpired": "The upstream token has expired. Refresh it first. If renewal fails, sign in again.",
@@ -2039,6 +2047,14 @@
     "throttled": "Too many requests. Try again later.",
     "failed": "Check-in status is unavailable. Try again later."
   },
+  "creditPriority": {
+    "label": "Use expiring credits first",
+    "groupScope": "For new sessions, use credits expiring soonest within 7 days. Only balances from the last 60 seconds in this group count.",
+    "fixed": "Single-account mode takes precedence. Turn it off to prioritize expiring credits.",
+    "noWindow": "Set a nonzero expiry window to enable this preference.",
+    "booleanRequired": "pool.expiring_first must be true or false.",
+    "readbackFailed": "Couldn’t confirm the expiry preference. Refresh to check the saved setting."
+  },
   "singleAccount": {
     "label": "Single account",
     "restricted": "Restricted",
@@ -2437,6 +2453,8 @@
     "账号每闲置 1 小时增加一点调度权重，让久未使用的账号优先被选中": "Each idle hour adds a little scheduling weight so long-unused accounts are picked first",
     "闲置补偿上限": "Idle weight cap",
     "闲置加成的封顶值，避免某个账号权重无限增大": "Caps the idle bonus so one account's weight cannot grow without bound",
+    "临期积分优先": "Use expiring credits first",
+    "新会话优先用最早到期、当天剩余最多的积分。只看近 5 分钟的余额记录，不额外查询。重启网关后生效。": "New sessions use the earliest expiry day first, then the largest balance for that day. Uses the last 5 minutes of balance data without extra requests. Restart the gateway to apply.",
     "快过期积分窗口": "Expiring-credits window",
     "成本档位探索周期": "Cost-tier exploration interval",
     "上游的选号优化：长时间只用高成本档位时，每隔这么久会改走一次低成本档位探测，成功就留在低档（省钱）。留空 = 用上游默认 30m，填 0 = 关闭该优化": "An upstream account-picking optimisation: when only a high-cost tier has been used for a while, it switches to a low-cost tier to probe once every this interval, and stays there if it succeeds (saving credits). Empty = upstream default 30m, 0 = disable this optimisation",

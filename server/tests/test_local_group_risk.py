@@ -174,6 +174,10 @@ class LocalGroupRiskTest(unittest.IsolatedAsyncioTestCase):
             clear.assert_awaited_once_with(self.uid, **target)
 
     async def test_automatic_and_chat_refresh_obey_local_pause_and_reset_on_success(self):
+        # 账号预警、续期进程内的单调时钟与磁盘上的 UTC 截止应一起前进。
+        self.enterContext(mock.patch.object(time, 'time', side_effect=lambda: self.now))
+        self.enterContext(mock.patch.object(renew, '_refresh_clock', side_effect=lambda: self.now))
+        self.enterContext(mock.patch.dict(renew._backoff, {}, clear=True))
         client = mock.AsyncMock()
         client.__aenter__.return_value = client
         client.post.side_effect = [

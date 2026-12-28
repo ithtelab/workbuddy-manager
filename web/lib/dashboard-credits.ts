@@ -12,10 +12,25 @@
  * 同一 uid 出现在多个分组时只计一次，使用与余额统计一致的账号副本。
  * 不修改传入的账号列表、元数据，以及其中的到期数组。
  */
-import type {CreditExpiry, CreditsMeta} from './types';
+import type {Account, CreditExpiry, CreditsMeta} from './types';
+
+type ExpiryAccount = Pick<Account, 'uid' | 'account_revision'> & {
+  creditKey?: string;
+  creditRevisionMismatch?: boolean;
+};
+
+/** 在归并前逐包检查。到期时刻为 epoch 秒，毫秒、非数值和无余额的旧数据都不参与。 */
+function validExpiry(e: CreditExpiry): boolean {
+  return !!e && Number.isSafeInteger(e.at) && e.at > 0 && e.at <= 253402300799
+    && Number.isFinite(e.amount) && e.amount > 0 && e.amount <= Number.MAX_SAFE_INTEGER;
+}
+
+export function upcomingExpiries(items: readonly CreditExpiry[], nowSeconds: number): CreditExpiry[] {
+  return items.filter(e => validExpiry(e) && e.at > nowSeconds);
+}
 
 export function collectScopedExpiries(
-  accounts: readonly {uid: string; creditKey?: string}[],
+  accounts: readonly ExpiryAccount[],
   meta: Record<string, CreditsMeta>,
 ): CreditExpiry[] {
   const seen = new Set<string>();
@@ -23,9 +38,16 @@ export function collectScopedExpiries(
   for (const account of accounts) {
     if (seen.has(account.uid)) continue;
     seen.add(account.uid);
-    const expiries = meta[account.creditKey ?? account.uid]?.expiries;
-    if (!Array.isArray(expiries)) continue;
-    for (const expiry of expiries) out.push(expiry);
+    const detail = meta[account.creditKey ?? account.uid];
+    // 换证后余额可以暂时回退到当前账号快照，但旧凭证的套餐不能跟着回退。
+    if (!detail || account.creditRevisionMismatch || detail.auth_status === 'account_restricted') continue;
+    if (detail.account_revision !== undefined && (!detail.account_revision
+      || detail.account_revision !== account.account_revision)) continue;
+    if (!Array.isArray(detail.expiries)) continue;
+    for (const expiry of detail.expiries) {
+      if (validExpiry(expiry)) out.push(expiry);
+    }
   }
+  // 只需在名单或查询结果变化时排序。已过期的条目由展示时钟随时间移除。
   return out.sort((a, b) => a.at - b.at);
 }

@@ -1,0 +1,1235 @@
+diff --git a/internal/pool/availability.go b/internal/pool/availability.go
+index 50d4f4dbdfb5a467f92483fdeb4849037501cefe..52f8504d3f5013cf9a88b2e92c4c42c88cec0ea0 100644
+--- a/internal/pool/availability.go
++++ b/internal/pool/availability.go
+@@ -51,7 +51,7 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
+ 		if d > 0 && (wait == 0 || d < wait) {
+ 			wait = d
+ 		}
+-		if r == "model_cooling" && d == 0 {
++		if r == "model_missing" && d == 0 {
+ 			recoverableBlock = true
+ 		}
+ 	}
+@@ -97,11 +97,17 @@ func (p *Pool) entryWaitLocked(e *entry, model string, now time.Time) (string, t
+ 	}
+ 	if model != "" {
+ 		if mc, ok := e.modelCooldowns[model]; ok && mc.active(now) {
++			missing := mc.Reason == "11102" || strings.HasPrefix(mc.Reason, "11102 ")
+ 			if reason == "" {
+ 				reason = "model_cooling"
++				// A negative model lookup is not a rate limit. A concurrent
++				// 6004 reset still takes precedence over a cached 11102.
++				if missing && !mc.ResetAt.After(now) {
++					reason = "model_missing"
++				}
+ 			}
+ 			deadline := mc.deadline()
+-			if !p.singleAccount && strings.HasPrefix(mc.Reason, "11102") {
++			if !p.singleAccount && missing {
+ 				// The next request may clear a stale model lookup. The cache
+ 				// TTL is not an upstream wait. Keep any independent 6004 reset.
+ 				deadline = mc.ResetAt
+diff --git a/internal/pool/availability_test.go b/internal/pool/availability_test.go
+index bfef97a9f54ca45ad5add967c0cd2962be1779b1..5325fd97c4b2dfd34738316c72bfb7ef87b5f4a9 100644
+--- a/internal/pool/availability_test.go
++++ b/internal/pool/availability_test.go
+@@ -267,11 +267,11 @@ func TestRestoredModelBlockKeepsLongerDeadline(t *testing.T) {
+ 	})
+ 	p.Add(&auth.Auth{UID: "a"})
+ 	p.BlockModelBackoff("a", "x", "11102 model not available")
+-	requireWait(t, p, "x", "model_cooling", time.Time{})
++	requireWait(t, p, "x", "model_missing", time.Time{})
+ 	// Fixed mode does not clear the block on a new request. The persisted
+ 	// deadline must still be intact.
+ 	p.SetSingleAccount(true)
+-	requireWait(t, p, "x", "model_cooling", reset)
++	requireWait(t, p, "x", "model_missing", reset)
+ }
+ 
+ func TestOrdinaryModelCacheWaitRetainsOnlyEffectiveDeadlines(t *testing.T) {
+@@ -279,10 +279,11 @@ func TestOrdinaryModelCacheWaitRetainsOnlyEffectiveDeadlines(t *testing.T) {
+ 	p.Add(&auth.Auth{UID: "a"})
+ 	now := time.Now()
+ 	p.BlockModelBackoff("a", "x", "11102 model not available")
+-	requireWait(t, p, "x", "model_cooling", time.Time{})
++	requireWait(t, p, "x", "model_missing", time.Time{})
+ 	p.Add(&auth.Auth{UID: "b"})
+ 	p.CooldownSoftForModel("b", time.Minute, now.Add(time.Minute), "x", "6004")
+-	requireWait(t, p, "x", "model_cooling", time.Time{})
++	// Neither model absence nor rate limiting applies to the whole pool.
++	requireWait(t, p, "x", "unavailable", time.Time{})
+ 	p.CooldownSoftForModel("a", time.Minute, now.Add(10*time.Second), "x", "6004")
+ 	requireWait(t, p, "x", "model_cooling", now.Add(10*time.Second))
+ 	p.CooldownSoftRate("a", time.Minute, now.Add(20*time.Second), "429")
+@@ -293,6 +294,29 @@ func TestOrdinaryModelCacheWaitRetainsOnlyEffectiveDeadlines(t *testing.T) {
+ 	requireWait(t, p, "x", "unavailable", now.Add(2*modelBlockBaseTTL))
+ }
+ 
++func TestModelMissingReasonIsScopedToModelAndRealm(t *testing.T) {
++	for _, fixed := range []bool{false, true} {
++		p := New("")
++		p.SetSingleAccount(fixed)
++		p.Add(&auth.Auth{UID: "cn"})
++		p.Add(&auth.Auth{UID: "intl", Domain: "www.workbuddy.ai"})
++		p.BlockModelBackoff("cn", "x", "11102 model not available")
++		reason, wait := p.Unavailability("cn", "x")
++		if reason != "model_missing" || (wait > 0) != fixed {
++			t.Fatalf("fixed=%t reason=%q wait=%v", fixed, reason, wait)
++		}
++		requireWait(t, p, "other", "", time.Time{})
++		if reason, _ := p.Unavailability("global", "x"); reason != "" {
++			t.Fatalf("wrong realm: %q", reason)
++		}
++		reset := time.Now().Add(time.Hour)
++		p.CooldownSoftForModel("cn", time.Minute, reset, "x", "6004")
++		requireWait(t, p, "x", "model_cooling", reset)
++		p.SetManualDisabled("cn", true, "")
++		requireWait(t, p, "x", "paused", time.Time{})
++	}
++}
++
+ func TestWaitIncludesAllLiveDeadlinesAndRefreshPause(t *testing.T) {
+ 	p, _, _ := singleFixture(t, "")
+ 	a := p.Pick("x")
+diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
+index 0be4e3ec1aa23d16459402ed67b7ad2e4e2fd817..3c44f8978378cec5e46bc36ce6ddbe33693096b5 100644
+--- a/internal/pool/cooldown.go
++++ b/internal/pool/cooldown.go
+@@ -39,6 +39,7 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, expiring int64) {
+ 		}
+ 		e.credits = credits
+ 		e.creditsExpiring = expiring
++		e.creditExpiry = nil
+ 		e.balanceVersion++
+ 		p.dirty.Store(true)
+ 	}
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index 08ef38dce82865850366b5b3c8f3ff41a94ac0f4..bde5896dbd45a6ca62de9dada30bf220c3658ce7 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -125,13 +125,9 @@ type entry struct {
+ 	refreshRisk *RefreshRiskState
+ 	a           *auth.Auth
+ 	credits     int64
+-	// creditsExpiring 即将过期（签到时按 expiringSoon 窗口判定）的可用积分子集，
+-	// 是 credits 的一部分（credits = creditsExpiring + 长期积分）。选号权重对其
+-	// 额外加成：优先消耗快过期积分，避免官方活动赠送的奖励积分到期作废
+-	// （issue:积分过期）。持久化（stateAccount.CreditsExpiring）：重启后到下次
+-	// 签到之间第四因子（weightOf ×8）不应失忆——签到 09:00/21:00 定期刷新，
+-	// 窗口外重启会丢快过期积分偏好，可能让奖励积分到期作废。
++	// 旧数据只有临期总量，仅可作为权重。新查询的到期日和会话校验只在内存保留。
+ 	creditsExpiring int64
++	creditExpiry    *expiryEstimate
+ 	successCount    int64 // 累计成功
+ 	// errTotal 累计错误（终身累计，仅状态展示用；选号权重不消费——原「成功率」
+ 	// 因子已删，见 pick.weightOf 注释与 success-ema-review）。
+@@ -189,6 +185,8 @@ type entry struct {
+ 	// 只记当前计费归属的成功续期时间，绝不把令牌或令牌摘要带入快照。
+ 	// nil 表示旧快照缺少基线，0 表示已确认当时尚未记过成功续期。
+ 	refreshAt *int64
++	// 仅用于核对同一秒内的换发。凭证摘要仅驻留内存，不进入状态快照。
++	failedSession *auth.SessionObservation
+ 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
+ 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
+ 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态
+@@ -417,9 +415,7 @@ type stateAccount struct {
+ 	// 重启归零会让反复熔断只从最小退避开始。仅在 BreakerUntil 未过期时才有意义，
+ 	// 恢复时若 BreakerUntil 已过期则 retryCount 归零（不保留无用退避指数）。
+ 	RetryCount int `json:"retry_count,omitempty"`
+-	// CreditsExpiring 快过期积分子集（credits 的子集）。持久化以保留第四因子
+-	// （weightOf ×8）的快过期积分偏好——重启后到下次签到之间不应失忆。
+-	// 零值也显式写出（运维口径，见 err_total 注释）。
++	// CreditsExpiring 兼容不带截止时间的旧版权重。带有会话和到期日的分桶不落盘。
+ 	CreditsExpiring int64 `json:"credits_expiring"`
+ 	// ModelCooldowns 6004 模型级独立冷却表（model → 冷却记录）。持久化：
+ 	// PR #96 把 6004 改成精确对齐上游重置墙钟后，单模型冷却可长达数小时，
+diff --git a/internal/pool/expiry_priority.go b/internal/pool/expiry_priority.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1aa3bc68bdd83c826e3f3975cfc9408954ef00b4
+--- /dev/null
++++ b/internal/pool/expiry_priority.go
+@@ -0,0 +1,133 @@
++package pool
++
++import (
++	"math"
++	"time"
++)
++
++// SetExpiryPolicy 与 scheduler 使用相同的临期窗口。窗口为零时也忽略旧状态中的权重。
++func (p *Pool) SetExpiryPolicy(window time.Duration, first bool) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.expiryWindow, p.expiringFirst = max(0, window), first
++}
++
++// WithExpiry 只给本轮余额查询附加经过汇总核对的批次信息。
++// 旧调用方仍能写入总量，但没有足够信息参与按日期优先分配。
++func (q BalanceQuery) WithExpiry(firstAt, firstDayAmount int64) BalanceQuery {
++	q.detailed, q.firstAt, q.firstDayAmount = true, firstAt, firstDayAmount
++	return q
++}
++
++const expiryPriorityTTL = 5 * time.Minute
++
++// expiryEstimate 只驻留在当前进程，余额查询过期后不主动补查。
++type expiryEstimate struct {
++	firstAt, firstDayAmount int64
++	spent                   float64
++	started                 time.Time
++	session                 func() bool
++	scope                   ReplyScope
++	version                 uint64
++}
++
++// 省略截止与会话的快照不能在重启后重新激活已经过期的加成。
++func (e *entry) savedExpiring() int64 {
++	if e.creditExpiry != nil {
++		return 0
++	}
++	return e.creditsExpiring
++}
++
++func (p *Pool) updateExpiryLocked(e *entry, expiring int64, q BalanceQuery) {
++	e.creditExpiry = nil
++	e.creditsExpiring = max(0, min(expiring, e.credits))
++	if !q.detailed || e.creditsExpiring == 0 {
++		return
++	}
++	now := time.Now()
++	if p.expiryWindow <= 0 || expiring > e.credits || q.firstAt <= now.Unix() || q.firstAt > now.Add(p.expiryWindow).Unix() ||
++		q.firstDayAmount < 0 || q.firstDayAmount > expiring {
++		e.creditsExpiring = 0
++		return
++	}
++	e.creditExpiry = &expiryEstimate{firstAt: q.firstAt, firstDayAmount: q.firstDayAmount, started: q.started,
++		session: q.session, scope: q.scope, version: e.balanceVersion}
++}
++
++// 正常扣费随余额一起推进版本。其他余额变化（例如余额用尽或企业改为不限额）
++// 会让旧批次失效。先累计原始扣费，再换算为可排序的剩余整积分。
++func (e *entry) debitExpiry(credit float64) {
++	if x := e.creditExpiry; x != nil && x.version == e.balanceVersion {
++		x.spent += credit
++		x.version++
++	}
++}
++
++func (p *Pool) expiringCredits(e *entry, now time.Time) int64 {
++	if p.expiryWindow <= 0 || e.credits <= 0 || e.creditsExpiring <= 0 {
++		return 0
++	}
++	x := e.creditExpiry
++	if x != nil && (x.version != e.balanceVersion || x.firstAt <= now.Unix() || x.firstAt > now.Add(p.expiryWindow).Unix() ||
++		!x.scope.Matches(e.a) || !x.session()) {
++		return 0
++	}
++	return min(e.creditsExpiring, e.credits)
++}
++
++func (p *Pool) expiryRank(e *entry, now time.Time) (day, amount int64) {
++	x := e.creditExpiry
++	if x == nil || x.started.IsZero() || now.Before(x.started) || now.Sub(x.started) >= expiryPriorityTTL ||
++		e.a.CreditReserve < 0 || e.credits <= e.a.CreditReserve || x.firstDayAmount <= 0 ||
++		math.IsNaN(x.spent) || x.spent >= float64(x.firstDayAmount) {
++		return 0, 0
++	}
++	amount = min(x.firstDayAmount-int64(math.Ceil(x.spent)), p.expiringCredits(e, now), e.credits-e.a.CreditReserve)
++	// 上游的到期批次按 UTC+8 自然日合计。当天早几分钟过期不应压过金额更大的账号。
++	return (x.firstAt + 8*60*60) / (24 * 60 * 60), amount
++}
++
++// firstExpiringLocked 只在原有候选中比较同成本的首轮账号，不触发查询或重试。
++// 槽位已有主号或正准备建立固定主号时都完全保留原来的选择。
++func (p *Pool) firstExpiringLocked(cands []weighted, now time.Time) *entry {
++	if !p.expiringFirst || p.expiryWindow <= 0 || p.singleAccount || len(cands) < 2 {
++		return nil
++	}
++	bestTier, bestCost := 3, math.Inf(1)
++	var day, amount int64
++	var best weighted
++	var tied []weighted
++	for _, c := range cands {
++		e := c.e
++		if !p.creditFloorOKLocked(e) || p.inFlightFull(e) || now.Sub(e.lastUsed) < minPickGap {
++			continue
++		}
++		if c.tier > bestTier || (c.tier == bestTier && c.costReq > bestCost) {
++			continue
++		}
++		if c.tier < bestTier || c.costReq < bestCost {
++			bestTier, bestCost = c.tier, c.costReq
++			day, amount, best = 0, 0, weighted{}
++			tied = tied[:0]
++		}
++		d, n := p.expiryRank(e, now)
++		if n <= 0 {
++			continue
++		}
++		if day == 0 || d < day || (d == day && n > amount) {
++			day, amount, best = d, n, c
++			tied = tied[:0]
++		} else if d == day && n == amount {
++			// 只在同一成本、同一天、可用额度并列最高的候选之间抽签。
++			if len(tied) == 0 {
++				tied = append(tied, best)
++			}
++			tied = append(tied, c)
++		}
++	}
++	if len(tied) > 0 {
++		return p.pickWeighted(tied)
++	}
++	return best.e
++}
+diff --git a/internal/pool/expiry_priority_test.go b/internal/pool/expiry_priority_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..373149502cdea6c15dcf46099f8e8c290874676c
+--- /dev/null
++++ b/internal/pool/expiry_priority_test.go
+@@ -0,0 +1,296 @@
++package pool
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func testExpiryAccount(uid string) *auth.Auth {
++	return &auth.Auth{UID: uid, AccessToken: "test-access-" + uid, RefreshToken: "test-refresh-" + uid}
++}
++
++func testExpiryBalance(t *testing.T, p *Pool, a *auth.Auth, at time.Time, total, soon, first int64) {
++	t.Helper()
++	q := beginTestBalance(t, p, a).WithExpiry(at.Unix(), first)
++	if !p.ApplyBalanceFor(a, total, soon, a.AccessUnchanged(), q) {
++		t.Fatal("failed to apply test balance")
++	}
++}
++
++func expiryPair(t *testing.T) (*Pool, *auth.Auth, *auth.Auth, time.Time) {
++	t.Helper()
++	p := New("")
++	t.Cleanup(p.Close)
++	p.SetExpiryPolicy(7*24*time.Hour, true)
++	p.SetCostExploreInterval(0)
++	p.SetRandomSource(func(int64) int64 { return 0 })
++	a, b := testExpiryAccount("a"), testExpiryAccount("b")
++	p.Add(a)
++	p.Add(b)
++	p.SetCredits(a.UID, 10000)
++	noon := time.Now().UTC().AddDate(0, 0, 1)
++	at := time.Date(noon.Year(), noon.Month(), noon.Day(), 15, 0, 0, 0, time.UTC)
++	testExpiryBalance(t, p, b, at, 100, 20, 20)
++	return p, a, b, at
++}
++
++func assertExpiryPicks(t *testing.T, p *Pool, want *auth.Auth) {
++	t.Helper()
++	ids := p.AvailableUIDsForModelRealm("m", "cn")
++	if got := p.WeightedPickAmong(ids, "m"); got != want.UID {
++		t.Fatalf("sticky first bind=%q want %q", got, want.UID)
++	}
++	if got := p.PickExcludingForRealm(nil, "m", "cn"); got != want {
++		t.Fatalf("ordinary pick did not select %q", want.UID)
++	}
++}
++
++func TestExpiringFirstDayAndAmount(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		offset time.Duration
++		qty    int64
++		wantB  bool
++	}{
++		{"earlier UTC8 day", time.Hour, 500, true},
++		{"same day more", -30 * time.Minute, 19, true},
++		{"same day less", 30 * time.Minute, 21, false},
++		{"same day tie uses ordinary weight", 30 * time.Minute, 20, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p, a, b, at := expiryPair(t)
++			testExpiryBalance(t, p, a, at.Add(tc.offset), 10000, 700, tc.qty)
++			want := a
++			if tc.wantB {
++				want = b
++			}
++			assertExpiryPicks(t, p, want)
++		})
++	}
++}
++
++func TestExpiringFirstCanReachBeyondTopFiveButNeverStealsBinding(t *testing.T) {
++	p, a, b, _ := expiryPair(t)
++	for _, uid := range []string{"c", "d", "e", "f", "g"} {
++		p.Add(testExpiryAccount(uid))
++		p.SetCredits(uid, 10000)
++	}
++	if p.PickByUIDForModel(a.UID, "m") != a {
++		t.Fatal("existing session displaced")
++	}
++	assertExpiryPicks(t, p, b)
++}
++
++func TestExpiringFirstWeightsOnlyTiedAccounts(t *testing.T) {
++	p, a, b, at := expiryPair(t)
++	c := testExpiryAccount("c")
++	p.Add(c)
++	testExpiryBalance(t, p, c, at.Add(-time.Minute), 100, 20, 20)
++	testExpiryBalance(t, p, a, at.Add(time.Hour), 10000, 500, 500)
++	ids := []string{a.UID, b.UID, c.UID}
++	if p.WeightedPickAmong(ids, "m") != b.UID {
++		t.Fatal("first draw included a later day")
++	}
++	p.SetRandomSource(func(n int64) int64 { return n - 1 })
++	if p.WeightedPickAmong(ids, "m") != c.UID {
++		t.Fatal("second tied account was excluded from the draw")
++	}
++	p.SetRandomSource(func(int64) int64 { return 0 })
++	if got := p.Pick("m"); got != b && got != c {
++		t.Fatal("ordinary draw included a later day")
++	}
++}
++
++func TestExpiringFirstSkipsReservedCreditsAndOtherRealm(t *testing.T) {
++	p, a, b, at := expiryPair(t)
++	b.CreditReserve = 95
++	testExpiryBalance(t, p, a, at, 10000, 6, 6)
++	if _, n := p.expiryRank(p.byUID[b.UID], time.Now()); n != 5 {
++		t.Fatalf("reserve left %d available, want 5", n)
++	}
++	global := testExpiryAccount("global")
++	global.Domain = "www.workbuddy.ai"
++	p.Add(global)
++	testExpiryBalance(t, p, global, at.Add(-12*time.Hour), 2000, 500, 500)
++	assertExpiryPicks(t, p, a)
++}
++
++func TestExpiringFirstHonorsExistingGuards(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		configure func(*Pool, *auth.Auth, *auth.Auth)
++	}{
++		{"off", func(p *Pool, a, b *auth.Auth) { p.SetExpiryPolicy(7*24*time.Hour, false) }},
++		{"empty window", func(p *Pool, a, b *auth.Auth) { p.SetExpiryPolicy(0, true) }},
++		{"single account", func(p *Pool, a, b *auth.Auth) { p.SetSingleAccount(true) }},
++		{"manual stop", func(p *Pool, a, b *auth.Auth) { p.SetManualDisabled(b.UID, true, "off") }},
++		{"denial", func(p *Pool, a, b *auth.Auth) { p.Disable(b.UID, "auth_rejected") }},
++		{"rate limit", func(p *Pool, a, b *auth.Auth) { p.CooldownSoftRate(b.UID, time.Hour, time.Now().Add(time.Hour), "429") }},
++		{"model limit", func(p *Pool, a, b *auth.Auth) {
++			p.CooldownSoftForModel(b.UID, time.Hour, time.Now().Add(time.Hour), "m", "6004")
++		}},
++		{"in flight", func(p *Pool, a, b *auth.Auth) { p.SetMaxInFlight(1); p.Acquire(b.UID) }},
++		{"pool floor", func(p *Pool, a, b *auth.Auth) { p.SetCreditFloor(101) }},
++		{"credit reserve", func(p *Pool, a, b *auth.Auth) { b.CreditReserve = 100 }},
++		{"gap", func(p *Pool, a, b *auth.Auth) { p.byUID[b.UID].lastUsed = time.Now().Add(time.Minute) }},
++		{"cheaper observation", func(p *Pool, a, b *auth.Auth) { p.NoteMediaCost(a.UID, "m", 1, 0); p.NoteMediaCost(b.UID, "m", 2, 0) }},
++		{"free tier", func(p *Pool, a, b *auth.Auth) { p.NoteMediaCost(a.UID, "m", 0, 0); p.NoteMediaCost(a.UID, "m", 0, 0) }},
++		{"stale", func(p *Pool, a, b *auth.Auth) {
++			p.byUID[b.UID].creditExpiry.started = time.Now().Add(-expiryPriorityTTL)
++		}},
++		{"future observation", func(p *Pool, a, b *auth.Auth) { p.byUID[b.UID].creditExpiry.started = time.Now().Add(time.Hour) }},
++		{"missing date", func(p *Pool, a, b *auth.Auth) { p.SetCreditsDetailed(b.UID, 100, 20) }},
++		{"later total", func(p *Pool, a, b *auth.Auth) { p.ReenableIfCredits(b.UID, 100) }},
++		{"new token", func(p *Pool, a, b *auth.Auth) { b.Lock(); b.RefreshToken = "rotated"; b.Unlock() }},
++		{"new login", func(p *Pool, a, b *auth.Auth) {
++			alt := testExpiryAccount(b.UID)
++			alt.AccessToken = "rotated"
++			p.Add(alt)
++		}},
++		{"new owner", func(p *Pool, a, b *auth.Auth) { alt := testExpiryAccount(b.UID); alt.EnterpriseID = "team"; p.Add(alt) }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p, a, b, _ := expiryPair(t)
++			tc.configure(p, a, b)
++			assertExpiryPicks(t, p, a)
++		})
++	}
++}
++
++func TestExpiringFirstNeverOverridesFixedOrRetry(t *testing.T) {
++	p, a, b, _ := expiryPair(t)
++	if p.PickExcludingForRealm(map[string]bool{"other": true}, "m", "cn") != a {
++		t.Fatal("priority changed a retry")
++	}
++	// 固定首次分配保留原先的权重。当前账号被拒绝或限流也不改用临期账号。
++	p.byUID[a.UID].lastUsed = time.Time{}
++	p.SetSingleAccount(true)
++	if p.Pick("m") != a {
++		t.Fatal("fixed primary changed")
++	}
++	p.CooldownSoftRate(a.UID, time.Hour, time.Now().Add(time.Hour), "429")
++	if p.Pick("m") != nil || p.WeightedPickAmong([]string{b.UID}, "m") != "" {
++		t.Fatal("replaced limited primary")
++	}
++	p.SetSingleAccount(false)
++	if p.Pick("m") != b {
++		t.Fatal("eligible account unavailable after leaving fixed mode")
++	}
++}
++
++func TestExpiringFirstDebitsAndStaleResponses(t *testing.T) {
++	p, a, b, at := expiryPair(t)
++	testExpiryBalance(t, p, a, at, 10000, 19, 19)
++	q := beginTestBalance(t, p, b).WithExpiry(at.Unix(), 20)
++	p.NoteMediaCost(b.UID, "image", 0.4, 0)
++	p.NoteModelCost(b.UID, "chat", 0.4, 1)
++	p.NoteModelCost(b.UID, "chat", 0.4, 1)
++	e := p.byUID[b.UID]
++	if _, n := p.expiryRank(e, time.Now()); n != 18 {
++		t.Fatalf("fractional charges left %d", n)
++	}
++	if p.ApplyBalanceFor(b, 100, 20, b.AccessUnchanged(), q) {
++		t.Fatal("late response overwrote charges")
++	}
++	assertExpiryPicks(t, p, a)
++	p.NoteModelCost(b.UID, "chat", 19, 1)
++	if _, n := p.expiryRank(e, time.Now()); n != 0 {
++		t.Fatal("spent batch stayed eligible")
++	}
++	q = beginTestBalance(t, p, b).WithExpiry(at.Unix(), 20)
++	b.Lock()
++	b.AccessToken = "changed"
++	b.Unlock()
++	if p.ApplyBalanceFor(b, 100, 20, b.AccessUnchanged(), q) {
++		t.Fatal("old query crossed an in-place login")
++	}
++}
++
++func TestExpiryWeightStopsAtFirstDeadline(t *testing.T) {
++	p, _, b, at := expiryPair(t)
++	e := p.byUID[b.UID]
++	p.SetExpiryPolicy(7*24*time.Hour, false)
++	if p.weightOf(e, 100, at.Add(-time.Second)) <= p.weightOf(e, 100, at) || p.expiringCredits(e, at) != 0 {
++		t.Fatal("weight outlived first batch")
++	}
++	for _, tc := range []struct {
++		at           time.Time
++		soon, amount int64
++	}{
++		{time.Now().Add(-time.Second), 20, 20}, {at, 20, 21}, {at, 20, -1}, {at, 110, 1}, {time.Now().Add(8 * 24 * time.Hour), 20, 20},
++	} {
++		testExpiryBalance(t, p, b, tc.at, 100, tc.soon, tc.amount)
++		if p.expiringCredits(e, time.Now()) != 0 {
++			t.Fatal("unverified batch affected weight")
++		}
++	}
++}
++
++func TestExpiredOrOldSnapshotCannotRestorePriority(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	p := New(path)
++	a, b := testExpiryAccount("a"), testExpiryAccount("b")
++	p.Add(a)
++	p.Add(b)
++	p.SetCreditsDetailed(a.UID, 55, 50)
++	testExpiryBalance(t, p, b, time.Now().Add(time.Hour), 100, 80, 42)
++	p.Close()
++	raw, err := os.ReadFile(path)
++	if err != nil || bytes.Contains(raw, []byte("test-access-")) || bytes.Contains(raw, []byte("test-refresh-")) {
++		t.Fatal("bad snapshot")
++	}
++	p = New(path)
++	defer p.Close()
++	p.Add(a)
++	p.Add(b)
++	p.SetExpiryPolicy(7*24*time.Hour, true)
++	now := time.Now()
++	if p.expiringCredits(p.byUID[b.UID], now) != 0 || p.expiringCredits(p.byUID[a.UID], now) != 50 {
++		t.Fatal("restored unverified deadline or lost legacy aggregate")
++	}
++	if _, n := p.expiryRank(p.byUID[a.UID], now); n != 0 {
++		t.Fatal("legacy aggregate restored strong priority")
++	}
++	p.SetExpiryPolicy(0, true)
++	if p.expiringCredits(p.byUID[a.UID], now) != 0 {
++		t.Fatal("disabled window still weights old state")
++	}
++	p.SetExpiryPolicy(7*24*time.Hour, true)
++	next := testExpiryAccount(a.UID)
++	next.AccessToken = "fresh"
++	p.Add(next)
++	if _, n := p.expiryRank(p.byUID[a.UID], now); n != 0 {
++		t.Fatal("an old aggregate enabled strong priority on a replacement login")
++	}
++}
++
++func TestExpiringFirstConcurrentSelectionAndUpdates(t *testing.T) {
++	p, _, b, at := expiryPair(t)
++	var wg sync.WaitGroup
++	for i := 0; i < 6; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 60; j++ {
++				switch i % 3 {
++				case 0:
++					p.Pick("m")
++					p.WeightedPickAmong([]string{"a", "b"}, "m")
++				case 1:
++					p.NoteMediaCost(b.UID, "image", 0.4, 0)
++				case 2:
++					if q, ok := p.BeginBalanceFor(b); ok {
++						p.ApplyBalanceFor(b, 100, 20, b.AccessUnchanged(), q.WithExpiry(at.Unix(), 20))
++					}
++				}
++			}
++		}()
++	}
++	wg.Wait()
++}
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index babdf8f032bf7e573081bc0df4e55d0053d713d6..777576f5c78cd5b37fac3624ac90d1a0a0e5aa4b 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -530,7 +530,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
+ 			DegradeUntil:     degradeUntil,
+ 			BreakerUntil:     breakerUntil,
+ 			RetryCount:       retryCount,
+-			CreditsExpiring:  e.creditsExpiring,
++			CreditsExpiring:  e.savedExpiring(),
+ 			ModelCooldowns:   mcs,
+ 			ModelCosts:       mcosts,
+ 		}
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+index ac62f23b53c41ce319ccd0bf457410f5f4eb4f0a..a2f6d8d80979c1240dde5d23666b13141ecf61c3 100644
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -119,15 +119,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	// 为什么用硬过滤而非仅排序：pickWeighted 会在候选内加权随机，只排序的话
+ 	// 收费号仍有机会抽中，达不到"优先免费"的语义。
+ 	costTier := func(e *entry) (int, float64) {
+-		mc, ok := e.modelCostOf(reqModel, now)
+-		if !ok {
+-			return 1, 0
+-		}
+-		ti := mc.costTier()
+-		if ti != 2 {
+-			return ti, 0
+-		}
+-		return ti, mc.costPerReq()
++		return e.selectionCost(reqModel, now)
+ 	}
+ 	bestTier := 2
+ 	hasTier1 := false
+@@ -225,7 +217,11 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 		}
+ 	}
+ 	var e *entry
+-	if len(eligible) == 0 {
++	if len(tried) == 0 {
++		// 比较整层候选，避免临期账号仅因基础权重较小而在 Top5 被截断。
++		e = p.firstExpiringLocked(ws, now)
++	}
++	if e == nil && len(eligible) == 0 {
+ 		// top5 全部刚被用过：LRU 兜底，在**全候选 candsAll**（非仅 top5）里选最旧者。
+ 		// 用 usedSeq 单调序号而非 lastUsed 墙钟比较：Windows 等平台 time.Now() 精度
+ 		// ~0.5ms，快速连续选号时所有 lastUsed 完全相等，Before 全 false 会恒选
+@@ -236,7 +232,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 				e = c
+ 			}
+ 		}
+-	} else {
++	} else if e == nil {
+ 		e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集，权重直接用预计算值
+ 	}
+ 	if explored {
+@@ -319,6 +315,17 @@ type weighted struct {
+ 	costReq float64 // CostPerReq 缓存（tier 2 排序用；tier 0/1 恒 0）
+ }
+ 
++func (e *entry) selectionCost(model string, now time.Time) (int, float64) {
++	mc, ok := e.modelCostOf(model, now)
++	if !ok {
++		return 1, 0
++	}
++	if tier := mc.costTier(); tier != 2 {
++		return tier, 0
++	}
++	return 2, mc.costPerReq()
++}
++
+ // expiringWeight 快过期积分占比的权重系数（三因子之一，issue:积分过期）。
+ // 取 8：略低于 credits 总量项（×10），足以在"快过期多"与"总量相近"的号之间拉开差距，
+ // 又不至于压过总量项让"总量大但快过期少"的号被完全饿死。
+@@ -395,8 +402,8 @@ func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
+ 	// 不用就作废。creditsExpiring 占总量比例越高，越应优先被消耗——把"快过期
+ 	// 占比"作为一个独立的强权重项（×expiringWeight），让快过期积分多的号优先选。
+ 	// 与成本分层（costTier 优先免费）正交：那是按"实测扣费"分层，这是按"过期紧迫度"。
+-	if e.credits > 0 && e.creditsExpiring > 0 {
+-		w += float64(e.creditsExpiring) / float64(e.credits) * expiringWeight
++	if expiring := p.expiringCredits(e, now); expiring > 0 {
++		w += float64(expiring) / float64(e.credits) * expiringWeight
+ 	}
+ 	// 2. 闲置补偿。
+ 	if e.lastUsed.IsZero() {
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 1d0eee885de87336eab046617f5b9e0d054727d4..f9bde7baec27ce2c5e45b12f44eb5a016cff3c09 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -42,6 +42,9 @@ type Pool struct {
+ 	// 除非没有别的候选（否则阈值设高会直接 503）。`credits > 0` 才判断 —— 0 同时
+ 	// 表示「还没同步到余额」，启动时不能因此把整池排除。0 = 关闭（默认）。
+ 	creditFloor int64
++	// 临期窗口为零时连历史分桶的权重也关闭。强优先仅在显式开启时生效。
++	expiryWindow  time.Duration
++	expiringFirst bool
+ 	// costExploreInterval costTier 条件探索窗口（issue #136 方案 a′，SetCostExploreInterval
+ 	// 注入；默认 defaultCostExploreInterval 30m）。tier 0 垄断 + tier 1 存在且距上次
+ 	// 探索 ≥ 窗口时，本次 pick 生效层切 tier 1-only（探索=搭车改道，零新增上游请求）。
+@@ -93,6 +96,7 @@ type Pool struct {
+ func New(stateFp string) *Pool {
+ 	p := &Pool{
+ 		byUID:              map[string]*entry{},
++		expiryWindow:       168 * time.Hour,
+ 		stateFp:            stateFp,
+ 		breakerThreshold:   defaultBreakerThreshold,
+ 		breakerCooldown:    defaultBreakerCooldown,
+@@ -503,14 +507,14 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 	now := time.Now()
+ 	if e.a != nil {
+ 		// 另一个进程已换发，同进程可能先在原对象上采纳了新令牌。
+-		p.observeRefreshLocked(e, e.a.RefreshTiming(), now)
++		p.observeRefreshLocked(e, e.observeSession(e.a), now)
+ 		if e.a.SameLoadedFile(a) {
+ 			return // 无关账号文件变化不能让本账号在途的凭据复核失效
+ 		}
+ 	}
+ 	billingID := ScopeOf(a).billingID()
+-	timing := a.RefreshTiming()
+-	if e.billingID == billingID && e.olderRefresh(timing, now) {
++	timing := e.observeSession(a)
++	if e.billingID == billingID && e.olderRefresh(timing.RefreshTiming, now) {
+ 		p.quarantineRollbackLocked(e, a.FilePath)
+ 		return
+ 	}
+@@ -526,6 +530,11 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 			p.dirty.Store(true)
+ 		}
+ 	}
++	if e.creditExpiry != nil && e.a != a {
++		// 更换账号对象时不沿用绑定原会话的临期信息。
++		e.creditExpiry, e.creditsExpiring = nil, 0
++		p.dirty.Store(true)
++	}
+ 	if e.billingID != "" && e.billingID != billingID {
+ 		// 计费归属已经改变，不能继续展示之前的余额或使用旧的免费模型证据。
+ 		// 人工停用、明确限流、登录禁用和保护暂停均保持原状。
+@@ -533,7 +542,7 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 		e.balanceVersion++
+ 		e.modelCost = nil
+ 		if !e.disabled {
+-			e.sessionDeadFails = 0 // 另一版本或企业不会继承尚未达阈值的凭据失败。
++			e.resetSessionFailures() // 另一版本或企业不会继承尚未达阈值的凭据失败。
+ 		}
+ 		e.refreshAt = nil
+ 		p.dirty.Store(true)
+diff --git a/internal/pool/refresh_risk.go b/internal/pool/refresh_risk.go
+index fefc9c008d7b5c183673c10d4f729a650a46b1dd..4dfb32444da5124fec5dc3945ec2cbc5df5a9eda 100644
+--- a/internal/pool/refresh_risk.go
++++ b/internal/pool/refresh_risk.go
+@@ -131,12 +131,12 @@ func (p *Pool) noteRefreshSuccess(uid string, selected *auth.Auth) {
+ 		return
+ 	}
+ 	now := time.Now()
+-	p.observeRefreshLocked(e, e.a.RefreshTiming(), now)
++	p.observeRefreshLocked(e, e.observeSession(e.a), now)
+ 	if e.disabled || e.refreshRiskActive(now) {
+ 		return
+ 	}
+ 	if e.sessionDeadFails != 0 {
+-		e.sessionDeadFails = 0
++		e.resetSessionFailures()
+ 		p.dirty.Store(true)
+ 	}
+ 	if e.refreshRisk != nil && (e.refreshRisk.Until != 0 || e.refreshRisk.Failures != 0) {
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index a5eefe31bac0c949cc8c7cb1b67fbd5139dcd21a..2c55b70849262ded95c323b9851a543f7c00f4fd 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -70,8 +70,10 @@ func (p *Pool) noteAuthFailure(uid, reason string, selected *auth.Auth, guard ..
+ 	defer p.mu.Unlock()
+ 	// 另一进程已完成续期，本地可能在下一次目录扫描前已原地采用它。
+ 	// 先分隔新旧会话，再复核本次回执，防止旧结果跟着新计数一起入账。
++	var observed auth.SessionObservation
+ 	if e := p.selectedLocked(uid, selected); e != nil {
+-		p.observeRefreshLocked(e, e.a.RefreshTiming(), time.Now())
++		observed = e.a.ObserveSession()
++		p.observeRefreshLocked(e, observed, time.Now())
+ 	}
+ 	e := p.selectedLocked(uid, selected, guard...)
+ 	if e == nil || e.disabled {
+@@ -79,14 +81,21 @@ func (p *Pool) noteAuthFailure(uid, reason string, selected *auth.Auth, guard ..
+ 	}
+ 	e.sessionDeadFails++
+ 	if e.sessionDeadFails < sessionDeadThreshold {
++		e.failedSession = &observed
+ 		p.dirty.Store(true)
+ 		return false
+ 	}
+-	e.sessionDeadFails = 0
++	e.resetSessionFailures()
+ 	p.disableLocked(e, reason)
+ 	return true
+ }
+ 
++// 清零时一并释放对应的临时代次信息，不能跨账号或登录沿用。
++func (e *entry) resetSessionFailures() {
++	e.sessionDeadFails = 0
++	e.failedSession = nil
++}
++
+ // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
+ // refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
+ func (p *Pool) ClearSessionDead(uid string) {
+@@ -104,7 +113,7 @@ func (p *Pool) clearSessionDead(uid string, selected *auth.Auth, guard ...func()
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	if e := p.selectedLocked(uid, selected, guard...); e != nil && e.sessionDeadFails != 0 {
+-		e.sessionDeadFails = 0
++		e.resetSessionFailures()
+ 		p.dirty.Store(true)
+ 	}
+ }
+@@ -125,7 +134,7 @@ func (p *Pool) ReviveDisabled(uid string) bool {
+ 	}
+ 	e.disabled = false
+ 	e.reason = ""
+-	e.sessionDeadFails = 0
++	e.resetSessionFailures()
+ 	p.dirty.Store(true)
+ 	return true
+ }
+@@ -186,10 +195,14 @@ func (p *Pool) TaskCurrent(a *auth.Auth) bool {
+ // BalanceQuery 绑定查询发出时的账号对象、登录、计费归属和余额版本。
+ // 重启后不会有旧进程的在途请求，重建的 entry 也不会与旧查询匹配。
+ type BalanceQuery struct {
+-	entry   *entry
+-	account *auth.Auth
+-	scope   ReplyScope
+-	version uint64
++	entry                   *entry
++	account                 *auth.Auth
++	scope                   ReplyScope
++	version                 uint64
++	started                 time.Time
++	session                 func() bool
++	detailed                bool
++	firstAt, firstDayAmount int64
+ }
+ 
+ func (p *Pool) BeginBalanceFor(a *auth.Auth) (BalanceQuery, bool) {
+@@ -202,15 +215,16 @@ func (p *Pool) BeginBalanceFor(a *auth.Auth) (BalanceQuery, bool) {
+ 	if e == nil || !a.RealmAllowed() || e.disabled || e.refreshRiskActive(time.Now()) {
+ 		return BalanceQuery{}, false
+ 	}
+-	return BalanceQuery{entry: e, account: a, scope: ScopeOf(a), version: e.balanceVersion}, true
++	return BalanceQuery{entry: e, account: a, scope: ScopeOf(a), version: e.balanceVersion,
++		started: time.Now(), session: a.AccessUnchanged()}, true
+ }
+ 
+ // 调用方持有 p.mu，只有同一会话、计费归属和版本的查询可以确认余额。
+ func (p *Pool) balanceTargetLocked(a *auth.Auth, current func() bool, query BalanceQuery) *entry {
+-	if a == nil || query.account != a || current == nil {
++	if a == nil || query.account != a || current == nil || query.session == nil {
+ 		return nil
+ 	}
+-	e := p.selectedLocked(a.UID, a, current)
++	e := p.selectedLocked(a.UID, a, current, query.session)
+ 	if e == nil || e != query.entry || e.balanceVersion != query.version || !query.scope.Matches(a) || !a.RealmAllowed() ||
+ 		e.disabled || e.refreshRiskActive(time.Now()) {
+ 		return nil
+@@ -240,7 +254,7 @@ func (p *Pool) ApplyBalanceFor(a *auth.Auth, remain, expiring int64, current fun
+ 		return false
+ 	}
+ 	p.applyCreditBalanceLocked(e, remain)
+-	e.creditsExpiring = max(0, min(expiring, remain))
++	p.updateExpiryLocked(e, expiring, query)
+ 	return true
+ }
+ 
+@@ -342,6 +356,7 @@ func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chat
+ 	//
+ 	// 余额扣减与成本观测门槛无关：短请求也是真实消费，必须扣余额；只是不记账。
+ 	if credit > 0 {
++		e.debitExpiry(credit)
+ 		e.balanceVersion++
+ 		d := int64(credit + 0.5) // 四舍五入，与测试口径一致（2.5 → 3）
+ 		if d > e.credits {
+@@ -419,7 +434,7 @@ func (p *Pool) noteSuccess(uid string, selected *auth.Auth, guard ...func() bool
+ 		e.retryCount = 0
+ 		e.breakerUntil = time.Time{}
+ 		e.softStreak = 0
+-		e.sessionDeadFails = 0
++		e.resetSessionFailures()
+ 		e.consecutiveFails = 0
+ 		e.degradeUntil = time.Time{}
+ 		p.dirty.Store(true)
+@@ -618,7 +633,7 @@ func (p *Pool) List() []Status {
+ }
+ func (p *Pool) statusOf(uid string, e *entry) Status {
+ 	// 只取池内此刻已加载的会话。目录可能已有更新，持久化的回滚水位也可能属于上次登录。
+-	timing := e.a.RefreshTiming()
++	timing := e.observeSession(e.a)
+ 	now := time.Now()
+ 	failures, _ := e.failuresAfterRefresh(timing, now)
+ 	// reason 过期清理：非 disabled 账号若 until 已过期/零值，reason 清空（与落盘
+diff --git a/internal/pool/watch.go b/internal/pool/watch.go
+index 6df6ff90801a854d1db2f7188f1a2a7742039f9f..5978eea30edf78cf1ed58f11fc984b7e16d5f536 100644
+--- a/internal/pool/watch.go
++++ b/internal/pool/watch.go
+@@ -184,7 +184,7 @@ func authFileID(path string) string {
+ 
+ // quarantineLocked 保留账号的停用、冷却和调度状态，但不再提供凭证。
+ func (p *Pool) quarantineLocked(e *entry) {
+-	p.observeRefreshLocked(e, e.a.RefreshTiming(), time.Now())
++	p.observeRefreshLocked(e, e.observeSession(e.a), time.Now())
+ 	p.drainLocked(e)
+ 	if p.quarantined == nil {
+ 		p.quarantined = make(map[string]*entry)
+@@ -210,6 +210,14 @@ func (p *Pool) quarantineRollbackLocked(e *entry, path string) {
+ 	log.Printf("WARN: [watch] 账号文件的成功续期时间早于本地记录，已暂停该账号，请核对账号目录")
+ }
+ 
++// 没有连续失败或旧快照缺少凭证基线时，状态查询无需计算凭证摘要。
++func (e *entry) observeSession(a *auth.Auth) auth.SessionObservation {
++	if e.sessionDeadFails == 0 || e.failedSession == nil {
++		return auth.SessionObservation{RefreshTiming: a.RefreshTiming()}
++	}
++	return a.ObserveSession()
++}
++
+ // 账号文件可能刚被另一个进程换发，目录监听还没来得及读到。只在会话失败
+ // 路径、池锁之外检查，不能把普通的文件编辑当作登录证明，也不能丢弃账号级限制。
+ // 本次不使用新令牌重试，目录监听会照常核对整批账号后再加载。
+@@ -224,10 +232,13 @@ func supersededOnDisk(a *auth.Auth, reason string) bool {
+ 	}
+ 	now := time.Now()
+ 	timing := disk.RefreshTiming()
+-	if _, valid := timing.LastSuccess(now); !valid || timing.SucceededAt <= before.RefreshSucceededAt ||
++	if _, valid := timing.LastSuccess(now); !valid || timing.SucceededAt < before.RefreshSucceededAt ||
+ 		(timing.ExpiresAt > 0 && timing.ExpiresAt <= now.Unix()) {
+ 		return false
+ 	}
++	if timing.SucceededAt == before.RefreshSucceededAt {
++		return disk.ObserveSession().RotatedWithinSecond(before.ObserveSession(), now)
++	}
+ 	return disk.AccessToken != before.AccessToken || timing.ExpiresAt > before.ExpiresAt ||
+ 		(timing.ExpiresAt > now.Unix() && disk.RefreshToken != "" && disk.RefreshToken != before.RefreshToken)
+ }
+@@ -238,8 +249,14 @@ func (e *entry) olderRefresh(timing auth.RefreshTiming, now time.Time) bool {
+ 
+ // 读取状态与更新计数共用这个判断。原地续期完成后，池回调可能还没执行。
+ // 旧快照首次见到续期时间时只建立基线，失效的回执不能清零，已生效的禁用保持不变。
+-func (e *entry) failuresAfterRefresh(timing auth.RefreshTiming, now time.Time) (failures int, advanced bool) {
+-	if _, valid := timing.LastSuccess(now); !valid || (e.refreshAt != nil && timing.SucceededAt <= *e.refreshAt) {
++func (e *entry) failuresAfterRefresh(timing auth.SessionObservation, now time.Time) (failures int, advanced bool) {
++	if _, valid := timing.LastSuccess(now); !valid || (e.refreshAt != nil && timing.SucceededAt < *e.refreshAt) {
++		return e.sessionDeadFails, false
++	}
++	if e.refreshAt != nil && timing.SucceededAt == *e.refreshAt {
++		if !e.disabled && e.sessionDeadFails > 0 && e.failedSession != nil && timing.RotatedWithinSecond(*e.failedSession, now) {
++			return 0, true
++		}
+ 		return e.sessionDeadFails, false
+ 	}
+ 	if e.refreshAt != nil && !e.disabled && (timing.ExpiresAt == 0 || timing.ExpiresAt > now.Unix()) {
+@@ -249,7 +266,7 @@ func (e *entry) failuresAfterRefresh(timing auth.RefreshTiming, now time.Time) (
+ }
+ 
+ // 更新基线和中断旧会话的连续失败必须在同一把池锁下完成。
+-func (p *Pool) observeRefreshLocked(e *entry, timing auth.RefreshTiming, now time.Time) {
++func (p *Pool) observeRefreshLocked(e *entry, timing auth.SessionObservation, now time.Time) {
+ 	failures, advanced := e.failuresAfterRefresh(timing, now)
+ 	if !advanced {
+ 		return
+@@ -258,6 +275,7 @@ func (p *Pool) observeRefreshLocked(e *entry, timing auth.RefreshTiming, now tim
+ 		p.dirty.Store(true)
+ 	}
+ 	e.sessionDeadFails = failures
++	e.failedSession = nil
+ 	stamp := timing.SucceededAt
+ 	e.refreshAt = &stamp
+ }
+@@ -284,9 +302,9 @@ func (p *Pool) ReviveSession(uid string) (changed, ok bool) {
+ 		return false, false
+ 	}
+ 	now := time.Now()
+-	p.observeRefreshLocked(e, prev.RefreshTiming(), now)
+-	timing := current.RefreshTiming()
+-	if e.olderRefresh(timing, now) || (timing.ExpiresAt > 0 && timing.ExpiresAt <= now.Unix()) {
++	p.observeRefreshLocked(e, e.observeSession(prev), now)
++	timing := e.observeSession(current)
++	if e.olderRefresh(timing.RefreshTiming, now) || (timing.ExpiresAt > 0 && timing.ExpiresAt <= now.Unix()) {
+ 		return false, false
+ 	}
+ 	if e.disabled && !isReauthReason(e.reason) {
+@@ -302,7 +320,7 @@ func (p *Pool) ReviveSession(uid string) (changed, ok bool) {
+ 		if e.disabled {
+ 			e.disabled, e.reason = false, ""
+ 		}
+-		e.sessionDeadFails = 0
++		e.resetSessionFailures()
+ 		p.dirty.Store(true)
+ 	}
+ 	return changed, true
+diff --git a/internal/pool/watch_same_second_test.go b/internal/pool/watch_same_second_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e69513665e463fdc496ee3830b662e7f8128994
+--- /dev/null
++++ b/internal/pool/watch_same_second_test.go
+@@ -0,0 +1,212 @@
++package pool
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestWatchSameSecondLateRefusal(t *testing.T) {
++	now := time.Now().Unix()
++	for _, cause := range []string{sessionDeadReason, "401 auth rejected", "401 token expired", "401 token revoked", "account restricted by upstream (policy restriction)"} {
++		t.Run(cause, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u1.json")
++			writeWatchGeneration(t, path, "first", "first-rt", now, now+3600, 1)
++			p := watchedGenerationPool(t, dir)
++			old := p.AuthByUID("u1")
++			guard := old.AccessUnchanged()
++			for i := 1; i < SessionDeadThreshold(); i++ {
++				p.NoteAuthFailureFor(old, sessionDeadReason, guard)
++			}
++			p.SetManualDisabled("u1", true, "maintenance")
++			p.CooldownSoftForModel("u1", time.Hour, time.Now().Add(time.Hour), "m", "6004 model rate limit")
++			p.PauseRefreshRateLimited("u1", time.Hour)
++			writeWatchGeneration(t, path, "second", "second-rt", now, now+7200, 1)
++			if cause == sessionDeadReason || cause == "401 auth rejected" {
++				if p.NoteAuthFailureFor(old, cause, guard) {
++					t.Fatal("late session rejection was counted before the directory poll")
++				}
++			} else {
++				p.DisableFor(old, cause, guard)
++			}
++			p = reloadGeneration(t, p, dir, false)
++			for _, restart := range []bool{false, true} {
++				if restart {
++					p = reloadGeneration(t, p, dir, true)
++				}
++				e := p.byUID["u1"]
++				if e == nil || e.a.AccessTokenValue() != "second" || !e.manualDisabled || !e.refreshRiskActive(time.Now()) {
++					t.Fatal("lost a protection or failed to load the new login")
++				}
++				if isReauthReason(cause) {
++					if e.disabled || e.sessionDeadFails != 0 || !e.modelCooled(time.Now(), "m") {
++						t.Fatalf("old session affected the new one: disabled=%v failures=%d", e.disabled, e.sessionDeadFails)
++					}
++				} else if !e.disabled || e.reason != cause {
++					t.Fatal("lost an account restriction")
++				}
++			}
++		})
++	}
++}
++
++func TestWatchSameSecondUnconfirmedEdits(t *testing.T) {
++	now := time.Now().Unix()
++	for _, tc := range []struct {
++		name, access, refresh string
++		stamp, expiry         int64
++	}{
++		{"settings only", "first", "first-rt", now, now + 3600},
++		{"expiry only", "first", "first-rt", now, now + 7200},
++		{"only AT changed", "second", "first-rt", now, now + 7200},
++		{"only RT changed", "first", "second-rt", now, now + 7200},
++		{"no RT", "second", "", now, now + 7200},
++		{"blank RT", "second", " ", now, now + 7200},
++		{"invalid AT", "second token", "second-rt", now, now + 7200},
++		{"no order", "second", "second-rt", now, now + 3600},
++		{"shorter", "second", "second-rt", now, now + 1800},
++		{"unknown", "second", "second-rt", now, 0},
++		{"old", "second", "second-rt", now - 1, now + 7200},
++		{"invalid stamp", "second", "second-rt", now + 3600, now + 7200},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u1.json")
++			writeWatchGeneration(t, path, "first", "first-rt", now, now+3600, 1)
++			p := watchedGenerationPool(t, dir)
++			old := p.AuthByUID("u1")
++			p.NoteSessionDead("u1")
++			writeWatchGeneration(t, path, tc.access, tc.refresh, tc.stamp, tc.expiry, 2)
++			p.NoteAuthFailureFor(old, sessionDeadReason, old.AccessUnchanged())
++			if failures, _ := p.sessionDeadFailsOf("u1"); failures != 2 {
++				t.Fatal("file edit suppressed a real rejection")
++			}
++			// An older refresh is deliberately quarantined on reload.
++			if tc.stamp >= now {
++				p = reloadGeneration(t, p, dir, false)
++				if failures, _ := p.sessionDeadFailsOf("u1"); failures != 2 {
++					t.Fatal("file edit reset the failure count")
++				}
++			}
++		})
++	}
++}
++
++func TestWatchSameSecondOwnerAndDisablement(t *testing.T) {
++	now := time.Now().Unix()
++	for _, tc := range []struct{ name, uid, enterprise, realm string }{
++		{"uid", "other", "", "cn"}, {"enterprise", "u1", "other", "cn"}, {"edition", "u1", "", "global"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u1.json")
++			writeWatchGeneration(t, path, "first", "first-rt", now, now+3600, 1)
++			p := watchedGenerationPool(t, dir)
++			old := p.AuthByUID("u1")
++			data := fmt.Sprintf(`{"uid":%q,"enterpriseId":%q,"realm":%q,"accessToken":"second","refreshToken":"second-rt","refresh_succeeded_at":%d,"expiresAt":%d}`, tc.uid, tc.enterprise, tc.realm, now, now+7200)
++			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
++				t.Fatal(err)
++			}
++			p.DisableFor(old, "401 token revoked", old.AccessUnchanged())
++			if !p.byUID["u1"].disabled {
++				t.Fatal("a different owner suppressed token revocation")
++			}
++		})
++	}
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	writeWatchGeneration(t, path, "first", "first-rt", now, now+3600, 1)
++	p := watchedGenerationPool(t, dir)
++	p.DisableFor(p.AuthByUID("u1"), "401 token revoked")
++	writeWatchGeneration(t, path, "second", "second-rt", now, now+7200, 1)
++	p = reloadGeneration(t, p, dir, false)
++	if !p.byUID["u1"].disabled {
++		t.Fatal("already disabled account was revived")
++	}
++}
++
++func TestWatchSameSecondInPlaceFirstFreshRejection(t *testing.T) {
++	now := time.Now().Unix()
++	p := New("")
++	defer p.Close()
++	old := &auth.Auth{UID: "u1", AccessToken: "first", RefreshToken: "first-rt", ExpiresAt: now + 3600, RefreshSucceededAt: now}
++	next := &auth.Auth{UID: "u1", AccessToken: "second", RefreshToken: "second-rt", ExpiresAt: now + 7200, RefreshSucceededAt: now}
++	p.Add(old)
++	stale := old.AccessUnchanged()
++	for i := 1; i < SessionDeadThreshold(); i++ {
++		p.NoteSessionDead("u1")
++	}
++	if !old.AdoptNewerTokens(next) {
++		t.Fatal("fixture not adopted")
++	}
++	if st, _ := p.Status("u1"); st.AuthFailures != 0 {
++		t.Fatal("old failure count shown on fresh session")
++	}
++	if p.NoteAuthFailureFor(old, sessionDeadReason, old.AccessUnchanged()) {
++		t.Fatal("first rejection disabled a fresh session")
++	}
++	p.NoteAuthFailureFor(old, sessionDeadReason, stale)
++	p.SyncToDir([]*auth.Auth{next})
++	if st, _ := p.Status("u1"); st.AuthFailures != 1 || st.Disabled {
++		t.Fatal("fresh rejection lost or stale rejection accepted")
++	}
++}
++
++func TestWatchSameSecondUncommittedChanges(t *testing.T) {
++	now := time.Now().Unix()
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	writeWatchGeneration(t, path, "first", "first-rt", now, now+3600, 1)
++	p := watchedGenerationPool(t, dir)
++	a := p.AuthByUID("u1")
++	p.NoteSessionDead("u1")
++	a.Lock()
++	a.AccessToken, a.RefreshToken, a.ExpiresAt = "second", "second-rt", now+7200
++	a.Unlock()
++	if st, _ := p.Status("u1"); st.AuthFailures != 1 {
++		t.Fatal("uncommitted credentials implicitly reset the failure streak")
++	}
++	// A plain edit in memory must not be treated as a verified on-disk rotation.
++	p.SyncToDir([]*auth.Auth{{UID: "u1", AccessToken: "third", RefreshToken: "third-rt", ExpiresAt: now + 9000, RefreshSucceededAt: now}})
++	if st, _ := p.Status("u1"); st.AuthFailures != 1 {
++		t.Fatal("manual replacement implicitly reset the failure streak")
++	}
++	p.ClearSessionDead("u1")
++	if e := p.byUID["u1"]; e.failedSession != nil || e.sessionDeadFails != 0 {
++		t.Fatal("clearing the failure streak did not release the observation")
++	}
++}
++
++func TestWatchSameSecondUnprovenOrderAfterRestart(t *testing.T) {
++	now := time.Now().Unix()
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	writeWatchGeneration(t, path, "fixture-private-first-at", "fixture-private-first-rt", now, now+3600, 1)
++	p := watchedGenerationPool(t, dir)
++	p.NoteSessionDead("u1")
++	p.Close()
++	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, credential := range []string{"fixture-private-first-at", "fixture-private-first-rt"} {
++		digest := sha256.Sum256([]byte(credential))
++		if bytes.Contains(raw, []byte(credential)) || bytes.Contains(raw, []byte(fmt.Sprintf("%x", digest))) {
++			t.Fatal("session proof persisted in account state")
++		}
++	}
++	writeWatchGeneration(t, path, "second", "second-rt", now, now+7200, 1)
++	p = watchedGenerationPool(t, dir)
++	// Persisted state intentionally contains no token digests. Equal timestamps
++	// alone must not be used to infer the order of two sessions after restart.
++	if e := p.byUID["u1"]; e.failedSession != nil || e.sessionDeadFails != 1 {
++		t.Fatal("guessed the session order after a restart")
++	}
++}
+diff --git a/internal/pool/weightedbind.go b/internal/pool/weightedbind.go
+index 2b3d96f007715b6aaf1471645619876694a22e30..a5ac81c7cd34456371a9961fb7e206cfe323bda8 100644
+--- a/internal/pool/weightedbind.go
++++ b/internal/pool/weightedbind.go
+@@ -35,6 +35,7 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
+ 	defer p.mu.RUnlock()
+ 
+ 	now := time.Now()
++	prioritize := p.expiringFirst && p.expiryWindow > 0 && !p.singleAccount
+ 	// 候选集已由调用方按 realm + 模型可用性筛过；这里按池内实时状态再过滤一次，缩掉
+ 	// 「筛完到此刻之间刚进冷却 / 刚被手动停用」的时间窗 —— 否则会把一个已经不可用的号
+ 	// 绑给会话，下一跳又得解绑重来。
+@@ -45,6 +46,9 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
+ 		if !found || !p.permitsLocked(e) || !e.healthyForModel(now, model) {
+ 			continue
+ 		}
++		if prioritize && (p.inFlightFull(e) || !p.creditFloorOKLocked(e)) {
++			continue
++		}
+ 		live = append(live, e)
+ 		if e.credits > maxCredits {
+ 			maxCredits = e.credits
+@@ -58,6 +62,12 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
+ 	ws := make([]weighted, len(live))
+ 	for i, e := range live {
+ 		ws[i] = weighted{e: e, w: p.weightOf(e, maxCredits, now)}
++		if prioritize {
++			ws[i].tier, ws[i].costReq = e.selectionCost(model, now)
++		}
++	}
++	if e := p.firstExpiringLocked(ws, now); e != nil {
++		return e.a.UID
+ 	}
+ 	return p.pickWeighted(ws).a.UID
+ }

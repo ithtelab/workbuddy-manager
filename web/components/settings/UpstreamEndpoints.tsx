@@ -129,6 +129,11 @@ export function UpstreamEndpoints() {
                       {t('singleAccount.label')}
                     </Badge>
                   )}
+                  {item.local_group_pool && !item.local_single_account && item.local_expiring_first && (
+                    <Badge variant="secondary" className="rounded-full text-xs">
+                      {t('creditPriority.label')}
+                    </Badge>
+                  )}
                   {!item.enabled && (
                     <Badge variant="destructive" className="rounded-full text-xs">
                       {t('upstreams.disabledTag')}

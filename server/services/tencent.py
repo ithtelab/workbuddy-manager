@@ -48,7 +48,7 @@ from .realm import (
     supports_checkin,
 )
 
-from .creditreserve import load_account_json, validate_credit_reserve
+from .creditreserve import load_account_json, sync_credential_aliases, validate_credit_reserve
 from .errtext import err_text
 from .filelock import account_mutation_lock, file_lock
 
@@ -178,8 +178,23 @@ def _refresh_retry_after(resp: httpx.Response) -> int:
     return max(300, wait or 0)
 
 
+def _refresh_source_problem(auth: dict) -> str:
+    if '_refresh_file' not in auth:
+        return ''
+    from . import wb2api
+    try:
+        current = wb2api.read_account_file(*auth['_refresh_file'])
+    except (ValueError, OSError):
+        return '无法确认当前账号凭证'
+    return '' if same_refresh_snapshot(current, auth) else '账号凭证已变更'
+
+
 async def _refresh_throttled(auth: dict, resp: httpx.Response) -> tuple[bool, str, dict]:
     wait = _refresh_retry_after(resp)
+    fields = {'refresh_throttled': True, 'retry_after': wait}
+    # 外部客户端也可能在请求期间换发凭证。等待仍归原会话，不能给新登录追加整号暂停。
+    if problem := _refresh_source_problem(auth):
+        return False, f'{problem}，原凭证的限流未计入当前账号', fields
     paused = False
     if '_risk_auth_dir' in auth:
         from . import accountrisk
@@ -192,9 +207,7 @@ async def _refresh_throttled(auth: dict, resp: httpx.Response) -> tuple[bool, st
             # 预警写入失败也必须把等待传回调用方。
             paused = False
     return False, (f'令牌刷新接口限流（HTTP {resp.status_code}），'
-                   + ('已保护性暂停该账号，请查看账号预警' if paused else '请稍后再试')), {
-        'refresh_throttled': True, 'retry_after': wait,
-    }
+                   + ('已保护性暂停该账号，请查看账号预警' if paused else '请稍后再试')), fields
 
 
 @asynccontextmanager
@@ -694,7 +707,7 @@ def update_auth_tokens(filename: str, fields: dict,
     """就地更新账号文件里的 token 字段，**其余原样保留**（issue #40）。
 
     与 `write_auth_file` 的分工：那个是「新建/重登」，按登录响应重建整份文件；
-    这个是「续期」，只动 `auth` 下几个键。**必须保留未知键**——账号文件里还有
+    这个是「续期」，只动凭证字段和已有的兼容别名。**必须保留未知键**——账号文件里还有
     `device_token` 等上游写入的字段，重建式写入会把它们冲掉（device_token 是
     设备风控凭据，丢了会静默降级风控形态）。
 
@@ -735,14 +748,11 @@ def update_auth_tokens(filename: str, fields: dict,
                           ('expires_at', 'expiresAt')):
             if key in fields:
                 auth[name] = fields[key]
-                # 扁平格式的别名也必须同步，防止其它读者继续使用已轮换的凭证。
-                for alias in (name, key):
-                    if alias in raw:
-                        raw[alias] = fields[key]
         if 'domain' in fields:
             auth['domain'] = fields['domain']
         if 'refresh_succeeded_at' in fields:
             raw['refresh_succeeded_at'] = fields['refresh_succeeded_at']
+        sync_credential_aliases(raw, auth, fields)
         # realm 若缺失则补上（与 write_auth_file 同口径，用 resolve_realm 不含逃生门）
         if not auth.get('realm'):
             auth['realm'] = resolve_realm(raw.get('realm'),
@@ -1087,14 +1097,8 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
         async with _account_http_client(auth) as client:
             # 保护性暂停检查也可能等待网络。等待期间若已换号、重登或续期，
             # 不再把旧凭证发出去。响应回来后写入时还要在文件锁内复核一次。
-            if '_refresh_file' in auth:
-                from . import wb2api
-                try:
-                    current = wb2api.read_account_file(*auth['_refresh_file'])
-                except (ValueError, OSError):
-                    return False, '无法确认当前账号凭证，未发送刷新请求', {}
-                if not same_refresh_snapshot(current, auth):
-                    return False, '账号凭证已变更，请刷新列表后再试', {}
+            if problem := _refresh_source_problem(auth):
+                return False, f'{problem}，未发送刷新请求', {}
             resp = await client.post(url, headers=headers, follow_redirects=False)
     except (httpx.LocalProtocolError, UnicodeEncodeError):
         # httpx 的请求头编码错误可能带完整的 header value。
@@ -1131,6 +1135,9 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
 
     envelope = data if isinstance(data, dict) else {}
     code = str(envelope.get('code', '')).strip()
+    if envelope and not transient['retry_after']:
+        # 认证网关也会把等待时间只放在 JSON 内，普通 401 不能忽略它。
+        transient['retry_after'] = upstreamerrors.retry_seconds(headers, json.dumps(envelope)) or 0
     signal = _response_auth_signal(resp)
     if signal == 'auth_gateway_unavailable':
         return False, upstreamerrors.AUTH_MESSAGES[signal], {**transient, 'auth_signal': signal}
@@ -1146,13 +1153,11 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
         return False, (f'{upstreamerrors.AUTH_MESSAGES["session_dead"]}（HTTP {resp.status_code}，'
                        f'{reason}），请重新扫码或登录'), {'session_rejected': True, 'auth_signal': 'session_dead'}
 
-    if resp.status_code in (200, 400, 403):
+    if resp.status_code in (200, 400, 401, 403):
         codes = {str(obj.get(k, '')).strip() for obj in (envelope, envelope.get('error'), envelope.get('data'))
                  if isinstance(obj, dict) for k in ('code', 'errcode', 'error_code')}
         if codes & {'429', '6020'}:
             return await _refresh_throttled(auth, resp)
-        if codes & {'503', '502', '504'}:
-            transient['retry_after'] = upstreamerrors.retry_seconds(headers, json.dumps(envelope)) or 0
     if signal == 'auth_rejected':
         return False, f'刷新请求被拒绝（HTTP {resp.status_code}），请检查账号状态和上游服务', {
             **transient, 'auth_signal': signal,
@@ -1473,7 +1478,15 @@ def _account_error_code(signal: str, status: int) -> int:
     return status if status in (400, 401, 403) else 401
 
 
-def _credit_failure(resp: httpx.Response, code: int, *, enterprise: bool = False) -> str:
+def _credit_failure(resp: httpx.Response, code: int, auth: dict, *, enterprise: bool = False) -> str:
+    # 只把服务端的等待秒数交回本次查询，不保留原始头、错误正文或凭据。
+    timing = auth.get('_credit_timing')
+    if isinstance(timing, dict):
+        text = getattr(resp, 'text', '')
+        wait = upstreamerrors.retry_seconds(getattr(resp, 'headers', None),
+                                            text if isinstance(text, str) and len(text) <= 1 << 20 else '')
+        if wait or resp.status_code == 429 or code in (429, 6020):
+            timing['retry_after'] = wait or 60
     prefix = '企业额度查询失败' if enterprise else '查询失败'
     signal = _response_auth_signal(resp)
     if not signal:
@@ -1557,7 +1570,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 return True, spendbalance.read_balance(resp, uid=auth.get('uid')), '查询成功', []
             code, data = _credit_envelope(resp)
             if resp.status_code != 200 or code not in (0, 200):
-                return False, None, _credit_failure(resp, code), []
+                return False, None, _credit_failure(resp, code, auth), []
             kind, items = resourcesummary.rows(resp, uid)
             if kind == 'packages':
                 if auth.get('_strict_credits'):
@@ -1568,7 +1581,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                     detail = await client.post(base + path, json=body, headers=hdr, **options)
                     code, _ = _credit_envelope(detail)
                     if detail.status_code != 200 or code not in (0, 200):
-                        return False, None, _credit_failure(detail, code), []
+                        return False, None, _credit_failure(detail, code, auth), []
                     kind, items = resourcesummary.rows(detail, uid)
                     if kind != 'accounts':
                         return False, None, '套餐明细无法识别', []
@@ -1635,7 +1648,7 @@ async def _fetch_enterprise_credits(
             return True, spendbalance.read_balance(resp, enterprise=True), '查询成功（企业额度）', []
         code, data = _credit_envelope(resp)
         if resp.status_code != 200 or code not in (0, 200) or not isinstance(data, dict):
-            return False, None, _credit_failure(resp, code, enterprise=True), []
+            return False, None, _credit_failure(resp, code, auth, enterprise=True), []
 
         if auth.get('_strict_credits') and not (
                 code == 0 and _credit_number(data.get('limitNum')) and _credit_number(data.get('credit'))):

@@ -39,6 +39,7 @@ class CreditSessionTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(credits, '_cache', {}))
         self.enterContext(mock.patch.object(credits, '_pending_checks', {}))
         self.enterContext(mock.patch.object(credits, '_restrictions', {}))
+        self.enterContext(mock.patch.object(credits, '_waits', {}))
         self.enterContext(mock.patch.object(wb2api, '_SESSION_DEAD_CACHE', {'at': 0, 'set': set()}))
         self.enterContext(mock.patch.object(accountcache, '_cache', {}))
         self.enterContext(mock.patch.object(realm, 'global_enabled', return_value=True))
@@ -205,7 +206,8 @@ class CreditSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(credits.session_dead_uids(self.root))
 
     async def batch(self):
-        with mock.patch.object(accounts, '_group', return_value={
+        with mock.patch.object(accounts.accountrisk, 'batch_status', return_value={'connected': False}), \
+                mock.patch.object(accounts, '_group', return_value={
                 'id': 1, 'auth_dir': str(self.root), 'base_url': 'http://127.0.0.1:1'}):
             return await accounts.refresh_all_credits(force=True, upstream_id=1, user={'role': 'admin'})
 

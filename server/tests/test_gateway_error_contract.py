@@ -377,6 +377,50 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                             self.assertIn('event: error', r.text)
                             self.assertLess(r.text.index('event: error'), r.text.index('event: message_stop'))
 
+    def test_missing_model_is_distinct_from_rate_limits_in_the_real_pool_envelope(self) -> None:
+        from server import db
+
+        for reason, message, wait in (
+            # 旧版网关第一次拿到 11102 时仍写 model_cooling。
+            ('model_cooling', json.dumps({'code': 11102, 'msg': 'private-details'}), ''),
+            # 固定账号命中模型负缓存时没有原始错误，只有本地缓存时长。
+            ('model_missing', 'private-details', '120'),
+        ):
+            raw = json.dumps({'error': {'code': 'no_healthy_account', 'reason': reason,
+                                         'message': message, 'gateway_hint': 'private-hint'}})
+            for path in ('/v1/chat/completions', '/v1/responses', '/v1/messages'):
+                for stream in (False, True):
+                    with self.subTest(reason=reason, path=path, stream=stream):
+                        r = self._post(self._body(stream=stream), 503, raw, path, retry_after=wait)
+                        self.assertEqual(r.status_code, 404, r.text)
+                        self.assertNotIn('retry-after', r.headers)
+                        self.assertIn('11102', r.text)
+                        self.assertNotIn('private-', r.text)
+                        row = db.query_one('SELECT status, error FROM request_logs ORDER BY id DESC LIMIT 1')
+                        self.assertEqual(row['status'], 404)
+                        self.assertIn('model_not_found', row['error'])
+                        self.assertNotIn('private-', row['error'])
+
+    def test_pool_wait_or_auth_errors_do_not_become_missing_models(self) -> None:
+        for status, code, reason, message, wait in (
+            (401, 'no_healthy_account', 'model_missing', '11102', ''),
+            (403, 'no_healthy_account', 'model_missing', '11102', ''),
+            (503, 'no_healthy_account', 'model_cooling', '{"code":6004,"msg":"service info not found"}', '45'),
+            (503, 'no_healthy_account', 'model_cooling', '{"code":11102}', '45'),
+            (503, 'no_healthy_account', 'model_cooling', '{"requestId":"11102"}', ''),
+            (503, 'no_healthy_account', 'model_missing', '{"code":6004}', '45'),
+            (503, 'no_healthy_account', 'paused', '{"code":11102}', ''),
+            (503, 'auth_rejected', '', '{"code":11102}', ''),
+            (503, 6004, '', 'service info not found', '45'),
+            (503, 6004, '', '{"code":11102}', '45'),
+        ):
+            raw = json.dumps({'error': {'code': code, 'reason': reason, 'message': message}})
+            with self.subTest(status=status, raw=raw, wait=wait):
+                r = self._post(self._body(), status, raw, retry_after=wait)
+                self.assertEqual(r.status_code, status, r.text)
+                if wait:
+                    self.assertEqual(r.headers.get('retry-after'), wait)
+
     def test_credit_reserve_keeps_code_without_private_data_or_account_backfill(self) -> None:
         from server import db
 
@@ -407,7 +451,7 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
         from server import db
 
         cases = [('token_revoked', ''), ('account_changed', ''), ('no_healthy_account', 'cooling'),
-                 ('no_healthy_account', 'upstream_unreachable')]
+                 ('no_healthy_account', 'upstream_unreachable'), ('refresh_busy', ''), ('refresh_unavailable', '')]
         for code, reason in cases:
             for path in ('/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/tools/search'):
                 for stream in ((False,) if path == '/v1/tools/search' else (True, False)):

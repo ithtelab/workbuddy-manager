@@ -843,11 +843,9 @@ export function ManagementBar() {
                           destructive
                           onConfirm={async () => {
                             try {
-                              await authApi.revokeSessions();
+                              await logout(() => authApi.revokeSessions());
                               notify.ok(t('profile.revoked'));
-                              // 服务端已失效所有会话（含本机），必须回登录页
                               setProfileOpen(false);
-                              await logout(true);
                             } catch (e) {
                               notify.err(errText(e));
                             }
