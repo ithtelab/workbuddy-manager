@@ -119,9 +119,9 @@ class BundledUpstreamSyncTest(unittest.TestCase):
 
         # 目标：一个「非 git」的上游目录（装的时候用 UPSTREAM_SRC / 包内 upstream）
         (self.target / 'scripts').mkdir(parents=True)
-        (self.target / 'docker-compose.yml').write_text(
-            'services:\n  workbuddy2api:\n    ports: ["127.0.0.1:7863:7863"]\n',
-            encoding='utf-8')
+        # 固定为 LF，使 Windows 上的用例也能区分端口变化和行尾修复。
+        (self.target / 'docker-compose.yml').write_bytes(
+            b'services:\n  workbuddy2api:\n    ports: ["127.0.0.1:7863:7863"]\n')
         (self.target / 'scripts' / 'checkin.py').write_text('OLD\n', encoding='utf-8')
         (self.target / 'scripts' / 'keep.py').write_text('KEEP\n', encoding='utf-8')
         # 用户数据与凭据
@@ -156,10 +156,8 @@ class BundledUpstreamSyncTest(unittest.TestCase):
 
     def test_syncs_code_and_counts_changes(self) -> None:
         n = worker._sync_bundled_upstream(self.bundle, self._rep())
-        # 改写 2 个（checkin.py + docker-compose.yml）、新增 1 个。
-        # compose 也算改动是对的：包内那份是「上游原样」，同步后由调用方
-        # 重新施加端口收敛（见下一条用例）。
-        self.assertEqual(n, 3, '应改写 2 个 + 新增 1 个')
+        # compose 按最终使用的地址比较，安全的端口无需来回改写。
+        self.assertEqual(n, 2, '应改写 1 个 + 新增 1 个')
         self.assertEqual((self.target / 'scripts' / 'checkin.py').read_text(encoding='utf-8'),
                          'NEW\n')
         self.assertTrue((self.target / 'scripts' / 'brand_new.py').is_file())
@@ -167,16 +165,16 @@ class BundledUpstreamSyncTest(unittest.TestCase):
                          'KEEP\n', '包里没有的文件保留原地，不删')
 
     def test_port_convergence_is_reapplied_after_sync(self) -> None:
-        """同步会采用包内那份（上游原样、公网可达）的 compose —— 安全基线必须重来一遍。
-
-        这一步在 update_manager 里紧跟同步之后：`enforce_local_bind`。漏掉
-        它，上游就会重新监听 0.0.0.0:7863，端口收敛形同虚设。
-        """
+        """首次写入和重建之前的两次检查均应保持安全绑定。"""
+        (self.target / 'docker-compose.yml').unlink()
         worker._sync_bundled_upstream(self.bundle, self._rep())
+        self.assertIn('127.0.0.1:7863:7863',
+                      (self.target / 'docker-compose.yml').read_text(encoding='utf-8'))
         worker.enforce_local_bind(self._rep())
         compose = (self.target / 'docker-compose.yml').read_text(encoding='utf-8')
         self.assertIn('127.0.0.1:7863:7863', compose,
                       '同步后没有重新收敛端口 —— 上游会暴露到公网')
+        self.assertEqual(worker._sync_bundled_upstream(self.bundle, self._rep()), 0)
 
     def test_user_data_untouched(self) -> None:
         worker._sync_bundled_upstream(self.bundle, self._rep())
@@ -201,10 +199,11 @@ class BundledUpstreamSyncTest(unittest.TestCase):
 
     def test_plain_port_convergence_is_not_treated_as_customization(self) -> None:
         """只有端口收敛（我们自己制造的差异）时，应当**采用包内那份**，不算定制。"""
-        worker._sync_bundled_upstream(self.bundle, self._rep())
-        self.assertNotIn('127.0.0.1:7863',
-                         (self.target / 'docker-compose.yml').read_text(encoding='utf-8'),
-                         '端口收敛被误判成用户定制，导致 compose 永远是旧的')
+        rep = self._rep()
+        worker._sync_bundled_upstream(self.bundle, rep)
+        self.assertFalse(any('本地定制' in line for line in rep.logs))
+        self.assertEqual((self.target / 'docker-compose.yml').read_text(encoding='utf-8'),
+                         worker._port_converged((self.bundle / 'docker-compose.yml').read_text(encoding='utf-8')))
 
     def test_second_sync_reports_no_change(self) -> None:
         worker._sync_bundled_upstream(self.bundle, self._rep())
@@ -215,7 +214,7 @@ class BundledUpstreamSyncTest(unittest.TestCase):
         """外部上游停更后，git 目录也按发布包内源码同步。"""
         (self.target / '.git').mkdir()
         n = worker._sync_bundled_upstream(self.bundle, self._rep())
-        self.assertEqual(n, 3)
+        self.assertEqual(n, 2)
         self.assertEqual((self.target / 'scripts' / 'checkin.py').read_text(encoding='utf-8'),
                          'NEW\n', 'git 目录不再是独立更新源，应按包内源码同步')
 

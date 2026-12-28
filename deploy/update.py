@@ -693,6 +693,34 @@ def _normalize_eol(raw: bytes) -> bytes:
     return raw.replace(b'\r\n', b'\n')
 
 
+def _replace_upstream_file(dst: Path, content: bytes, mode_from: Path) -> None:
+    """同目录原子替换，写满或替换失败时保留原文件，清理本次临时文件。"""
+    fh = tempfile.NamedTemporaryFile(dir=dst.parent, prefix='.wb-sync-', delete=False)
+    tmp = Path(fh.name)
+    try:
+        with fh:
+            fh.write(content)
+        shutil.copymode(mode_from, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _upstream_compose(src: Path, dst: Path, rep: Reporter) -> tuple[bytes, Path]:
+    """在写入前收敛端口，定制过的 compose 保留本机内容、行尾与权限。"""
+    packaged = _port_converged(src.read_text(encoding='utf-8'))
+    try:
+        local = dst.read_bytes()
+    except FileNotFoundError:
+        return packaged.encode('utf-8'), src
+    safe = _port_converged(local.decode('utf-8'))
+    if safe.replace('\r\n', '\n').strip() != packaged.strip():
+        rep.log('检测到 docker-compose.yml 有本地定制，保留定制内容')
+        return safe.encode('utf-8'), dst
+    return packaged.encode('utf-8'), src
+
+
 def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
     """把发布包内自带的上游源码同步进 `UPSTREAM_DIR`（保留用户数据与定制）。
 
@@ -700,8 +728,8 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
     调用方据此决定要不要重建上游容器（源码没变就不该白等一次构建）。
 
     上游源码由本项目维护，随管理端 Release 分发（包内 `upstream/`）。在这里
-    同步而不是另拉一个仓库，是因为**包是验过签的**：上游代码与面板走同一条
-    下载与校验路径，不存在第二个更新源。
+    上游代码与面板走同一条下载与校验路径。任一文件同步失败时停止本次重建，
+    保留运行中容器的版本标识。重试会继续同步尚未成功的文件。
 
     三条克制：
       · git 目录也同步：外部上游已停止维护，本地 git 历史不再作为更新来源；
@@ -716,6 +744,8 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
     """
     incoming = src / 'docker-compose.yml'
     if not incoming.is_file():
+        if (src / '.upstream-id').exists():
+            raise RuntimeError('发布包中的上游源码不完整，缺少 docker-compose.yml，已停止重建')
         rep.log('本次包内未含上游源码（upstream/），跳过上游代码同步')
         return 0
     UPSTREAM_DIR.mkdir(parents=True, exist_ok=True)
@@ -725,23 +755,10 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
         rep.log('检测到上游目录是 git 部署：外部仓库已停更，本次按发布包内源码同步；'
                 '本地 git 历史不再作为更新来源', 'warn')
 
-    # 用户对 compose 的定制（加网络 / 改卷 / 改端口之外的东西）要保住。
-    # 没有 git 可比，就拿「包内那份」当基准：两边都归一化掉我们的端口收敛，
-    # 不一致就说明本地有额外改动（issue #28 的情形）。
-    local_compose = UPSTREAM_DIR / 'docker-compose.yml'
-    keep_compose: str | None = None
-    try:
-        local_text = local_compose.read_text(encoding='utf-8')
-        if _port_converged(local_text).strip() != _port_converged(
-                incoming.read_text(encoding='utf-8')).strip():
-            keep_compose = local_text
-            rep.log('检测到 docker-compose.yml 有本地定制，同步后原样恢复')
-    except OSError:
-        pass
-
     skip_top = {'config.json', 'auths', 'data'}
     changed = 0
     added = 0
+    root = UPSTREAM_DIR.resolve()
     for f in sorted(src.rglob('*')):
         if not f.is_file():
             continue
@@ -752,9 +769,14 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
             continue
         dst = UPSTREAM_DIR / rel
         try:
-            incoming = _normalize_eol(f.read_bytes())
+            if dst.is_symlink() or dst.parent.resolve() != root / rel.parent:
+                raise OSError('目标路径包含链接，请核对上游目录内的挂载')
+            if rel.parts == ('docker-compose.yml',):
+                content, mode_from = _upstream_compose(f, dst, rep)
+            else:
+                content, mode_from = _normalize_eol(f.read_bytes()), f
             if dst.is_file():
-                if dst.read_bytes() == incoming:
+                if dst.read_bytes() == content:
                     continue
                 # 注意：**内容一致、只差行尾**时也要重写（changed 照计）——已经带 CRLF
                 # 更新过的机器，本地脚本是坏的（容器里执行不了），只比原始字节会两边
@@ -764,17 +786,12 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
             else:
                 added += 1
             dst.parent.mkdir(parents=True, exist_ok=True)
-            # 先写临时文件再原子替换：中途断电/被杀不会留下半个 .go 文件（网关构建
-            # 会因此直接失败），也不会让容器读到半截脚本。
-            tmp = dst.with_name(dst.name + '.wbtmp')
-            tmp.write_bytes(incoming)
-            shutil.copymode(f, tmp)
-            os.replace(tmp, dst)
-        except OSError as exc:
-            rep.log(f'  同步 {rel} 失败：{exc}', 'warn')
+            _replace_upstream_file(dst, content, mode_from)
+        except (OSError, UnicodeError) as exc:
+            msg = f'上游同步失败，已停止重建。请检查 {rel} 后重试。{exc}'
+            rep.log(msg, 'error')
+            raise RuntimeError(msg) from exc
 
-    if keep_compose is not None:
-        local_compose.write_text(keep_compose, encoding='utf-8')
     if changed or added:
         rep.log(f'上游源码已随包更新：改写 {changed} 个、新增 {added} 个文件')
     else:
@@ -807,7 +824,7 @@ def _write_upstream_marker(src: Path, rep: Reporter) -> bool:
         return True
     marker = UPSTREAM_DIR / '.upstream-id'
     try:
-        marker.write_text(want + '\n', encoding='utf-8')
+        _replace_upstream_file(marker, (want + '\n').encode('utf-8'), src / '.upstream-id')
     except OSError as exc:
         rep.log(f'上游标识写入失败：{exc}', 'error')
         return False
@@ -848,8 +865,7 @@ def update_upstream(rep: Reporter) -> None:
     want = _upstream_marker(src)
     pending = bool(want) and want != _upstream_marker(UPSTREAM_DIR)
     if changed or pending:
-        # 包内那份 compose 是**上游原样**（`7863:7863`，公网可达），同步会盖掉
-        # 端口收敛，所以这里必须**重新施加**安全基线，否则上游会重新暴露到 0.0.0.0。
+        # 写入前已收敛端口，重建前再次核对磁盘上的配置。
         enforce_local_bind(rep)
         if changed:
             rep.log('上游源码有变化，重建容器使其生效…')
