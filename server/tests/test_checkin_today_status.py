@@ -92,10 +92,11 @@ class CheckinTodayStatusTest(unittest.TestCase):
     def _seed(self, uid: str, *, ts: int, success: bool = True,
               code: int = 0, source: str = 'manual-batch') -> None:
         """直接写库：`add_checkin_log` 只接受「现在」，而本文件要造昨天/今天。"""
+        from server.routers.accounts import _checkin_scope, _group
         self._db.execute(
-            'INSERT INTO checkin_logs(ts, uid, nickname, source, kind, success, code, message) '
-            'VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
-            (int(ts), uid, '甲', source, 'checkin', 1 if success else 0, code, ''),
+            'INSERT INTO checkin_logs(ts, uid, nickname, source, kind, success, code, message, scope) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (int(ts), uid, '甲', source, 'checkin', 1 if success else 0, code, '', _checkin_scope(_group(0), 'cn')),
         )
 
     @staticmethod

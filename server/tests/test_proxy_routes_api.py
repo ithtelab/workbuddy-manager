@@ -26,7 +26,7 @@ from fastapi.testclient import TestClient
 
 from server import config, db, security
 from server.routers import proxies
-from server.services import proxyroutes, reload, wb2api
+from server.services import filelock, proxyroutes, reload, wb2api
 
 ADMIN = {'username': 'admin', 'role': 'admin'}
 
@@ -90,6 +90,138 @@ class _Base(unittest.TestCase):
 
 
 class ProxyRoutesApiTest(_Base):
+    def test_renewing_account_blocks_rename_and_forced_delete_before_config_save(self) -> None:
+        self._account('workbuddy-two.json', 'uid-2', '小李', 'px-a')
+        one, two = self.auth_dir / 'workbuddy-one.json', self.auth_dir / 'workbuddy-two.json'
+        before = self.cfg.read_bytes(), one.read_bytes(), two.read_bytes()
+        url = '/api/proxy-routes/px-a'
+        with filelock.refresh_lock(two.with_name(two.name + '.disabled')), \
+                mock.patch.object(proxyroutes, '_save', wraps=proxyroutes._save) as save, \
+                mock.patch.object(reload, 'proxy_routes_changed', return_value={}) as reload_routes:
+            for response in (self.client.put(url, json={'new_name': 'px-new'}),
+                             self.client.delete(url + '?force=1')):
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertIn('续期', response.json()['detail'])
+            save.assert_not_called()
+            reload_routes.assert_not_called()
+            self.assertEqual((self.cfg.read_bytes(), one.read_bytes(), two.read_bytes()), before)
+            # 任意一把锁忙，已取得的锁必须全部释放。
+            with filelock.refresh_lock(one):
+                pass
+            rotated = json.loads(two.read_bytes())
+            rotated['auth'] = {'accessToken': 'new-access', 'refreshToken': 'new-refresh'}
+            two.write_text(json.dumps(rotated), encoding='utf-8')
+        result = self.client.put(url, json={'new_name': 'px-new'})
+        self.assertEqual(result.json()['bound_updated'], 2)
+        self.assertEqual(json.loads(two.read_bytes()), {**rotated, 'proxy': 'px-new'})
+
+    def test_batch_and_auto_assign_skip_only_busy_accounts(self) -> None:
+        url = '/api/proxy-routes/px-a'
+        two = self.auth_dir / 'workbuddy-two.json'
+        self._account('workbuddy-three.json', 'uid-3', '小张', '')
+        before = two.read_bytes()
+        with filelock.refresh_lock(two):
+            batch = self.client.post(url + '/accounts', json={'files': [two.name, 'workbuddy-three.json']})
+            auto = self.client.post(url + '/auto-assign', json={'count': 3})
+            for response, updated in ((batch, 1), (auto, 0)):
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()['updated'], updated)
+                self.assertEqual(len(response.json()['skipped']), 1)
+                self.assertIn('续期', response.json()['skipped'][0])
+            self.assertEqual(two.read_bytes(), before)
+            self.assertEqual(self._account_proxy('workbuddy-three.json'), 'px-a')
+        self.assertEqual(self.client.post(url + '/auto-assign', json={'count': 1}).json()['updated'], 1)
+        with filelock.refresh_lock(two):
+            unbind = self.client.post(url + '/accounts', json={'files': [two.name], 'bound': False})
+            self.assertEqual(unbind.json()['updated'], 0)
+            self.assertEqual(len(unbind.json()['skipped']), 1)
+            self.assertEqual(self._account_proxy(two.name), 'px-a')
+
+    def test_flat_account_keeps_rotated_credentials_through_proxy_edits(self) -> None:
+        path = self.auth_dir / 'workbuddy-two.json'
+        flat = {'uid': 'legacy', 'accessToken': 'old', 'refreshToken': 'old-rt', 'credit_reserve': 100}
+        path.write_text(json.dumps(flat), encoding='utf-8')
+        rows = proxyroutes.account_rows(self.auth_dir)
+        with filelock.refresh_lock(path):
+            flat.update(accessToken='fresh', refreshToken='fresh-rt')
+            path.write_text(json.dumps(flat), encoding='utf-8')
+        with mock.patch.object(proxyroutes, 'account_rows', return_value=rows):
+            result = proxyroutes.set_binding('px-a', [path.name], auth_dir=self.auth_dir)
+        self.assertEqual(result['updated'], 1)
+        self.assertEqual(json.loads(path.read_bytes()), {**flat, 'proxy': 'px-a'})
+        updated = proxyroutes.rename('px-a', 'px-new', auth_dir=self.auth_dir)
+        self.assertEqual(updated['bound_updated'], 2)
+        self.assertEqual(json.loads(path.read_bytes()), {**flat, 'proxy': 'px-new'})
+        removed = proxyroutes.delete('px-new', auth_dir=self.auth_dir, clear_bindings=True)
+        self.assertEqual(removed['bound_cleared'], 2)
+        self.assertEqual(json.loads(path.read_bytes()), flat)
+
+    def test_route_edits_hold_all_affected_locks_through_config_and_binding_writes(self) -> None:
+        self._account('workbuddy-two.json', 'uid-2', '小李', 'px-a')
+        paths = [self.auth_dir / name for name in ('workbuddy-one.json', 'workbuddy-two.json')]
+        actual_write = proxyroutes._atomic_write_json
+        writes = []
+
+        def checked_write(path, payload, **kwargs):
+            for account in paths:
+                with self.assertRaises(filelock.RefreshLockBusy):
+                    with filelock.refresh_lock(account):
+                        self.fail('保存线路或绑定时不能允许续期并发写回')
+            writes.append(path)
+            actual_write(path, payload, **kwargs)
+
+        with mock.patch.object(proxyroutes, '_atomic_write_json', side_effect=checked_write):
+            proxyroutes.rename('px-a', 'px-new', auth_dir=self.auth_dir)
+            proxyroutes.delete('px-new', auth_dir=self.auth_dir, clear_bindings=True)
+        self.assertEqual(writes, [self.cfg, *paths] * 2)
+
+    def test_uncoordinated_file_replacement_is_not_overwritten_during_binding(self) -> None:
+        path = self.auth_dir / 'workbuddy-two.json'
+        latest = json.loads(path.read_bytes())
+        latest['auth'] = {'accessToken': 'fresh', 'refreshToken': 'rotated'}
+        actual_write = proxyroutes._atomic_write_json
+
+        def concurrent_write(target, payload, **kwargs):
+            actual_write(path, latest)
+            actual_write(target, payload, **kwargs)
+
+        with mock.patch.object(proxyroutes, '_atomic_write_json', side_effect=concurrent_write):
+            result = proxyroutes.set_binding('px-a', [path.name], auth_dir=self.auth_dir)
+        self.assertEqual(result['updated'], 0)
+        self.assertEqual(len(result['skipped']), 1)
+        self.assertEqual(json.loads(path.read_bytes()), latest)
+
+    def test_changed_owner_or_route_blocks_config_save(self) -> None:
+        path = self.auth_dir / 'workbuddy-one.json'
+        before = self.cfg.read_bytes()
+        selected = proxyroutes.bindings('px-a', self.auth_dir)
+        for uid, proxy in (('replacement', 'px-a'), ('uid-1', '__direct__')):
+            with self.subTest(uid=uid, proxy=proxy), \
+                    mock.patch.object(proxyroutes, '_affected_accounts', return_value=selected):
+                self._account(path.name, uid, '新账号', proxy)
+                current = path.read_bytes()
+                response = self.client.put('/api/proxy-routes/px-a', json={'new_name': 'px-new'})
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(self.cfg.read_bytes(), before)
+                self.assertEqual(path.read_bytes(), current)
+
+    def test_invalid_lock_keeps_route_and_account_unchanged_without_disclosing_details(self) -> None:
+        path = self.auth_dir / 'workbuddy-one.json'
+        before = self.cfg.read_bytes(), path.read_bytes()
+        lock = filelock.refresh_lock_path(path)
+        lock.write_bytes(b'not-an-empty-lock')
+        blocked = self.client.delete('/api/proxy-routes/px-a?force=1')
+        self.assertEqual(blocked.status_code, 409, blocked.text)
+        skipped = self.client.post('/api/proxy-routes/px-a/accounts',
+                                   json={'files': [path.name], 'bound': False})
+        self.assertEqual(skipped.json()['updated'], 0)
+        self.assertEqual(len(skipped.json()['skipped']), 1)
+        for response in (blocked, skipped):
+            self.assertNotIn(lock.name, response.text)
+            self.assertNotIn('not-an-empty-lock', response.text)
+        self.assertEqual((self.cfg.read_bytes(), path.read_bytes()), before)
+        self.assertEqual(lock.read_bytes(), b'not-an-empty-lock')
+
     def test_rejects_invalid_proxy_host_before_replacing_config(self) -> None:
         before = self.cfg.read_bytes()
         for host in ('bad name', 'bad%ww', 'bad\tname', 'bad|name'):

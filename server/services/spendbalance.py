@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -10,9 +11,12 @@ import httpx
 
 
 _SCALE = 1_000_000
+_SUMMARY_SCALE = 100_000_000
 _MAX_UNITS = 2**63 - 1
 _BILLING = {'cn': 'https://www.codebuddy.cn', 'global': 'https://www.workbuddy.ai'}
 _TZ = timezone(timedelta(hours=8))
+_AMOUNT = re.compile(r'(?:0|[1-9][0-9]*)(?:\.[0-9]+)?')
+_CODE = re.compile(r'[a-zA-Z0-9_-]{1,128}')
 
 
 def billing_options(auth: dict, realm: str, base: str) -> dict:
@@ -42,25 +46,38 @@ def _decimal(raw: str) -> Decimal:
     return Decimal(raw)
 
 
-def verified_data(response: httpx.Response) -> dict:
+def _summary_integer(raw: str) -> int:
+    if raw.startswith('-') or len(raw) > 19:
+        raise ValueError('个人账单整数无效')
+    return int(raw)
+
+
+def verified_data(response: httpx.Response, *, summary_uid: str | None = None) -> dict:
     """账单和实时模型目录均须明确成功，禁止宽松转换布尔值或字符串业务码。"""
-    if (response.status_code != 200 or response.headers.get('age', '') not in ('', '0')
+    if (response.status_code != 200 or response.headers.get('age') not in (None, '0')
             or len(response.content) > 1 << 20):
         raise ValueError('接口响应无效')
-    envelope = json.loads(response.content, parse_float=_decimal, parse_constant=_decimal,
+    envelope = json.loads(response.content.decode('utf-8'), parse_float=_decimal, parse_constant=_decimal,
+                          parse_int=_summary_integer if summary_uid is not None else int,
                           object_pairs_hook=_unique_object)
     if (not isinstance(envelope, dict) or type(envelope.get('code')) is not int
             or envelope['code'] != 0 or not isinstance(envelope.get('data'), dict)):
         raise ValueError('接口未明确返回成功')
+    if summary_uid is not None:
+        _check_fields(envelope, summary_uid, {'code', 'data', 'message', 'msg', 'success', 'ok',
+                                              'traceid', 'requestid', 'trace_id', 'request_id'})
     return envelope['data']
 
 
-def _units(value: object) -> int:
-    """与上游统一使用非负、最多六位有效小数的定点积分，拒绝静默截断。"""
-    if type(value) not in (int, Decimal) or value < 0:
+def _units(value: object, scale: int = _SCALE) -> int:
+    """企业额度保留六位。个人 summary 另支持原始十进制字符串和八位有效小数。"""
+    if scale == _SUMMARY_SCALE and isinstance(value, str) and _AMOUNT.fullmatch(value):
+        value = _decimal(value)
+    if (type(value) not in (int, Decimal) or value < 0
+            or scale == _SUMMARY_SCALE and isinstance(value, Decimal) and value.is_signed()):
         raise ValueError('积分数值无效')
     numerator, denominator = value.as_integer_ratio()
-    result, remainder = divmod(numerator * _SCALE, denominator)
+    result, remainder = divmod(numerator * scale, denominator)
     if remainder or result > _MAX_UNITS:
         raise ValueError('积分数值超出有效范围')
     return result
@@ -75,31 +92,99 @@ def _check_expiry(raw: object) -> None:
             raise ValueError('账单已过期')
 
 
-def _remaining(package: dict) -> int:
-    amounts = {key: _units(package[key]) for key in (
-        'capacitysize', 'capacityused', 'capacityremain',
-        'cyclecapacitysize', 'cyclecapacityused', 'cyclecapacityremain',
-    ) if key in package}
-    cycle = amounts.get('cyclecapacitysize', 0)
-    if not cycle and (amounts.get('cyclecapacityremain') or amounts.get('cyclecapacityused')):
-        raise ValueError('周期额度缺少总量')
-    prefix = 'cyclecapacity' if cycle else 'capacity'
-    remain = amounts.get(prefix + 'remain')
-    if remain is None:
-        raise ValueError('积分包缺少余额')
-    size = cycle or amounts.get('capacitysize', 0)
-    if size:
-        used = amounts.get(prefix + 'used', 0)
-        if remain > size or used > size:
-            raise ValueError('积分包用量异常')
-        remain = min(remain, size - used)
-    return remain
+def _check_fields(obj: dict, uid: str, allowed: set[str]) -> None:
+    # summary 只有一份当前用户的套餐汇总。拒绝混入企业归属、另一组账单、
+    # 旧字段或含义不明的分页状态，不能从多个候选中挑出较高的数值。
+    if not isinstance(obj, dict):
+        raise ValueError('账单结构异常')
+    for key, value in obj.items():
+        if key in ('uid', 'userid', 'user_id'):
+            if value != uid:
+                raise ValueError('账单用户不符')
+        elif key not in allowed or value is None:
+            raise ValueError('账单字段无法核实')
+        elif key in ('message', 'msg', 'requestid', 'traceid', 'request_id', 'trace_id', 'packagename'):
+            if not isinstance(value, str):
+                raise ValueError('账单字段类型异常')
+        elif key in ('success', 'ok') and value is not True:
+            raise ValueError('账单未明确返回成功')
 
 
-def read_balance(response: httpx.Response, *, enterprise: bool = False) -> float:
+def _summary_expiry(value: object) -> None:
+    if type(value) is int and (10**9 <= value < 10**10 or 10**12 <= value < 10**13):
+        if value / (1000 if value >= 10**12 else 1) <= time.time():
+            raise ValueError('账单已过期')
+    elif isinstance(value, str) and len(value) == 19:
+        _check_expiry(value)
+    else:
+        raise ValueError('到期时间无效')
+
+
+def _summary_balance(data: dict, uid: str) -> float:
+    _check_fields(data, uid, {'packages', 'totalcount', 'pagenumber', 'pagesize', 'hasmore', 'totalpages',
+                               'success', 'ok', 'requestid', 'traceid', 'request_id', 'trace_id'})
+    packages = data.get('packages')
+    if not isinstance(packages, list) or not 0 < len(packages) <= 100:
+        raise ValueError('积分包清单无效')
+    count = len(packages)
+    if (('pagenumber' in data or 'pagesize' in data)
+            and not any(key in data for key in ('totalcount', 'totalpages', 'hasmore'))):
+        raise ValueError('无法确认分页是否完整')
+    for field, expected in (('totalcount', count), ('pagenumber', 1), ('totalpages', 1)):
+        value = data.get(field, expected)
+        if type(value) is not int or value != expected:
+            raise ValueError('积分包清单不完整')
+    size = data.get('pagesize', count)
+    if type(size) is not int or size < count or size > _MAX_UNITS or data.get('hasmore', False) is not False:
+        raise ValueError('积分包分页异常')
+    seen: set[str] = set()
+    identifiers: set[str] = set()
+    total = 0
+    found = False
+    for item in packages:
+        _check_fields(item, uid, {
+            'packagecode', 'packageid', 'packagename', 'capacityunit', 'originunit', 'status',
+            'cycletotalcapacity', 'cycleusedcapacity', 'cycleremaincapacity',
+            'cycleendtime', 'deductionendtime', 'expiredtime',
+        })
+        for key, keys in (('packagecode', seen), ('packageid', identifiers)):
+            if key == 'packageid' and key not in item:
+                continue
+            code = item.get(key)
+            if not isinstance(code, str) or not _CODE.fullmatch(code) or code.lower() in keys:
+                raise ValueError('套餐标识重复或无效')
+            keys.add(code.lower())
+        status = item.get('status', 0)
+        if type(status) is not int or status != 0:
+            raise ValueError('套餐状态无法核实')
+        for field in ('cycleendtime', 'deductionendtime', 'expiredtime'):
+            if field in item:
+                _summary_expiry(item[field])
+        unit = item.get('capacityunit')
+        origin = item.get('originunit', unit)
+        if (not isinstance(unit, str) or unit.lower() not in ('credit', 'credits', 'point', 'points')
+                or not isinstance(origin, str) or origin.lower() != unit.lower()):
+            raise ValueError('积分包单位无效或不一致')
+        capacity, used, remain = (_units(item.get(key), _SUMMARY_SCALE) for key in (
+            'cycletotalcapacity', 'cycleusedcapacity', 'cycleremaincapacity',
+        ))
+        if used + remain != capacity:
+            raise ValueError('套餐总量与用量不符')
+        if unit.lower() in ('point', 'points'):
+            continue
+        total += remain
+        if total > _MAX_UNITS:
+            raise ValueError('积分合计溢出')
+        found = True
+    if not found:
+        raise ValueError('无有效积分包')
+    return total / _SUMMARY_SCALE
+
+
+def read_balance(response: httpx.Response, *, uid: str | None = None, enterprise: bool = False) -> float:
     """严格核验后再合计，不取展示用的两位小数，也不将未知余额解释成零。"""
-    data = verified_data(response)
     if enterprise:
+        data = verified_data(response)
         _check_expiry(data.get('cycleendtime', ''))
         limit = _units(data.get('limitnum'))
         used = _units(data.get('credit'))
@@ -107,35 +192,6 @@ def read_balance(response: httpx.Response, *, enterprise: bool = False) -> float
             raise ValueError('企业额度异常')
         return (limit - used) / _SCALE
 
-    envelope = data.get('response')
-    if not isinstance(envelope, dict) or 'error' in envelope:
-        raise ValueError('账单接口未返回完整响应')
-    page = envelope.get('data')
-    accounts = page.get('accounts') if isinstance(page, dict) else None
-    if not isinstance(accounts, list) or not accounts or len(accounts) > 100:
-        raise ValueError('积分包清单无效')
-    total_count = page.get('totalcount', len(accounts))
-    if type(total_count) is not int or total_count != len(accounts):
-        raise ValueError('积分包清单不完整')
-    found = False
-    total = 0
-    for item in accounts:
-        if not isinstance(item, dict):
-            raise ValueError('积分包结构异常')
-        units = (item.get('capacityunit', ''), item.get('originunit', ''))
-        if not all(isinstance(unit, str) for unit in units):
-            raise ValueError('积分包单位无效')
-        # 缺失单位的旧账单兼容为积分。空白单位不可遮蔽另一字段中的资源点。
-        credit_units = {unit.strip().lower() in ('credits', 'credit') for unit in units if unit.strip()}
-        if len(credit_units) > 1:
-            raise ValueError('积分包单位不一致')
-        if False in credit_units:
-            continue
-        _check_expiry(item.get('cycleendtime', ''))
-        total += _remaining(item)
-        if total > _MAX_UNITS:
-            raise ValueError('积分合计溢出')
-        found = True
-    if not found:
-        raise ValueError('无有效积分包')
-    return total / _SCALE
+    if not isinstance(uid, str) or not uid or uid.strip() != uid:
+        raise ValueError('账单用户无法核实')
+    return _summary_balance(verified_data(response, summary_uid=uid), uid)

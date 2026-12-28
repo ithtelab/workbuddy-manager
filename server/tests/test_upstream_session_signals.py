@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import time
 from unittest import IsolatedAsyncioTestCase, mock
 
 import httpx
 
-from server.services import credits, tencent
+from server.services import credits, realm, tencent, upstreamerrors
 
 
 class UpstreamSessionSignals(IsolatedAsyncioTestCase):
@@ -26,7 +27,7 @@ class UpstreamSessionSignals(IsolatedAsyncioTestCase):
             return httpx.Response(status, **kwargs)
 
         def client(*args, **kwargs):
-            return httpx.AsyncClient(transport=httpx.MockTransport(reply))
+            return httpx.AsyncClient(transport=httpx.MockTransport(reply), follow_redirects=True)
 
         with mock.patch.object(tencent, '_account_http_client', client), \
              mock.patch.object(tencent.config, 'http_client', client):
@@ -96,3 +97,127 @@ class UpstreamSessionSignals(IsolatedAsyncioTestCase):
         for code in (False, 0.9, ['private-fixture'], 'private-fixture'):
             with self.subTest(code=code):
                 self.assertEqual(tencent._envelope(httpx.Response(200, json={'code': code})), (-1, None))
+
+    def test_revocation_requires_failure_and_literal_true(self):
+        for status, body, want in (
+            (401, '{"externalRevocation":true}', 'token_revoked'),
+            (401, '{"data":{"externalRevocation":true}}', 'token_revoked'),
+            (200, '{"success":false,"data":{"externalRevocation":true}}', 'token_revoked'),
+            (400, '{"error":{"code":"invalid_grant","data":{"externalRevocation":true}}}', 'token_revoked'),
+            (400, '{"error":"invalid_grant","externalRevocation":"true"}', 'session_dead'),
+            (400, '{"error":"invalid_grant","externalRevocation":false}', 'session_dead'),
+            (400, '{"error":"invalid_grant","data":{"code":"invalid_token"}}', 'session_dead'),
+            (403, '{"code":"account_restricted","error":"invalid_grant","externalRevocation":true}', 'account_restricted'),
+            (401, '{"externalRevocation":1,"message":"externalRevocation: true"}', 'auth_rejected'),
+            (401, '{"message":"<html>APISIX</html>","metadata":{"externalRevocation":true}}', 'auth_rejected'),
+            (200, '{"code":0,"externalRevocation":true,"data":{"accessToken":"new"}}', ''),
+            (200, '{"code":200,"data":{"externalRevocation":true}}', ''),
+            (200, '{"success":true,"error":{},"externalRevocation":true}', ''),
+            (200, '{"code":false,"externalRevocation":true}', ''),
+            (200, '{"code":0,"error":[],"externalRevocation":true}', ''),
+            (200, '{"choices":[{"message":{"content":"externalRevocation: true"}}]}', ''),
+            (429, '{"code":12153,"externalRevocation":true}', ''),
+            (502, '{"code":12153,"externalRevocation":true}', ''),
+        ):
+            with self.subTest(status=status, body=body):
+                self.assertEqual(upstreamerrors.auth_signal(status, body), want)
+                self.assertEqual(upstreamerrors.auth_signal(status, body.encode()), want)
+
+    async def test_gateway_html_never_causes_relogin(self):
+        html = '\ufeff<!DOCTYPE HTML><HTML>openresty Authorization Required private-fixture access token revoked'
+        self.assertEqual(upstreamerrors.auth_signal(401, html, self.expired), 'token_expired')
+        with self.response(401, text=html) as calls:
+            ok, message, fields = await tencent.refresh_token(self.auth)
+            self.assertFalse(ok)
+            self.assertEqual(fields, {'refresh_transient': True, 'retry_after': 0})
+            self.assertEqual(message, upstreamerrors.AUTH_MESSAGES['auth_gateway_unavailable'])
+            ok, balance, message, _ = await tencent.fetch_credits(self.auth)
+            self.assertFalse(ok)
+            self.assertIsNone(balance)
+            self.assertNotIn('private-fixture', message)
+            self.assertFalse(credits._is_upstream_401(message))
+            ok, message = await tencent.probe_account(self.auth, 'chat')
+            self.assertFalse(ok)
+            self.assertIn('网关', message)
+            self.assertNotIn('private-fixture', message)
+            self.assertEqual(len(calls), 3)
+
+    async def test_refresh_accepts_aliases_and_real_lifetimes(self):
+        now = int(time.time())
+        expiry = now + 3600
+        for response, output in (
+            ({'access_token': 'new', 'refresh_token': 'rotated', 'expires_in': '3600'},
+             {'access_token': 'new', 'refresh_token': 'rotated', 'expires_at': expiry}),
+            ({'code': 200, 'data': {'access_token': 'new', 'expiresAt': expiry * 1000}},
+             {'access_token': 'new', 'expires_at': expiry}),
+            ({'code': 0, 'data': {'accessToken': 'new', 'expires_at': str(expiry), 'expiresIn': 3601}},
+             {'access_token': 'new', 'expires_at': expiry}),
+            ({'accessToken': 'new', 'access_token': 'new', 'expiresAt': str(expiry),
+              'expires_at': expiry * 1000 + 999}, {'access_token': 'new', 'expires_at': expiry}),
+            ({'data': {'access_token': 'new', 'externalRevocation': True}}, {'access_token': 'new'}),
+        ):
+            with self.subTest(response=response), self.response(200, json=response) as calls, \
+                 mock.patch.object(time, 'time', return_value=now):
+                ok, message, fields = await tencent.refresh_token(self.auth)
+                self.assertTrue(ok, message)
+                self.assertEqual(fields, output)
+                self.assertEqual(len(calls), 1)
+
+    async def test_bad_refresh_never_returns_partial_credentials(self):
+        for index, raw in enumerate((
+            '{"accessToken":"new","access_token":"private-other"}',
+            '{"accessToken":"new","accessToken":"private-other"}',
+            '{"accessToken":"new","refreshToken":"one","refresh_token":"private-other"}',
+            '{"accessToken":"new","refresh_token":null}',
+            '{"accessToken":"new","refresh_token":""}',
+            '{"access_token":"new","expiresAt":1,"expires_in":3600}',
+            '{"access_token":"new","expires_at":12345678901234567}',
+            '{"accessToken":"new","expiresIn":100,"expires_in":"600"}',
+            '{"accessToken":"new","expiresIn":true}',
+            '{"accessToken":"new","domain":"https://private.example"}',
+            '{"accessToken":"new","domain":"invalid\\r\\nprivate-header"}',
+            '{"accessToken":"new","success":false}',
+            '{"error":"private-marker","accessToken":"new"}',
+            '{"data":{"accessToken":"new","error":"private-marker"}}',
+            '{"data":{"accessToken":"new"},"refreshToken":"private-other"}',
+            '{"data":{"accessToken":"new"},"data":{"accessToken":"private-other"}}',
+            '{"access_token":"' + 'x' * 16385 + '"}',
+            '{"accessToken":"new","refresh_token":"' + 'x' * 16385 + '"}',
+            '{"accessToken":"new","expires_in":"' + '9' * 5000 + '"}',
+            '{"accessToken":"new"}' + ' ' * (1 << 20),
+        )):
+            with self.subTest(index=index), self.response(200, content=raw.encode()) as calls:
+                ok, message, fields = await tencent.refresh_token(self.auth)
+                self.assertFalse(ok)
+                self.assertNotIn('private', message)
+                self.assertEqual(fields, {})
+                self.assertEqual(len(calls), 1)
+
+    async def test_refresh_blocks_cache_redirect_and_unsafe_request_headers(self):
+        for status in (200, 302, 307, 308):
+            headers = {'Age': '10'} if status == 200 else {'Location': 'https://invalid.example/redirect'}
+            with self.response(status, headers=headers, json={'access_token': 'private-other'}) as calls:
+                ok, message, fields = await tencent.refresh_token(self.auth)
+                self.assertFalse(ok)
+                self.assertNotIn('private', message)
+                self.assertEqual(fields, {})
+                self.assertEqual(len(calls), 1)
+        for key in ('access_token', 'refresh_token'):
+            for value in ('x\r\nprivate', ' x', 'x' * 16385):
+                with self.response(200, json={'access_token': 'new'}) as calls:
+                    ok, message, fields = await tencent.refresh_token({**self.auth, key: value})
+                    self.assertFalse(ok)
+                    self.assertNotIn('private', message)
+                    self.assertEqual(fields, {})
+                    self.assertFalse(calls)
+
+    async def test_disabled_global_never_sends_credentials_to_domestic_endpoint(self):
+        for owner in ({'realm': 'global'}, {'realm': '', 'domain': 'www.workbuddy.ai'},
+                      {'realm': 'cn', '_stored_realm': 'global'}, {'realm': 'cn', 'domain': 'workbuddy.ai'}):
+            with self.subTest(owner=owner), self.response(200, json={'accessToken': 'new'}) as calls, \
+                 mock.patch.object(realm, 'global_enabled', return_value=False):
+                ok, message, fields = await tencent.refresh_token({**self.auth, **owner})
+                self.assertFalse(ok)
+                self.assertIn('版本', message)
+                self.assertEqual(fields, {})
+                self.assertFalse(calls)

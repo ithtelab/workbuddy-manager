@@ -102,6 +102,8 @@ check(
 console.log('签到资格（#581）：手动单签可用，批量仍跳过停用和不参与任务的账号');
 for (const [label, flags, single, batch] of [
   ['正常', {}, true, true],
+  ['版本关闭', {realm_unavailable: true}, false, false],
+  ['版本无法路由', {invalid_reason_code: 'realm_unavailable'}, false, false],
   ['积分冷却', {cooling: true}, true, true],
   ['上游手动停用', {manual_disabled: true}, true, false],
   ['面板改名停用', {disabled_by_panel: true, invalid_reason: '未入池', invalid_reason_code: 'panel_disabled'}, true, false],
@@ -300,6 +302,10 @@ check(
  * 催着用户去修一个他故意关掉的东西。
  */
 const ALL_TIERS = [
+  'realmUnavailable',
+  'needsRelogin',
+  'creditRestricted',
+  'riskPaused',
   'disabled',
   'disabledByPanel',
   'manualDisabled',
@@ -312,7 +318,7 @@ const ALL_TIERS = [
 ];
 
 check(
-  '9 个细分档全部归到 4 组里（没有漏掉的档位）',
+  '全部细分档归到 4 组里（没有漏掉的档位）',
   ALL_TIERS.filter((t) => !AVAILABILITY_GROUPS.includes(availabilityGroup(t))),
   [],
 );
@@ -324,6 +330,13 @@ check(
   [],
 );
 check('在线 → 可用', availabilityGroup('online'), 'usable');
+check('版本不可用 → 需处理', availabilityGroup('realmUnavailable'), 'attention');
+for (const flags of [{realm_unavailable: true}, {invalid_reason_code: 'realm_unavailable'}]) {
+  const a = acct('a.json', 'u1', {...flags, disabled: true, manual_disabled: true, needs_relogin: true});
+  check('关闭版本优先显示设置提示，保留原停用状态', [availabilityOf(a), a.disabled, a.manual_disabled],
+    ['realmUnavailable', true, true]);
+  check('上游暂时不可达也保留版本结论', availabilityOf(mergePoolStatus([a], null)[0]), 'realmUnavailable');
+}
 check('冷却中 → 冷却中', availabilityGroup('cooling'), 'cooling');
 check(
   '用户自己摘的号 → 已停用（不是「需处理」：那是他故意的，不是故障）',

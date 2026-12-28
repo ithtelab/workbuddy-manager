@@ -1,0 +1,420 @@
+diff --git a/internal/auth/file_owner_other.go b/internal/auth/file_owner_other.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfbd3c547fcd73f92624deb660b28f6fa4c382f8
+--- /dev/null
++++ b/internal/auth/file_owner_other.go
+@@ -0,0 +1,10 @@
++//go:build !unix
++
++package auth
++
++import "os"
++
++// Windows 等平台不使用 POSIX 属主。
++func setNewRefreshLockOwner(*os.File, string) error { return nil }
++
++func preserveAuthOwner(*os.File, os.FileInfo, os.FileInfo) error { return nil }
+diff --git a/internal/auth/file_owner_unix.go b/internal/auth/file_owner_unix.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2070286a794d047c2d70475cc6fe3cc0b534dfb
+--- /dev/null
++++ b/internal/auth/file_owner_unix.go
+@@ -0,0 +1,70 @@
++//go:build unix
++
++package auth
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++)
++
++// root 与普通用户共享账号目录时，空锁也必须能由另一端再次打开。
++// 首选当前账号，其次是启停改名前的另一种文件名，最后才看真实目录。
++func setNewRefreshLockOwner(f *os.File, authPath string) error {
++	if os.Geteuid() != 0 {
++		return nil
++	}
++	alternate, disabled := strings.CutSuffix(authPath, ".disabled")
++	if !disabled {
++		alternate = authPath + ".disabled"
++	}
++	dir := filepath.Dir(authPath)
++	for _, path := range []string{authPath, alternate, dir} {
++		info, err := os.Lstat(path)
++		if os.IsNotExist(err) {
++			continue
++		}
++		if err != nil {
++			return err
++		}
++		if (path == dir && !info.IsDir()) || (path != dir && !info.Mode().IsRegular()) {
++			continue // 不跟随软链接，也不从特殊文件推断身份。
++		}
++		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
++			return f.Chown(int(st.Uid), int(st.Gid))
++		}
++	}
++	return nil
++}
++
++// 凭据只能继承已读取且复核过的原账号文件属主。新账号和 root 的私有账号
++// 不使用目录属主兜底，也不调整已有文件的权限。
++func preserveAuthOwner(tmp *os.File, original, current os.FileInfo) error {
++	if os.Geteuid() != 0 || original == nil {
++		return nil
++	}
++	before, ok := original.Sys().(*syscall.Stat_t)
++	after, valid := current.Sys().(*syscall.Stat_t)
++	if !ok || !valid || before.Uid != after.Uid || before.Gid != after.Gid {
++		return ErrUnsafeAuthFile
++	}
++	if before.Uid == 0 {
++		return nil
++	}
++	// 只交接由 CreateTemp 创建的私有普通文件，不对凭据路径做 Chown。
++	opened, err := tmp.Stat()
++	if err != nil {
++		return err
++	}
++	target, err := os.Lstat(tmp.Name())
++	if err != nil {
++		return err
++	}
++	st, ok := target.Sys().(*syscall.Stat_t)
++	if !ok || st.Nlink != 1 || !target.Mode().IsRegular() || target.Mode().Perm()&0o077 != 0 ||
++		!os.SameFile(opened, target) {
++		return ErrUnsafeAuthFile
++	}
++	return tmp.Chown(int(before.Uid), int(before.Gid))
++}
+diff --git a/internal/auth/file_owner_unix_test.go b/internal/auth/file_owner_unix_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f99f297519f76fc2ea53c1872a339e22ce510fbf
+--- /dev/null
++++ b/internal/auth/file_owner_unix_test.go
+@@ -0,0 +1,164 @@
++//go:build unix
++
++package auth
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"syscall"
++	"testing"
++	"time"
++)
++
++// 使用临时文件上的数值 UID，不查找或假定宿主机存在特定用户。
++func testFileOwnerID(t *testing.T) int {
++	t.Helper()
++	if os.Geteuid() != 0 {
++		t.Skip("requires root in an isolated Unix test environment")
++	}
++	return 1 + os.Getpid()%30000
++}
++
++func setTestFileOwner(t *testing.T, path string, uid int) {
++	t.Helper()
++	if uid != 0 {
++		if err := os.Chown(path, uid, uid+10); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func checkPrivateOwner(t *testing.T, path string, uid int) {
++	t.Helper()
++	info, err := os.Lstat(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	st := info.Sys().(*syscall.Stat_t)
++	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || int(st.Uid) != uid ||
++		(uid != 0 && int(st.Gid) != uid+10) {
++		t.Fatalf("got mode=%v uid=%d gid=%d, want private file for uid=%d", info.Mode(), st.Uid, st.Gid, uid)
++	}
++}
++
++func TestRefreshLockOwnerAsRoot(t *testing.T) {
++	user := testFileOwnerID(t)
++	const missing = -1
++	for _, tc := range []struct {
++		name                             string
++		active, disabled, existing, want int
++	}{
++		{"prefer-account", user, user + 1, missing, user},
++		{"only-disabled", missing, user + 1, missing, user + 1},
++		{"only-active", user, missing, missing, user},
++		{"directory", missing, missing, missing, user + 2},
++		{"private-root-account", 0, missing, missing, user + 2},
++		{"existing-root-lock", user, missing, 0, 0},
++		{"existing-nonroot-lock", user, missing, user + 3, user + 3},
++		{"ignore-symlink", missing, missing, missing, user + 2},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			setTestFileOwner(t, dir, user+2)
++			path := filepath.Join(dir, "workbuddy-fixture.json")
++			lock := refreshLockPath(path)
++			for file, uid := range map[string]int{path: tc.active, path + ".disabled": tc.disabled, lock: tc.existing} {
++				if uid != missing {
++					if err := os.WriteFile(file, nil, 0o600); err != nil {
++						t.Fatal(err)
++					}
++					setTestFileOwner(t, file, uid)
++				}
++			}
++			if tc.name == "only-active" {
++				path += ".disabled"
++			}
++			if tc.name == "ignore-symlink" {
++				target := filepath.Join(dir, "other")
++				if err := os.WriteFile(target, nil, 0o600); err != nil {
++					t.Fatal(err)
++				}
++				setTestFileOwner(t, target, user)
++				if err := os.Symlink(target, path); err != nil {
++					t.Fatal(err)
++				}
++			}
++			release, err := TryRefreshLock(path)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer release()
++			checkPrivateOwner(t, lock, tc.want)
++			if info, err := os.Lstat(lock); err != nil || info.Size() != 0 {
++				t.Fatal("lock must remain empty")
++			}
++		})
++	}
++}
++
++func TestAuthReplacementOwnerAsRoot(t *testing.T) {
++	user := testFileOwnerID(t)
++	for _, tc := range []struct {
++		name string
++		uid  int
++	}{
++		{"existing-nonroot", user},
++		{"existing-root", 0},
++		{"new", 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			setTestFileOwner(t, dir, user+2)
++			path := filepath.Join(dir, "workbuddy-fixture.json")
++			a := &Auth{UID: "fixture", AccessToken: "old", RefreshToken: "rt", FilePath: path}
++			if tc.name != "new" {
++				if err := a.SaveAtomic(); err != nil {
++					t.Fatal(err)
++				}
++				setTestFileOwner(t, path, tc.uid)
++			}
++			release, err := TryRefreshLock(path)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer release()
++			a.Lock()
++			err = a.CommitRefreshLocked("next", "rotated", "", time.Now().Add(time.Hour).Unix())
++			a.Unlock()
++			if err != nil {
++				t.Fatal(err)
++			}
++			checkPrivateOwner(t, path, tc.uid)
++			raw, err := ReadAuthFile(path)
++			if err != nil {
++				t.Fatal(err)
++			}
++			got, err := Parse(raw)
++			if err != nil || got.AccessToken != "next" || got.RefreshToken != "rotated" {
++				t.Fatal("replacement was not committed")
++			}
++		})
++	}
++	t.Run("source-owner-changed", func(t *testing.T) {
++		dir := t.TempDir()
++		a := &Auth{FilePath: filepath.Join(dir, "workbuddy-fixture.json")}
++		if err := os.WriteFile(a.FilePath, []byte("fixture"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		before, original, err := a.readForSave()
++		if err != nil {
++			t.Fatal(err)
++		}
++		setTestFileOwner(t, a.FilePath, user)
++		tmp, err := os.CreateTemp(dir, "temp-*")
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer tmp.Close()
++		if err := a.writeReplacement(tmp, []byte("replacement"), before, original); !errors.Is(err, ErrUnsafeAuthFile) {
++			t.Fatalf("owner changed during replacement: %v", err)
++		}
++		checkPrivateOwner(t, tmp.Name(), 0)
++	})
++}
+diff --git a/internal/auth/refresh_lock.go b/internal/auth/refresh_lock.go
+index faa2d0bce94e4f81b57bd47aad1d61cea186bcdc..88636f7d3a61c4d73671bce3214967494d4bca40 100644
+--- a/internal/auth/refresh_lock.go
++++ b/internal/auth/refresh_lock.go
+@@ -42,8 +42,10 @@ func TryRefreshLock(authPath string) (release func(), err error) {
+ 	}
+ 	flags := os.O_RDWR | refreshLockOpenFlags
+ 	var f *os.File
++	created := false
+ 	if before == nil {
+ 		f, err = os.OpenFile(path, flags|os.O_CREATE|os.O_EXCL, 0o600)
++		created = err == nil
+ 	}
+ 	if before != nil || os.IsExist(err) {
+ 		f, err = os.OpenFile(path, flags, 0)
+@@ -68,5 +70,13 @@ func TryRefreshLock(authPath string) (release func(), err error) {
+ 		closeFile()
+ 		return nil, errUnsafeRefreshLock
+ 	}
++	// 仅本进程独占创建、已持锁且复核通过的新文件可以调整属主。
++	// O_EXCL 竞争失败后打开的现存锁也必须原样保留。
++	if created {
++		if err := setNewRefreshLockOwner(f, authPath); err != nil {
++			closeFile()
++			return nil, err
++		}
++	}
+ 	return closeFile, nil
+ }
+diff --git a/internal/auth/storage.go b/internal/auth/storage.go
+index 7cd3bbfaedff2cdd57195276a9c96e513acbd196..6a9489c2606d94aa48a42a2b34eb0ddb43f5798b 100644
+--- a/internal/auth/storage.go
++++ b/internal/auth/storage.go
+@@ -26,33 +26,39 @@ var ErrUnsafeAuthFile = errors.New("auth file is not regular or exceeds 4 MiB")
+ 
+ // ReadAuthFile 拒绝符号链接，核对实际打开的文件，并限制读取期间增长的文件。
+ func ReadAuthFile(path string) ([]byte, error) {
++	raw, _, err := readAuthFile(path)
++	return raw, err
++}
++
++// 原子替换时沿用实际读取的普通文件属主，不能另按路径查找一个可能已被替换的文件。
++func readAuthFile(path string) ([]byte, os.FileInfo, error) {
+ 	fi, err := os.Lstat(path)
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	if !fi.Mode().IsRegular() || fi.Size() > MaxAuthFileBytes {
+-		return nil, ErrUnsafeAuthFile
++		return nil, nil, ErrUnsafeAuthFile
+ 	}
+ 	f, err := os.Open(path)
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	defer f.Close()
+ 	actual, err := f.Stat()
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	if !os.SameFile(fi, actual) {
+-		return nil, errStorageChanged
++		return nil, nil, errStorageChanged
+ 	}
+ 	raw, err := io.ReadAll(io.LimitReader(f, MaxAuthFileBytes+1))
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	if len(raw) > MaxAuthFileBytes {
+-		return nil, ErrUnsafeAuthFile
++		return nil, nil, ErrUnsafeAuthFile
+ 	}
+-	return raw, nil
++	return raw, actual, nil
+ }
+ 
+ // 只保留上次读写时的凭证指纹，避免长期持有轮换前的明文。
+@@ -231,22 +237,22 @@ func (a *Auth) AdoptNewerTokens(disk *Auth) bool {
+ }
+ 
+ // 手工停用会把 .json 改名成 .json.disabled。旧刷新任务不能复活它。
+-func (a *Auth) readForSave() ([]byte, error) {
+-	raw, err := ReadAuthFile(a.FilePath)
++func (a *Auth) readForSave() ([]byte, os.FileInfo, error) {
++	raw, info, err := readAuthFile(a.FilePath)
+ 	if err != nil && (a.onDisk || !os.IsNotExist(err)) {
+-		return nil, err // 已被移除或改名的来源必须保留 os.ErrNotExist。
++		return nil, nil, err // 已被移除或改名的来源必须保留 os.ErrNotExist。
+ 	}
+ 	if _, err := os.Lstat(a.FilePath + ".disabled"); !os.IsNotExist(err) {
+-		return nil, errStorageChanged
++		return nil, nil, errStorageChanged
+ 	}
+-	return raw, nil // 仅全新文件可以在没有原始字节时继续创建。
++	return raw, info, nil // 仅全新文件可以在没有原始字节时继续创建。
+ }
+ 
+ // 补 realm 也会替换整个文件。不能让启动迁移在面板轮换凭据时写回旧快照。
+ func (a *Auth) saveRealmBackfill() error {
+ 	release, err := TryRefreshLock(a.FilePath)
+ 	if err != nil {
+-		if _, readErr := a.readForSave(); readErr != nil {
++		if _, _, readErr := a.readForSave(); readErr != nil {
+ 			return readErr
+ 		}
+ 		return err
+@@ -328,7 +334,7 @@ func (a *Auth) saveMerged(fresh map[string]any) error {
+ }
+ 
+ func (a *Auth) saveLatest(fresh map[string]any) error {
+-	before, err := a.readForSave()
++	before, original, err := a.readForSave()
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -357,18 +363,11 @@ func (a *Auth) saveLatest(fresh map[string]any) error {
+ 		return err
+ 	}
+ 	defer os.Remove(tmp.Name())
+-	_, writeErr := tmp.Write(raw)
++	writeErr := a.writeReplacement(tmp, raw, before, original)
+ 	closeErr := tmp.Close()
+ 	if writeErr != nil || closeErr != nil {
+ 		return errors.Join(writeErr, closeErr)
+ 	}
+-	current, err := a.readForSave()
+-	if err != nil {
+-		return err
+-	}
+-	if (before == nil) != (current == nil) || !bytes.Equal(before, current) {
+-		return errStorageChanged
+-	}
+ 	if err := os.Rename(tmp.Name(), a.FilePath); err != nil {
+ 		return err
+ 	}
+@@ -376,3 +375,18 @@ func (a *Auth) saveLatest(fresh map[string]any) error {
+ 	a.rememberFile(raw)
+ 	return nil
+ }
++
++func (a *Auth) writeReplacement(tmp *os.File, raw, before []byte, original os.FileInfo) error {
++	if _, err := tmp.Write(raw); err != nil {
++		return err
++	}
++	current, info, err := a.readForSave()
++	if err != nil {
++		return err
++	}
++	if (original == nil) != (info == nil) || !bytes.Equal(before, current) ||
++		(original != nil && !os.SameFile(original, info)) {
++		return errStorageChanged
++	}
++	return preserveAuthOwner(tmp, original, info)
++}

@@ -48,10 +48,7 @@ ACCOUNTS = [
 
 
 class Billing(BaseHTTPRequestHandler):
-    """假腾讯账单域：只认 `get-user-resource`（POST），按 X-User-Id 回余额。
-
-    字段名照真实响应：`CycleCapacityRemain` / `CycleCapacitySize` /
-    `CycleCapacityUsed`（`PackageEndTime` 恒为空，到期看 `CycleEndTime`）。
+    """仅接收新版个人套餐汇总请求，按 X-User-Id 返回余额。
     第一版我按 `RemainAmount` 写、还只实现了 do_GET —— 结果是**所有人的积分都
     查不到**（静默回退到快照），而这正好把断言引到了错的方向：两种角色显示得
     一样（都是 0），看起来「口径一致」。
@@ -74,8 +71,8 @@ class Billing(BaseHTTPRequestHandler):
         n = int(self.headers.get('content-length') or 0)
         if n:
             self.rfile.read(n)
-        if 'get-user-resource' not in self.path.split('?')[0]:
-            self._json({'code': 0, 'data': {}})
+        if self.path.split('?')[0] != '/billing/meter/get-user-resource-summary':
+            self._json({'code': 404}, status=404)
             return
         uid = self.headers.get('X-User-Id') or ''
         acc = next((a for a in ACCOUNTS if a['uid'] == uid), None)
@@ -86,18 +83,16 @@ class Billing(BaseHTTPRequestHandler):
         self._json({
             'code': 0,
             'data': {
-                'Response': {
-                    'Data': {
-                        'Accounts': [{
-                            'PackageName': '套餐',
-                            'CycleCapacitySize': credits + 1000,
-                            'CycleCapacityRemain': credits,
-                            'CycleCapacityUsed': 1000,
-                            'PackageEndTime': '',
-                            'CycleEndTime': '2026-12-31 23:59:59',
-                        }],
-                    },
-                },
+                'TotalCount': 1,
+                'Packages': [{
+                    'PackageCode': 'viewer-test',
+                    'PackageName': '套餐',
+                    'CapacityUnit': 'credits',
+                    'CycleTotalCapacity': credits + 1000,
+                    'CycleRemainCapacity': credits,
+                    'CycleUsedCapacity': 1000,
+                    'CycleEndTime': int(time.time()) + 86400,
+                }],
             },
         })
 

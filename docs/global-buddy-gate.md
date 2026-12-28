@@ -1,5 +1,11 @@
 # 国际版账号不再尝试领养 Buddy
 
+从 v2.15.0 起，所有版本都已移除代签协议和自动领养。旅行仅面向在官方服务中
+完成开通的国内版个人账号。活动、地点、账号状态或旅行状态无法确认时跳过本轮。
+任务页仍可查看历史领养记录。
+
+## 旧版行为
+
 issue #264：国际版（realm=global）的成长任务中心没有 `first_buddy` / `chat_5`，
 但 10:00 活跃上报末尾的 `travelAdoptForce` 没有 realm 门控，global 账号每天都会
 请求 `buddy/info` → `buddy/first`，固定收到 400「first_buddy task not completed」，

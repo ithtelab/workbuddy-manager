@@ -74,11 +74,11 @@ def _normalise(raw: object) -> dict:
             v = raw.get(t)
             if not isinstance(v, dict):
                 continue
-            if isinstance(v.get('enabled'), bool):
-                plan[t]['enabled'] = v['enabled']
             h = v.get('hour')
             if isinstance(h, int) and not isinstance(h, bool) and 0 <= h <= 23:
                 plan[t]['hour'] = h
+                # 缺失或非法的执行时间只能用默认值展示，不能在未获确认的时刻执行。
+                plan[t]['enabled'] = v.get('enabled') is True
             if isinstance(v.get('last_run'), str):
                 plan[t]['last_run'] = v['last_run']
     return plan
@@ -171,20 +171,36 @@ def _task_groups() -> list[dict]:
     直接排除；否则每条任务都会为它报一次「没有可执行账号」的噪声。
     """
     out: list[dict] = []
-    seen: set[str] = set()
+    seen: set[Path] = set()
     for g in upstreamsvc.list_upstreams():
+        if g.get('enabled', True) is not True:
+            continue
         raw = str(g.get('auth_dir') or '').strip()
         if not raw:
             continue
         try:
-            key = str(Path(raw).resolve())
-        except OSError:
-            key = raw
+            key = Path(raw).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
         if key in seen:
             continue
         seen.add(key)
         out.append(g)
     return out
+
+
+def _task_current(task: str, group: dict, schedule: dict | None) -> bool:
+    """排队、准备脚本时可能关闭计划、停用分组、删除或更换账号目录。"""
+    if schedule is not None and (schedule.get('enabled') is not True or get_plan()[task] != schedule):
+        return False
+    if group.get('enabled', True) is not True:
+        return False
+    if group.get('id') is None:
+        return True
+    current = upstreamsvc.get_upstream(group['id'])
+    return bool(current and current.get('enabled') is True and
+                current.get('auth_dir') == group.get('auth_dir') and
+                current.get('base_url') == group.get('base_url'))
 
 
 async def run_task(task: str) -> tuple[bool, str]:
@@ -195,6 +211,7 @@ async def run_task(task: str) -> tuple[bool, str]:
     """
     if task not in _TASKS:
         raise ValueError(f'未知任务：{task}')
+    schedule = get_plan()[task] if taskpacing.is_scheduled() else None
     groups = _task_groups()
     if not groups:
         return False, '没有配置本地账号目录的分组，无可执行对象'
@@ -206,6 +223,10 @@ async def run_task(task: str) -> tuple[bool, str]:
         total = ok_n = already = failed = 0
         per_group: list[str] = []
         for g in groups:
+            if not _task_current(task, g, schedule):
+                failed += 1
+                per_group.append(f"{g['name']} 已跳过，计划或分组已变更")
+                continue
             out = await accounts_router.checkin_all(upstream_id=g.get('id'),
                                                     user={'role': 'admin'})
             t, s = out.get('total', 0), out.get('succeeded', 0)
@@ -224,6 +245,10 @@ async def run_task(task: str) -> tuple[bool, str]:
         claimed = credit = already = nothing = failed = 0
         per_group: list[str] = []
         for g in groups:
+            if not _task_current(task, g, schedule):
+                failed += 1
+                per_group.append(f"{g['name']} 已跳过，计划或分组已变更")
+                continue
             out = await accounts_router.claim_compensation_all(upstream_id=g.get('id'),
                                                                user={'role': 'admin'})
             claimed += out.get('claimed', 0)
@@ -256,19 +281,22 @@ async def run_task(task: str) -> tuple[bool, str]:
     for g in groups:
         # Scripts pace accounts within a group; keep a gap between groups too.
         await group_pacer.wait()
+        if not _task_current(task, g, schedule):
+            ok_all = False
+            results.append(f"{g['name']}：已跳过，计划或分组已变更")
+            continue
         ok, msg = await taskrun.start_async(
             mode, 'ALL', auth_dir=g.get('auth_dir'), group_name=str(g.get('name') or ''),
+            current=lambda group=g: _task_current(task, group, schedule),
         )
-        if not ok:
-            ok_all = False
-            results.append(f"{g['name']}：{msg}")
-            continue
-        finished = await taskrun.wait_idle()
-        if not finished:
-            ok_all = False
-            results.append(f"{g['name']}：等待执行结束超时")
-        else:
-            results.append(f"{g['name']}：已完成")
+        if ok:
+            try:
+                ok, msg = await taskrun.wait_result()
+            except taskrun.TaskStopped:
+                results.append(f"{g['name']}：任务已停止")
+                return False, '；'.join(results)
+        ok_all = ok_all and ok
+        results.append(f"{g['name']}：{msg}")
     return ok_all, '；'.join(results) or '没有可执行的账号'
 
 
@@ -277,8 +305,8 @@ async def _loop() -> None:
     await asyncio.sleep(20)
     while True:
         try:
-            plan = get_plan()
             for task in _TASKS:
+                plan = get_plan()
                 if not is_due(task, plan):
                     continue
                 logger.info('每日任务触发：%s（%s 点档）', task, plan[task]['hour'])

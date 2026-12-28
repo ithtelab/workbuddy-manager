@@ -142,13 +142,36 @@ class EntrypointMountOwnershipTest(unittest.TestCase):
 
 
 # 用已发布的 v2.13.2 Alpine 运行层实测 shadow、BusyBox 和 su-exec。
-# 只运行本次提交的入口脚本，禁用镜像默认入口、正常服务和健康检查。
+# 只运行本次提交的入口脚本和锁模块，禁用镜像默认入口、正常服务和健康检查。
 _IMAGE = ('ghcr.io/ithtelab/workbuddy-manager:2.13.2@'
           'sha256:4e550eea33e4e63507e9e2825628fd730ebc92dc155626e80c6f670888f8a27f')
 _DESKTOP = ('/app/.workbuddy/auth', '/app/.workbuddy-ai/auth', '/host-workbuddy-auth')
 _PREPARE = r'''
 check="$1"
 shift
+python3 -I -B - <<'PY'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, '/')
+from candidate_lock import refresh_lock, refresh_lock_path
+
+directory = Path('/tmp/lock-test')
+directory.mkdir(mode=0o700)
+os.chown(directory, 1026, 100)
+for name in ('active', 'disabled', 'new'):
+    active = directory / ('workbuddy-' + name + '.json')
+    if name != 'new':
+        auth = active if name == 'active' else active.with_name(active.name + '.disabled')
+        auth.touch(mode=0o600)
+        os.chown(auth, 1026, 100)
+    with refresh_lock(active):
+        info = refresh_lock_path(active).stat()
+        assert info.st_uid == 1026 and info.st_mode & 0o777 == 0o600 and info.st_size == 0
+existing = directory / 'workbuddy-existing.json'
+refresh_lock_path(existing).touch(mode=0o600)
+with refresh_lock(existing):
+    assert refresh_lock_path(existing).stat().st_uid == 0
+PY
 for path in "$@"; do
     if [ -d "$path" ]; then
         # 目录全部是容器临时内存盘。旧 UID 能触发 shadow 的自动递归改属主。
@@ -164,6 +187,15 @@ exec /bin/sh /candidate.sh /bin/sh -ec "$check" verify "$@"
 '''
 _CHECK = r'''
 test "$(id -u):$(id -g)" = 1026:100
+python3 -I -B - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, '/')
+from candidate_lock import refresh_lock
+for name in ('active', 'disabled', 'new'):
+    with refresh_lock(Path('/tmp/lock-test') / ('workbuddy-' + name + '.json.disabled')):
+        pass
+PY
 test "$HOME" = /app
 test "$(stat -c '%u:%g' "$@")" = "$before"
 for path in /app /app/.local /app/server /app/web/out /app/data /opt/workbuddy2api/auths; do
@@ -189,13 +221,17 @@ class EntrypointContainerTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         entry = Path(tmp.name) / 'candidate.sh'
         entry.write_bytes(_ENTRY.read_bytes())
+        lock = entry.with_name('candidate_lock.py')
+        lock.write_bytes((_ENTRY.parents[1] / 'server/services/filelock.py').read_bytes())
+        lock.chmod(0o644)
         empty = entry.with_name('placeholder')
         empty.touch()
         docker('pull', '--quiet', _IMAGE, timeout=150)
         for placeholders in (False, True):
             with self.subTest(placeholders=placeholders):
                 # 宿主仅提供只读的临时脚本和普通空文件，绝不挂用户目录或设备。
-                mounts = ['--mount', f'type=bind,src={entry},dst=/candidate.sh,readonly']
+                mounts = ['--mount', f'type=bind,src={entry},dst=/candidate.sh,readonly',
+                          '--mount', f'type=bind,src={lock},dst=/candidate_lock.py,readonly']
                 for dest in _DESKTOP:
                     mount = (f'type=bind,src={empty},dst={dest},readonly' if placeholders else
                              f'type=tmpfs,dst={dest},tmpfs-size=1048576,tmpfs-mode=0755')

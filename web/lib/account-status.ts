@@ -14,7 +14,7 @@
  * 与「判定可用性分档」都收在这里，两页只负责**各自怎么画**，不再各自判断。
  *
  * 注意分档顺序**不可随意调整**，它编码了优先级：
- *   disabled → expired → unknown → cooling → neverSucceeded → notLoaded → online
+ *   realmUnavailable → disabled → expired → unknown → cooling → neverSucceeded → notLoaded → online
  * 例如「上游状态取不到」必须早于「不在池里」——否则会把「看不到上游」
  * 误报成「账号文件坏了」（这个误报曾经真实发生过，见下）。
  *
@@ -34,6 +34,7 @@ import type {Account, CreditsMeta, UpstreamEndpoint, UpstreamStatus} from './typ
 
 /** 账号当前的可用性分档 */
 export type AvailabilityTier =
+  | 'realmUnavailable'
   | 'disabled'
   /** 本面板主动临时禁用（issue #21）：文件名带 .disabled，上游不加载它 */
   | 'disabledByPanel'
@@ -222,6 +223,7 @@ export function availabilityGroup(tier: AvailabilityTier): AvailabilityGroup {
     case 'manualDisabled':
       return 'stopped';
     case 'disabled':
+    case 'realmUnavailable':
     case 'creditRestricted':
     case 'riskPaused':
     case 'expired':
@@ -252,9 +254,14 @@ export function availabilityGroupLabelKey(group: AvailabilityGroup): string {
   }
 }
 
+/** 只认服务端的结构化结论。旧版未提供时沿用原有判定。 */
+export function isRealmUnavailable(a: Account): boolean {
+  return a.realm_unavailable === true || a.invalid_reason_code === 'realm_unavailable';
+}
+
 /** #581 单次签到与批量签到分开。停用转发或关闭自动任务不妨碍手动单签。 */
 export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
-  if (a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
+  if (isRealmUnavailable(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
       || authCooling(a) || creditQueryRestricted(a) || a.is_expired) return false;
   if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
@@ -266,6 +273,8 @@ export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
 
 /** 该账号的可用性分档（顺序即优先级，见模块注释）。 */
 export function availabilityOf(a: Account): AvailabilityTier {
+  // 版本恢复后继续显示原有停用或认证状态，不改写账号的状态位。
+  if (isRealmUnavailable(a)) return 'realmUnavailable';
   // 面板主动停用要**先于**其它判定：这类账号必然不在池里（上游不加载它），
   // 若不先判就会落到 notLoaded，显示成「未加载 / 账号文件可能有问题」——
   // 而它其实是用户自己刚点的「停用」，看着像故障（实测会在界面上造成这种误导）。
@@ -341,6 +350,7 @@ function authCooling(a?: Account): boolean {
 
 /** 令牌日期不能证明服务端会话仍有效。停用中的账号也不应展示已作废的余额。 */
 export function sessionInvalid(a: Account): boolean {
+  if (isRealmUnavailable(a)) return false;
   const status = authStatus(a);
   if (status === 'account_restricted' || (!a.disabled && creditQueryRestricted(a))) return false;
   return a.needs_relogin === true || (status != null && !authCooling(a));
@@ -358,7 +368,7 @@ const LONG_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
  * 的提示。`needs_relogin` / 禁用 / 冷却 / 未加载等状态已经有更明确的徽章，这里不重复。
  */
 export function isLongIdle(a: Account): boolean {
-  if (a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
+  if (isRealmUnavailable(a) || a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
       || a.cooling === true || a.is_expired === true || a.in_pool === false) {
     return false;
   }
@@ -399,12 +409,15 @@ type CreditAccount = Account & {creditKey?: string};
 
 // 即使限制状态优先显示、不能通过重登解除，已标为失效的旧会话余额仍须作废。
 function staleBalance(a: Account) {
-  return a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a);
+  return a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
+    || (isRealmUnavailable(a) && authStatus(a) != null);
 }
 
 /** 认证失效后，之前成功查到的余额也必须作废。 */
 export function accountBalance(a: CreditAccount, live: Record<string, number>) {
   if (staleBalance(a)) return null;
+  // 版本已关闭时页面早先取得的实时结果不再适用，只保留该账号自身的快照。
+  if (isRealmUnavailable(a)) return a.credits;
   const value = live[a.creditKey ?? a.uid];
   return Number.isFinite(value) ? value : a.credits;
 }
@@ -420,7 +433,7 @@ export function partitionCredits(accounts: readonly CreditAccount[], live: Recor
   };
   function balanceQuality(a: CreditAccount) {
     if (staleBalance(a)) return 0;
-    if (Number.isFinite(live[a.creditKey ?? a.uid])) return 2;
+    if (!isRealmUnavailable(a) && Number.isFinite(live[a.creditKey ?? a.uid])) return 2;
     return Number.isFinite(a.credits) ? 1 : 0;
   }
   for (const a of accounts) {
@@ -445,6 +458,8 @@ export function partitionCredits(accounts: readonly CreditAccount[], live: Recor
 
 export function availabilityLabelKey(tier: AvailabilityTier, a?: Account): string {
   switch (tier) {
+    case 'realmUnavailable':
+      return 'accounts.badgeRealmUnavailable';
     case 'disabled':
       if (policyRestricted(a)) return 'accounts.badgeRestricted';
       return isAccountBanned(a) ? 'accounts.badgeBanned' : 'accounts.badgeDisabled';
@@ -484,6 +499,8 @@ export function availabilityLabelKey(tier: AvailabilityTier, a?: Account): strin
 /** 需要解释「为什么是这个状态」时对应的提示键；没有可解释的返回 null。 */
 export function availabilityTitleKey(tier: AvailabilityTier, a?: Account): string | null {
   switch (tier) {
+    case 'realmUnavailable':
+      return 'accounts.realmUnavailableTitle';
     case 'creditRestricted':
       return 'accounts.creditRestrictedTitle';
     case 'cooling':
@@ -534,6 +551,7 @@ export function availabilityClass(tier: AvailabilityTier): string {
     case 'unknown':
       return 'text-muted-foreground';
     case 'cooling':
+    case 'realmUnavailable':
     case 'creditRestricted':
     case 'riskPaused':
       return 'text-amber-600 dark:text-amber-400';

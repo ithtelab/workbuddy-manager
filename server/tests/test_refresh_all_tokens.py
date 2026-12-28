@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -109,19 +111,22 @@ class RefreshAllTokensOrchestrationTest(unittest.TestCase):
 class RefreshOneTokenTest(unittest.TestCase):
     """单账号刷新助手：错误文案与写回口径（批量与单账号共用这一份）。"""
 
+    def setUp(self) -> None:
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
     def _refresh(self, raw: dict, refresh_result: tuple,
                  write_side_effect=None) -> tuple[dict, mock.MagicMock, mock.MagicMock]:
         async def fake_refresh(auth):
             return refresh_result
 
         clear = mock.MagicMock()
-        with mock.patch.object(accounts, '_load', lambda filename, base_dir=None: raw), \
-             mock.patch.object(accounts.tencent, 'refresh_token', fake_refresh), \
+        name = 'workbuddy-test.json'
+        (self.directory / name).write_text(json.dumps(raw), encoding='utf-8')
+        with mock.patch.object(accounts.tencent, 'refresh_token', fake_refresh), \
              mock.patch.object(accounts.tencent, 'update_auth_tokens',
                                side_effect=write_side_effect) as write, \
              mock.patch.object(accounts.creditsvc, 'clear_session_dead', clear):
-            # base_dir 只被两个已 mock 的调用用到，占位即可，不碰真实文件系统
-            out = asyncio.run(accounts._refresh_one_token('x.json', Path('.')))
+            out = asyncio.run(accounts._refresh_one_token(name, self.directory))
         return out, write, clear
 
     def test_missing_refresh_token_says_rescan(self) -> None:
@@ -149,7 +154,7 @@ class RefreshOneTokenTest(unittest.TestCase):
                'account': {'uid': 'u1'}}
         out, _write, clear = self._refresh(raw, (True, '刷新成功', {'access_token': 'new'}))
         self.assertTrue(out['ok'])
-        clear.assert_called_once_with('u1', Path('.'))
+        clear.assert_called_once_with('u1', self.directory)
 
     def test_refresh_failure_keeps_relogin_mark(self) -> None:
         raw = {'auth': {'accessToken': 'at', 'refreshToken': 'rt'},

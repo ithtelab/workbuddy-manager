@@ -71,6 +71,9 @@ class SummarizeTest(unittest.TestCase):
 class CommandBuildTest(unittest.TestCase):
     """argv 构造：模式白名单 + 账号标识字符校验。"""
 
+    def setUp(self) -> None:
+        self.enterContext(mock.patch.object(taskrun, '_script_path', return_value=Path('task_runner.py')))
+
     def test_modes_map_to_expected_flags(self) -> None:
         prev = taskrun.build_command('preview', 'ALL')
         self.assertNotIn('--yes', prev, 'preview 必须是 dry-run（只读）')
@@ -83,9 +86,32 @@ class CommandBuildTest(unittest.TestCase):
 
     def test_account_injection_rejected(self) -> None:
         for bad in ('a;b', 'a b', '../x', 'a|b', '$(whoami)', '`id`', '', 'x' * 65,
-                    'a\nb', 'a&b'):
+                    'a\nb', 'a&b', 'a\n', '--yes', '-h', '--only-claim'):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 taskrun.build_command('claim', bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                taskrun.build_command('preview', 'ALL', accounts=['good', bad])
+
+    def test_task_target_matches_script_and_obeys_pause(self) -> None:
+        with mock.patch('server.services.accountrisk.paused_targets', return_value={'abc123'}), \
+             mock.patch('server.services.wb2api.list_auth_accounts', return_value=[
+                 {'file': 'workbuddy-imported.json', 'uid': 'abc123'},
+             ]), mock.patch.object(taskrun, '_launch') as launch:
+            for target in ('ALL', 'all', 'aLL', 'abc', 'ABC', 'IMPORT'):
+                ok, why = asyncio.run(taskrun.start_async('preview', target))
+                self.assertFalse(ok, target)
+                self.assertIn('保护性暂停', why)
+            launch.assert_not_called()
+            self.assertFalse(asyncio.run(taskrun._target_paused(None, 'other')))
+
+    def test_case_insensitive_all_uses_the_filtered_group(self) -> None:
+        with mock.patch.object(taskrun, 'available', return_value=(True, '')), \
+             mock.patch.dict(taskrun._state, {'running': False}), \
+             mock.patch('server.services.wb2api.list_auth_accounts', return_value=[{'uid': 'abc'}]), \
+             mock.patch('server.services.wb2api.task_account_files', return_value=['workbuddy-abc.json']):
+            ok, result = taskrun._prepare('preview', 'aLl')
+            self.assertTrue(ok, result)
+            self.assertEqual(result['argv'][3:], ['workbuddy-abc.json'])
 
     def test_legit_account_accepted(self) -> None:
         for good in ('ALL', '99a07e71', 'abcdef01', 'u-in', 'A' * 64):
@@ -181,6 +207,10 @@ class ScriptExtractionTest(unittest.TestCase):
         config.DATA_DIR = Path(self._tmp.name)
         config.AUTH_DIR = Path(self._tmp.name) / 'auths'
         config.AUTH_DIR.mkdir(parents=True, exist_ok=True)
+        self.enterContext(mock.patch.object(config, 'WB2API_MODE', 'docker'))
+        self.enterContext(mock.patch.object(config, 'UPSTREAM_DIR', config.DATA_DIR / 'host'))
+        self.enterContext(mock.patch.object(config, 'ROOT', config.DATA_DIR / 'bundle'))
+        self.enterContext(mock.patch.object(taskrun, '_BUNDLED_SCRIPT_DIR', config.ROOT / 'upstream/scripts'))
         taskrun._last_extract_failure.update({'at': 0.0, 'reason': ''})
 
     def tearDown(self) -> None:
@@ -198,10 +228,10 @@ class ScriptExtractionTest(unittest.TestCase):
                 stdout = ''
                 stderr = '' if rc == 0 else 'No such container: workbuddy2api'
             if rc == 0:
-                dest = taskrun._extract_dir()
+                dest = Path(cmd[-1])
                 dest.mkdir(parents=True, exist_ok=True)
                 for f in files:
-                    (dest / f).write_text('# stub\n', encoding='utf-8')
+                    (dest / f).write_text('WB_ACTIVITY_API = 2\n', encoding='utf-8')
             return R()
         return _run
 
@@ -228,9 +258,8 @@ class ScriptExtractionTest(unittest.TestCase):
             seen.append(list(cmd))
             class R:
                 returncode = 0; stdout = ''; stderr = ''
-            dest = taskrun._extract_dir()
-            dest.mkdir(parents=True, exist_ok=True)
-            (dest / 'task_runner.py').write_text('# x', encoding='utf-8')
+            for name in taskrun._TASK_SCRIPTS:
+                (Path(cmd[-1]) / name).write_text('WB_ACTIVITY_API = 2\n', encoding='utf-8')
             return R()
 
         with mock.patch('subprocess.run', side_effect=_run), \
@@ -249,13 +278,140 @@ class ScriptExtractionTest(unittest.TestCase):
         """
         host = Path(self._tmp.name) / 'upstream' / 'scripts'
         host.mkdir(parents=True)
-        (host / 'task_runner.py').write_text('# host\n', encoding='utf-8')
+        for name in taskrun._TASK_SCRIPTS:
+            (host / name).write_text('WB_ACTIVITY_API = 2\n', encoding='utf-8')
         with mock.patch.object(taskrun, '_host_script',
                               return_value=host / 'task_runner.py'), \
              mock.patch('subprocess.run') as sl:
             got = taskrun._script_path()
         self.assertEqual(got, host / 'task_runner.py')
         sl.assert_not_called()
+
+    def _scripts(self, folder: Path, version: int = 2) -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ('task_runner.py', 'task_common.py', 'school_open_day_2026.py'):
+            (folder / name).write_text(f'WB_ACTIVITY_API = {version}\n', encoding='utf-8-sig')
+        return folder / 'task_runner.py'
+
+    def test_native_prefers_compatible_host_then_paired_bundle(self) -> None:
+        host = self._scripts(config.UPSTREAM_DIR / 'scripts')
+        bundled = self._scripts(config.ROOT / 'upstream/scripts')
+        with mock.patch.object(config, 'WB2API_MODE', 'native'), mock.patch('subprocess.run') as docker:
+            self.assertEqual(taskrun._script_path(), host)
+            for name in ('task_runner.py', 'task_common.py', 'school_open_day_2026.py'):
+                self._scripts(host.parent)
+                host.with_name(name).write_text('WB_ACTIVITY_API = 1\n', encoding='utf-8-sig')
+                self.assertEqual(taskrun._script_path(), bundled, name)
+            bundled.unlink()
+            ok, why = taskrun.available()
+            self.assertFalse(ok)
+            self.assertIn('同步更新', why)
+            with self.assertRaisesRegex(ValueError, '同步更新'):
+                taskrun.build_command('preview', 'ALL')
+            docker.assert_not_called()
+
+    def test_version_detection_is_static_and_fails_closed(self) -> None:
+        host = self._scripts(config.UPSTREAM_DIR / 'scripts')
+        host.write_text('WB_ACTIVITY_API = 2\nraise RuntimeError()\n', encoding='utf-8')
+        self.assertTrue(taskrun._compatible(host))
+        for invalid in (b'# WB_ACTIVITY_API = 2', b'"""WB_ACTIVITY_API = 2"""',
+                        b'WB_ACTIVITY_API = 2.0', b'WB_ACTIVITY_API = "2"',
+                        b'WB_ACTIVITY_API = 2\nWB_ACTIVITY_API = 1', b'WB_ACTIVITY_API = 2\n!',
+                        b'if False:\n WB_ACTIVITY_API = 2', b'\xff\xff'):
+            host.write_bytes(invalid)
+            self.assertFalse(taskrun._compatible(host), invalid)
+
+    def test_failed_or_incomplete_copy_never_reuses_an_old_script(self) -> None:
+        old = self._scripts(taskrun._extract_dir())
+        stamp = old.parent / '.image-id'
+        stamp.write_text('previous', encoding='utf-8')
+        for cp in (self._fake_cp(rc=1), self._fake_cp(files=('task_runner.py',))):
+            taskrun._last_extract_failure.update({'at': 0.0, 'reason': ''})
+            with mock.patch('subprocess.run', side_effect=cp) as run, \
+                 mock.patch.object(taskrun, '_upstream_image_id', return_value='new'):
+                self.assertIsNone(taskrun._script_path())
+                self.assertFalse(taskrun.available()[0])
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(stamp.read_text(encoding='utf-8'), 'previous')
+                self.assertTrue(old.is_file())
+
+    def test_missing_fingerprint_or_switched_container_is_never_accepted(self) -> None:
+        dest = taskrun._extract_dir()
+        dest.mkdir(parents=True)
+        stamp = dest / '.image-id'
+        stamp.write_text('', encoding='utf-8')
+        with mock.patch.object(taskrun, '_upstream_image_id', return_value=''):
+            self.assertFalse(taskrun._cache_is_fresh())
+        with mock.patch('subprocess.run', side_effect=self._fake_cp()), \
+             mock.patch.object(taskrun, '_upstream_image_id', side_effect=['before', 'after']):
+            self.assertFalse(taskrun.extract_scripts()[0])
+        self.assertFalse((dest / 'task_runner.py').exists())
+
+    def test_launch_refuses_stale_image_even_within_the_poll_cache_ttl(self) -> None:
+        old = self._scripts(taskrun._extract_dir())
+        (old.parent / '.image-id').write_text('old', encoding='utf-8')
+        with mock.patch.dict(taskrun._image_id_cache, {'at': time.time(), 'id': 'old'}), \
+             mock.patch('subprocess.run', return_value=mock.Mock(returncode=0, stdout='new')) as inspect, \
+             mock.patch('asyncio.create_subprocess_exec') as execute, \
+             mock.patch('server.services.accountrisk.paused_targets', return_value=[]), \
+             mock.patch.dict(taskrun._state, {'running': True, 'error': ''}):
+            argv = taskrun.build_command('preview', 'ALL')
+            inspect.assert_not_called()
+            asyncio.run(taskrun._run(argv, 'preview', 'ALL'))
+            inspect.assert_called_once()
+            execute.assert_not_called()
+            self.assertFalse(taskrun.is_running())
+            self.assertIn('镜像', taskrun._state['error'])
+
+    def test_launch_uses_rechecked_bundle_path_and_passes_proxy_guard(self) -> None:
+        host = self._scripts(config.UPSTREAM_DIR / 'scripts')
+        bundled = self._scripts(config.ROOT / 'upstream/scripts')
+        argv = taskrun.build_command('preview', 'ALL')
+        self.assertIn(str(host), argv)
+        host.write_text('# old version\n', encoding='utf-8')
+        proc = mock.Mock(returncode=0)
+        proc.stdout.readline = mock.AsyncMock(return_value=b'')
+        proc.wait = mock.AsyncMock(return_value=0)
+        with mock.patch('asyncio.create_subprocess_exec', return_value=proc) as execute, \
+             mock.patch('server.services.accountrisk.paused_targets', return_value=[]), \
+             mock.patch.object(config, 'global_http_proxy', return_value='http://secret.invalid'), \
+             mock.patch.dict(taskrun._state, {'running': True, 'error': ''}):
+            asyncio.run(taskrun._run(argv, 'preview', 'ALL'))
+            execute.assert_awaited_once()
+            self.assertEqual(execute.call_args.args[2:], (str(bundled), 'ALL'))
+            self.assertEqual(execute.call_args.kwargs['cwd'], str(bundled.parent.parent))
+            self.assertEqual(execute.call_args.kwargs['env']['WB_ACTIVITY_PROXY_REQUIRED'], '1')
+            self.assertNotIn('http://secret.invalid', execute.call_args.kwargs['env'].values())
+        with mock.patch.object(config, 'global_http_proxy', return_value=''), \
+             mock.patch.object(config, 'proxy_pool_config', return_value={'enabled': True}), \
+             mock.patch.object(config, 'pool_routes', side_effect=[{}, {'a': 'url'}, OSError()]):
+            self.assertFalse(taskrun._launch_settings()[1])
+            self.assertTrue(taskrun._launch_settings()[1])
+            self.assertTrue(taskrun._launch_settings()[1])
+
+    def test_real_preview_uses_paired_sources_and_preserves_relative_group_path(self) -> None:
+        import py_compile
+        self._scripts(config.UPSTREAM_DIR / 'scripts', version=1)
+        bundled = self._scripts(config.ROOT / 'upstream/scripts')
+        common = bundled.with_name('task_common.py')
+        common.write_text('WB_ACTIVITY_API = 1\n', encoding='utf-8')
+        py_compile.compile(str(common), doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+        common.write_text('WB_ACTIVITY_API = 2\n', encoding='utf-8')
+        bundled.write_text(
+            'WB_ACTIVITY_API = 2\n'
+            'import os, sys, task_common, school_open_day_2026\n'
+            'assert sys.argv[1:] == ["ALL"]\n'
+            'print(task_common.WB_ACTIVITY_API, school_open_day_2026.WB_ACTIVITY_API)\n'
+            'print(os.environ["WB2A_AUTHS"])\n', encoding='utf-8')
+        with mock.patch('server.services.accountrisk.paused_targets', return_value=[]), \
+             mock.patch.object(config, 'global_http_proxy', return_value=''), \
+             mock.patch.object(config, 'proxy_pool_config', return_value={'enabled': False}), \
+             mock.patch.dict(taskrun._state, {'running': True, 'lines': [], 'error': ''}):
+            argv = taskrun.build_command('preview', 'ALL')
+            asyncio.run(taskrun._run(argv, 'preview', 'ALL', 'group-a'))
+            self.assertEqual(taskrun._state['exit_code'], 0, taskrun._state)
+            self.assertEqual(taskrun._state['lines'], ['2 2', str(Path('group-a').absolute())])
 
     def test_cache_invalidated_when_image_changes(self) -> None:
         """上游重建镜像后必须重新提取 —— 否则脚本与上游版本漂移。"""
@@ -294,7 +450,8 @@ class ScriptExtractionTest(unittest.TestCase):
 
     def test_successful_extract_resets_cooldown(self) -> None:
         """成功要清掉失败标记，免得下一次因冷却被跳过。"""
-        with mock.patch('subprocess.run', side_effect=self._fake_cp(rc=1)):
+        with mock.patch('subprocess.run', side_effect=self._fake_cp(rc=1)), \
+             mock.patch.object(taskrun, '_upstream_image_id', return_value='img1'):
             taskrun.available()
         self.assertNotEqual(taskrun._last_extract_failure['at'], 0.0)
 
@@ -392,6 +549,112 @@ class TimeoutPolicyTest(unittest.TestCase):
         self.assertTrue(st['timed_out'], '静默进程没被判定卡死')
         self.assertTrue(any('卡死' in ln for ln in st['lines']),
                         f'缺少卡死说明：{st["lines"]}')
+
+    def test_total_timeout_also_stops_continuous_output(self) -> None:
+        with mock.patch.object(taskrun, 'MAX_TOTAL_SECONDS', 0.6):
+            state = self._run_script(
+                'import time\nfor i in range(50):\n    print(i)\n    time.sleep(0.04)\n', idle=10)
+        self.assertTrue(state['timed_out'])
+        self.assertNotEqual(state['exit_code'], 0)
+
+
+class ScheduledResultTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(taskrun._state, {
+            'running': False, 'error': '', 'lines': [], 'timed_out': False, 'exit_code': None,
+        }))
+        self.enterContext(mock.patch.object(taskrun, '_task', None))
+        self.enterContext(mock.patch.object(taskrun, '_target_paused', return_value=False))
+        self.launch = self.enterContext(mock.patch.object(
+            taskrun, '_launch_settings', return_value=(Path('fixture.py'), False)))
+        self.logs = self.enterContext(mock.patch.object(db, 'add_task_logs'))
+        self.proc = mock.Mock(returncode=0)
+        self.proc.stdout.readline = mock.AsyncMock(side_effect=[b'task_runner done: ok=1\n', b''])
+        self.proc.wait = mock.AsyncMock(return_value=0)
+        self.execute = self.enterContext(mock.patch.object(
+            taskrun.asyncio, 'create_subprocess_exec', return_value=self.proc))
+
+    async def run_fixture(self):
+        started, _ = taskrun._launch({'argv': ['python', '-u', 'fixture.py']},
+                                     'claim', 'ALL', asyncio.get_running_loop())
+        self.assertTrue(started)
+        return await taskrun.wait_result()
+
+    async def test_exit_status_takes_priority_over_script_output(self):
+        self.proc.wait.return_value = 17
+        ok, message = await self.run_fixture()
+        self.assertFalse(ok)
+        self.assertIn('17', message)
+        event = self.logs.call_args.args[0][0]
+        self.assertEqual(event['level'], 'fail')
+        self.assertNotIn('ok=1', event['message'])
+
+    async def test_launcher_error_does_not_leak_into_result(self):
+        self.launch.side_effect = ValueError('private-fixture')
+        ok, message = await self.run_fixture()
+        self.assertFalse(ok)
+        self.assertNotIn('private-fixture', message)
+        self.assertNotIn('private-fixture', self.logs.call_args.args[0][0]['message'])
+        self.assertNotIn('private-fixture', taskrun._state['error'])
+        self.execute.assert_not_awaited()
+
+    async def test_setup_failure_releases_running_flag(self):
+        with mock.patch.object(taskrun, 'os_environ', side_effect=OSError('private-fixture')):
+            ok, message = await self.run_fixture()
+        self.assertFalse(ok)
+        self.assertNotIn('private-fixture', message)
+        self.assertFalse(taskrun.is_running())
+        self.execute.assert_not_awaited()
+
+    async def test_group_changed_during_launch_stops_before_subprocess(self):
+        ok, _ = taskrun._launch({'argv': ['python'], 'current': lambda: False},
+                                'claim', 'ALL', asyncio.get_running_loop())
+        self.assertTrue(ok)
+        self.assertFalse((await taskrun.wait_result())[0])
+        self.execute.assert_not_awaited()
+
+    async def test_pause_during_image_check_is_respected(self):
+        with mock.patch.object(taskrun, '_target_paused',
+                               side_effect=lambda *_: self.launch.called):
+            ok, message = await self.run_fixture()
+        self.assertFalse(ok)
+        self.assertIn('保护性暂停', message)
+        self.execute.assert_not_awaited()
+
+    async def test_waiter_keeps_original_job_even_when_next_group_starts(self):
+        async def previous():
+            taskrun._task = asyncio.create_task(asyncio.sleep(0, result=(True, 'next')))
+            return False, 'previous'
+        taskrun._task = asyncio.create_task(previous())
+        self.assertEqual(await taskrun.wait_result(), (False, 'previous'))
+        self.assertEqual(await taskrun.wait_result(), (True, 'next'))
+
+    async def test_stopped_job_does_not_cancel_the_scheduler(self):
+        taskrun._task = asyncio.create_task(asyncio.sleep(10))
+        taskrun._task.cancel()
+        with self.assertRaises(taskrun.TaskStopped):
+            await taskrun.wait_result()
+
+    async def test_stop_cleanup_cannot_reset_the_next_job(self):
+        async def stop_and_replace():
+            try:
+                await asyncio.sleep(30)
+            finally:
+                taskrun._task = asyncio.create_task(asyncio.sleep(0))
+                taskrun._state['running'] = True
+        taskrun._task = asyncio.create_task(stop_and_replace())
+        taskrun._state['running'] = True
+        await asyncio.sleep(0)
+        self.assertTrue(await taskrun.stop())
+        self.assertTrue(taskrun.is_running())
+        await taskrun._task
+
+    async def test_missing_or_malformed_exit_code_is_not_success(self):
+        for code in (None, False, '0', -1):
+            taskrun._state['exit_code'] = code
+            self.assertFalse(taskrun._execution_result()[0])
+        taskrun._state.update(exit_code=0, timed_out=True)
+        self.assertFalse(taskrun._execution_result()[0])
 
 
 class StreamingOutputTest(unittest.TestCase):
@@ -521,7 +784,7 @@ class EventLoopResponsivenessTest(unittest.TestCase):
         for name in ('task_runner.py', 'task_common.py', 'school_open_day_2026.py'):
             p = dest / name
             if not p.exists():
-                p.write_text('# stub\n', encoding='utf-8')
+                p.write_text('WB_ACTIVITY_API = 2\n', encoding='utf-8')
                 created.append(p)
         taskrun._last_extract_failure.update({'at': 0.0, 'reason': ''})
         taskrun._state['running'] = False
@@ -676,6 +939,14 @@ class ScheduleTest(unittest.TestCase):
         self.assertFalse(cfg['enabled'])
         self.assertTrue(cfg['hours'])
 
+    def test_corrupt_schedules_never_enable_execution(self):
+        for enabled in ('false', 'true', 1, 0, [], None):
+            db.set_setting('task_claim_schedule', {'enabled': enabled, 'hours': [10]})
+            self.assertFalse(taskrun.get_schedule()['enabled'])
+        for hours in (None, [], [True], [4, -1], [24], [3, '4']):
+            db.set_setting('task_claim_schedule', {'enabled': True, 'hours': hours})
+            self.assertEqual(taskrun.get_schedule(), {'enabled': False, 'hours': [10]})
+
     def test_roundtrip(self) -> None:
         taskrun.set_schedule(True, [9, 21])
         self.assertEqual(taskrun.get_schedule(), {'enabled': True, 'hours': [9, 21]})
@@ -795,7 +1066,8 @@ class SchedulerOnlyClaimsTest(unittest.TestCase):
     def test_scheduler_invokes_claim_only(self) -> None:
         calls: list[tuple[str, str]] = []
 
-        async def fake_start(mode: str, target: str):
+        async def fake_start(mode: str, target: str, *, current=None):
+            self.assertTrue(current())
             calls.append((mode, target))
             return True, 'ok'
 

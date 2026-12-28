@@ -67,6 +67,10 @@ class CustomToolArgumentsError(ValueError):
     """Custom/freeform tool output cannot be executed through a function wrapper."""
 
 
+class _InvalidToolChoice(ValueError):
+    """A tool restriction could not be preserved on the Chat request."""
+
+
 def _tool_inner(tool: dict) -> dict:
     inner = tool.get('function') if isinstance(tool.get('function'), dict) else tool
     return inner if isinstance(inner, dict) else {}
@@ -495,22 +499,74 @@ def _convert_tools(tools: object, bridge: _ToolBridge | None = None) -> list[dic
 
 
 def _convert_tool_choice(choice: object, bridge: _ToolBridge | None = None) -> object:
-    if isinstance(choice, str):
-        return choice
-    if isinstance(choice, dict):
-        if choice.get('type') == 'tool_search' and bridge and bridge.search_name:
-            return {'type': 'function', 'function': {'name': bridge.search_name}}
-        if choice.get('type') == 'allowed_tools' and isinstance(choice.get('tools'), list):
-            return choice.get('mode') if choice.get('mode') in ('auto', 'required', 'none') else 'auto'
-        name = choice.get('name')
-        if not name and isinstance(choice.get('function'), dict):
-            name = choice['function'].get('name')
-        if not name and isinstance(choice.get('custom'), dict):
-            name = choice['custom'].get('name')
-        if name:
-            mapped = bridge.outbound_name(name, choice.get('namespace')) if bridge else str(name)
-            return {'type': 'function', 'function': {'name': mapped}}
-    return None
+    if choice is None:
+        return None
+    if isinstance(choice, str) and choice.strip():
+        return choice.strip()
+    if not isinstance(choice, dict):
+        raise _InvalidToolChoice('无效的 tool_choice')
+    kind = choice.get('type')
+    if kind in ('auto', 'none', 'required', 'any'):
+        return 'required' if kind == 'any' else kind
+    if kind == 'tool_search' and bridge and bridge.search_name:
+        return {'type': 'function', 'function': {'name': bridge.search_name}}
+    if kind not in ('function', 'custom', 'tool', None):
+        raise _InvalidToolChoice('不支持的 tool_choice 类型')
+    name = choice.get('name')
+    for key in ('function', 'custom'):
+        if key in choice:
+            spec = choice[key]
+            inner = spec.get('name') if isinstance(spec, dict) else None
+            if not inner or (name is not None and name != inner):
+                raise _InvalidToolChoice('tool_choice 工具名称冲突或缺失')
+            name = inner
+    if not isinstance(name, str) or not name.strip():
+        raise _InvalidToolChoice('tool_choice 缺少有效的工具名称')
+    namespace = choice.get('namespace')
+    mapped = bridge.outbound_name(name, namespace) if bridge else name
+    if namespace not in (None, '') and (not isinstance(namespace, str)
+                                       or not bridge or bridge.restore(mapped)[2] != namespace):
+        # 历史消息可回退到同名工具，但显式指定目录时不能选到其他命名空间。
+        raise _InvalidToolChoice('tool_choice 指定的命名空间与工具不匹配')
+    if mapped.strip().lower() in ('auto', 'none', 'required'):
+        raise _InvalidToolChoice('tool_choice 工具名称与选择模式冲突')
+    return {'type': 'function', 'function': {'name': mapped}}
+
+
+def _response_tool_options(body: dict, bridge: _ToolBridge) -> tuple[list[dict] | None, object]:
+    choice = body.get('tool_choice')
+    tools = _convert_tools(body.get('tools'), bridge)
+    if isinstance(choice, dict) and type(choice.get('disable_parallel_tool_use', False)) is not bool:
+        raise _InvalidToolChoice('disable_parallel_tool_use 必须是布尔值')
+    if not isinstance(choice, dict) or choice.get('type') != 'allowed_tools':
+        converted = _convert_tool_choice(choice, bridge)
+        bridge.authorize_search(choice if isinstance(converted, dict) else converted)
+        return tools, converted
+    if 'allowed_tools' in choice and ('mode' in choice or 'tools' in choice):
+        raise _InvalidToolChoice('allowed_tools 请只提供一套限制')
+    spec = choice.get('allowed_tools', choice)
+    if not isinstance(spec, dict):
+        raise _InvalidToolChoice('allowed_tools 必须是对象')
+    mode = spec.get('mode', 'auto')
+    if mode == 'none':
+        bridge.authorize_search('none')
+        return None, 'none'
+    if mode not in ('auto', 'required'):
+        raise _InvalidToolChoice('无效的 allowed_tools.mode')
+    items = spec.get('tools')
+    if not isinstance(items, list) or not items:
+        raise _InvalidToolChoice('allowed_tools 必须列出本次可用的工具')
+    allowed = set()
+    for item in items:
+        converted = _convert_tool_choice(item, bridge)
+        if not isinstance(converted, dict):
+            raise _InvalidToolChoice('allowed_tools 需要具体的工具名称')
+        allowed.add(converted['function']['name'])
+    tools = [t for t in tools or [] if t['function']['name'] in allowed]
+    if len(tools) != len(allowed):
+        raise _InvalidToolChoice('allowed_tools 引用了未声明的工具')
+    bridge.authorize_search({'type': 'allowed_tools', 'tools': items})
+    return tools, mode
 
 
 def _structured_output_instruction(body: dict) -> str:
@@ -563,7 +619,7 @@ def to_chat_request(body: dict, custom_tool_names: set[str] | None = None,
                     bridge: _ToolBridge | None = None) -> dict:
     """Responses 请求体 → Chat Completions 请求体。"""
     bridge = bridge or _ToolBridge(body.get('tools'), body.get('input'))
-    bridge.authorize_search(body.get('tool_choice'))
+    tools, choice = _response_tool_options(body, bridge)
     custom_tool_names = custom_tool_names if custom_tool_names is not None else bridge.custom_names
     # `stream` 必须**转告上游**：上游靠这个字段决定是回 SSE 还是回一次性 JSON。
     # 漏掉它会得到一个"看起来很成功"的结果——网关按流式解析，上游却回了 JSON，
@@ -899,19 +955,8 @@ def to_chat_request(body: dict, custom_tool_names: set[str] | None = None,
         if body.get(key) is not None:
             out[key] = body[key]
 
-    tools = _convert_tools(body.get('tools'), bridge)
-    raw_choice = body.get('tool_choice')
-    if isinstance(raw_choice, dict) and raw_choice.get('type') == 'allowed_tools':
-        allowed = {
-            converted['function']['name']
-            for t in raw_choice.get('tools', [])
-            if isinstance((converted := _convert_tool_choice(t, bridge)), dict)
-            and isinstance(converted.get('function'), dict)
-        }
-        tools = [t for t in tools or [] if t['function']['name'] in allowed]
     if tools:
         out['tools'] = tools
-    choice = _convert_tool_choice(body.get('tool_choice'), bridge)
     if choice is not None:
         out['tool_choice'] = choice
 
@@ -926,6 +971,9 @@ def to_chat_request(body: dict, custom_tool_names: set[str] | None = None,
     # 客户端按「只该有一个」解析，多出来的那个会被丢掉或直接报参数错。
     if isinstance(body.get('parallel_tool_calls'), bool):
         out['parallel_tool_calls'] = body['parallel_tool_calls']
+    raw_choice = body.get('tool_choice')
+    if isinstance(raw_choice, dict) and raw_choice.get('disable_parallel_tool_use') is True:
+        out['parallel_tool_calls'] = False
 
     reasoning = body.get('reasoning')
     if isinstance(reasoning, dict) and isinstance(reasoning.get('effort'), str):
@@ -1779,6 +1827,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     except Exception as exc:  # noqa: BLE001
         gateway._record(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
                         account_expected=False, protocol='responses')
+        if isinstance(exc, _InvalidToolChoice):
+            return _failed(str(exc), 400, 'invalid_request_error', 'invalid_tool_choice')
         return _failed(f'请求转换失败：{exc}', 400)
 
     if not payload.get('messages'):

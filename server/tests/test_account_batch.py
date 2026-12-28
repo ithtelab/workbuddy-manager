@@ -84,7 +84,7 @@ class BatchRouteTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
 
     def _names(self) -> list[str]:
-        return sorted(p.name for p in config.AUTH_DIR.iterdir())
+        return sorted(p.name for p in config.AUTH_DIR.iterdir() if not p.match('.wb-refresh-*.lock'))
 
     # ── 权限 ─────────────────────────────────────────────────
 

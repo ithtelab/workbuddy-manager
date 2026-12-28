@@ -88,7 +88,7 @@ class PlanConfigTest(unittest.TestCase):
         self.assertFalse(plan['checkin']['enabled'])
         self.assertEqual(plan['checkin']['hour'], 9)
         self.assertEqual(plan['claim']['hour'], 10)
-        self.assertTrue(plan['full']['enabled'])
+        self.assertFalse(plan['full']['enabled'], '损坏的计划不得在未指定的时刻启动写入')
         self.assertEqual(plan['full']['hour'], 10, '越界小时应用默认值兜底')
 
     def test_set_plan_validates_types(self) -> None:
@@ -150,6 +150,8 @@ class TaskGroupsTest(unittest.TestCase):
             {'id': None, 'name': '默认', 'auth_dir': '/tmp/x', 'is_default': True},
             {'id': 1, 'name': '空目录', 'auth_dir': '', 'is_default': False},
             {'id': 2, 'name': '同一目录', 'auth_dir': '/tmp/x', 'is_default': False},
+            {'id': 4, 'name': '停用', 'auth_dir': '/tmp/y', 'enabled': False},
+            {'id': 5, 'name': '非法标记', 'auth_dir': '/tmp/z', 'enabled': 'false'},
             {'id': 3, 'name': 'B', 'auth_dir': '/tmp/y', 'is_default': False},
         ]
         with mock.patch.object(dailyplan.upstreamsvc, 'list_upstreams',
@@ -159,10 +161,14 @@ class TaskGroupsTest(unittest.TestCase):
 
 
 class RunTaskTest(unittest.TestCase):
+    def setUp(self):
+        self.lookup = self.enterContext(mock.patch.object(
+            dailyplan.upstreamsvc, 'get_upstream', return_value=self._groups()[1]))
+
     def _groups(self):
         return [
             {'id': None, 'name': '默认上游', 'auth_dir': '/tmp/a', 'is_default': True},
-            {'id': 7, 'name': '分组B', 'auth_dir': '/tmp/b', 'is_default': False},
+            {'id': 7, 'name': '分组B', 'auth_dir': '/tmp/b', 'is_default': False, 'enabled': True},
         ]
 
     def test_checkin_dispatches_to_checkin_all(self) -> None:
@@ -182,24 +188,86 @@ class RunTaskTest(unittest.TestCase):
     def test_claim_and_full_dispatch_to_taskrun(self) -> None:
         calls: list = []
 
-        async def fake_start(mode, target='ALL', auth_dir=None, group_name=''):
+        async def fake_start(mode, target='ALL', auth_dir=None, group_name='', current=None):
+            self.assertTrue(current())
             calls.append((mode, target, str(auth_dir), group_name))
             return True, 'started'
 
-        async def fake_wait(poll_seconds=1.0, timeout_seconds=None):
-            return True
+        async def fake_wait():
+            return True, '已完成'
 
         with mock.patch.object(dailyplan, '_task_groups', self._groups), \
              mock.patch.object(dailyplan.taskrun, 'start_async', fake_start), \
-             mock.patch.object(dailyplan.taskrun, 'wait_idle', fake_wait):
-            asyncio.run(dailyplan.run_task('claim'))
-            asyncio.run(dailyplan.run_task('full'))
+             mock.patch.object(dailyplan.taskrun, 'wait_result', fake_wait):
+            self.assertTrue(asyncio.run(dailyplan.run_task('claim'))[0])
+            self.assertTrue(asyncio.run(dailyplan.run_task('full'))[0])
         self.assertEqual(calls, [
             ('claim', 'ALL', '/tmp/a', '默认上游'),
             ('claim', 'ALL', '/tmp/b', '分组B'),
             ('full', 'ALL', '/tmp/a', '默认上游'),
             ('full', 'ALL', '/tmp/b', '分组B'),
         ])
+
+    def test_disabled_or_replaced_group_cannot_run_after_queue_delay(self):
+        for replacement in [None, {'enabled': False}, {'enabled': True, 'auth_dir': '/tmp/new'}]:
+            self.lookup.return_value = replacement
+            with self.subTest(replacement=replacement), \
+                    mock.patch.object(dailyplan, '_task_groups', return_value=self._groups()[1:]), \
+                    mock.patch.object(dailyplan.taskrun, 'start_async') as start, \
+                    mock.patch.object(accounts_router, 'checkin_all') as checkin, \
+                    mock.patch.object(accounts_router, 'claim_compensation_all') as compensation:
+                for task in dailyplan.TASKS:
+                    ok, message = asyncio.run(dailyplan.run_task(task))
+                    self.assertFalse(ok)
+                    self.assertIn('已跳过', message)
+                start.assert_not_called()
+                checkin.assert_not_called()
+                compensation.assert_not_called()
+
+    def test_disabled_scheduled_full_never_runs(self):
+        for value in ({}, {'enabled': 'false', 'hour': 10}, {'enabled': True},
+                      {'enabled': 1, 'hour': 10}, {'enabled': True, 'hour': 99}):
+            patch, _ = _patch_db({'daily_tasks_plan': {'full': value}})
+            with self.subTest(value=value), patch, dailyplan.taskpacing.scheduled_execution(), \
+                    mock.patch.object(dailyplan, '_task_groups', return_value=self._groups()[:1]), \
+                    mock.patch.object(dailyplan.taskrun, 'start_async') as start:
+                self.assertFalse(asyncio.run(dailyplan.run_task('full'))[0])
+                start.assert_not_called()
+
+    def test_group_result_is_taken_from_its_own_job(self):
+        with mock.patch.object(dailyplan, '_task_groups', self._groups), \
+             mock.patch.object(dailyplan.taskrun, 'start_async', return_value=(True, 'started')), \
+             mock.patch.object(dailyplan.taskrun, 'wait_result',
+                               side_effect=[(False, '执行超时'), (True, '已完成')]):
+            ok, message = asyncio.run(dailyplan.run_task('claim'))
+        self.assertFalse(ok)
+        self.assertIn('默认上游：执行超时', message)
+        self.assertIn('分组B：已完成', message)
+
+    def test_changed_schedule_stops_later_group_during_queue(self):
+        patch, store = _patch_db({'daily_tasks_plan': _body(claim=(True, 10))})
+        async def finished():
+            store.set_setting('daily_tasks_plan', _body(claim=(True, 11)))
+            return True, '已完成'
+
+        with patch, dailyplan.taskpacing.scheduled_execution(), \
+             mock.patch.object(dailyplan, '_task_groups', self._groups), \
+             mock.patch.object(dailyplan.taskpacing.AccountPacer, 'wait'), \
+             mock.patch.object(dailyplan.taskrun, 'start_async', return_value=(True, 'started')) as start, \
+             mock.patch.object(dailyplan.taskrun, 'wait_result', finished):
+            ok, message = asyncio.run(dailyplan.run_task('claim'))
+        self.assertFalse(ok)
+        self.assertIn('分组B：已跳过', message)
+        start.assert_awaited_once()
+
+    def test_manual_stop_does_not_launch_later_groups(self):
+        with mock.patch.object(dailyplan, '_task_groups', self._groups), \
+             mock.patch.object(dailyplan.taskrun, 'start_async', return_value=(True, 'started')) as start, \
+             mock.patch.object(dailyplan.taskrun, 'wait_result', side_effect=dailyplan.taskrun.TaskStopped):
+            ok, message = asyncio.run(dailyplan.run_task('claim'))
+        self.assertFalse(ok)
+        self.assertIn('已停止', message)
+        start.assert_awaited_once()
 
     def test_unknown_task_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -230,6 +298,22 @@ class RunNowEndpointTest(unittest.TestCase):
         self.assertEqual(seen.get('marked'), 'claim')
         self.assertTrue(out['ok'])
         self.assertEqual(out['task'], 'claim')
+
+    def test_manual_full_requires_exact_confirmation(self):
+        from fastapi import HTTPException
+        with mock.patch.object(dailyplan, 'run_task', return_value=(True, 'ok')) as run, \
+             mock.patch.object(dailyplan, 'mark_ran', return_value={}) as mark:
+            for extra in ({}, {'confirm': False}, {'confirm': 'true'}, {'confirm': 1}):
+                with self.subTest(extra=extra), self.assertRaises(HTTPException) as exc:
+                    asyncio.run(accounts_router.run_daily_task_now(
+                        body={'task': 'full', **extra}, user={'role': 'admin'}))
+                self.assertEqual(exc.exception.status_code, 400)
+            run.assert_not_called()
+            mark.assert_not_called()
+            asyncio.run(accounts_router.run_daily_task_now(
+                body={'task': 'full', 'confirm': True}, user={'role': 'admin'}))
+            run.assert_awaited_once_with('full')
+            mark.assert_called_once_with('full')
 
     def test_bad_task_rejected(self) -> None:
         from fastapi import HTTPException

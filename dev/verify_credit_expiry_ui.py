@@ -71,31 +71,32 @@ ACCOUNTS = [
 
 
 def billing_payload(uid: str | None = None) -> dict:
-    """照真实账单响应结构：Response.Data.Accounts。
+    """按新版账单汇总结构返回 data.Packages。
 
     按 X-User-Id 只回该账号的套餐——真实账单接口是**按调用者身份**返回的。
     全量返回的话，三个账号会显示同一份数据，串号类 bug（例如缓存没按 uid
     隔离）在界面上就看不出来了。
     """
-    picked = [a for a in ACCOUNTS if a['uid'] == uid] if uid else ACCOUNTS
+    picked = [a for a in ACCOUNTS if a['uid'] == uid]
     accounts = []
-    for acc in picked or ACCOUNTS:
-        for p in acc['packages']:
+    for acc in picked:
+        for i, p in enumerate(acc['packages']):
             item = {
                 'PackageName': '套餐',
-                'CycleCapacitySize': p['size'],
-                'CycleCapacityRemain': p['remain'],
-                'CycleCapacityUsed': p['used'],
-                'PackageEndTime': '',  # 真实响应里恒为空：认它就会永远不显示倒计时
+                'PackageCode': f'fixture-{i}',
+                'CapacityUnit': 'credits',
+                'CycleTotalCapacity': p['size'],
+                'CycleRemainCapacity': p['remain'],
+                'CycleUsedCapacity': p['used'],
             }
             if p['end']:
                 item['CycleEndTime'] = p['end']
             accounts.append(item)
-    return {'code': 0, 'data': {'Response': {'Data': {'Accounts': accounts}}}}
+    return {'code': 0, 'data': {'Packages': accounts, 'TotalCount': len(accounts)}}
 
 
 class Billing(BaseHTTPRequestHandler):
-    """假腾讯 billing 域：只认 get-user-resource。"""
+    """仅接收新版个人套餐汇总请求。"""
 
     protocol_version = 'HTTP/1.1'
 
@@ -117,7 +118,7 @@ class Billing(BaseHTTPRequestHandler):
         # 记录请求体，供校验「时间窗过滤串」是否按 UTC+8 发出
         Billing.last_request = {'path': path, 'body': raw.decode('utf-8', 'replace'),
                                 'headers': dict(self.headers)}
-        if 'get-user-resource' in path:
+        if path == '/billing/meter/get-user-resource-summary':
             self._json(billing_payload(self.headers.get('X-User-Id')))
         else:
             self._json({'code': 0, 'data': {}})

@@ -198,7 +198,7 @@ class AlreadyClaimedTest(unittest.TestCase):
         self.assertFalse(tencent.compensation_already_claimed({'claimed_at': '', 'claimed_text': ''}))
 
     def test_unknown_shape_is_not_claimed(self) -> None:
-        """认不出结构时返回 False —— 那表示要继续尝试领取，而不是放过这次机会。"""
+        """认不出结构时无法断言已领取，提交前还须确认 claimed 明确为 false。"""
         for broken in ({}, None, 'x', [], {'anything': 1}):
             with self.subTest(broken=broken):
                 self.assertFalse(tencent.compensation_already_claimed(broken))

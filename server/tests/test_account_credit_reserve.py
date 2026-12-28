@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from server import config, security
 from server.routers import accounts
-from server.services import accountcache, spendguard, tencent, wb2api
+from server.services import accountcache, filelock, spendguard, tencent, wb2api
 
 
 def _document(**fields: object) -> dict:
@@ -109,7 +109,7 @@ class ReserveFileTest(unittest.TestCase):
         login = {'uid': 'example', 'access_token': 'login', 'expires_at': 123}
         self.assertEqual(tencent.write_auth_file(login, self.directory), (self.path.name, True))
         self.assertEqual(self._read()['credit_reserve'], 100)
-        self.assertEqual(list(self.directory.iterdir()), [self.path])
+        self.assertCountEqual(self.directory.iterdir(), [self.path, filelock.refresh_lock_path(self.path)])
 
     def test_rebuild_does_not_erase_an_unreadable_or_invalid_setting(self) -> None:
         login = {'uid': 'example', 'access_token': 'login', 'expires_at': 123}
@@ -163,7 +163,7 @@ class ReserveFileTest(unittest.TestCase):
             self._save(10)
         self.assertEqual(self._read()['auth']['accessToken'], 'private-at-new-new-new-new')
         self.assertEqual(self._read()['credit_reserve'], 10)
-        self.assertEqual(list(self.directory.iterdir()), [self.path])
+        self.assertCountEqual(self.directory.iterdir(), [self.path, filelock.refresh_lock_path(self.path)])
 
     def test_refresh_during_fsync_is_detected_before_replace(self) -> None:
         def external_write(_fd: int) -> None:
@@ -177,7 +177,7 @@ class ReserveFileTest(unittest.TestCase):
         self.assertEqual(sync.call_count, 2)
         self.assertEqual(self._read()['auth']['accessToken'], 'saved-during-fsync')
         self.assertEqual(self._read()['credit_reserve'], 2)
-        self.assertEqual(list(self.directory.iterdir()), [self.path])
+        self.assertCountEqual(self.directory.iterdir(), [self.path, filelock.refresh_lock_path(self.path)])
 
 
 class ReserveRouteTest(unittest.TestCase):

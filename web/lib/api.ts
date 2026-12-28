@@ -260,6 +260,26 @@ export interface AuthStartResult {
   };
 }
 
+/** 仅含官方用量汇总。未取全时 credits 是 sampled 条记录的小计。 */
+export interface OfficialUsage {
+  ok: boolean;
+  code: number;
+  day: string;
+  total: number | null;
+  sampled: number;
+  credits: number | null;
+  complete: boolean;
+  cached: boolean;
+}
+
+export interface CheckinStatus {
+  ok: boolean;
+  code: number;
+  message: string;
+  active: boolean | null;
+  today_checked_in: boolean | null;
+}
+
 export const accountApi = {
   proxies: () => get<{routes: string[]; default: string}>('/api/proxies'),
   /** 上游「账号管理接口」（admin.enabled）开关状态；供解禁队列判断能否真的解封。
@@ -439,6 +459,15 @@ export const accountApi = {
       results: {ok: boolean; file: string; uid?: string; message?: string}[];
       reload_triggered: boolean;
     }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
+  officialUsage: async (file: string, upstreamId: number | null, signal: AbortSignal) =>
+    (await http.get<OfficialUsage>(
+      `/api/accounts/${encodeURIComponent(file)}/official-usage${groupQs(upstreamId)}`, {signal},
+    )).data,
+  /** 管理员按需查询。关闭浮层、切换账号或分组时取消旧请求。 */
+  checkinStatus: async (file: string, upstreamId?: number | null, signal?: AbortSignal) =>
+    (await http.get<CheckinStatus>(
+      `/api/accounts/${encodeURIComponent(file)}/checkin-status${groupQs(upstreamId)}`, {signal},
+    )).data,
   checkin: (file: string, upstreamId?: number | null) =>
     post<{
       ok: boolean;
@@ -582,9 +611,12 @@ export const accountApi = {
   keepTaskScheduler: (keep: 'upstream' | 'panel') =>
     put<TaskSchedulerApply>('/api/accounts/task-scheduler', {keep}),
   /** 立即执行一次某个每日任务（不等定时） */
-  runDailyTask: (task: DailyTask) =>
-    post<{ok: boolean; message: string; task: string; plan: DailyPlan}>(
-      '/api/accounts/daily-plan/run', {task}),
+  runDailyTask: async (...args: [task: Exclude<DailyTask, 'full'>] | [task: 'full', confirm: true]) => {
+    const [task, confirm] = args;
+    if (task === 'full' && confirm !== true) throw new Error(t('accounts.dailyFullWarn'));
+    return post<{ok: boolean; message: string; task: string; plan: DailyPlan}>(
+      '/api/accounts/daily-plan/run', task === 'full' ? {task, confirm} : {task});
+  },
   /** 强制清除账号级冷却、熔断/降权与模型级限流（会重启一次上游）。 */
   clearCooling: (file: string, upstreamId?: number | null) =>
     post<{ok: boolean; message: string; uid?: string; backup?: string}>(

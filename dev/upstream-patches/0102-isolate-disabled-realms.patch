@@ -1,0 +1,1297 @@
+diff --git a/cmd/server/wiring_test.go b/cmd/server/wiring_test.go
+index 3714f57f6be5e8749b786abdc757378096484656..6ccfab0c3a8cbb93967146323e319839f1643a41 100644
+--- a/cmd/server/wiring_test.go
++++ b/cmd/server/wiring_test.go
+@@ -55,9 +55,15 @@ func TestRealmAwareAvailableForModelGlobalDisabled(t *testing.T) {
+ 	if got := fn("global:gpt-5.4"); len(got) != 0 {
+ 		t.Errorf("global disabled: AvailableForModel(global:gpt-5.4)=%v want empty", got)
+ 	}
+-	// 裸名 → cn：该账号被当作 cn 可见（现状等价，纯 CN 锁定）。
+-	if got := fn("glm-5.2"); !reflect.DeepEqual(got, []string{"g1"}) {
+-		t.Errorf("global disabled: AvailableForModel(glm-5.2)=%v want [g1]", got)
++	// 关闭国际版不会把凭据转换成国内版。裸名和显式 cn 均须排除。
++	for _, model := range []string{"glm-5.2", "cn:glm-5.2"} {
++		if got := fn(model); len(got) != 0 {
++			t.Errorf("global disabled: AvailableForModel(%q)=%v want empty", model, got)
++		}
++	}
++	auth.SetGlobalEnabled(true)
++	if got := fn("global:gpt-5.4"); !reflect.DeepEqual(got, []string{"g1"}) {
++		t.Errorf("global enabled again: got %v, want [g1]", got)
+ 	}
+ }
+ 
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index 71382e9fc2f65ec6f210cf770fc12011315b49fe..963437f9dfc7410fc6c2761c948c167fe0992aff 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -247,6 +247,19 @@ func (a *Auth) NativeRealm() string {
+ 	return a.nativeRealmLocked()
+ }
+ 
++// RealmAllowed 只允许凭据按原生版本出站。关闭国际版时，Realm 兼容返回 cn，
++// 不能据此将国际版凭据当作国内版账号使用。声明与原生路由冲突时同样拒绝。
++func (a *Auth) RealmAllowed() bool {
++	if a == nil {
++		return false
++	}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	realm := a.nativeRealmLocked()
++	return (a.realm == "" || a.realm == realm) && (realm != "global" || globalEnabled.Load()) &&
++		!strings.ContainsAny(a.Domain, ":/@\\?#")
++}
++
+ func (a *Auth) nativeRealmLocked() string {
+ 	if strings.TrimSpace(a.realm) == "global" || isGlobalDomain(a.Domain) {
+ 		return "global"
+@@ -370,6 +383,9 @@ func Parse(raw []byte) (*Auth, error) {
+ 		}
+ 		if strings.TrimSpace(n.Auth.Domain) == "" {
+ 			n.Auth.Domain = n.Domain
++		} else if strings.TrimSpace(n.Domain) != "" && (isGlobalDomain(n.Domain) != isGlobalDomain(n.Auth.Domain) ||
++			strings.ContainsAny(n.Domain, ":/@\\?#")) {
++			return nil, fmt.Errorf("storage_parse_error: conflicting account domains")
+ 		}
+ 		a = Auth{
+ 			AccessToken:  n.Auth.AccessToken,
+diff --git a/internal/auth/realm_isolation_test.go b/internal/auth/realm_isolation_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..416ee01d46e5cf3e8d9b3f17c493e1121caf7948
+--- /dev/null
++++ b/internal/auth/realm_isolation_test.go
+@@ -0,0 +1,21 @@
++package auth
++
++import "testing"
++
++func TestRoutingRejectsInvalidAccountRegion(t *testing.T) {
++	for _, raw := range []string{
++		`{"accessToken":"fixture","realm":"other"}`,
++		`{"realm":"other","auth":{"accessToken":"fixture"}}`,
++		`{"domain":"www.workbuddy.ai","auth":{"domain":"workbuddy.cn","accessToken":"fixture"}}`,
++		`{"domain":"workbuddy.cn","auth":{"domain":"workbuddy.ai","accessToken":"fixture"}}`,
++	} {
++		if a, err := Parse([]byte(raw)); err == nil && a.RealmAllowed() {
++			t.Error("ambiguous region was routable")
++		}
++	}
++	for _, domain := range []string{"https://test.invalid", "workbuddy.ai/path", "workbuddy.ai:1234"} {
++		if (&Auth{Domain: domain}).RealmAllowed() {
++			t.Error("account domain cannot supply a request address")
++		}
++	}
++}
+diff --git a/internal/pool/availability.go b/internal/pool/availability.go
+index 02034d6dc79649285a798a94d3c3574e7d92ff21..50d4f4dbdfb5a467f92483fdeb4849037501cefe 100644
+--- a/internal/pool/availability.go
++++ b/internal/pool/availability.go
+@@ -36,7 +36,7 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
+ 	var wait time.Duration
+ 	var recoverableBlock bool
+ 	for _, e := range p.byUID {
+-		if realm != "" && e.a.Realm() != realm {
++		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue
+ 		}
+ 		r, d := p.entryWaitLocked(e, model, now)
+@@ -65,6 +65,8 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
+ 
+ func (p *Pool) entryWaitLocked(e *entry, model string, now time.Time) (string, time.Duration) {
+ 	switch {
++	case !e.a.RealmAllowed():
++		return "unavailable", 0
+ 	case e.manualDisabled:
+ 		return "paused", 0
+ 	case e.disabled:
+diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
+index 77d3d1b6caeb28ef97f88ab779135a54a42e1736..0be4e3ec1aa23d16459402ed67b7ad2e4e2fd817 100644
+--- a/internal/pool/cooldown.go
++++ b/internal/pool/cooldown.go
+@@ -230,7 +230,7 @@ func (p *Pool) ClearModelBlocksForRealm(model, realm string) int {
+ 	defer p.mu.Unlock()
+ 	n := 0
+ 	for _, e := range p.byUID {
+-		if len(e.modelCooldowns) == 0 || (realm != "" && e.a.NativeRealm() != realm) {
++		if len(e.modelCooldowns) == 0 || !e.a.RealmAllowed() || (realm != "" && e.a.NativeRealm() != realm) {
+ 			continue
+ 		}
+ 		mc, ok := e.modelCooldowns[model]
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index 2fe4c21db09c8b1424612f131f7d050bbf01bbd3..19be0939a8dc5d382fc2ac193239f9b6c5efeee1 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -46,6 +46,8 @@ type Status struct {
+ 	Until         time.Time          `json:"until,omitempty"`
+ 	Reason        string             `json:"reason,omitempty"`
+ 	SoftStreak    int                `json:"soft_streak,omitempty"` // 连续软冷却次数（指数退避指数，见 entry.softStreak）
++	// 版本配置暂不可路由，独立于账号停用和冷却。
++	RealmUnavailable bool `json:"realm_unavailable,omitempty"`
+ 	// RateLimitedModels 当前仍在限额的模型列表（issue #36 限额台账）。
+ 	// 仅「带解析时间 6004」触发的模型级独立冷却（modelCooldowns 未到期条目）时非空，
+ 	// 每模型一行；运维据此看到"账号 A 的模型 X 还在限额中，预计 Z 时间恢复"。到期即消失（零回归）。
+@@ -223,7 +225,7 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool)
+ // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
+ // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
+ func (e *entry) healthy(now time.Time) bool {
+-	if e.disabled || e.manualDisabled || e.refreshRiskActive(now) {
++	if !e.a.RealmAllowed() || e.disabled || e.manualDisabled || e.refreshRiskActive(now) {
+ 		return false
+ 	}
+ 	if now.Before(e.accountUntil()) {
+@@ -241,7 +243,7 @@ func (e *entry) healthy(now time.Time) bool {
+ // dispatchAllowed 是普通模式兜底和发送前复核共用的最低条件。
+ // 本地退避可以保留原有处理，但明确的服务端等待、余额锁和停用不可忽略。
+ func (e *entry) dispatchAllowed(now time.Time, model string) bool {
+-	return !e.disabled && !e.manualDisabled && !e.refreshRiskActive(now) &&
++	return e.a.RealmAllowed() && !e.disabled && !e.manualDisabled && !e.refreshRiskActive(now) &&
+ 		!e.creditCooling(now) && e.rateLimit.active(now) == nil && !e.modelCooled(now, model)
+ }
+ 
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+index 486ea5a1e250dd026ef719279af3ef91397b2ef0..ac62f23b53c41ce319ccd0bf457410f5f4eb4f0a 100644
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -32,7 +32,7 @@ func (p *Pool) Pick(model string) *auth.Auth {
+ // 此时退回最近最少使用 LRU 账号），迫使高并发请求发散，而不是全部撞同一高分账号。
+ // minPickGap=0（测试用）时过滤恒通过，退化为纯加权随机。
+ // reqModel 非空时把健康口径换成 healthyForModel（6004 模型豁免生效；PickExcluding 传 ""）。
+-// realm 非空时候选过滤叠加 Realm()==realm 谓词（分池选号域；PickExcluding 传 ""）。
++// realm 非空时候选过滤叠加 NativeRealm()==realm 谓词（分池选号域；PickExcluding 传 ""）。
+ // 注意：模型豁免只进 normal 选号（候选 healthy 判定）；全冷却兜底不参与模型豁免——
+ // 兜底本来就是在"无任何 direct 可用"时的降级，切模型可用性已在 normal 阶段体现。
+ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+@@ -50,7 +50,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 		return nil
+ 	}
+ 	primary := p.primaryLocked(realm)
+-	realmOK := func(e *entry) bool { return (realm == "" || e.a.Realm() == realm) && (primary == nil || e == primary) }
++	realmOK := func(e *entry) bool {
++		return (realm == "" || e.a.NativeRealm() == realm) && (primary == nil || e == primary)
++	}
+ 	healthyOf := func(e *entry) bool { return realmOK(e) && e.healthy(now) }
+ 	if reqModel != "" {
+ 		healthyOf = func(e *entry) bool { return realmOK(e) && e.healthyForModel(now, reqModel) }
+@@ -260,7 +262,7 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
+ 		if tried != nil && tried[uid] {
+ 			continue
+ 		}
+-		if realm != "" && e.a.Realm() != realm {
++		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue // 域过滤：池内跨 realm 的冷却账号不参与本 realm 兜底
+ 		}
+ 		if !e.dispatchAllowed(now, model) {
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index ca8ace07f73fb09204ceb572f36be26c8ec8c8ef..7637f51542675205f8111134cfa0d1eddf18ddf5 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -249,7 +249,7 @@ func (p *Pool) inFlightLimit(e *entry) int {
+ 	if e.a.CreditReserve > 0 {
+ 		return 1
+ 	}
+-	if p.maxInFlightGlobal > 0 && e.a.Realm() == "global" {
++	if p.maxInFlightGlobal > 0 && e.a.NativeRealm() == "global" {
+ 		return p.maxInFlightGlobal
+ 	}
+ 	return p.maxInFlight
+@@ -287,10 +287,10 @@ func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
+ 	e := p.selectedLocked(uid, selected)
+-	if e == nil {
++	if e == nil || !e.a.RealmAllowed() {
+ 		return nil
+ 	}
+-	if p.singleAccount && (p.primaryLocked(e.a.Realm()) != e || !e.healthy(time.Now())) {
++	if p.singleAccount && (p.primaryLocked(e.a.NativeRealm()) != e || !e.healthy(time.Now())) {
+ 		return nil
+ 	}
+ 	limit := p.inFlightLimit(e)
+@@ -388,7 +388,7 @@ func (p *Pool) drainLocked(e *entry) {
+ 	if p.draining == nil {
+ 		p.draining = make(map[string]map[*entry]struct{})
+ 	}
+-	realm := e.a.Realm()
++	realm := e.a.NativeRealm()
+ 	if p.draining[realm] == nil {
+ 		p.draining[realm] = make(map[*entry]struct{})
+ 	}
+@@ -515,7 +515,7 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 		p.drainLocked(e)
+ 	}
+ 	for realm, uid := range p.primary {
+-		if uid == a.UID && realm != a.Realm() {
++		if uid == a.UID && realm != a.NativeRealm() {
+ 			delete(p.primary, realm)
+ 			p.dirty.Store(true)
+ 		}
+diff --git a/internal/pool/realm_isolation_test.go b/internal/pool/realm_isolation_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b16747ed8cac96fb93be2e891066189b9c76e69b
+--- /dev/null
++++ b/internal/pool/realm_isolation_test.go
+@@ -0,0 +1,144 @@
++package pool
++
++import (
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestRealmIsolationDisablesDispatchWithoutMutatingAccount(t *testing.T) {
++	auth.SetGlobalEnabled(true)
++	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
++	for _, single := range []bool{false, true} {
++		p := New("")
++		p.SetSingleAccount(single)
++		g := &auth.Auth{UID: "g", Domain: "www.workbuddy.ai", AccessToken: "old", RefreshToken: "rt"}
++		p.Add(g)
++		if p.PickExcludingForRealm(nil, "m", "global") != g || !p.TaskCurrent(g) {
++			t.Fatal("international account not initially available")
++		}
++		query, ok := p.BeginBalanceFor(g)
++		if !ok {
++			t.Fatal("initial balance query rejected")
++		}
++		unchanged := g.AccessUnchanged()
++		auth.SetGlobalEnabled(false)
++		if g.Realm() != "cn" || g.NativeRealm() != "global" || g.RealmAllowed() {
++			t.Fatal("disabled routing should preserve native identity")
++		}
++		for _, realm := range []string{"", "cn", "global"} {
++			if p.PickExcludingForRealm(nil, "", realm) != nil || p.PickExcludingForRealm(nil, "m", realm) != nil ||
++				len(p.AvailableUIDsForRealm(realm)) != 0 || len(p.AvailableUIDsForModelRealm("m", realm)) != 0 ||
++				p.ServableForRealm(realm) {
++				t.Fatalf("single=%t unavailable account entered %q candidates", single, realm)
++			}
++		}
++		if p.PickByUIDForModel("g", "m") != nil || p.Acquire("g") || p.Lease(g) != nil ||
++			p.CanDispatch(g, "m") || p.TaskCurrent(g) || p.ApplyBalanceFor(g, 42, 0, unchanged, query) {
++			t.Fatal("disabled realm allowed a lease, dispatch or task result")
++		}
++		if _, ok := p.BeginBalanceFor(g); ok {
++			t.Fatal("disabled realm started a balance query")
++		}
++		if total, _, _, _, _ := p.CountsDetailedForRealm("cn"); total != 0 {
++			t.Fatal("international account counted as domestic")
++		}
++		if total, healthy, cooling, disabled, full := p.CountsDetailedForRealm("global"); total != 1 || healthy != 0 || cooling != 0 || disabled != 1 || full != 0 {
++			t.Fatalf("incorrect region counts %d/%d/%d/%d/%d", total, healthy, cooling, disabled, full)
++		}
++		if st, ok := p.Status("g"); !ok || st.Realm != "global" || !st.RealmUnavailable || st.Disabled || st.ManualDisabled || st.Cooling {
++			t.Fatalf("disabled region changed account state: %+v", st)
++		}
++		if single && p.SingleStatus().Global.State != "unavailable" {
++			t.Fatal("inactive international primary reported ready")
++		}
++		if reason, wait := p.Unavailability("global", "m"); reason != "unavailable" || wait != 0 {
++			t.Fatalf("unavailable reason=%q wait=%v", reason, wait)
++		}
++		cn := &auth.Auth{UID: "cn", AccessToken: "other"}
++		p.SyncToDir([]*auth.Auth{g, cn})
++		if p.Pick("m") != cn || !p.TaskCurrent(cn) || !p.ServableForRealm("cn") {
++			t.Fatal("inactive region blocked domestic accounts")
++		}
++		auth.SetGlobalEnabled(true)
++		if single && p.SingleStatus().Global.UID != "g" {
++			t.Fatal("configuration toggle lost international primary")
++		}
++		if p.PickExcludingForRealm(nil, "m", "global") != g || !p.TaskCurrent(g) || !p.CanDispatch(g, "m") {
++			t.Fatal("reenabling region did not restore dispatch")
++		}
++		if st, _ := p.Status("g"); st.RealmUnavailable || st.Realm != "global" {
++			t.Fatalf("stale region state: %+v", st)
++		}
++	}
++}
++
++func TestRealmIsolationPreservesExistingProtection(t *testing.T) {
++	auth.SetGlobalEnabled(true)
++	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
++	p := New("")
++	for _, uid := range []string{"manual", "auto", "risk", "rate", "model", "breaker"} {
++		p.Add(&auth.Auth{UID: uid, Domain: "www.workbuddy.ai"})
++	}
++	p.SetManualDisabled("manual", true, "operator")
++	p.Disable("auto", "401 token revoked")
++	p.PauseRefreshRateLimited("risk", time.Hour)
++	p.CooldownSoftRate("rate", time.Hour, time.Now().Add(time.Hour), "429 rate limit")
++	p.BlockModelBackoff("model", "m", "11102 model unavailable")
++	p.SetBreaker(1, time.Hour, time.Hour)
++	p.NoteError("breaker")
++	auth.SetGlobalEnabled(false)
++	if p.Pick("m") != nil || p.ClearModelBlocksForRealm("m", "global") != 0 {
++		t.Fatal("closed region was probed through fallback or had its cached model state cleared")
++	}
++	auth.SetGlobalEnabled(true)
++	manual, _ := p.Status("manual")
++	auto, _ := p.Status("auto")
++	rate, _ := p.Status("rate")
++	breaker, _ := p.Status("breaker")
++	if !manual.ManualDisabled || manual.ManualReason != "operator" || !auto.Disabled || auto.DisabledReason != "401 token revoked" ||
++		!p.RiskPaused("risk") || !rate.Cooling || !breaker.Cooling || p.PickByUIDForModel("model", "m") != nil {
++		t.Fatal("region switch cleared an unrelated protection")
++	}
++	if p.PickByUIDForModel("model", "other") == nil {
++		t.Fatal("model-specific hold incorrectly blocked another model after reenabling")
++	}
++}
++
++func TestRealmIsolationPreservesPrimaryAndWaitThroughRestart(t *testing.T) {
++	auth.SetGlobalEnabled(true)
++	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
++	state := filepath.Join(t.TempDir(), "state.json")
++	g := &auth.Auth{UID: "first", Domain: "www.workbuddy.ai", AccessToken: "one"}
++	other := &auth.Auth{UID: "other", Domain: "www.workbuddy.ai", AccessToken: "two"}
++	p := New(state)
++	p.SetSingleAccount(true)
++	p.Add(g)
++	if p.PickExcludingForRealm(nil, "", "global") != g {
++		p.Close()
++		t.Fatal("could not establish primary")
++	}
++	p.Add(other)
++	p.PauseRefreshRateLimited(g.UID, time.Hour)
++	p.Close()
++	auth.SetGlobalEnabled(false)
++	p = New(state)
++	p.SetSingleAccount(true)
++	p.SyncToDir([]*auth.Auth{g, other})
++	p.SetCredits(other.UID, 15)
++	p.Close()
++	auth.SetGlobalEnabled(true)
++	p = New(state)
++	defer p.Close()
++	p.SetSingleAccount(true)
++	p.SyncToDir([]*auth.Auth{g, other})
++	if !p.RiskPaused(g.UID) || p.SingleStatus().Global.UID != g.UID || p.Pick("m") != nil {
++		t.Fatal("temporarily disabling a region erased a persisted pause or released its primary")
++	}
++	p.ClearRefreshRisk(g.UID)
++	if p.Pick("m") != g {
++		t.Fatal("recovered region selected a different account")
++	}
++}
+diff --git a/internal/pool/single_account.go b/internal/pool/single_account.go
+index 6b9078d91cd03b5c93ee9f8200758a27ed4f4d39..bd3bbf2f3006a1a1c56062f6066c87ea314d9751 100644
+--- a/internal/pool/single_account.go
++++ b/internal/pool/single_account.go
+@@ -51,7 +51,7 @@ func (p *Pool) primaryLocked(realm string) *entry {
+ 		return nil
+ 	}
+ 	e := p.byUID[p.primary[realm]]
+-	if e == nil || e.a.Realm() != realm || (e.manualDisabled && e.inFlight.Load() == 0) {
++	if e == nil || e.a.NativeRealm() != realm || (e.manualDisabled && e.inFlight.Load() == 0) {
+ 		return nil
+ 	}
+ 	return e
+@@ -61,10 +61,10 @@ func (p *Pool) permitsLocked(e *entry) bool {
+ 	if !p.singleAccount {
+ 		return true
+ 	}
+-	if p.heldStateLocked(e.a.Realm()) != "" {
++	if p.heldStateLocked(e.a.NativeRealm()) != "" {
+ 		return false
+ 	}
+-	primary := p.primaryLocked(e.a.Realm())
++	primary := p.primaryLocked(e.a.NativeRealm())
+ 	return primary == nil || primary == e
+ }
+ 
+@@ -72,7 +72,7 @@ func (p *Pool) pinLocked(e *entry) {
+ 	if !p.singleAccount {
+ 		return
+ 	}
+-	realm := e.a.Realm()
++	realm := e.a.NativeRealm()
+ 	if p.primary[realm] == e.a.UID {
+ 		return
+ 	}
+@@ -93,7 +93,7 @@ func (p *Pool) singleRealmLocked(realm string) string {
+ 		return "cn"
+ 	}
+ 	for _, e := range p.byUID {
+-		if e.a.Realm() == "cn" {
++		if e.a.NativeRealm() == "cn" {
+ 			return "cn"
+ 		}
+ 	}
+@@ -156,7 +156,7 @@ func (p *Pool) CanDispatch(a *auth.Auth, model string) bool {
+ 		// 当前请求可能已经占用了最后一个租约，不再检查名额。
+ 		return e.dispatchAllowed(now, model)
+ 	}
+-	return p.primaryLocked(a.Realm()) == e && e.healthyForModel(now, model)
++	return p.primaryLocked(a.NativeRealm()) == e && e.healthyForModel(now, model)
+ }
+ 
+ // ReplaceDisconnected 在上游尚未收到请求且本地配置的连接无法建立时，
+@@ -175,13 +175,13 @@ func (p *Pool) ReplaceDisconnected(a *auth.Auth, model string, configured []stri
+ 		return false
+ 	}
+ 	now := time.Now()
+-	src := p.primaryLocked(a.Realm())
++	src := p.primaryLocked(a.NativeRealm())
+ 	if src == nil || src.a != a || src.inFlight.Load() != 1 || !src.healthyForModel(now, model) || src.sessionDeadFails > 0 || src.softStreak > 0 {
+ 		return false
+ 	}
+ 	var next *entry
+ 	for _, e := range p.byUID {
+-		if e.a.Realm() != a.Realm() || !known[e.a.ProxyName] || e.a.ProxyName == a.ProxyName ||
++		if e.a.NativeRealm() != a.NativeRealm() || !known[e.a.ProxyName] || e.a.ProxyName == a.ProxyName ||
+ 			e.sessionDeadFails > 0 || e.softStreak > 0 || !e.healthyForModel(now, model) || e.inFlight.Load() != 0 || !p.creditFloorOKLocked(e) {
+ 			continue
+ 		}
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index d72d69a70708eef69ef52a725c13b44aaf1a2656..e8110ef7ddc07e190c3eb79456f688fbf81a3da4 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -175,7 +175,7 @@ func (p *Pool) TaskCurrent(a *auth.Auth) bool {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
+ 	e := p.selectedLocked(a.UID, a)
+-	return e != nil && !e.disabled && !e.refreshRiskActive(time.Now())
++	return e != nil && a.RealmAllowed() && !e.disabled && !e.refreshRiskActive(time.Now())
+ }
+ 
+ // BalanceQuery 绑定查询发出时的账号对象、登录、计费归属和余额版本。
+@@ -194,7 +194,7 @@ func (p *Pool) BeginBalanceFor(a *auth.Auth) (BalanceQuery, bool) {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
+ 	e := p.selectedLocked(a.UID, a)
+-	if e == nil || e.disabled || e.refreshRiskActive(time.Now()) {
++	if e == nil || !a.RealmAllowed() || e.disabled || e.refreshRiskActive(time.Now()) {
+ 		return BalanceQuery{}, false
+ 	}
+ 	return BalanceQuery{entry: e, account: a, scope: ScopeOf(a), version: e.balanceVersion}, true
+@@ -206,7 +206,7 @@ func (p *Pool) balanceTargetLocked(a *auth.Auth, current func() bool, query Bala
+ 		return nil
+ 	}
+ 	e := p.selectedLocked(a.UID, a, current)
+-	if e == nil || e != query.entry || e.balanceVersion != query.version || !query.scope.Matches(a) ||
++	if e == nil || e != query.entry || e.balanceVersion != query.version || !query.scope.Matches(a) || !a.RealmAllowed() ||
+ 		e.disabled || e.refreshRiskActive(time.Now()) {
+ 		return nil
+ 	}
+@@ -469,7 +469,7 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
+ 	now := time.Now()
+ 	uids := make([]string, 0, len(p.byUID))
+ 	for uid, e := range p.byUID {
+-		if realm != "" && e.a.Realm() != realm {
++		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue
+ 		}
+ 		if !p.permitsLocked(e) || !health(e, now) {
+@@ -497,7 +497,7 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+ 		return nil
+ 	}
+ 	now := time.Now()
+-	if (p.singleAccount && p.primaryLocked(e.a.Realm()) != e) || !e.healthyForModel(now, model) {
++	if (p.singleAccount && p.primaryLocked(e.a.NativeRealm()) != e) || !e.healthyForModel(now, model) {
+ 		return nil
+ 	}
+ 	if p.inFlightFull(e) {
+@@ -526,7 +526,7 @@ func (p *Pool) CountsDetailed() (total, healthy, cooling, disabled, inFlightFull
+ 	return p.countsDetailedForRealm("")
+ }
+ 
+-// CountsDetailedForRealm 同 CountsDetailed，但仅统计 Realm()==realm 的账号；
++// CountsDetailedForRealm 同 CountsDetailed，但仅统计 NativeRealm()==realm 的账号；
+ // realm=="" 退化为全池（现状语义，走同一遍历 helper 避免重复代码）。
+ // 双 realm 共存时供 /status 按域分组暴露 CN/global 各自可用性。
+ func (p *Pool) CountsDetailedForRealm(realm string) (total, healthy, cooling, disabled, inFlightFull int) {
+@@ -539,15 +539,13 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
+ 	defer p.mu.RUnlock()
+ 	now := time.Now()
+ 	for _, e := range p.byUID {
+-		if realm != "" && e.a.Realm() != realm {
++		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue
+ 		}
+ 		total++
+ 		switch {
+-		// 手动停用与自动禁用同归 disabled 计数：对「多少号不参与选号」这个运维
+-		// 问题二者等价，分开会让 total/healthy/cooling/disabled 不闭合。
+-		// 具体是哪一种看 /status 账号级的 manual_disabled/disabled 两位。
+-		case e.disabled || e.manualDisabled:
++		// 按原生版本分组。版本开关只影响当前可调度性，不改变或持久化账号停用状态。
++		case e.disabled || e.manualDisabled || !e.a.RealmAllowed():
+ 			disabled++
+ 		case !e.healthy(now):
+ 			cooling++
+@@ -571,7 +569,7 @@ func (p *Pool) ServableNow() bool {
+ }
+ 
+ // ServableForRealm 报告某 realm 是否可服务：存在至少一个该 realm 的 healthy 且未占满在途名额的账号。
+-// 与 ServableNow 同口径，仅叠加 Realm()==realm 谓词。
++// 与 ServableNow 同口径，仅叠加 NativeRealm()==realm 谓词。
+ // realm=="" 退化为 ServableNow（现状语义）。供 /healthz 按 realm 暴露 CN/global 各自可达性。
+ func (p *Pool) ServableForRealm(realm string) bool {
+ 	return p.servableLocked(realm)
+@@ -585,7 +583,7 @@ func (p *Pool) servableLocked(realm string) bool {
+ 	defer p.mu.RUnlock()
+ 	now := time.Now()
+ 	for _, e := range p.byUID {
+-		if realm != "" && e.a.Realm() != realm {
++		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue
+ 		}
+ 		if p.inFlightFull(e) {
+@@ -629,11 +627,12 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
+ 		RateLimitedModels: p.rateLimitedModelsLocked(e, now),
+ 		// 成本台账（P1-anti-monopoly）：每模型一行（modelCost 内 TTL 未过期的
+ 		// 条目），运维据此自查「为什么总选它」；只读遍历零风险，过期即消失。
+-		ModelCosts:    p.modelCostsStatusLocked(e, now),
+-		Realm:         e.a.Realm(),
+-		Nickname:      e.a.Nickname,
+-		Credits:       e.credits,
+-		CreditReserve: e.a.CreditReserve,
++		ModelCosts:       p.modelCostsStatusLocked(e, now),
++		Realm:            e.a.NativeRealm(),
++		RealmUnavailable: !e.a.RealmAllowed(),
++		Nickname:         e.a.Nickname,
++		Credits:          e.credits,
++		CreditReserve:    e.a.CreditReserve,
+ 		// Cooling 口径含连败降权（degradeUntil）：降权期账号不可选，运维在 /status
+ 		// 应看到它处于非健康态（CoolRemaining 取三截止最远者，与 healthy 或门同口径）。
+ 		Cooling:          now.Before(until) || e.refreshRiskActive(now),
+diff --git a/internal/pool/watch.go b/internal/pool/watch.go
+index 7dcf90e9039f0ae9bc0a97b6cc709f893e51bbb4..65bc3d542fd7c7d996b18c5c877b4dbd2b35a78a 100644
+--- a/internal/pool/watch.go
++++ b/internal/pool/watch.go
+@@ -200,7 +200,7 @@ func (p *Pool) ReviveSession(uid string) (changed, ok bool) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	e := p.selectedLocked(uid, prev, unchanged)
+-	if e == nil || prev.Realm() != current.Realm() {
++	if e == nil || prev.NativeRealm() != current.NativeRealm() {
+ 		return false, false
+ 	}
+ 	if e.disabled && !isReauthReason(e.reason) {
+diff --git a/internal/scheduler/realm_isolation_test.go b/internal/scheduler/realm_isolation_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdea368091fd7a82b09c34a8452d2a854cc9d4ff
+--- /dev/null
++++ b/internal/scheduler/realm_isolation_test.go
+@@ -0,0 +1,55 @@
++package scheduler
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestRegionToggleIsolatesScheduledRequests(t *testing.T) {
++	auth.SetGlobalEnabled(false)
++	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
++	var cnCalls, globalCalls atomic.Int32
++	cn := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
++		cnCalls.Add(1)
++	}))
++	defer cn.Close()
++	gl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		globalCalls.Add(1)
++		if r.URL.Path != "/v2/plugin/auth/token/refresh" {
++			t.Errorf("unexpected task request %s", r.URL.Path)
++		}
++		_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"new","refreshToken":"new-rt","expiresIn":3600}}`))
++	}))
++	defer gl.Close()
++	g := &auth.Auth{UID: "global", Domain: "www.workbuddy.ai", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 1}
++	p := pool.New("")
++	p.Add(g)
++	up := &upstream.Client{HTTP: gl.Client(), GlobalEnabled: true, ChatBaseGlobal: gl.URL, BillingBaseGlobal: gl.URL, ChatBaseCN: cn.URL, BillingBaseCN: cn.URL}
++	s := New(Config{Pool: p, Upstream: up})
++	out, err := s.CheckinAll()
++	s.RunActivityNow()
++	s.RunKeepaliveNow()
++	if err != nil || len(out) != 1 || out[0].Status != CheckinSkipped || out[0].Detail != "account region unavailable" ||
++		cnCalls.Load() != 0 || globalCalls.Load() != 0 {
++		t.Fatalf("inactive region not skipped: %+v err=%v domestic=%d international=%d", out, err, cnCalls.Load(), globalCalls.Load())
++	}
++	auth.SetGlobalEnabled(true)
++	s.RunKeepaliveNow()
++	if g.AccessTokenValue() != "new" || globalCalls.Load() != 1 || cnCalls.Load() != 0 {
++		t.Fatal("reenabled international account did not refresh in its own region")
++	}
++	p.Add(&auth.Auth{UID: "cn", FilePath: "workbuddy-cn.json"})
++	p.Add(&auth.Auth{UID: "other", Domain: "www.workbuddy.ai", FilePath: "workbuddy-global.json"})
++	for _, enabled := range []bool{true, false} {
++		auth.SetGlobalEnabled(enabled)
++		if files := s.taskAccountFiles(); len(files) != 1 || files[0] != "workbuddy-cn.json" {
++			t.Fatalf("domestic-only scripts received wrong target list %v", files)
++		}
++	}
++}
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index 766c7f11434ba3512434146043a44a873163cfa5..8b7badcf8f8f1dbccc870b5450d11f79132eb485 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -544,6 +544,12 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 	}
+ 	for _, st := range statuses {
+ 		oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname}
++		if st.RealmUnavailable {
++			oc.Status, oc.Detail = CheckinSkipped, "account region unavailable"
++			skipN++
++			out = append(out, oc)
++			continue
++		}
+ 		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+ 			oc.Status, oc.Detail = CheckinSkipped, "disabled"
+ 			skipN++
+@@ -726,7 +732,7 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 	count := s.cfg.ActivityReportCount
+ 	first := true
+ 	for _, st := range s.cfg.Pool.List() {
+-		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
++		if st.RealmUnavailable || st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+ 			continue
+ 		}
+ 		a := s.cfg.Pool.AuthByUID(st.UID)
+@@ -749,6 +755,9 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
+ 		ok := 0
+ 		for i := 1; i <= count; i++ {
++			if !s.cfg.Pool.TaskCurrent(a) {
++				break
++			}
+ 			rid := fmt.Sprintf("%s-r%d", cid, i)
+ 			if err := s.cfg.Upstream.ReportChatActivity(a, cid, rid); err != nil {
+ 				log.Printf("activity %s: report %d/%d: %v", logfmt.Label(a.UID, a.Nickname), i, count, err)
+@@ -763,7 +772,7 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 				}
+ 			}
+ 		}
+-		if ok < count {
++		if ok < count || !s.cfg.Pool.TaskCurrent(a) {
+ 			continue // 上报未完成，跳过本账号后续任务
+ 		}
+ 		s.checkActivityStreak(a) // N 条全发满 → 回读 streak 自检（只留结论行）
+@@ -819,7 +828,7 @@ func (s *Scheduler) claimGrowthRewards(a *auth.Auth) {
+ 	// global 新账号 GET /activity/growth/streak 返回 500（实测 sliverkiss）——链上第一步就
+ 	// 拿不到 days，无法挑档；且 streak 500 会每趟刷 WARN 污染日志。结论：证据不足，跳过
+ 	// global（不发起任何领取类调用）。CN 账号无此问题（CN streak 200 days=N）。
+-	if a.IsGlobal() {
++	if !a.RealmAllowed() || a.NativeRealm() != "cn" {
+ 		return
+ 	}
+ 	if s.rewardClaimedToday(a.UID) {
+@@ -1040,7 +1049,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
+ 	}()
+ 	first := true
+ 	for _, st := range s.cfg.Pool.List() {
+-		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
++		if st.RealmUnavailable || st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+ 			skipped++
+ 			continue
+ 		}
+diff --git a/internal/scheduler/school.go b/internal/scheduler/school.go
+index 85e2969eb6895f56954617c971f2d6789d1fe61b..bb6db9f3531e424d08b6e292eada4bd43046f689 100644
+--- a/internal/scheduler/school.go
++++ b/internal/scheduler/school.go
+@@ -121,7 +121,8 @@ func (s *Scheduler) taskAccountFiles() []string {
+ 	var out []string
+ 	for _, st := range s.cfg.Pool.List() {
+ 		a := s.cfg.Pool.AuthByUID(st.UID)
+-		if a == nil || a.SkipTasks {
++		// 两个脚本只接入国内版接口，传参时即按凭据归属隔离。
++		if a == nil || a.SkipTasks || !a.RealmAllowed() || a.NativeRealm() != "cn" {
+ 			continue
+ 		}
+ 		name := strings.TrimSpace(a.FilePath)
+@@ -141,7 +142,7 @@ func (s *Scheduler) RunSchoolNow() { s.runSchool(context.Background()) }
+ func (s *Scheduler) runSchool(ctx context.Context) {
+ 	if s.cfg.Pool != nil {
+ 		for _, account := range s.cfg.Pool.List() {
+-			if s.cfg.Pool.RiskPaused(account.UID) {
++			if account.Realm == "cn" && !account.RealmUnavailable && s.cfg.Pool.RiskPaused(account.UID) {
+ 				log.Printf("scheduled school skipped: token refresh safety pause")
+ 				return
+ 			}
+@@ -169,7 +170,7 @@ func (s *Scheduler) RunCatNow() { s.runCat(context.Background()) }
+ func (s *Scheduler) runCat(ctx context.Context) {
+ 	if s.cfg.Pool != nil {
+ 		for _, account := range s.cfg.Pool.List() {
+-			if s.cfg.Pool.RiskPaused(account.UID) {
++			if account.Realm == "cn" && !account.RealmUnavailable && s.cfg.Pool.RiskPaused(account.UID) {
+ 				log.Printf("scheduled cat skipped: token refresh safety pause")
+ 				return
+ 			}
+diff --git a/internal/server/credit_reserve.go b/internal/server/credit_reserve.go
+index e83c146415b56552d1606106a415cb1ef301b9e3..7b624513fec147ddb3a40b775165d31d623f0615 100644
+--- a/internal/server/credit_reserve.go
++++ b/internal/server/credit_reserve.go
+@@ -75,8 +75,11 @@ func singleChatModel(body []byte, expected string) string {
+ // the result while the billing identity, credentials and reserve still match.
+ func (h *Handler) sameCreditAccount(a *auth.Auth) bool {
+ 	cur := h.cfg.Pool.AuthByUID(a.UID)
++	if !a.RealmAllowed() || !cur.RealmAllowed() {
++		return false
++	}
+ 	return cur == a || (cur != nil && cur.CreditReserve == a.CreditReserve &&
+-		cur.Realm() == a.Realm() && cur.EnterpriseID == a.EnterpriseID &&
++		cur.NativeRealm() == a.NativeRealm() && cur.EnterpriseID == a.EnterpriseID &&
+ 		cur.FilePath == a.FilePath && cur.AccessTokenValue() == a.AccessTokenValue())
+ }
+ 
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 508569d633cadfb5ddad4dfd44c556e66bb7abe8..864f6380b9512a7e878d572ae74eeb2e5c06f972 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -968,7 +968,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		if !single && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+ 			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
+-			if acct == nil || (realm != "" && acct.Realm() != realm) {
++			if acct == nil || (realm != "" && acct.NativeRealm() != realm) {
+ 				acct = nil
+ 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+ 				unbindSticky()
+@@ -1139,7 +1139,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			if single && !routeChanged && i+1 < h.cfg.MaxRotate && status == 0 && r.Context().Err() == nil &&
+ 				trace.notConnected(terr) && h.cfg.Pool.ReplaceDisconnected(acct, bareModel, upstream.RouteNames()) {
+ 				routeChanged = true
+-				realm = acct.Realm()
++				realm = acct.NativeRealm()
+ 				crossMode = ""
+ 				fail(acct.UID)
+ 				lastErr = nil
+diff --git a/internal/server/handler_global_test.go b/internal/server/handler_global_test.go
+index 0b32cf775ef6506712b6cf06233f153350cebc0c..4146024d7a6326db3b57d9a57751e99e21f33588 100644
+--- a/internal/server/handler_global_test.go
++++ b/internal/server/handler_global_test.go
+@@ -167,9 +167,7 @@ func TestChatRealmGlobalAbortedNoGlobalAccount(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChatRealmGlobalDisabledEscapeHatch 逃生门：config GlobalEnabled=false 时，即便默认
+-// 开启（auth.Realm() 判 global 账号），也没有 global 上游可路由，请求回落 CN 路径（200，
+-// 不崩溃、不泄漏 global 凭据）。
++// 国际版关闭时没有可用的国际版上游。不能把原凭据发往国内版路径。
+ func TestChatRealmGlobalDisabledEscapeHatch(t *testing.T) {
+ 	cf := newRealmFake(t)
+ 	cf.up.GlobalEnabled = false
+@@ -181,13 +179,13 @@ func TestChatRealmGlobalDisabledEscapeHatch(t *testing.T) {
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+ 		strings.NewReader(`{"model":"global:gpt-5.4","messages":[{"role":"user","content":"hi"}]}`)))
+-	if rec.Code != http.StatusOK {
+-		t.Fatalf("global disabled escape hatch: code=%d want 200 (routes CN path)", rec.Code)
++	if rec.Code != http.StatusServiceUnavailable {
++		t.Fatalf("global disabled: code=%d want 503", rec.Code)
+ 	}
+ 	cf.mu.Lock()
+ 	gotPath := cf.path
+ 	cf.mu.Unlock()
+-	if gotPath != "/v2/chat/completions" {
+-		t.Errorf("global disabled escape hatch: path=%q want CN /v2/chat/completions", gotPath)
++	if gotPath != "" {
++		t.Errorf("disabled client sent credentials on %q", gotPath)
+ 	}
+ }
+diff --git a/internal/server/images.go b/internal/server/images.go
+index 04ef81e058d55d3c44e061b8bccea5293ce7e061..993985035e4f5fe9245e8c1efd8b4ca8bc146f24 100644
+--- a/internal/server/images.go
++++ b/internal/server/images.go
+@@ -211,12 +211,12 @@ func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model
+ 	}
+ 	if explicitCreditRefusal(ue) {
+ 		h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+-		return h.writeMediaFailure(w, a.Realm(), model, ue)
++		return h.writeMediaFailure(w, a.NativeRealm(), model, ue)
+ 	}
+ 	if ue.Status == http.StatusBadRequest || ue.Status == http.StatusNotFound {
+ 		if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue {
+ 			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+-			return h.writeMediaFailure(w, a.Realm(), model, ue)
++			return h.writeMediaFailure(w, a.NativeRealm(), model, ue)
+ 		}
+ 		if ue.Code == "11158" || upstream.CodeOf(ue.Msg) == "11158" {
+ 			h.cfg.Pool.BlockModelBackoff(a.UID, model, "11158 model not allowed for account type", origin.scope)
+diff --git a/internal/server/probe.go b/internal/server/probe.go
+index 4150e81faf6fd03bd5de951bed896aa06e47c6cf..fbfdb7134c7f7d34f4db779af383ddac1efcccc7 100644
+--- a/internal/server/probe.go
++++ b/internal/server/probe.go
+@@ -175,7 +175,7 @@ func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, t
+ 		}
+ 		tried++
+ 		a := h.cfg.Pool.AuthByUID(uids[(cursor+i)%len(uids)])
+-		if a == nil {
++		if a == nil || !h.cfg.Pool.CanDispatch(a, "") {
+ 			continue
+ 		}
+ 		err := try(a)
+diff --git a/internal/server/realm_isolation_test.go b/internal/server/realm_isolation_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bfab40644750bfb625784860ffe074951236684
+--- /dev/null
++++ b/internal/server/realm_isolation_test.go
+@@ -0,0 +1,70 @@
++package server
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestRealmIsolationAcrossStatusChatAndSearch(t *testing.T) {
++	auth.SetGlobalEnabled(false)
++	t.Cleanup(func() { auth.SetGlobalEnabled(true) })
++	g := &auth.Auth{UID: "global-1", Domain: "www.workbuddy.ai", AccessToken: "international", ExpiresAt: 4102444800}
++	cf := newRealmFake(t)
++	p := testPoolWith(g)
++	h := NewHandler(Config{Pool: p, Upstream: cf.up, GlobalEnabled: true})
++	get := func(path string) *httptest.ResponseRecorder {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
++		return rec
++	}
++	if res := get("/healthz"); res.Code != http.StatusServiceUnavailable {
++		t.Fatalf("health status %d: %s", res.Code, res.Body)
++	}
++	var status struct {
++		Healthy, Disabled int
++		Realms            map[string]map[string]int `json:"realm_totals"`
++		Accounts          []struct {
++			Realm       string
++			Unavailable bool `json:"realm_unavailable"`
++			Disabled    bool
++		}
++	}
++	if err := json.Unmarshal(get("/status").Body.Bytes(), &status); err != nil || status.Healthy != 0 ||
++		status.Disabled != 1 || status.Realms["cn"]["total"] != 0 || status.Realms["global"]["disabled"] != 1 ||
++		len(status.Accounts) != 1 || !status.Accounts[0].Unavailable || status.Accounts[0].Realm != "global" || status.Accounts[0].Disabled {
++		t.Fatalf("incorrect realm status: %+v err=%v", status, err)
++	}
++	for _, model := range []string{"m", "cn:m", "global:m"} {
++		res := postWithReserve(h, policyChat, strings.Replace(reserveChatBody, "glm-5.2", model, 1))
++		if res.Code != http.StatusServiceUnavailable {
++			t.Fatalf("disabled account admitted for model %q: status=%d", model, res.Code)
++		}
++	}
++	if cf.path != "" || cf.authz != "" || len(h.probeCandidates()) != 0 {
++		t.Fatal("disabled account was sent or offered for a task probe")
++	}
++	rec := &searchRecorder{}
++	search := newSearchHandler(newSearchUpstream(t, rec, searchOK), g)
++	for _, body := range []string{`{"query":"test"}`, `{"query":"test","realm":"cn"}`, `{"query":"test","realm":"global"}`} {
++		res := postWithReserve(search, policySearch, body)
++		if res.Code != http.StatusServiceUnavailable || rec.callCount() != 0 {
++			t.Fatalf("search admitted unavailable credential: status=%d calls=%d", res.Code, rec.callCount())
++		}
++	}
++	auth.SetGlobalEnabled(true)
++	if get("/healthz").Code != http.StatusOK {
++		t.Fatal("health did not recover after region was reenabled")
++	}
++	if res := postWithReserve(h, policyChat, reserveChatBody); res.Code != http.StatusServiceUnavailable {
++		t.Fatal("global-only pool incorrectly accepted domestic request")
++	}
++	res := postWithReserve(h, policyChat, strings.Replace(reserveChatBody, "glm-5.2", "global:m", 1))
++	if res.Code != http.StatusOK || cf.authz != "Bearer international" {
++		t.Fatalf("international route did not recover: status=%d", res.Code)
++	}
++}
+diff --git a/internal/server/tool_search_test.go b/internal/server/tool_search_test.go
+index 4e9b85f5f0bd04eb6799c9ff2a0cb4897846779d..6fead91d6141beba260a5b2b5c1991079dcd3d1c 100644
+--- a/internal/server/tool_search_test.go
++++ b/internal/server/tool_search_test.go
+@@ -45,6 +45,7 @@ func newSearchUpstream(t *testing.T, rec *searchRecorder, responses ...string) *
+ 		})},
+ 		ChatBaseCN:            "https://fake.example",
+ 		BillingBaseCN:         "https://fake.example",
++		GlobalEnabled:         true,
+ 		AgentToolBaseOverride: "https://fake.example",
+ 	}
+ }
+diff --git a/internal/server/videos_probe.go b/internal/server/videos_probe.go
+index 398466b3ff7231d6e2c72287add1311ceb5361f7..c6291dc7bd62259159f67851482272de488d4439 100644
+--- a/internal/server/videos_probe.go
++++ b/internal/server/videos_probe.go
+@@ -50,7 +50,7 @@ func (h *Handler) probeVideoTask(ctx context.Context, taskID string) (upstream.V
+ 	if err != nil {
+ 		return upstream.VideoTaskState{}, "", "", err
+ 	}
+-	h.videoLedger.adopt(taskID, a.UID, a.Realm(), "", state.Done(), scope)
++	h.videoLedger.adopt(taskID, a.UID, a.NativeRealm(), "", state.Done(), scope)
+ 	probeAdoptLog(videoProbeConfig.label, taskID, a)
+ 	return state, a.UID, a.Nickname, nil
+ }
+diff --git a/internal/upstream/agenttool_search.go b/internal/upstream/agenttool_search.go
+index f7921f9dcce7105f7aedd7c88d5bf7c4826eaa59..5489d701ce32541a677d414d8b73fb04e60a151f 100644
+--- a/internal/upstream/agenttool_search.go
++++ b/internal/upstream/agenttool_search.go
+@@ -72,7 +72,7 @@ func (c *Client) agentToolSearchBase(a *auth.Auth) string {
+ 	if c.AgentToolBaseOverride != "" {
+ 		return c.AgentToolBaseOverride
+ 	}
+-	if a != nil && a.IsGlobal() {
++	if a != nil && a.NativeRealm() == "global" {
+ 		return AgentToolBaseGlobal
+ 	}
+ 	return AgentToolBaseCN
+@@ -144,6 +144,9 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
+ 
+ 	client, cerr := c.clientFor(a, false) // 非 chat：走账号代理出口 + 120s client 兜底超时
+ 	if cerr != nil {
++		if authError(cerr) {
++			return nil, cerr
++		}
+ 		return nil, searchTransportError()
+ 	}
+ 	resp, err := client.Do(httpReq)
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index b43d860be6a7526802bbc1b2b56fe3d6a9f0ef03..df94e7755a3fb15fa2f86ad923628cb0c697d1be 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -911,8 +911,7 @@ type Client struct {
+ 	BillingBaseGlobal string
+ 
+ 	// GlobalEnabled 是否启用 global realm 路由（config global.enabled，缺省 true）。
+-	// false 即显式逃生门：即使用户 auth 写了 realm=global 也**不**路由到 global base——
+-	// chatBase/billingBase 返回 CN base，路径也走 CN（双保险，与 auth.Realm() 的开关闸呼应）。
++	// 关闭时停止国际版账号的出站请求，凭据归属和目标域不随开关改变。
+ 	GlobalEnabled bool
+ }
+ 
+@@ -943,6 +942,15 @@ func (c *Client) chatHTTP() *http.Client {
+ 	return c.HTTP
+ }
+ 
++// checkAccountRealm 同时检查进程与当前客户端的版本开关。仅返回固定错误，
++// 不泄露身份或线路配置，也不把本地配置问题记为账号认证失败。
++func (c *Client) checkAccountRealm(a *auth.Auth) error {
++	if !a.RealmAllowed() || (!c.GlobalEnabled && a.NativeRealm() == "global") {
++		return &Error{Kind: ErrAuthRealm, Status: http.StatusServiceUnavailable, Msg: authSummary(ErrAuthRealm)}
++	}
++	return nil
++}
++
+ // clientFor 返回该账号出站应使用的 client（issue #210）。
+ //
+ // 未绑线路（ProxyName 为空）→ 走原来的共享 client，行为一字不变。
+@@ -951,6 +959,9 @@ func (c *Client) chatHTTP() *http.Client {
+ func (c *Client) clientFor(a *auth.Auth, chat bool) (*http.Client, error) {
+ 	name := ""
+ 	if a != nil {
++		if err := c.checkAccountRealm(a); err != nil {
++			return nil, err
++		}
+ 		name = strings.TrimSpace(a.ProxyName)
+ 	}
+ 	if name == "" {
+@@ -1004,11 +1015,12 @@ func (c *Client) globalBillingBase() string {
+ // globalOn 报告账号是否路由到 global 上游：GlobalEnabled 开且账号 Realm()==global。
+ // 双保险：config 开关是第一道闸（上游侧），auth.Realm() 的开关闸是第二道（账号侧）。
+ func (c *Client) globalOn(a *auth.Auth) bool {
+-	return c.GlobalEnabled && a != nil && a.Realm() == "global"
++	return c.GlobalEnabled && a != nil && a.NativeRealm() == "global" && a.RealmAllowed()
+ }
+ 
++// 目标域按原始版本选择。即使在准备请求期间切换开关，也不允许改投国内版。
+ func (c *Client) chatBase(a *auth.Auth) string {
+-	if c.globalOn(a) {
++	if a != nil && a.NativeRealm() == "global" {
+ 		return c.globalChatBase()
+ 	}
+ 	return c.ChatBaseCN
+@@ -1103,7 +1115,7 @@ func (c *Client) GlobalEffortSnapshot() (efforts map[string][]string, defaults m
+ }
+ 
+ func (c *Client) billingBase(a *auth.Auth) string {
+-	if c.globalOn(a) {
++	if a != nil && a.NativeRealm() == "global" {
+ 		return c.globalBillingBase()
+ 	}
+ 	return c.BillingBaseCN
+@@ -1471,6 +1483,9 @@ func (c *Client) ChatStreamOnce(ctx context.Context, a *auth.Auth, body []byte,
+ }
+ 
+ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta, once bool) (rc io.ReadCloser, status int, respBody []byte, err error) {
++	if err := c.checkAccountRealm(a); err != nil {
++		return nil, http.StatusServiceUnavailable, nil, err
++	}
+ 	if ctx == nil {
+ 		ctx = context.Background()
+ 	}
+@@ -1509,6 +1524,9 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 	var primaryChannelRaw []byte
+ 	var primaryChannelErr *Error
+ 	for i := 0; i < len(paths); i++ {
++		if err := c.checkAccountRealm(a); err != nil {
++			return nil, http.StatusServiceUnavailable, nil, err
++		}
+ 		path := paths[i]
+ 		url := c.chatBase(a) + path
+ 		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(outBody))
+@@ -1943,6 +1961,9 @@ func generationKind(tags []string) string {
+ // （credits 等字段以 v3 为准），企业端点只补 v3 缺失的模型。/v3 失败（400/网络错/解析
+ // 失败）不拖累企业端点结果——降级为仅企业端点，warn 日志；反之亦然（两路独立容错）。
+ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
++	if err := c.checkAccountRealm(a); err != nil {
++		return nil, err
++	}
+ 	type probeResult struct {
+ 		infos []ModelInfo
+ 		err   error
+@@ -1989,7 +2010,7 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
+ 		return out, nil
+ 	}
+ 	// 按探测账号的 realm 写入对应桶：CN 探测只进 cn 桶，global 同模型名不被污染（C-2）。
+-	c.storeEfforts(a.Realm(), cache, defCache)
++	c.storeEfforts(a.NativeRealm(), cache, defCache)
+ 	return out, nil
+ }
+ 
+@@ -2020,6 +2041,18 @@ func mergeModelInfos(primary, secondary []ModelInfo) []ModelInfo {
+ 	return out
+ }
+ 
++// 目录探测也会带登录凭证，每个端点独立复核版本并使用该账号的绑定线路。
++func (c *Client) doModelRequest(a *auth.Auth, req *http.Request) (*http.Response, error) {
++	client, err := c.clientFor(a, false)
++	if err != nil {
++		if authError(err) {
++			return nil, err
++		}
++		return nil, errors.New("model catalog route is unavailable")
++	}
++	return client.Do(req)
++}
++
+ // fetchEnterpriseModels 单路探测企业模型端点（CN → /console/enterprises/personal/models；
+ // global → /v2/enterprises/personal/models，按 modelsPath 分发）。解析口径：对象形态
+ // agents[cli].models 过滤 + nonChatModel 剔除 + disabled 剔除（既有 FetchModels 逐字保留，
+@@ -2032,7 +2065,7 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
+ 	}
+ 	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+-	resp, err := c.HTTP.Do(req)
++	resp, err := c.doModelRequest(a, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -2127,7 +2160,7 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	resp, err := c.HTTP.Do(req)
++	resp, err := c.doModelRequest(a, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/upstream/console_first_model_missing_test.go b/internal/upstream/console_first_model_missing_test.go
+index 81c0093020aee3dc65e3311e8ab0dc83b3af2f7a..dab62abb8de1312c975afa3f5120c3fe9f4105e2 100644
+--- a/internal/upstream/console_first_model_missing_test.go
++++ b/internal/upstream/console_first_model_missing_test.go
+@@ -37,7 +37,8 @@ func TestChannelBlockedConsoleFirstModelMissingFallsBack(t *testing.T) {
+ 	defer srv.Close()
+ 
+ 	c := New()
+-	c.ChatBaseCN = srv.URL
++	c.GlobalEnabled = true
++	c.ChatBaseGlobal = srv.URL
+ 	// 用 global 账号：只有 global 会因渠道校验把 /console 提前（CN 保持 /v2 优先，
+ 	// 见 0032-console-first-global-only）。分类判定本身与 realm 无关，这里覆盖的是
+ 	// 「/console 排首位时 11102 不能被升级成 model_blocked」，所以仍要能构造出该顺序。
+diff --git a/internal/upstream/global_models.go b/internal/upstream/global_models.go
+index b9e4e91dc63bb91a69996a2d458df00801454eaa..2eef562c0a3eea1311fc83a2d4367dff95e5ba1e 100644
+--- a/internal/upstream/global_models.go
++++ b/internal/upstream/global_models.go
+@@ -343,7 +343,7 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
+ 		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+ 	}
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+-	resp, err := c.HTTP.Do(req)
++	resp, err := c.doModelRequest(a, req)
+ 	if err != nil {
+ 		return nil, nil, nil, nil, err
+ 	}
+diff --git a/internal/upstream/p0_read_error_test.go b/internal/upstream/p0_read_error_test.go
+index bb564b40e299162d0f807a8966fd53a1d073fdc4..7829cb3750bedef3d4750d929e2d1f9d6fc7edf0 100644
+--- a/internal/upstream/p0_read_error_test.go
++++ b/internal/upstream/p0_read_error_test.go
+@@ -130,6 +130,8 @@ func TestGlobalModelsOnceReadError(t *testing.T) {
+ 	c := testClient(func(r *http.Request) (*http.Response, error) {
+ 		return readErrResp(200, `{"code":0,"data":{"models":[{"id":"m`), nil
+ 	})
++	c.GlobalEnabled = true
++	c.ChatBaseGlobal = "http://127.0.0.1"
+ 	_, _, _, _, err := c.globalModelsOnce(globalAuth(), "/v2/enterprises/personal/models")
+ 	if err == nil {
+ 		t.Fatal("want error on probe body read failure, got nil")
+diff --git a/internal/upstream/realm_dispatch_test.go b/internal/upstream/realm_dispatch_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..042a802cebecb1c5ae64de035566bbe30b83d547
+--- /dev/null
++++ b/internal/upstream/realm_dispatch_test.go
+@@ -0,0 +1,111 @@
++package upstream
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++// Both configured hosts and the search override point to local fixtures.
++// A denied account must not reach either side, even for a second model probe.
++func TestRealmGuardsCredentialDispatch(t *testing.T) {
++	var domestic, international atomic.Int32
++	server := func(count *atomic.Int32) *httptest.Server {
++		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			count.Add(1)
++			w.WriteHeader(http.StatusUnauthorized)
++			_, _ = w.Write([]byte(`{"error":"invalid_token"}`))
++		}))
++		t.Cleanup(s.Close)
++		return s
++	}
++	cn, global := server(&domestic), server(&international)
++	c := &Client{
++		HTTP: cn.Client(), ChatHTTP: global.Client(),
++		ChatBaseCN: cn.URL, BillingBaseCN: cn.URL, AgentToolBaseOverride: cn.URL,
++		ChatBaseGlobal: global.URL, BillingBaseGlobal: global.URL,
++	}
++	ctx := context.Background()
++	for _, tc := range []struct {
++		name, declaration string
++		process, client   bool
++	}{
++		{"client disabled", `"realm":"global"`, true, false},
++		{"process disabled", `"realm":"global"`, false, true},
++		{"legacy domain", `"domain":"www.workbuddy.ai"`, false, false},
++		{"conflict", `"realm":"cn","domain":"workbuddy.ai"`, true, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			auth.SetGlobalEnabled(tc.process)
++			defer auth.SetGlobalEnabled(true)
++			c.GlobalEnabled = tc.client
++			a, err := auth.Parse([]byte(fmt.Sprintf(`{"uid":"fixture-user","accessToken":"fixture-at","refreshToken":"fixture-rt",%s}`, tc.declaration)))
++			if err != nil {
++				t.Fatal(err)
++			}
++			for name, run := range map[string]func() error{
++				"chat": func() error {
++					body, _, _, err := c.ChatStream(a, []byte(`{"model":"chat","messages":[]}`), "", ChatMeta{})
++					if body != nil {
++						body.Close()
++					}
++					return err
++				},
++				"image":      func() error { _, err := c.ImageGenerations(a, nil); return err },
++				"edit":       func() error { _, err := c.ImageEdits(a, nil); return err },
++				"video":      func() error { _, err := c.VideoGenerations(a, nil); return err },
++				"task":       func() error { _, err := c.VideoTask(a, "task"); return err },
++				"search":     func() error { _, err := c.AgentToolSearch(ctx, a, AgentToolSearchRequest{Query: "query"}); return err },
++				"activity":   func() error { return c.ReportChatActivity(a, "conversation", "request") },
++				"growth":     func() error { _, err := c.GrowthRewardState(a); return err },
++				"claim":      func() error { _, err := c.ClaimGift(a); return err },
++				"trial":      func() error { _, err := c.ClaimTrial(a); return err },
++				"models":     func() error { _, err := c.FetchModels(a); return err },
++				"v3":         func() error { _, err := c.fetchV3Models(a); return err },
++				"enterprise": func() error { _, err := c.fetchEnterpriseModels(a); return err },
++				"global":     func() error { _, _, _, _, err := c.globalModelsOnce(a, v3ConfigPath); return err },
++			} {
++				t.Run(name, func(t *testing.T) {
++					err := run()
++					var ue *Error
++					if !errors.As(err, &ue) || ue.Kind != ErrAuthRealm || ue.Status != 503 || strings.Contains(err.Error(), "fixture-") {
++						t.Fatalf("expected a local region error, got %v", err)
++					}
++				})
++			}
++			if len(c.FetchGlobalModels(a)) != 0 || domestic.Load() != 0 || international.Load() != 0 {
++				t.Fatalf("disabled credentials dispatched: domestic=%d international=%d", domestic.Load(), international.Load())
++			}
++		})
++	}
++	// Re-enable only the isolated test client. Both versions still use their
++	// own configured hosts, including both concurrent model catalog requests.
++	c.GlobalEnabled = true
++	for _, a := range []*auth.Auth{{AccessToken: "fixture-at", UID: "local"}, globalAcct()} {
++		_, _ = c.FetchModels(a)
++		_, _ = c.ImageGenerations(a, nil)
++	}
++	if domestic.Load() != 3 || international.Load() != 3 {
++		t.Fatalf("unexpected compatible dispatch: domestic=%d international=%d", domestic.Load(), international.Load())
++	}
++}
++
++func TestModelDiscoveryCannotIgnoreAnUnavailableAccountRoute(t *testing.T) {
++	var calls atomic.Int32
++	c := testClient(func(*http.Request) (*http.Response, error) {
++		calls.Add(1)
++		return jsonResp(200, `{"code":0,"data":{}}`), nil
++	})
++	a := &auth.Auth{UID: "fixture-user", AccessToken: "fixture-at", ProxyName: "unconfigured-fixture-route"}
++	_, err := c.FetchModels(a)
++	if err == nil || strings.Contains(err.Error(), "fixture") || calls.Load() != 0 {
++		t.Fatal("model request ignored the account route or disclosed its configuration")
++	}
++}
+diff --git a/internal/upstream/refresh_response.go b/internal/upstream/refresh_response.go
+index b30b2cb96d3b6477e8d76e94add2ae6e077fbd28..d6a8103ee1113b7dfa01066e8888c0013aec4881 100644
+--- a/internal/upstream/refresh_response.go
++++ b/internal/upstream/refresh_response.go
+@@ -4,7 +4,6 @@ import (
+ 	"bytes"
+ 	"encoding/json"
+ 	"errors"
+-	"net/http"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -15,15 +14,10 @@ import (
+ // A disabled international route must never fall back to the domestic
+ // refresh endpoint. Choose once from the credential's original region.
+ func (c *Client) refreshBase(snapshot *auth.Auth) (string, error) {
+-	native := snapshot.NativeRealm()
+-	if declared := snapshot.RealmStored(); (declared != "" && declared != native) ||
+-		(native == "global" && !c.globalOn(snapshot)) {
+-		return "", &Error{Kind: ErrAuthRealm, Status: http.StatusServiceUnavailable, Msg: authSummary(ErrAuthRealm)}
++	if err := c.checkAccountRealm(snapshot); err != nil {
++		return "", err
+ 	}
+-	if native == "global" {
+-		return c.globalChatBase(), nil
+-	}
+-	return c.ChatBaseCN, nil
++	return c.chatBase(snapshot), nil
+ }
+ 
+ type refreshTokens struct {
+diff --git a/internal/upstream/trial.go b/internal/upstream/trial.go
+index 5f0ce8691b436e9fc332612586fa19b1f1a9cf95..330a450af1315d697e6e66e036d183317690ccd8 100644
+--- a/internal/upstream/trial.go
++++ b/internal/upstream/trial.go
+@@ -24,7 +24,7 @@ var trialAlreadyMarkers = []string{"code=14051", `"code":14051`}
+ // 非 global → 直接报错（工具层还会再拦一道，这里是客户端侧防线）。
+ // 返回 claimed：true=成功新领；false=已领过（幂等，不算失败）。
+ func (c *Client) ClaimTrial(a *auth.Auth) (claimed bool, err error) {
+-	if a == nil || a.Realm() != "global" {
++	if a == nil || a.NativeRealm() != "global" {
+ 		return false, fmt.Errorf("claim trial: only global accounts")
+ 	}
+ 	_, err = c.billingJSON(a, http.MethodPost, trialPath, nil)

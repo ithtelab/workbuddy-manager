@@ -27,6 +27,7 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         self.patch(db, 'checkin_done_since', return_value={'done': 1})
         self.patch(accounts, '_group', side_effect=lambda group: {'dir': self.root / str(group)})
         self.patch(accounts, '_require_dir', side_effect=lambda group: group['dir'])
+        self.read_account_file = accounts.wb2api.read_account_file
         self.patch(accounts.wb2api, 'read_account_file', side_effect=self.raw)
 
     def patch(self, obj, name, *args, **kwargs):
@@ -58,7 +59,8 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
             self.events.append(('request', payload['uid']))
             return 0, 'ok'
         self.patch(accounts, '_checkin_with_retry', side_effect=checkin)
-        self.patch(dailyplan, 'get_plan', return_value={'checkin': {'hour': 9}})
+        self.patch(dailyplan, 'get_plan', return_value={'checkin': {'hour': 9, 'enabled': True}})
+        self.patch(dailyplan.upstreamsvc, 'get_upstream', return_value={'enabled': True})
         self.patch(dailyplan, 'is_due', side_effect=lambda task, plan: task == 'checkin')
         mark = self.patch(dailyplan, 'mark_ran')
         async def sleep(delay):
@@ -77,9 +79,8 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         self.patch(accounts.wb2api, 'list_auth_accounts', return_value=[self.fixture(n) for n in ('one', 'two')])
         async def status(auth, realm):
             self.events.append(('status', auth['uid']))
-            return True, {'already': auth['uid'] == 'one'}, ''
+            return True, {'claimed': auth['uid'] == 'one'}, ''
         self.patch(accounts.tencent, 'compensation_status', side_effect=status)
-        self.patch(accounts.tencent, 'compensation_already_claimed', side_effect=lambda data: data['already'])
         claim = self.patch(accounts.tencent, 'claim_compensation', new=mock.AsyncMock(return_value=('claimed', 10, 'ok')))
         self.patch(taskpacing.asyncio, 'sleep', side_effect=self.sleep)
         self.patch(taskpacing.random, 'randint', return_value=42)
@@ -209,7 +210,8 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
             self.events.append(('start', kwargs['group_name']))
             return True, ''
         self.patch(taskrun, 'start_async', side_effect=start)
-        self.patch(taskrun, 'wait_idle', new=mock.AsyncMock(return_value=True))
+        self.patch(dailyplan, 'get_plan', return_value={'claim': {'hour': 10, 'enabled': True}})
+        self.patch(taskrun, 'wait_result', new=mock.AsyncMock(return_value=(True, '已完成')))
         self.patch(taskpacing.asyncio, 'sleep', side_effect=self.sleep)
         self.patch(taskpacing.random, 'randint', return_value=42)
         with taskpacing.scheduled_execution(): await dailyplan.run_task('claim')
@@ -222,20 +224,25 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         self.patch(taskrun, '_script_path', return_value=self.root / 'task_runner.py')
         self.stack.enter_context(mock.patch.dict(taskrun._state, {'running': False}))
         captured = []
-        async def start(*args): captured.append(taskrun.build_command('claim', 'ALL'))
+        async def start(*args, **kwargs):
+            self.assertTrue(kwargs['current']())
+            captured.append(taskrun.build_command('claim', 'ALL'))
         self.patch(taskrun, 'start_async', side_effect=start)
         self.patch(taskrun.asyncio, 'sleep', side_effect=asyncio.CancelledError)
         with self.assertRaises(asyncio.CancelledError): await taskrun._claim_loop()
         self.assertEqual(captured[0][-4:], ['--account-delay-min', '30', '--account-delay-max', '120'])
 
     async def test_token_renewal_loop_spaces_only_due_accounts(self):
-        fixtures = [(None, {'file': name, 'expires_at': expires, 'disabled_by_panel': disabled})
+        self.patch(renew.wb2api, 'read_account_file', new=self.read_account_file)
+        fixtures = [(self.root, {'file': f'workbuddy-{name}.json', 'expires_at': expires,
+                                 'disabled_by_panel': disabled})
                     for name, expires, disabled in [('one', 1, False), ('skip', 1, True),
                                                      ('later', 9999999999, False), ('two', 1, False)]]
         self.patch(renew, '_iter_accounts', return_value=fixtures)
-        self.patch(renew.wb2api, 'read_account_file', side_effect=lambda name, *_: {
-            'account': {'uid': name}, 'auth': {'refreshToken': 'test', 'expiresAt': 1},
-        })
+        for uid in ('one', 'two'):
+            raw = self.raw(uid)
+            raw['auth']['expiresAt'] = 1
+            (self.root / f'workbuddy-{uid}.json').write_text(json.dumps(raw), encoding='utf-8')
         async def refresh(payload):
             self.events.append(('refresh', payload['uid']))
             return True, '', {}
@@ -266,30 +273,35 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         reads = 0
         async def read(awaitable, timeout):
             nonlocal reads
+            if timeout != 5:
+                return await awaitable
             await awaitable
             reads += 1
             if reads == 1: raise asyncio.TimeoutError
             return b''
         self.patch(taskrun.asyncio, 'wait_for', side_effect=read)
-        # `taskrun.time` 是**全局** time 模块：这里打的桩会影响同一进程里所有
-        # 调用 time.time() 的代码（db 清理、账号风控记账等）。用可迭代 + 兜底
-        # 的最后值，避免其他模块多调一次就耗尽 side_effect（StopIteration）。
-        clock = iter([0, 0, 400, 400, 401])
-        self.patch(taskrun.time, 'time', side_effect=lambda: next(clock, 401))
+        # 只替换脚本模块的计时，事件循环和数据库仍用真实的单调时钟。
+        clock = self.patch(taskrun, 'time', new=mock.Mock(wraps=time))
+        clock.monotonic.side_effect = [0, 400]
         with taskpacing.scheduled_execution(): await taskrun._run(['python', 'script'], 'claim', 'ALL')
         self.assertFalse(taskrun._state['timed_out'])
         proc.kill.assert_not_called()
         self.assertEqual(taskrun._state['exit_code'], 0)
 
     async def test_forced_token_plan_also_uses_scheduled_context(self):
+        self.patch(renew.wb2api, 'read_account_file', new=self.read_account_file)
         ordinary = mock.AsyncMock(return_value={'renewed': 0, 'failed': 0})
         self.patch(renew, 'renew_once', new=ordinary)
         self.patch(renew, 'get_plan', return_value={'interval_days': 3, 'hour': 9})
         self.patch(renew, 'plan_is_due', return_value=True)
         self.patch(renew, 'mark_plan_ran')
         self.patch(renew, '_record_plan')
-        self.patch(renew, '_iter_accounts', return_value=[(None, self.fixture(n)) for n in ('one', 'two')])
-        self.patch(renew.wb2api, 'read_account_file', side_effect=self.raw)
+        fixtures = []
+        for uid in ('one', 'two'):
+            name = f'workbuddy-{uid}.json'
+            (self.root / name).write_text(json.dumps(self.raw(uid)), encoding='utf-8')
+            fixtures.append((self.root, {**self.fixture(uid), 'file': name}))
+        self.patch(renew, '_iter_accounts', return_value=fixtures)
         async def refresh(payload):
             self.events.append(('refresh', payload['uid']))
             return True, '', {}

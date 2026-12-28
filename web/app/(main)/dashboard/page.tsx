@@ -57,6 +57,7 @@ import {
   degradedCount,
   groupCreditKey,
   interleave,
+  isRealmUnavailable,
   poolTotals,
   partitionCredits,
   sessionInvalid,
@@ -390,11 +391,11 @@ export default function DashboardPage() {
   const {availability, statusBadges} = useMemo(() => {
     const counts: Record<AvailabilityTier, number> = {
       disabled: 0, disabledByPanel: 0, manualDisabled: 0, needsRelogin: 0, riskPaused: 0,
-      creditRestricted: 0, expired: 0, unknown: 0, cooling: 0,
+      realmUnavailable: 0, creditRestricted: 0, expired: 0, unknown: 0, cooling: 0,
       neverSucceeded: 0, notLoaded: 0, online: 0,
     };
     const order: AvailabilityTier[] = [
-      'online', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled',
+      'online', 'realmUnavailable', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled',
       'creditRestricted', 'riskPaused', 'expired', 'unknown', 'manualDisabled', 'disabledByPanel',
     ];
     const badges = new Map<string, {tier: AvailabilityTier; label: string; title: string | null; count: number}>();
@@ -427,19 +428,20 @@ export default function DashboardPage() {
    *     不需要「处理」，计进去会让卡片一直提示「N 个不可用」而用户其实已经
    *     处理完了（两种机制同属这一类，只是实现不同）。
    */
-  const unusable = availability.notLoaded + availability.disabled
+  const unusable = availability.realmUnavailable + availability.notLoaded + availability.disabled
     + availability.neverSucceeded + availability.cooling
     + availability.needsRelogin + availability.riskPaused + availability.creditRestricted;
 
   // 「需重登」的 JWT 往往还没过期，但账号实际已不可用：不能算进有效账号，
   // 否则卡片会显示「全部正常」而同一页快照标着「需重登」。
-  const valid = scoped.filter(
+  const routable = scoped.filter((a) => !isRealmUnavailable(a));
+  const valid = routable.filter(
     (a) => a.expires_at > 0 && !a.is_expired && !sessionInvalid(a),
   ).length;
-  const unknownExpiry = scoped.filter((a) => !(a.expires_at > 0) && !sessionInvalid(a)).length;
+  const unknownExpiry = routable.filter((a) => !(a.expires_at > 0) && !sessionInvalid(a)).length;
   const abnormal = scoped.length - valid - unknownExpiry;
   const validTone = unusable || abnormal ? 'warning' : unknownExpiry || availability.unknown ? 'neutral' : 'success';
-  const expiring = scoped.filter((a) =>
+  const expiring = routable.filter((a) =>
     !sessionInvalid(a) && a.remain_seconds > 0 && a.remain_seconds < 3600).length;
   // 积分余额合计（仅统计已同步到的账号）
   const creditTotals = useMemo(() => partitionCredits(scoped, liveCredits), [scoped, liveCredits]);
@@ -1041,6 +1043,9 @@ export default function DashboardPage() {
                       {statusLabel}
                     </span>
                   </div>
+                  {tier === 'realmUnavailable' && (
+                    <p className="mt-1 text-xs text-muted-foreground">{t('accounts.realmUnavailableTitle')}</p>
+                  )}
                   {/* 备注单独一行（#528）：第一行已经挤了昵称 + 分组 + 状态，
                       再塞会把昵称压没；无备注也显式写出来，避免看起来像渲染失败。 */}
                   <div
@@ -1124,10 +1129,12 @@ function UpstreamBlock({
     );
   }
   const pool = poolTotals(up, realm);
+  const editionAccounts = slice.accounts.filter((a) => (a.realm ?? 'cn') === realm);
+  const unavailable = editionAccounts.length > 0 && editionAccounts.every(isRealmUnavailable);
   const rows: [string, string | number][] = [
     // 账号类计数按当前版本（上游 realm_totals）；粘性会话与 Redis
     // 无版本之分，保持全局
-    [t('dashboard.healthyAccounts'), pool.known ? pool.healthy : '—'],
+    [t('dashboard.healthyAccounts'), unavailable ? 0 : pool.known ? pool.healthy : '—'],
     [t('dashboard.cooling'), pool.known ? pool.cooling : '—'],
     [t('dashboard.degraded'), pool.known ? degradedCount(slice, realm) : '—'],
     [t('dashboard.disabled'), pool.known ? pool.disabled : '—'],
@@ -1150,7 +1157,7 @@ function UpstreamBlock({
           </Badge>
         )}
       </div>
-      <SingleAccountSummary upstream={up} realm={realm} expected={slice.localSingle} />
+      {!unavailable && <SingleAccountSummary upstream={up} realm={realm} expected={slice.localSingle} />}
       {rows.map(([k, v]) => (
         <div key={k} className="flex items-center justify-between text-xs">
           <span className="text-muted-foreground">{k}</span>

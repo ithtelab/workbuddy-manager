@@ -12,6 +12,8 @@ from urllib.request import parse_http_list
 
 
 AUTH_MESSAGES = {
+    'auth_gateway_unavailable': '上游认证网关暂时不可用，请稍后再试。',
+    'auth_realm_unavailable': '账号所属版本已关闭或与配置不一致，请检查版本设置。',
     'token_revoked': '上游已撤销账号凭证，请在管理端重新登录。',
     'token_expired': '上游账号凭证已过期，请在管理端检查续期或重新登录。',
     'account_restricted': '上游账号访问受限，请在官方客户端核实账号状态。',
@@ -101,7 +103,7 @@ def _bearer_signal(headers) -> str:
 def _auth_fields(obj: dict, codes: set[str], messages: list[str]) -> None:
     for key in ('code', 'errCode', 'error_code'):
         code = obj.get(key)
-        if isinstance(code, (str, int)):
+        if type(code) in (str, int):
             codes.add(str(code).strip().casefold())
     for key in ('message', 'msg', 'error_description', 'displayMsg', 'displayTips'):
         val = obj.get(key)
@@ -110,10 +112,13 @@ def _auth_fields(obj: dict, codes: set[str], messages: list[str]) -> None:
                 messages.append(item[:2048].casefold())
 
 
-def auth_signal(status: int, text: str, headers=None) -> str:
-    """只读明确的错误信封。普通 401、代理拒绝及暂时故障均不足以断言凭证失效。"""
+def auth_signal(status: int, text: str | bytes, headers=None) -> str:
+    """区分凭据拒绝与认证网关故障。后者只终止本次请求，不写入账号状态。"""
     if status not in (200, 400, 401, 403):
         return ''
+    if isinstance(text, bytes):
+        text = text.decode('utf-8', errors='replace')
+    text = (text or '').lstrip('\ufeff \t\r\n')
     try:
         obj = json.loads(text)
     except (TypeError, ValueError, RecursionError):
@@ -124,21 +129,30 @@ def auth_signal(status: int, text: str, headers=None) -> str:
         _auth_fields(obj, codes, messages)
         error = obj.get('error')
         # 成功响应的 data、请求 ID 和模型输出不应触发认证告警。
-        failed = bool(codes - {'', '0', '200', 'ok', 'success'} or error)
+        failed = bool(codes - {'', '0', '200', 'ok', 'success'}
+                      or (error and not isinstance(error, list)) or obj.get('success') is False)
         if status == 200 and not failed:
             return ''
         if isinstance(error, str):
             codes.add(error.strip().casefold())
             messages.append(error[:2048].casefold())
-        if failed:
-            for source in (error, obj.get('data'), obj.get('extError'),
-                           error.get('data') if isinstance(error, dict) else None):
-                if isinstance(source, dict):
-                    _auth_fields(source, codes, messages)
+        if obj.get('externalRevocation') is True:
+            codes.add('token_revoked')
+        for source in (error, obj.get('data'), obj.get('extError'),
+                       error.get('data') if isinstance(error, dict) else None):
+            if isinstance(source, dict):
+                _auth_fields(source, codes, messages)
+                if source.get('externalRevocation') is True:
+                    codes.add('token_revoked')
     elif status == 200:
         return ''
-    elif not (text or '').lstrip().startswith(('{', '[')):
-        messages.append((text or '')[:2048].casefold())
+    elif not text.startswith(('{', '[')):
+        plain = text[:65536].casefold()
+        if (status == 401 and plain.startswith(('<html', '<!doctype html')) and '<html' in plain
+                and any(marker in plain for marker in ('openresty', 'apisix', 'authorization required'))):
+            # 错误页可包含回显文本，仅信任头中明确的凭据拒绝。
+            return _bearer_signal(headers) or 'auth_gateway_unavailable'
+        messages.append(plain[:2048])
     message = '\n'.join(messages)
     if ('account_restricted' in codes
             or ('11140' in codes and any(marker in message for marker in (

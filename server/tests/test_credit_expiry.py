@@ -213,7 +213,7 @@ class FetchCreditsExpiriesTest(unittest.TestCase):
             async def __aexit__(self, *a):
                 return False
 
-            async def post(self, url, json=None, headers=None):
+            async def post(self, url, json=None, headers=None, **kwargs):
                 return _Resp()
 
         from server import config

@@ -62,6 +62,8 @@ class _Client:
 
     async def post(self, url: str, **kw) -> _Resp:
         self.calls.append((url, kw))
+        if url.endswith('/checkin-activity-status'):
+            return _Resp({'code': 0, 'data': {'active': True, 'todayCheckedIn': False}})
         return _Resp(self.payload)
 
 
@@ -76,8 +78,9 @@ class GlobalCheckinRequestTest(unittest.TestCase):
     def test_global_checkin_matches_captured_request(self) -> None:
         code, message, client = self._run()
         self.assertEqual((code, message), (0, '签到成功'))
-        self.assertEqual(len(client.calls), 1)
-        url, kw = client.calls[0]
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(client.calls[0][0], 'https://www.workbuddy.ai/billing/meter/checkin-activity-status')
+        url, kw = client.calls[1]
         self.assertEqual(url, 'https://www.workbuddy.ai/v2/billing/meter/daily-checkin')
         self.assertEqual(kw['json'], {}, '抓包请求体是空 JSON 对象 {}')
 

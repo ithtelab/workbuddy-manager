@@ -28,6 +28,43 @@ from server.services import realm, tencent  # noqa: E402
 
 
 class RealmDetectTest(unittest.TestCase):
+    def test_legacy_region_and_timestamp_units_are_consistent(self) -> None:
+        from server.routers.accounts import _uploaded_account
+        from server.services import grouppool, wb2api
+
+        for outer, inner, want in ((' GLOBAL ', '', 'global'), ('', 'global', 'global'),
+                                    ('cn', ' CN ', 'cn'), ('', '', 'cn')):
+            raw = {'realm': outer, 'account': {'uid': 'fixture'},
+                   'auth': {'realm': inner, 'accessToken': 'at', 'expiresAt': 1800000000999}}
+            with self.subTest(outer=outer, inner=inner), mock.patch.object(realm, 'global_enabled', return_value=True):
+                item = grouppool._parse_group_account(Path('workbuddy-example.json'), raw)
+                self.assertEqual(item['realm'], want)
+                self.assertEqual(item['expires_at'], 1800000000)
+                self.assertEqual(_uploaded_account(raw, 'example.json')['expires_at'], 1800000000)
+        self.assertEqual(wb2api.account_expiry(2**63 - 1), 0)
+        self.assertEqual(wb2api.account_expiry('1800000000123'), 1800000000)
+        self.assertEqual(wb2api.account_expiry(1800000000), 1800000000)
+
+    def test_conflicting_region_is_not_dispatched_or_imported(self) -> None:
+        from server.routers.accounts import _uploaded_account
+        from server.services import grouppool, wb2api
+
+        raw = {'realm': 'cn', 'account': {'uid': 'fixture'},
+               'auth': {'realm': 'global', 'accessToken': 'at', 'refreshToken': 'rt'}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'workbuddy-example.json'
+            path.write_text(json.dumps(raw), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                wb2api.read_account_file(path.name, path.parent)
+            with self.assertRaises(ValueError):
+                _uploaded_account(raw, path.name)
+            self.assertIsNone(grouppool._parse_group_account(path, raw))
+            self.assertFalse(tencent.same_credentials(raw, {
+                'uid': 'fixture', 'realm': 'cn', 'access_token': 'at', 'refresh_token': 'rt'}))
+            raw.pop('realm')
+            with mock.patch.object(realm, 'global_enabled', return_value=False):
+                self.assertIsNone(grouppool._parse_group_account(path, raw))
+
     def test_explicit_field_wins(self) -> None:
         self.assertEqual(realm.resolve_realm('global', 'www.codebuddy.cn'), 'global')
         self.assertEqual(realm.resolve_realm('cn', 'www.workbuddy.ai'), 'cn')
@@ -69,6 +106,12 @@ class EndpointTest(unittest.TestCase):
         self.assertEqual(realm.billing_base('cn'), 'https://www.codebuddy.cn')
         self.assertEqual(realm.billing_base('global'), 'https://www.workbuddy.ai')
 
+    def test_status_uses_one_path_per_realm(self) -> None:
+        self.assertEqual(realm.billing_paths('cn', 'checkin-activity-status'),
+                         ['/v2/billing/meter/checkin-activity-status'])
+        self.assertEqual(realm.billing_paths('global', 'checkin-activity-status'),
+                         ['/billing/meter/checkin-activity-status'])
+
     def test_chat_paths(self) -> None:
         """`/v2` 仍是**主路径**，`/console` 只在渠道校验时兜底（2026-10-17）。
 
@@ -93,13 +136,11 @@ class EndpointTest(unittest.TestCase):
             self.assertEqual(paths[1:], ['/console/chat/completions'],
                              '兜底路径要存在且只有它一条，与上游 chatPaths 同序')
 
-    def test_billing_path_order_is_reversed(self) -> None:
-        """余额路径仍按上游旧口径；签到两边都以抓包确认的 /v2 为首选。"""
+    def test_personal_summary_uses_one_path_per_realm(self) -> None:
         self.assertEqual(realm.billing_paths('cn', 'user-resource'),
-                         ['/v2/billing/meter/get-user-resource'])
+                         ['/billing/meter/get-user-resource-summary'])
         self.assertEqual(realm.billing_paths('global', 'user-resource'),
-                         ['/billing/meter/get-user-resource',
-                          '/v2/billing/meter/get-user-resource'])
+                         ['/billing/meter/get-user-resource-summary'])
         self.assertEqual(realm.billing_paths('cn', 'daily-checkin'),
                          ['/v2/billing/meter/daily-checkin'])
         self.assertEqual(realm.billing_paths('global', 'daily-checkin'),
@@ -194,6 +235,8 @@ class CheckinSupportTest(unittest.TestCase):
         class FakeResp:
             status_code = 200
             def json(self):
+                if calls[-1][0].endswith('/checkin-activity-status'):
+                    return {'code': 200, 'data': {'active': True, 'todayCheckedIn': False}}
                 return {'code': 0, 'msg': 'OK', 'data': {'credit': 25}}
 
         class FakeClient:
@@ -209,8 +252,9 @@ class CheckinSupportTest(unittest.TestCase):
             code, msg = asyncio.run(tencent.checkin(
                 {'access_token': 'tok', 'uid': 'g1', 'domain': 'www.workbuddy.ai'}, 'global'))
         self.assertEqual(code, 0, msg)
-        self.assertEqual(len(calls), 1)
-        url, kw = calls[0]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], 'https://www.workbuddy.ai/billing/meter/checkin-activity-status')
+        url, kw = calls[1]
         self.assertEqual(url, 'https://www.workbuddy.ai/v2/billing/meter/daily-checkin')
         self.assertEqual(kw['json'], {})
 

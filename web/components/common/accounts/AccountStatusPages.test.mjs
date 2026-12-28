@@ -25,7 +25,11 @@ const sources = {
   '@/lib/async-state': compile('lib/async-state.ts'),
   '@/lib/use-async-data': compile('lib/use-async-data.ts'),
   '@/lib/format': compile('lib/format.ts'),
+  '@/lib/probe-batches': compile('lib/probe-batches.ts'),
+  '@/components/common/accounts/ModelProbeDialog': compile('components/common/accounts/ModelProbeDialog.tsx'),
   '@/components/common/settings/SingleAccountField': compile('components/common/settings/SingleAccountField.tsx'),
+  '@/components/common/accounts/CheckinStatusButton': compile('components/common/accounts/CheckinStatusButton.tsx'),
+  '@/components/common/accounts/OfficialUsageButton': compile('components/common/accounts/OfficialUsageButton.tsx'),
   accounts: compile('app/(main)/accounts/page.tsx'),
   dashboard: compile('app/(main)/dashboard/page.tsx'),
 };
@@ -60,28 +64,32 @@ async function mount(t, page, services) {
   });
 
   let heartbeat;
-  const tr = key => key;
+  const tr = (key, params) => key === 'officialUsage.partial' ? key + ' ' + params.count : key;
   const none = () => null;
   const box = ({children}) => children;
   const blank = new Proxy({}, {get: () => none});
+  const popover = React.createContext(null);
   const modules = {
     react: React, 'react/jsx-runtime': runtime, 'next/link': {default: box}, 'lucide-react': blank,
     '@/lib/i18n/provider': {useI18n: () => ({locale: 'en', t: tr, tp: tr}), useT: () => tr},
     '@/lib/i18n': {t: tr, intlLocale: () => 'en'},
     '@/lib/use-heartbeat': {useHeartbeat: fn => { heartbeat = fn; }},
-    '@/lib/auth-context': {useAuth: () => ({isAdmin: true})},
-    '@/lib/realm-context': {useRealm: () => ({realm: 'cn', label: 'CN'})},
+    '@/lib/auth-context': {useAuth: () => ({isAdmin: services.isAdmin ?? true})},
+    '@/lib/realm-context': {useRealm: () => ({realm: services.realm ?? 'cn', label: 'CN'})},
     '@/lib/account-status': accountStatus, '@/lib/account-list': accountList, '@/lib/display-prefs': display,
     '@/lib/dashboard-credits': expiry, '@/lib/desktop-switch': desktop, '@/lib/credits-flow-chart': flow,
     '@/lib/toast': {notify: blank}, '@/lib/utils': {cn: (...args) => args.filter(Boolean).join(' ')},
     '@/lib/api': {
       accountApi: {
         list: services.list, refreshCredits: services.credits, order: async () => ({order: []}),
-        checkin: services.checkin, refresh: services.refresh, setDisabled: services.setDisabled,
+        checkin: services.checkin, checkinStatus: services.checkinStatus,
+        officialUsage: services.officialUsage, probeModels: services.probeModels,
+        refresh: services.refresh, setDisabled: services.setDisabled,
         desktopStatus: async () => ({ok: false}), adminApiStatus: async () => ({enabled: true}),
         proxies: async () => ({routes: []}),
       },
       errText: e => e.message, upstreamApi: {status: services.status},
+      modelApi: {catalog: async () => ({models: [{id: 'model-A'}]})},
       upstreamsApi: {list: async () => ({items: services.groups ?? []})},
       statsApi: {summary: async () => ({}), daily: async () => [], creditsFlow: async () => ({})},
     },
@@ -89,9 +97,22 @@ async function mount(t, page, services) {
       AddAccountDialog: ({open, target, onSuccess}) => open
         ? h('button', {id: 'login', onClick: () => onSuccess(target.uid)}, target?.uid) : null,
     },
+    '@/components/common/layout/PageHeader': {PageHeader: ({actions}) => services.showActions ? actions : null},
+    '@/components/animate-ui/radix/dialog': {
+      Dialog: box, DialogContent: 'section', DialogHeader: box, DialogFooter: box, DialogTitle: box, DialogDescription: box,
+    },
     '@/components/common/layout/StatCard': {StatCard: ({label, value}) => h('div', {'data-stat': label}, value)},
     '@/components/common/states/LoadError': {LoadError: ({message}) => h('p', null, message)},
-    '@/components/ui/button': {Button: ({children, title, disabled, onClick}) => h('button', {title, disabled, onClick}, children)},
+    '@/components/ui/button': {Button: ({children, title, disabled, onClick, 'aria-label': label}) =>
+      h('button', {title, disabled, onClick, 'aria-label': label}, children)},
+    '@/components/ui/popover': {
+      Popover: ({children, ...value}) => h(popover.Provider, {value}, children),
+      PopoverTrigger: ({children}) => {
+        const {open, onOpenChange} = React.useContext(popover);
+        return React.cloneElement(children, {onClick: () => onOpenChange(!open)});
+      },
+      PopoverContent: ({children}) => React.useContext(popover).open ? h('aside', null, children) : null,
+    },
     '@/components/ui/badge': {Badge: 'span'},
     '@/components/ui/table': {
       Table: 'table', TableHeader: 'thead', TableBody: 'tbody', TableRow: 'tr', TableCell: 'td', TableHead: 'th',
@@ -102,6 +123,327 @@ async function mount(t, page, services) {
   await act(async () => root.render(h(React.StrictMode, null, h(modules[page].default))));
   return () => act(async () => heartbeat());
 }
+
+const checkinServices = {
+  list: async () => ({accounts: [{...account, checkin_today: 1770000000}]}),
+  credits: async () => credit(22), status: async () => status,
+};
+const statusButton = () => document.querySelector('tbody [title="checkinStatus.query"]');
+const inspect = () => act(async () => statusButton().click());
+const statusText = () => document.querySelector('aside [role="status"]')?.textContent;
+const recheck = () => act(async () => [...document.querySelectorAll('aside button')]
+  .find(button => button.textContent === 'common.refresh').click());
+
+const usageButton = () => document.querySelector('tbody [title="officialUsage.query"]');
+const openUsage = () => act(async () => usageButton().click());
+const closeUsage = () => act(async () => document.querySelector('aside [aria-label="common.close"]').click());
+const usage = {
+  ok: true, code: 0, day: '2026-12-28', total: 17, sampled: 17, credits: 0.00000001, complete: true, cached: false,
+};
+
+test('official usage sends only a cancellable, encoded GET to the selected account and group', async () => {
+  const calls = [], client = {interceptors: {response: {use() {}}}, get: async (url, {signal}) => {
+    calls.push([url, signal]);
+    return {data: usage};
+  }};
+  const modules = {axios: {default: {create: () => client}}, './base-path': {BASE_PATH: ''}, './i18n': {}};
+  const api = {};
+  compile('lib/api.ts')(id => modules[id], api);
+  const {signal} = new AbortController();
+  assert.deepEqual(await api.accountApi.officialUsage('a #?.json', null, signal), usage);
+  await api.accountApi.officialUsage('a.json', 7, signal);
+  assert.deepEqual(calls, [
+    ['/api/accounts/a%20%23%3F.json/official-usage', signal],
+    ['/api/accounts/a.json/official-usage?upstream_id=7', signal],
+  ]);
+});
+
+test('usage is click-only, distinguishes totals from partial credits and preserves precision and zero', async t => {
+  let reads = 0, result = usage;
+  const heartbeat = await mount(t, 'accounts', {
+    ...checkinServices, officialUsage: async () => { reads++; return result; },
+  });
+  await heartbeat();
+  assert.equal(reads, 0);
+  await openUsage();
+  await heartbeat();
+  assert.equal(reads, 1);
+  assert.match(statusText(), /officialUsage.requests17officialUsage.credits0\.00000001/);
+  assert.match(statusText(), /officialUsage.serverDay 2026-12-28accounts.live/);
+  for (const total of [111, null]) {
+    await closeUsage();
+    result = {...usage, total, sampled: 100, credits: 7.25, complete: false, cached: true};
+    await openUsage();
+    assert.ok(statusText().includes('officialUsage.requests' + (total ?? 'metric.unknown')));
+    assert.match(statusText(), /officialUsage.subtotal7\.25officialUsage.partial 100.*accounts.cache/);
+    assert.doesNotMatch(statusText(), /officialUsage.credits/);
+  }
+  await closeUsage();
+  result = {...usage, total: 0, sampled: 0, credits: 0};
+  await openUsage();
+  assert.match(statusText(), /officialUsage.requests0officialUsage.credits0/);
+  assert.equal(reads, 4);
+});
+
+test('usage hides for viewers and never sends background queries', async t => {
+  let reads = 0;
+  const heartbeat = await mount(t, 'accounts', {...checkinServices, isAdmin: false, officialUsage: async () => { reads++; }});
+  await heartbeat();
+  assert.equal(document.querySelector('[title="officialUsage.query"]'), null);
+  assert.equal(reads, 0);
+});
+
+test('unroutable editions suppress queries and login prompts until the next healthy snapshot', async t => {
+  let blocked = true;
+  const heartbeat = await mount(t, 'accounts', {
+    ...checkinServices, realm: 'global', showActions: true,
+    list: async () => ({accounts: [{...account, realm: 'global', ...(blocked && {
+      realm_unavailable: true, needs_relogin: true, disabled_by_panel: true,
+    })}]}),
+  });
+  const find = key => document.querySelector('button[title="accounts.' + key + '"]');
+  assert.match(document.body.textContent, /accounts.badgeRealmUnavailable/);
+  assert.match(document.body.textContent, /accounts.realmUnavailableTitle/);
+  assert.match(document.body.textContent, /accounts.groupUsable0.*accounts.groupAttention1/);
+  assert.doesNotMatch(document.body.textContent, /badgeOnline|badgeNeedsRelogin|accounts.sessionInvalid/);
+  assert.ok(!usageButton());
+  assert.ok(!statusButton());
+  assert.equal(find('reloginQueueTitleTip').textContent, 'accounts.reloginQueueTitle');
+  for (const key of ['refreshTokensTitle', 'refreshCreditsTitle', 'probeTitle', 'checkinAllNoneTitle']) {
+    assert.equal(find(key).disabled, true, key);
+  }
+  for (const key of ['reloginQueueRelogin', 'refreshOneCredits', 'refreshToken', 'test', 'checkin']) {
+    assert.ok(!find(key), key);
+  }
+  blocked = false;
+  await heartbeat();
+  assert.match(document.body.textContent, /accounts.badgeOnline/);
+  assert.ok(usageButton());
+  assert.ok(statusButton());
+  assert.equal(find('probeTitle').disabled, false);
+});
+
+test('an open probe dialog excludes accounts whose edition has become unavailable', async t => {
+  const calls = [];
+  let blocked = false;
+  const heartbeat = await mount(t, 'accounts', {
+    ...checkinServices, showActions: true,
+    list: async () => ({accounts: [
+      {...account, realm_unavailable: blocked},
+      {...account, nickname: 'Beta', uid: 'account-B', file: 'b.json'},
+    ]}),
+    probeModels: async (...args) => {
+      calls.push(args);
+      return {results: [], requests: 1, summary: {ok: 1}};
+    },
+  });
+  await act(async () => document.querySelector('button[title="accounts.probeTitle"]').click());
+  await act(async () => document.querySelector('span[title="model-A"]').closest('label').querySelector('input').click());
+  blocked = true;
+  await heartbeat();
+  await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'accounts.probeRun').click());
+  assert.deepEqual(calls, [[['b.json'], ['model-A'], null]]);
+});
+
+test('a disabled edition cannot count toward valid accounts or usable credits on the dashboard', async t => {
+  await mount(t, 'dashboard', {
+    ...checkinServices,
+    groups: [{id: null, name: 'main', is_default: true, auth_dir: '/auths'}],
+    list: async () => ({accounts: [{...account, invalid_reason_code: 'realm_unavailable'}]}),
+    status: async () => ({...status, realm_totals: {cn: {total: 1, healthy: 1, cooling: 0, disabled: 0}}}),
+    credits: async () => credit(1234),
+  });
+  const stat = name => document.querySelector('[data-stat="dashboard.' + name + '"]').textContent;
+  assert.equal(stat('valid'), '0');
+  assert.match(stat('availableCredits'), /^0.*22/);
+  assert.match(document.body.textContent, /dashboard.healthyAccounts0/);
+  assert.doesNotMatch(document.body.textContent, /singleAccount.ready/);
+  assert.match(document.body.textContent, /accounts.badgeRealmUnavailable/);
+  assert.match(document.body.textContent, /accounts.realmUnavailableTitle/);
+  assert.doesNotMatch(document.body.textContent, /badgeOnline|badgeNeedsRelogin/);
+});
+
+test('only managed personal accounts in an available pool offer official usage', async t => {
+  const scenarios = [
+    {enterprise_id: 'org'}, {is_expired: true}, {needs_relogin: true}, {disabled_by_panel: true},
+    {realm_unavailable: true}, {invalid_reason_code: 'realm_unavailable'},
+    {domain: 'test.workbuddy.cn.example.org'}, {domain: 'https://www.codebuddy.cn'}, {domain: 'www.workbuddy.ai'},
+    {creditRestricted: true}, {invalid_reason: 'missing token'}, {source: 'pool'}, {file: ''},
+    {disabled: true}, {manual_disabled: true}, {healthy: false}, {refresh_risk: {paused: true}}, {cooling: true},
+  ];
+  const rows = [account, ...scenarios.map((extra, i) => ({
+    ...account, uid: 'uid-' + i, file: 'f-' + i + '.json', ...extra,
+  }))];
+  await mount(t, 'accounts', {
+    ...checkinServices, list: async () => ({accounts: rows}), status: async () => ({...status, accounts: rows}),
+  });
+  const buttons = document.querySelectorAll('tbody [title="officialUsage.query"]');
+  assert.equal(buttons.length, 1);
+  assert.ok(buttons[0].closest('tr').textContent.includes(account.uid));
+});
+
+test('usage is suppressed for unmanaged groups, unknown pools and accounts absent from the pool', async t => {
+  let manageable = false, pool = status;
+  const heartbeat = await mount(t, 'accounts', {
+    ...checkinServices, list: async () => ({accounts: [account], manageable}), status: async () => pool,
+  });
+  assert.equal(usageButton(), null);
+  manageable = true;
+  for (const snapshot of [{connected: false}, {connected: true, accounts: []}]) {
+    pool = snapshot;
+    await heartbeat();
+    assert.equal(usageButton(), null);
+  }
+  pool = status;
+  await heartbeat();
+  assert.ok(usageButton());
+});
+
+test('usage queries abort on closing or changing groups and discard late results', async t => {
+  const reads = [];
+  await mount(t, 'accounts', {
+    ...checkinServices,
+    groups: [{id: 3, name: 'Focus', enabled: true, auth_dir: '/focus'}],
+    officialUsage: (file, group, signal) => new Promise(resolve => reads.push({file, group, signal, resolve})),
+  });
+  await openUsage();
+  assert.equal(statusText(), 'common.loading');
+  assert.equal(reads[0].file, account.file);
+  assert.equal(reads[0].group, null);
+  await closeUsage();
+  assert.equal(reads[0].signal.aborted, true);
+  await openUsage();
+  await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent === 'Focus').click());
+  assert.equal(reads[1].signal.aborted, true);
+  assert.equal(statusText(), undefined);
+  await openUsage();
+  assert.equal(reads[2].group, 3);
+  await act(async () => reads[2].resolve(usage));
+  await act(async () => {
+    for (const call of reads.slice(0, 2)) call.resolve({ok: false, code: 401, message: 'secret'});
+  });
+  assert.match(statusText(), /officialUsage.credits0\.00000001/);
+  assert.equal(reads.length, 3);
+});
+
+test('usage failures and malformed data show only safe localized messages', async t => {
+  let result;
+  await mount(t, 'accounts', {
+    ...checkinServices, officialUsage: async () => {
+      if (result === null) throw Object.assign(Error('secret'), {response: {status: 404}});
+      return result;
+    },
+  });
+  for (const [data, label] of [
+    [{code: 404}, 'unsupported'], [{code: 405}, 'unsupported'], [{code: 401}, 'auth'],
+    [{code: 403}, 'restricted'], [{code: 429}, 'throttled'], [{code: -2}, 'unavailable'],
+    [{code: -1}, 'failed'], [null, 'unavailable'], [{...usage, credits: 'secret'}, 'failed'],
+    [{...usage, day: 'secret'}, 'failed'], [{...usage, sampled: 101, total: 102}, 'failed'],
+  ]) {
+    result = data && {...data, message: 'secret', prompt: 'secret'};
+    await openUsage();
+    assert.equal(statusText(), 'officialUsage.' + label);
+    assert.doesNotMatch(document.querySelector('aside').textContent, /secret/);
+    await closeUsage();
+  }
+});
+
+test('check-in status uses only an encoded, cancellable GET scoped to the chosen group', async () => {
+  const calls = [], client = {interceptors: {response: {use() {}}}, get: async (url, {signal}) => {
+    calls.push([url, signal]);
+    return {data: {ok: true}};
+  }};
+  const modules = {axios: {default: {create: () => client}}, './base-path': {BASE_PATH: ''}, './i18n': {}};
+  const api = {};
+  compile('lib/api.ts')(id => modules[id], api);
+  const {signal} = new AbortController();
+  assert.deepEqual(await api.accountApi.checkinStatus('a #?.json', null, signal), {ok: true});
+  await api.accountApi.checkinStatus('a.json', 7, signal);
+  assert.deepEqual(calls, [
+    ['/api/accounts/a%20%23%3F.json/checkin-status', signal],
+    ['/api/accounts/a.json/checkin-status?upstream_id=7', signal],
+  ]);
+});
+
+test('status checks require an admin click, even after a check-in, without submitting or polling', async t => {
+  let reads = 0, writes = 0;
+  let response = {ok: true, code: 0, active: false, today_checked_in: null};
+  const heartbeat = await mount(t, 'accounts', {
+    ...checkinServices,
+    checkin: async () => { writes++; },
+    checkinStatus: async () => { reads++; return response; },
+  });
+  await heartbeat();
+  assert.equal(reads, 0);
+  assert.equal(document.querySelector('tbody [title="accounts.checkinDoneTitle"]').disabled, true);
+  await inspect();
+  assert.match(statusText(), /checkinStatus.closed.*metric.unknown/);
+  await heartbeat();
+  assert.equal(reads, 1);
+  response = {ok: true, code: 0, active: true, today_checked_in: false};
+  await recheck();
+  assert.match(statusText(), /checkinStatus.open.*checkinStatus.pending/);
+  response = {ok: true, code: 0, active: null, today_checked_in: true};
+  await recheck();
+  assert.match(statusText(), /metric.unknown.*checkinStatus.done/);
+  assert.equal(reads, 3);
+  assert.equal(writes, 0);
+});
+
+test('viewers never see or request check-in status', async t => {
+  let reads = 0;
+  await mount(t, 'accounts', {...checkinServices, isAdmin: false, checkinStatus: async () => { reads++; }});
+  assert.equal(document.querySelector('[title="checkinStatus.query"]'), null);
+  assert.equal(reads, 0);
+});
+
+test('closing and switching groups discard late status responses for matching filenames and UIDs', async t => {
+  const calls = [];
+  await mount(t, 'accounts', {
+    ...checkinServices,
+    groups: [{id: 3, name: 'Focus', enabled: true, auth_dir: '/focus'}],
+    checkinStatus: (file, group, signal) => new Promise(resolve => calls.push({file, group, signal, resolve})),
+  });
+  await inspect();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].group, null);
+  assert.equal(calls[0].file, account.file);
+  assert.equal(statusText(), 'common.loading');
+  await act(async () => document.querySelector('aside [aria-label="common.close"]').click());
+  assert.equal(calls[0].signal.aborted, true);
+  await inspect();
+  await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent === 'Focus').click());
+  assert.equal(calls[1].signal.aborted, true);
+  assert.equal(statusText(), undefined);
+  await inspect();
+  assert.equal(calls[2].group, 3);
+  await act(async () => calls[2].resolve({ok: true, code: 0, active: true, today_checked_in: true}));
+  await act(async () => {
+    for (const call of calls.slice(0, 2)) call.resolve({ok: false, code: 401, message: 'secret'});
+  });
+  assert.match(statusText(), /checkinStatus.open.*checkinStatus.done/);
+  assert.equal(calls.length, 3);
+});
+
+test('failures use safe localized summaries, never a gateway message or an automatic check-in', async t => {
+  let code = 404, writes = 0;
+  await mount(t, 'accounts', {
+    ...checkinServices, checkin: async () => { writes++; },
+    checkinStatus: async () => {
+      if (!code) throw Object.assign(Error('secret'), {response: {status: 404}});
+      return {ok: false, code, message: 'secret', active: true, today_checked_in: true};
+    },
+  });
+  await inspect();
+  for (const [next, label] of [[404, 'unsupported'], [405, 'unsupported'], [401, 'auth'], [12153, 'auth'],
+    [403, 'restricted'], [429, 'throttled'], [-1, 'failed'], [-2, 'unavailable'], [null, 'unavailable']]) {
+    code = next;
+    if (code !== 404) await recheck();
+    assert.equal(statusText(), 'checkinStatus.' + label);
+    assert.doesNotMatch(document.body.textContent, /secret/);
+  }
+  assert.equal(writes, 0);
+});
 
 test('single refresh is serialized, removes stale live credits and rechecks authentication', async t => {
   const calls = [];

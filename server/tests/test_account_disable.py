@@ -69,7 +69,7 @@ class DisableToggleTest(unittest.TestCase):
             pass
 
     def _names(self) -> list[str]:
-        return sorted(p.name for p in self.dir.iterdir())
+        return sorted(p.name for p in self.dir.iterdir() if not p.match('.wb-refresh-*.lock'))
 
     def test_disable_renames_and_keeps_bytes(self) -> None:
         before = (self.dir / self.fname).read_bytes()
@@ -216,40 +216,19 @@ class AtomicAuthWriteTest(unittest.TestCase):
         self.assertNotEqual(names[0], names[1],
                             '两次写用了同一个临时文件名 —— 并发时会互相覆盖/删除')
 
-    def test_file_mode_is_group_and_other_readable(self) -> None:
-        """写出来的账号文件必须**可被其他 uid 读**（宿主部署的关键前提）。
-
-        自审发现：改成 mkstemp 后权限从 umask 的 0644 变成固定的 0600 ——
-        宿主部署下本面板以 root 写、上游容器以 uid 10001 读，0600 会让上游读不到
-        该账号（表现为账号加进去了但池里没有，且没有任何报错）。
-
-        上游自己的 SaveAtomic 用 0o600，但那是「同进程既写又读」；我们跨 uid，
-        前提不同。Windows 权限位语义不完整，故在 POSIX 上才有意义。
-        """
+    def test_file_mode_supports_service_group_but_not_unrelated_users(self) -> None:
+        """允许同组的面板及上游读取，其他本机用户不能读取新凭证。"""
         tencent.write_auth_file(self._acct())
         mode = (config.AUTH_DIR / 'workbuddy-u1.json').stat().st_mode
-        self.assertTrue(mode & 0o044,
-                        f'文件权限 {oct(mode)} —— 其他 uid 读不到，宿主部署会失败')
+        self.assertTrue(mode & 0o040)
+        if os.name == 'posix':
+            self.assertEqual(mode & 0o777, 0o640)
 
-    def test_explicitly_chmods_to_world_readable(self) -> None:
-        """必须**显式** chmod 到可被其他 uid 读 —— 不能依赖 mkstemp 的默认权限。
-
-        上一条断言的是「结果」，但它在 Windows 上会空转（那边 mkstemp 给 0666，
-        权限位语义不完整，去掉 chmod 也照样通过）。所以这里直接钉住**行为**：
-        写入过程里必须对临时文件调过 chmod 且目标模式含 group/other 读位。
-
-        POSIX 上 mkstemp 固定 0600，不显式 chmod 就会破坏跨 uid 读取（宿主部署
-        下本面板以 root 写、上游容器以 10001 读）。
-        """
-        calls: list[tuple] = []
-
-        with unittest.mock.patch('os.chmod', side_effect=lambda *a, **k: calls.append(a)):
+    def test_explicitly_limits_new_credential_permissions(self) -> None:
+        """在 Windows 也能核验 POSIX 目标模式。"""
+        with unittest.mock.patch.object(os, 'chmod', wraps=os.chmod) as change:
             tencent.write_auth_file(self._acct())
-
-        self.assertTrue(calls, '写入过程没有 chmod —— POSIX 上会留下 0600')
-        mode = calls[0][1]
-        self.assertTrue(mode & 0o044,
-                        f'chmod 到 {oct(mode)}：其他 uid 仍读不到（宿主部署会失败）')
+        self.assertEqual(change.call_args.args[1], 0o640)
 
     def test_group_chown_denied_does_not_block_write(self) -> None:
         """属组改不动不该阻断写入 —— 属主对齐就够了。

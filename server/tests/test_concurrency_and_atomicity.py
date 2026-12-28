@@ -39,7 +39,7 @@ class TaskRunSingleFlightTest(unittest.TestCase):
     def test_two_concurrent_starts_launch_once(self) -> None:
         started: list[str] = []
 
-        async def fake_run(argv, mode, target, auth_dir='', group=''):  # noqa: ANN001, ANN202
+        async def fake_run(argv, mode, target, auth_dir='', group='', *, current=None):  # noqa: ANN001, ANN202
             started.append(mode)
             try:
                 await asyncio.sleep(0.2)
@@ -59,7 +59,7 @@ class TaskRunSingleFlightTest(unittest.TestCase):
     def test_stop_waits_for_cleanup(self) -> None:
         cleaned: list[bool] = []
 
-        async def fake_run(argv, mode, target, auth_dir='', group=''):  # noqa: ANN001, ANN202
+        async def fake_run(argv, mode, target, auth_dir='', group='', *, current=None):  # noqa: ANN001, ANN202
             try:
                 await asyncio.sleep(30)
             finally:
@@ -133,9 +133,9 @@ class AccountFileLockTest(unittest.TestCase):
     def test_concurrent_proxy_and_weight_keep_both(self) -> None:
         real = self._orig
 
-        def slow_write(path, payload):  # noqa: ANN001, ANN202
+        def slow_write(path, payload, **kwargs):  # noqa: ANN001, ANN202
             time.sleep(0.02)          # 放大「读完之后、写之前」的窗口
-            real(path, payload)
+            real(path, payload, **kwargs)
 
         tencent._atomic_write_json = slow_write
         errors: list[BaseException] = []

@@ -335,6 +335,36 @@ def _image_url(source: object) -> str | None:
     return None
 
 
+def _tool_options(choice: object) -> dict:
+    """把显式选择和串行约束一起转换。禁止丢弃无法识别的工具限制。"""
+    if choice is None:
+        return {}
+    if isinstance(choice, str):
+        choice = {'type': choice}
+    if not isinstance(choice, dict):
+        raise ValueError('无效的 tool_choice')
+    kind = choice.get('type')
+    if kind in ('auto', 'none', 'any', 'required'):
+        option = 'required' if kind == 'any' else kind
+    elif kind in ('tool', 'function'):
+        fn = choice.get('function', choice)
+        name = fn.get('name') if isinstance(fn, dict) else None
+        if (not isinstance(name, str) or not name.strip() or choice.get('name', name) != name
+                or name.strip().lower() in ('auto', 'none', 'required')):
+            raise ValueError('tool_choice 缺少有效的工具名称或名称冲突')
+        option = {'type': 'function', 'function': {'name': name.strip()}}
+    else:
+        raise ValueError('不支持的 tool_choice 类型')
+    out = {'tool_choice': option}
+    # Anthropic 的串行开关在选择对象内。未声明时保留原有并发默认值。
+    disable = choice.get('disable_parallel_tool_use', False)
+    if type(disable) is not bool:
+        raise ValueError('disable_parallel_tool_use 必须是布尔值')
+    if disable:
+        out['parallel_tool_calls'] = False
+    return out
+
+
 def to_openai_request(body: dict) -> dict:
     """Anthropic 请求体 → OpenAI 请求体。
 
@@ -537,28 +567,7 @@ def to_openai_request(body: dict) -> dict:
             if isinstance(t, dict) and t.get('name')
         ]
 
-    choice = body.get('tool_choice')
-    if isinstance(choice, dict):
-        kind = choice.get('type')
-        if kind == 'auto':
-            out['tool_choice'] = 'auto'
-        elif kind == 'any':
-            out['tool_choice'] = 'required'
-        elif kind == 'tool' and choice.get('name'):
-            out['tool_choice'] = {
-                'type': 'function',
-                'function': {'name': str(choice['name'])},
-            }
-        elif kind == 'none':
-            out['tool_choice'] = 'none'
-
-        # `disable_parallel_tool_use` 是 Anthropic 的「这一轮只准调一个工具」开关，
-        # 藏在 tool_choice 里而不是顶层。漏掉它，客户端以为并发被禁了、实际没禁：
-        # 上游可能一次回多个 tool_use，客户端的串行编排会拿到意料之外的结果。
-        # 只在显式要求禁用时映射——Anthropic 的默认（未给该字段）就是允许并发，
-        # 而 OpenAI 侧默认同样是允许，因此不写字段即语义一致。
-        if choice.get('disable_parallel_tool_use') is True:
-            out['parallel_tool_calls'] = False
+    out.update(_tool_options(body.get('tool_choice')))
     return out
 
 
@@ -1126,6 +1135,13 @@ async def messages(request: Request):
     stream = bool(body.get('stream'))
     search = _extract_web_search_query(body)
     if search:
+        # 搜索会绕过普通消息转换，仍须先检查工具选择。
+        try:
+            _tool_options(body.get('tool_choice'))
+        except ValueError as exc:
+            gateway._record(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
+                            account_expected=False, protocol='anthropic')
+            return _err(str(exc))
         return await _serve_web_search(request, key, ip, model, mapped, stream, client_body, *search)
     # 客户端是否启用了扩展思考（Anthropic 的 `thinking: {type:'enabled'}`）。
     # 只有启用时才在响应里回 thinking 块——没启用的客户端不处理这种块，
