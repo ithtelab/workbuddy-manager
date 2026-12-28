@@ -24,12 +24,13 @@ import ipaddress
 import json
 import re
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from .. import config
 from . import wb2api
-from .filelock import file_lock, upstream_config_lock
+from .filelock import RefreshLockBusy, account_mutation_lock, upstream_config_lock
 from .tencent import _atomic_write_json
 
 # 线路名会出现在账号文件与界面上：限字母、数字与 . _ -（1~32 位）。
@@ -338,15 +339,40 @@ def _affected_accounts(name: str, auth_dir: Path | None) -> list[dict]:
     return bindings(name, selected)
 
 
-def _sync_bindings(accounts: list[dict], new_name: str) -> int:
-    """配置已经保存。单个账号失败时报告数量，不用旧快照覆盖其他账号的新选择。"""
-    failed = 0
-    for account in accounts:
-        try:
-            _write_binding(account, new_name)
-        except (OSError, ValueError):
-            failed += 1
-    return failed
+def _binding_path(row: dict) -> Path:
+    return wb2api._safe_file(row['file'], Path(row['dir']))
+
+
+def _read_binding(row: dict) -> dict:
+    """加锁后核对选中时的身份与绑定。与 list_auth_accounts 一样兼容旧版顶层 uid。"""
+    raw = wb2api.read_account_file(row['file'], Path(row['dir']))
+    uid = str((raw.get('account') or {}).get('uid') or raw.get('uid') or '')
+    if uid != row['uid'] or str(raw.get('proxy') or '') != row['proxy']:
+        raise RouteError('账号或绑定已变更，请刷新后重试', 409)
+    return raw
+
+
+def _save_with_bindings(cfg: dict, accounts: list[dict], new_name: str) -> int:
+    """先取得全部绑定账号的续期锁再保存线路，直到最后一笔绑定写回才释放。"""
+    try:
+        with account_mutation_lock(*(_binding_path(row) for row in accounts)):
+            for row in accounts:
+                _read_binding(row)
+            _save(cfg)
+            # 保存后仍可能发生磁盘错误。沿用原接口报告失败数，避免误报全部成功。
+            failed = 0
+            for row in accounts:
+                try:
+                    _write_binding(row, new_name, locked=True)
+                except (OSError, ValueError):
+                    failed += 1
+            return failed
+    except RouteError:
+        raise
+    except RefreshLockBusy as exc:
+        raise RouteError('绑定账号正在续期或修改，请稍后重试', 409) from exc
+    except (OSError, ValueError) as exc:
+        raise RouteError('无法锁定或核对绑定账号，请刷新后重试', 409) from exc
 
 
 def delete(name: object, *, auth_dir: Path | None = None,
@@ -357,21 +383,20 @@ def delete(name: object, *, auth_dir: Path | None = None,
     而出口换了在风控眼里是特征变化 —— 这种事要让用户点过一次确认。
     """
     clean_name = validate_name(name, existing=True)
-    bound = _affected_accounts(clean_name, auth_dir)
-    if bound and not clear_bindings:
-        names = '、'.join(a['nickname'] or a['uid'] for a in bound[:3])
-        more = f' 等 {len(bound)} 台' if len(bound) > 3 else ''
-        raise RouteError(f'仍有账号绑着这条线路（{names}{more}）——'
-                         f'确认删除会让它们改为跟随池策略', 409)
     with upstream_config_lock():
+        bound = _affected_accounts(clean_name, auth_dir)
+        if bound and not clear_bindings:
+            names = '、'.join(a['nickname'] or a['uid'] for a in bound[:3])
+            more = f' 等 {len(bound)} 台' if len(bound) > 3 else ''
+            raise RouteError(f'仍有账号绑着这条线路（{names}{more}）——'
+                             f'确认删除会让它们改为跟随池策略', 409)
         cfg = _load()
         table = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
         if clean_name not in table:
             raise RouteError(f'线路 {clean_name!r} 不存在', 404)
         del table[clean_name]
         cfg['proxies'] = table
-        _save(cfg)
-    failed = _sync_bindings(bound, '')
+        failed = _save_with_bindings(cfg, bound, '')
     return {'name': clean_name, 'bound_cleared': len(bound) - failed, 'bound_failed': failed}
 
 
@@ -382,8 +407,8 @@ def rename(old: object, new: object, *, auth_dir: Path | None = None) -> dict:
     if clean_old == clean_new:
         return {'name': clean_new, 'old_name': clean_old, 'bound_updated': 0,
                 'bound_failed': 0, 'changed': False}
-    bound = _affected_accounts(clean_old, auth_dir)
     with upstream_config_lock():
+        bound = _affected_accounts(clean_old, auth_dir)
         cfg = _load()
         table = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
         if clean_old not in table:
@@ -400,34 +425,29 @@ def rename(old: object, new: object, *, auth_dir: Path | None = None) -> dict:
                         enabled=fields.get('enabled', True))
         table[clean_new] = current
         cfg['proxies'] = table
-        _save(cfg)
-    failed = _sync_bindings(bound, clean_new)
+        failed = _save_with_bindings(cfg, bound, clean_new)
     return {**item, 'old_name': clean_old, 'bound_updated': len(bound) - failed,
             'bound_failed': failed}
 
 
-def _write_binding(row: dict, name: str) -> None:
+def _write_binding(row: dict, name: str, *, locked: bool = False) -> None:
     """把账号的绑定写回账号文件（空串 = 解除绑定，跟随池策略）。
 
     顺带清掉上一版留下的 `proxy_pool`（那版按「多绑」设计，字段留着会让人以为
     还有效）；`proxy_session` **保留**：旧版 `{account}` 模板地址还靠它认会话名，
     清掉就等于给那个账号换一个出口 IP。
     """
-    directory = Path(row['dir'])
-    path = directory / row['file']
-    with file_lock(path):
-        raw = wb2api.read_account_file(row['file'], directory)
-        # 选中后账号可能被替换或手动改绑。检查与写入共用账号文件锁，
-        # 不能让稍早开始的自动分配覆盖刚刚确认的绑定。
-        uid = str((raw.get('account') or {}).get('uid', ''))
-        if uid != row['uid'] or str(raw.get('proxy') or '') != row['proxy']:
-            raise RouteError('账号或绑定已变更，请刷新后重试', 409)
+    path = _binding_path(row)
+    # 改名、删除已一次取得全部锁，跨进程续期锁不可重入。
+    with nullcontext() if locked else account_mutation_lock(path):
+        before = path.lstat()
+        raw = _read_binding(row)
         if name:
             raw['proxy'] = name
         else:
             raw.pop('proxy', None)
         raw.pop('proxy_pool', None)
-        _atomic_write_json(path, raw)
+        _atomic_write_json(path, raw, expected=before)
 
 
 def _binding_route(name: object, *, bound: bool) -> str:
@@ -452,11 +472,14 @@ def _bind_rows(name: str, rows: list[dict], *, bound: bool = True) -> dict:
         try:
             _write_binding(row, name if bound else '')
             changed += 1
+        except RefreshLockBusy:
+            skipped.append(f'{row["nickname"] or row["uid"]}：正在续期或修改，请稍后重试')
         except (OSError, ValueError):
             skipped.append(f'{row["nickname"] or row["uid"]}：账号已变更或写入失败，请刷新后核对')
     return {'updated': changed, 'skipped': skipped, 'name': name, 'bound': bound}
 
 
+@upstream_config_lock()
 def set_binding(name: object, files: list[str], *, auth_dir: Path | None = None,
                 bound: bool = True) -> dict:
     """把一批账号绑定到这条线路（`bound=False` 则解除，改为跟随池策略）。
@@ -471,6 +494,7 @@ def set_binding(name: object, files: list[str], *, auth_dir: Path | None = None,
     return _bind_rows(clean_name, rows, bound=bound)
 
 
+@upstream_config_lock()
 def auto_assign(name: object, count: int, *, auth_dir: Path | None = None,
                 include_bound: bool = False) -> dict:
     """把 N 台账号自动绑到这条线路（挑人规则写死在这里，别让它漂移）。

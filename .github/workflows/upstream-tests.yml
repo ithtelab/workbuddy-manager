@@ -46,6 +46,7 @@ jobs:
       - name: 用已发布的稳定版重放补丁并验证新打包的上游
         env:
           GOPROXY: https://proxy.golang.org
+          WB_TEST_REFRESH_OWNER: '1'
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/workbuddy-manager-v2.13.2.tar.gz"

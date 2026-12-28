@@ -448,6 +448,7 @@ def _parse_group_account(path: Path, raw: object) -> dict | None:
         'access_token': access_token,
         'refresh_token': refresh_token,
         'expires_at': expires_at,
+        'refresh_succeeded_at': wb2api.account_expiry(raw.get('refresh_succeeded_at')),
         'domain': domain,
         'realm': acct_realm,
         '_stored_realm': acct_realm,
@@ -752,7 +753,7 @@ def _classify_failure(
     low = (raw_text or '').lower()
 
     signal = auth_signal or upstreamerrors.auth_signal(status_code, raw_text, headers)
-    if signal in ('auth_gateway_unavailable', 'auth_realm_unavailable'):
+    if signal in ('auth_gateway_unavailable', 'auth_realm_unavailable', 'account_changed'):
         return signal  # 终止本次请求，不改变凭据状态、失败次数或冷却时间。
     if signal:
         with _state_change(gkey, uid, attempt) as rt:
@@ -892,21 +893,19 @@ async def _try_refresh_account_token(acct: dict) -> bool:
         if (not current or current['realm'] != acct['realm']
                 or grouppin.identity(current) != grouppin.identity(acct)):
             return False
-        if not tencent.same_credentials(raw, acct):
-            if not current['access_token'] or current['access_token'] == acct['access_token']:
-                return False
-            if 0 < current['expires_at'] <= time.time() or await _account_paused(current):
-                return False
-            acct.update(current)
-            return True
-
-        ok, message, fields = await renew.refresh_and_save(path.name, path.parent, current)
+        if not tencent.same_refresh_snapshot(raw, acct) and await _account_paused(current):
+            return False
+        # 必须把请求开始时的版本交给续期锁复核。直接交最新文件会把并行进程刚
+        # 换发的凭据再提交一次，直接复用则可能采纳从备份还原的旧凭据。
+        ok, message, fields = await renew.refresh_and_save(path.name, path.parent, acct)
         if ok:
             acct.update(fields)
         elif fields.get('refresh_busy'):
             acct['_refresh_busy'] = True
         elif fields.get('refresh_wait'):
             acct['_refresh_wait'] = fields['refresh_wait']
+        elif fields.get('refresh_skipped') or fields.get('refresh_unsaved'):
+            acct['_refresh_failure'] = 'account_changed'
         else:
             # 仅在本次请求中传递固定枚举，不保存服务端的认证响应。
             for code, summary in upstreamerrors.AUTH_MESSAGES.items():

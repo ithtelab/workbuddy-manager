@@ -81,6 +81,29 @@ def check(helper: Path, directory: Path) -> None:
         raise RuntimeError('续期锁文件应为空且同一账号只能有一把锁')
 
 
+def check_container_ownership(module: Path, tmp: Path) -> None:
+    """在断网临时容器内验证 root 与普通用户交替写入，不在宿主机切换身份。"""
+    image = ('ghcr.io/ithtelab/workbuddy-manager:2.13.2@'
+             'sha256:4e550eea33e4e63507e9e2825628fd730ebc92dc155626e80c6f670888f8a27f')
+    tests = ('TestRefreshLockOwnerAsRoot', 'TestAuthReplacementOwnerAsRoot')
+    binary = tmp / 'auth.test'
+    subprocess.run(['go', 'test', '-c', '-mod=readonly', '-o', str(binary), './internal/auth'],
+                   cwd=module, check=True, timeout=120, env=dict(os.environ, CGO_ENABLED='0',
+                   GOOS='linux', GOARCH='amd64', GOPROXY='off', GOWORK='off', GOTOOLCHAIN='local'))
+    run = subprocess.run([
+        'docker', 'run', '--rm', '--user=0:0', '--read-only', '--network=none', '--no-healthcheck',
+        '--security-opt=no-new-privileges', '--cap-drop=ALL', '--cap-add=CHOWN', '--cap-add=DAC_OVERRIDE',
+        '--cap-add=FOWNER', '--pids-limit=64', '--memory=256m', '--tmpfs=/tmp:rw,nosuid,nodev,size=32m',
+        '--mount', f'type=bind,src={binary},dst=/auth.test,readonly', '--entrypoint=/auth.test',
+        image, '-test.v', '-test.count=1', '-test.timeout=30s', '-test.run=^(' + '|'.join(tests) + ')$',
+    ], timeout=180, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(run.stdout, flush=True)
+    run.check_returncode()
+    for name in tests:
+        if f'--- PASS: {name} (' not in run.stdout:
+            raise RuntimeError(f'未完成锁文件属主回归验证 {name}')
+
+
 def verify(source: Path) -> None:
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
@@ -95,6 +118,8 @@ def verify(source: Path) -> None:
                        env=dict(os.environ, GOPROXY='off', GOWORK='off', GOTOOLCHAIN='local'),
                        check=True, timeout=90)
         check(helper, tmp)
+        if os.environ.get('WB_TEST_REFRESH_OWNER') == '1':
+            check_container_ownership(module, tmp)
     print('面板与上游的双向续期互斥、别名、独立账号及进程退出释放已验证')
 
 

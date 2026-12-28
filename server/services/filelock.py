@@ -20,7 +20,7 @@ import hashlib
 import os
 import stat
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 # 锁表按路径字符串索引；进程生命周期内不清（账号数量级最多几百，可接受）。
@@ -42,6 +42,25 @@ def _valid_lock(info: os.stat_result) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
 
 
+def _share_new_lock(fd: int, path: Path) -> None:
+    """面板以 root 运行时，让普通用户运行的配套服务也能锁同一文件。"""
+    if not hasattr(os, 'fchown') or os.geteuid() != 0:
+        return
+    active = path.with_name(path.name.removesuffix('.disabled'))
+    for candidate in (active, active.with_name(active.name + '.disabled')):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_uid:
+            os.fchown(fd, info.st_uid, -1)
+            return
+    # 移动前目标可能还不存在，也可能是 root 刚创建的账号。只信任实际目录属主。
+    parent = path.parent.stat()
+    if parent.st_uid:
+        os.fchown(fd, parent.st_uid, -1)
+
+
 @contextmanager
 def refresh_lock(path: Path):
     """按账号锁定共享目录内的空文件。禁止等待网络的另一个进程阻塞事件循环。"""
@@ -52,8 +71,16 @@ def refresh_lock(path: Path):
         before = None
     if before and not _valid_lock(before):
         raise ValueError('续期锁文件异常')
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    fd = os.open(target, flags, 0o600)
+    flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    created = False
+    if before is None:
+        try:
+            fd = os.open(target, flags | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
+        except FileExistsError:
+            fd = os.open(target, flags)
+    else:
+        fd = os.open(target, flags)
     try:
         opened = os.fstat(fd)
         if not _valid_lock(opened) or (before and not os.path.samestat(before, opened)):
@@ -68,11 +95,14 @@ def refresh_lock(path: Path):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or getattr(exc, 'winerror', 0) == 33:
-                raise RefreshLockBusy from exc
+                raise RefreshLockBusy('该账号正在续期或进行其他文件操作，请稍后重试') from exc
             raise
         current = target.lstat()
         if not _valid_lock(current) or not os.path.samestat(current, opened):
             raise ValueError('续期锁文件已被替换')
+        # 不改已有文件；对本次独占新建的空文件只经已校验的描述符修改属主。
+        if created:
+            _share_new_lock(fd, path)
         yield
     finally:
         # 关闭即解锁。不能删除该文件，否则等待者和后续进程可能各自锁到不同文件。
@@ -86,6 +116,24 @@ def file_lock(path: Path):
     with _GUARD:
         lock = _LOCKS.setdefault(key, threading.RLock())
     with lock:
+        yield
+
+
+@contextmanager
+def account_mutation_lock(*paths: Path):
+    """改设置、改名、删除和跨目录移动与续期互斥。只包住同步文件操作，不能跨 await。
+
+    启用名和停用名共用一把跨进程锁，但在进程内是两个写入路径。移动还需锁住
+    目标目录，避免该处刚移走的旧账号在续期结束时写回。同进程的两次设置先排队，
+    再非阻塞地尝试续期锁，不能持有文件锁等待续期写回。
+    """
+    files = {path.absolute() for path in paths}
+    locks = {refresh_lock_path(path): path for path in files}
+    with ExitStack() as stack:
+        for path in sorted(files):
+            stack.enter_context(file_lock(path))
+        for key in sorted(locks):
+            stack.enter_context(refresh_lock(locks[key]))
         yield
 
 

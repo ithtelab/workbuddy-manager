@@ -29,6 +29,7 @@ class RefreshLockTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(renew.upstreamsvc, 'list_upstreams', return_value=[]))
         self.enterContext(mock.patch.dict(renew._last_fail_log, {}, clear=True))
         self.enterContext(mock.patch.dict(renew._backoff, {}, clear=True))
+        self.enterContext(mock.patch.dict(renew._unsaved, {}, clear=True))
         self.enterContext(mock.patch.dict(grouppool._runtime_by_group, {}, clear=True))
         self.logs = self.enterContext(mock.patch.object(renew.db, 'add_task_logs'))
         self.reject = self.enterContext(mock.patch.object(credits, 'note_session_failure'))
@@ -53,6 +54,114 @@ class RefreshLockTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('fixture-sensitive-text', str(logs.output))
         self.refresh.assert_awaited_once()
         self.assertEqual(json.loads(self.path.read_text('utf-8'))['auth']['accessToken'], 'new-at')
+
+    async def test_expired_access_echo_is_not_a_success_and_backs_off(self):
+        self.refresh.side_effect = self.real_refresh
+        calls = []
+
+        def reply(request):
+            calls.append(request.url.path)
+            return httpx.Response(200, json={'code': 0, 'data': {
+                'accessToken': 'old-at', 'refreshToken': 'old-rt'}})
+
+        self.enterContext(mock.patch.object(accountrisk, 'paused', return_value=False))
+        self.enterContext(mock.patch.object(tencent, '_account_http_client',
+                          side_effect=lambda _: httpx.AsyncClient(transport=httpx.MockTransport(reply))))
+        before = self.path.read_bytes()
+        for _ in range(3):
+            ok, message, info = await self.run_refresh()
+            self.assertFalse(ok)
+            self.assertNotIn('old-rt', message)
+            self.assertGreater(info['refresh_wait'], 0)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(len(calls), 1)
+        self.notify.assert_not_awaited()
+        self.reject.assert_not_called()
+        credits.credentials_changed.assert_not_called()
+
+    async def test_rotated_refresh_token_saved_but_expired_access_stays_expired(self):
+        self.refresh.return_value = True, 'ok', {'access_token': 'old-at', 'refresh_token': 'rotated-rt'}
+        ok, _, fields = await self.run_refresh()
+        self.assertFalse(ok)
+        self.assertGreater(fields['refresh_wait'], 0)
+        disk = wb2api.read_account_file(self.path.name)
+        self.assertEqual(disk['auth']['refreshToken'], 'rotated-rt')
+        self.assertEqual(disk['auth']['expiresAt'], 1)
+        self.assertNotIn('refresh_succeeded_at', disk)
+        self.payload = renew._account_payload(disk, self.base)
+        self.assertTrue((await self.run_refresh())[2]['refresh_skipped'])
+        self.refresh.assert_awaited_once()
+        self.notify.assert_not_awaited()
+        self.reject.assert_not_called()
+
+    async def test_rotated_refresh_token_not_replayed_after_disk_failure(self):
+        with mock.patch.object(tencent, '_atomic_write_json', side_effect=OSError('private fixture')):
+            ok, message, fields = await self.run_refresh()
+        self.assertFalse(ok)
+        self.assertTrue(fields['refresh_unsaved'])
+        self.assertNotIn('private fixture', message)
+        self.assertNotIn('old-rt', repr(renew._unsaved))
+        self.assertTrue((await self.run_refresh())[2]['refresh_skipped'])
+        self.refresh.assert_awaited_once()
+        self.notify.assert_not_awaited()
+        self.raw['auth']['refreshToken'] = 'relogin-rt'
+        self.write()
+        self.payload = renew._account_payload(self.raw, self.base)
+        self.assertTrue((await self.run_refresh())[0])
+        self.assertEqual(self.refresh.await_count, 2)
+
+    async def test_lock_owner_reuses_valid_expiry_extension_and_rt_rotation(self):
+        now = int(time.time())
+        self.enterContext(mock.patch.object(grouppool, '_account_paused', return_value=False))
+        for rotate in (False, True):
+            with self.subTest(rotate=rotate):
+                self.raw['refresh_succeeded_at'] = now
+                self.raw['auth'].update(refreshToken='old-rt', expiresAt=1)
+                self.write()
+                self.payload = renew._account_payload(self.raw, self.base)
+                account, = grouppool._load_group_accounts(self.base)
+                rt = 'renewed' if rotate else 'old-rt'
+                self.raw['auth'].update(expiresAt=now + 600, refreshToken=rt)
+                self.write()
+                self.assertTrue((await self.run_refresh())[0])
+                self.assertTrue(await grouppool._try_refresh_account_token(account))
+                self.assertEqual(account['expires_at'], now + 600)
+                self.assertEqual(account['refresh_token'], rt)
+        self.refresh.assert_not_awaited()
+
+    async def test_disk_rollback_does_not_replace_current_session_or_retry(self):
+        self.enterContext(mock.patch.object(grouppool, '_account_paused', return_value=False))
+        now = int(time.time())
+        self.raw['refresh_succeeded_at'] = now
+        self.write()
+        self.payload = renew._account_payload(self.raw, self.base)
+        account, = grouppool._load_group_accounts(self.base)
+        self.raw['refresh_succeeded_at'] = now - 120
+        self.raw['auth'].update(accessToken='earlier-at', refreshToken='earlier-rt', expiresAt=now + 600)
+        self.write()
+        before = self.path.read_bytes()
+        self.assertFalse((await self.run_refresh())[0])
+        self.assertFalse(await grouppool._try_refresh_account_token(account))
+        self.assertEqual(account['access_token'], 'old-at')
+        self.assertEqual(account['_refresh_failure'], 'account_changed')
+        self.assertEqual(grouppool._classify_failure('g', 'account', '', 0, 0, '',
+                         auth_signal=account['_refresh_failure']), 'account_changed')
+        self.assertEqual(before, self.path.read_bytes())
+        self.refresh.assert_not_awaited()
+
+    async def test_concurrent_expiry_only_extension_is_not_overwritten(self):
+        def extend(_):
+            self.raw['auth']['expiresAt'] = int(time.time()) + 3600
+            self.raw['refresh_succeeded_at'] = int(time.time())
+            self.write()
+            return True, 'ok', {'access_token': 'late'}
+
+        self.refresh.side_effect = extend
+        ok, _, fields = await self.run_refresh()
+        self.assertFalse(ok)
+        self.assertTrue(fields['refresh_skipped'])
+        self.assertEqual(wb2api.read_account_file(self.path.name), self.raw)
+        self.notify.assert_not_awaited()
 
     async def test_busy_means_skip_even_for_forced_plan(self):
         with filelock.refresh_lock(self.path):
@@ -245,6 +354,9 @@ class RefreshLockTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(renew._needs_renew(now + 3600, now + 2879, now))
         self.assertTrue(renew._needs_renew(now + 3600, now + 3601, now))
         self.assertTrue(renew._needs_renew(now + 3600, now, now + 1))
+        self.assertFalse(renew._needs_renew(now + 1, now, now))
+        self.assertTrue(renew._needs_renew(now + 1, now + 1, now))
+        self.assertTrue(renew._needs_renew(now + 2, now + 1, now))
         self.assertFalse(renew._needs_renew(now + 60 * 86400, now + 56 * 86400, now))
 
     async def test_legacy_flat_keys_do_not_leave_stale_credentials(self):

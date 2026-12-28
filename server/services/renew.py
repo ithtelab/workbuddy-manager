@@ -88,6 +88,9 @@ def _needs_renew(expires_at: int, now: int | None = None, last_success: int = 0)
     now = int(time.time()) if now is None else now
     advance = _RENEW_BEFORE_SECONDS
     if 0 < last_success <= now < expires_at:
+        # 有效期仅一秒时，签发当秒仍然可用，不能刚写入就再次触发续期。
+        if now == last_success:
+            return False
         advance = min(advance, max(1, (expires_at - last_success) // 5))
     return expires_at - now <= advance
 
@@ -101,6 +104,8 @@ def _account_payload(raw: dict, base_dir: Path | None = None) -> dict:
         **({'_stored_realm': None} if routable_realm(raw) is None else {}),
         'access_token': auth.get('accessToken') or raw.get('accessToken') or raw.get('access_token') or '',
         'refresh_token': auth.get('refreshToken') or raw.get('refreshToken') or raw.get('refresh_token') or '',
+        'expires_at': _expiry(raw),
+        'refresh_succeeded_at': wb2api.account_expiry(raw.get('refresh_succeeded_at')),
         'uid': acct.get('uid') or raw.get('uid') or '',
         'nickname': str(acct.get('nickname') or ''),
         'enterprise_id': acct.get('enterpriseId') or raw.get('enterpriseId') or raw.get('enterprise_id') or '',
@@ -116,6 +121,8 @@ _RefreshResult = tuple[bool, str, dict]
 _inflight: dict[tuple[asyncio.AbstractEventLoop, Path], tuple[dict, asyncio.Task[_RefreshResult]]] = {}
 # 路径和凭证只参与内存摘要，不进入日志或数据库。重登后不会误用旧会话的等待。
 _backoff: dict[bytes, tuple[float, int]] = {}
+# RT 已被服务端轮换但无法写盘。进程内只记录旧凭证摘要，不缓存可用令牌。
+_unsaved: dict[bytes, None] = {}
 _backoff_lock = threading.Lock()
 _BACKOFF_LIMIT = 1024
 
@@ -137,6 +144,16 @@ def _invalidate_old_session(uid: str, base_dir: Path | None) -> None:
         logger.warning('账号凭证已更新，清理旧缓存失败 (%s)', type(exc).__name__)
 
 
+def _unsaved_rotation(key: bytes) -> _RefreshResult:
+    with _backoff_lock:
+        if len(_unsaved) >= _BACKOFF_LIMIT and key not in _unsaved:
+            _unsaved.pop(next(iter(_unsaved)))
+        _unsaved[key] = None
+    return False, '凭证已轮换，写入账号文件失败，已停止使用旧凭证，请检查目录和登录状态', {
+        'refresh_unsaved': True,
+    }
+
+
 async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -> _RefreshResult:
     # 只对同一个账号的续期互斥。上游会在持有同一把锁时换取并落盘一次性令牌。
     try:
@@ -156,16 +173,28 @@ async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -
                 for key in ('proxy', 'proxy_session', 'device_token')
             ):
                 return False, '账号或线路已变更，请重新读取后再试', {}
-            if not tencent.same_credentials(raw, auth):
-                expiry = _expiry(raw)
+            now = int(time.time())
+            stamp = current['refresh_succeeded_at']
+            prior = wb2api.account_expiry(auth.get('refresh_succeeded_at'))
+            expiry = current['expires_at']
+            if 0 < stamp < prior <= now:
+                return False, '磁盘上的凭证版本更早，已暂停本次续期，请核对账号目录', {'refresh_skipped': True}
+            if not tencent.same_refresh_snapshot(raw, auth):
+                # 秒内轮换也可能有相同时间戳。即使 AT 未变，只要同一账号刚在锁内
+                # 换发过 RT 或延长有效期，也不能再次向服务端提交一次性凭证。
+                extended = (0 < stamp <= now and (
+                    (current['refresh_token'] and current['refresh_token'] != auth.get('refresh_token'))
+                    or expiry > wb2api.account_expiry(auth.get('expires_at'))))
                 if (str(current['uid']).strip() and tencent._valid_refresh_token(current['access_token'])
                         and (not current['refresh_token'] or tencent._valid_refresh_token(current['refresh_token']))
-                        and current['access_token'] != auth.get('access_token') and expiry > time.time()):
-                    fields = {k: current[k] for k in ('access_token', 'refresh_token', 'domain')}
+                        and (current['access_token'] != auth.get('access_token') or extended) and expiry > now):
+                    fields = {k: current[k] for k in ('access_token', 'refresh_token', 'domain', 'expires_at',
+                                                       'refresh_succeeded_at')}
                     _invalidate_old_session(str(current['uid']), base_dir)
-                    return True, '已读取同一账号最新的有效凭证', {**fields, 'expires_at': expiry}
-                return False, '账号凭证已变更，请重新读取后再试', {}
-            return await _refresh_locked(filename, base_dir, auth)
+                    return True, '已读取同一账号最新的有效凭证', fields
+                return False, '账号凭证已变更，请重新读取后再试', {'refresh_skipped': True}
+            return await _refresh_locked(filename, base_dir, {**auth, 'expires_at': expiry,
+                                                              'refresh_succeeded_at': stamp})
     except RefreshLockBusy:
         return False, '该账号正在由其他进程续期，请稍后再试', {'refresh_busy': True}
     except (OSError, ValueError) as exc:
@@ -182,6 +211,10 @@ async def _refresh_locked(filename: str, base_dir: Path | None, auth: dict) -> _
     key = _backoff_key(filename, base_dir, auth)
     now = _refresh_clock()
     with _backoff_lock:
+        if key in _unsaved:
+            return False, '上次换发的凭证未能保存，请检查账号目录并重新登录', {
+                'refresh_unsaved': True, 'refresh_skipped': True,
+            }
         until, failures = _backoff.get(key, (0.0, 0))
     if until > now:
         wait = math.ceil(until - now)
@@ -192,6 +225,21 @@ async def _refresh_locked(filename: str, base_dir: Path | None, auth: dict) -> _
         ok, message, fields = await tencent.refresh_token(auth)
     except Exception as exc:  # 单个请求异常不能中断整批
         return False, f'刷新失败（{type(exc).__name__}），请稍后再试', {}
+    if (ok and fields.get('access_token') == auth.get('access_token')
+            and 0 < auth['expires_at'] <= time.time()
+            and wb2api.account_expiry(fields.get('expires_at')) <= time.time()):
+        # HTTP 200 可能只回显过期 AT。保留已轮换的 RT，不能清除会话失败计数、
+        # 覆盖过期时间，或把原样返回的过期 AT 当作已恢复的可用凭证。
+        rotated = fields.get('refresh_token')
+        if rotated and rotated != auth.get('refresh_token'):
+            try:
+                tencent.update_auth_tokens(filename, {'refresh_token': rotated}, base_dir, expected=auth)
+            except tencent.RefreshSnapshotChanged as exc:
+                return False, str(exc), {'refresh_skipped': True}
+            except (ValueError, OSError):
+                return _unsaved_rotation(key)
+            key = _backoff_key(filename, base_dir, {**auth, 'refresh_token': rotated})
+        ok, message, fields = False, '续期未返回有效的访问令牌，已暂停重试', {'refresh_transient': True}
     if not ok and fields.get('refresh_transient'):
         # 针对短时故障限制重复提交。429 的保护性暂停独立处理，不在这里重复计数。
         now = _refresh_clock()
@@ -212,7 +260,7 @@ async def _refresh_locked(filename: str, base_dir: Path | None, auth: dict) -> _
             # 刷新的凭证被拒绝也要记一次，普通 401、429 和网络错误不计。
             # 若等待响应期间已重登，不把旧账号的失败记到新的登录态上。
             try:
-                if tencent.same_credentials(wb2api.read_account_file(filename, base_dir), auth):
+                if tencent.same_refresh_snapshot(wb2api.read_account_file(filename, base_dir), auth):
                     creditsvc.note_session_failure(uid, base_dir)
             except (OSError, ValueError):
                 pass
@@ -222,10 +270,14 @@ async def _refresh_locked(filename: str, base_dir: Path | None, auth: dict) -> _
     if 'expires_at' not in fields and fields.get('access_token') != auth.get('access_token'):
         fields = {**fields, 'expires_at': 0}
     # 普通账号编辑锁只在写回时持有，比较原凭证再合并写回。
+    fields = {**fields, 'refresh_succeeded_at': int(time.time())}
     try:
-        tencent.update_auth_tokens(filename, {**fields, 'refresh_succeeded_at': int(time.time())},
-                                  base_dir, expected=auth)
+        tencent.update_auth_tokens(filename, fields, base_dir, expected=auth)
+    except tencent.RefreshSnapshotChanged as exc:
+        return False, str(exc), {'refresh_skipped': True}
     except (ValueError, OSError) as exc:
+        if fields.get('refresh_token') and fields['refresh_token'] != auth.get('refresh_token'):
+            return _unsaved_rotation(key)
         return False, f'{message}，但写入账号文件失败：{err_text(exc)}（有效期未保存）', {}
     _invalidate_old_session(uid, base_dir)
     if uid:
@@ -267,14 +319,9 @@ async def refresh_and_save(filename: str, base_dir: Path | None, auth: dict) -> 
     return await asyncio.shield(task)
 
 
-def _iter_accounts():
-    """续期巡检覆盖的账号：默认目录 + 各分组登记的账号目录。
-
-    产出 `(目录, 账号)` 对——目录必须一路带着：读文件与回写必须落在同一个
-    目录里，否则会把 A 组的凭证写进 B 组（或读错对象）；两边文件名相同时
-    这种错误完全看不出来。
-    """
-    dirs: list[Path | None] = [None]
+def _renew_groups() -> dict[Path, dict]:
+    """非默认目录只取第一个启用的分组，巡检和查询版本开关用同一套归属规则。"""
+    groups: dict[Path, dict] = {}
     seen = {config.AUTH_DIR.resolve()}
     for up in upstreamsvc.list_upstreams(include_default=False):
         if up.get('enabled') is False:
@@ -286,10 +333,30 @@ def _iter_accounts():
         if directory in seen:
             continue
         seen.add(directory)
-        dirs.append(Path(raw))
-    for d in dirs:
+        groups[Path(raw)] = up
+    return groups
+
+
+def _iter_accounts():
+    """产出 (目录, 账号) 对。读取、续期与回写必须始终在同一目录。"""
+    for d in (None, *_renew_groups()):
         for acct in wb2api.list_auth_accounts(d):
             yield d, acct
+
+
+async def _unavailable_global_uids(group: dict) -> set[str]:
+    """只采纳本组明确报告的关停信号。旧上游或状态暂不可读时仍按本地配置判断。"""
+    try:
+        if upstreamsvc.uses_local_group_pool(group):
+            from . import grouppool  # grouppool 也依赖 renew
+            status = grouppool.group_pool_status(group)
+        else:
+            status = await wb2api.get_status(
+                base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
+        return {str(row['uid']) for row in status.get('accounts') or []
+                if isinstance(row, dict) and row.get('uid') and row.get('realm_unavailable') is True}
+    except Exception:  # 与账号页批量刷新一致，状态查询故障不阻断本地续期。
+        return set()
 
 
 async def refresh_all(force: bool = False, now: int | None = None) -> dict:
@@ -307,11 +374,14 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
     """
     stats = {'checked': 0, 'renewed': 0, 'failed': 0, 'skipped': 0}
     pacer = taskpacing.AccountPacer('keepalive')
+    groups: dict[Path, dict] | None = None
+    unavailable: dict[Path | None, set[str]] = {}
     for base_dir, acct in _iter_accounts():
         # 面板停用（改名）的账号不续期：它已退出账号池，用户明确表示不用它。
         # 但**状态位停用（manual_disabled）要照常续期**——那条路的语义是
         # 「只摘对话流量，凭证与积分保持活跃」（issue #45）。
-        if acct.get('disabled_by_panel') or acct.get('realm_unavailable') or routable_realm(acct) is None:
+        edition = routable_realm(acct)
+        if acct.get('disabled_by_panel') or acct.get('realm_unavailable') or edition is None:
             stats['skipped'] += 1
             continue
         # 注意：`skip_tasks` 只跳过**成长任务**（签到/旅行/活跃等），不跳过
@@ -320,6 +390,22 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
         if not force and not _needs_renew(int(acct.get('expires_at') or 0), now,
                                           wb2api.account_expiry(acct.get('refresh_succeeded_at'))):
             continue
+        # 只为有待续国际账号的目录查一次版本状态。下一轮重新查询，以便重开后恢复。
+        if edition == 'global':
+            if base_dir not in unavailable:
+                if base_dir is None:
+                    group = upstreamsvc.default_upstream()
+                else:
+                    if groups is None:
+                        groups = _renew_groups()
+                    group = groups.get(base_dir)
+                    if not group or not group.get('base_url'):
+                        stats['skipped'] += 1
+                        continue
+                unavailable[base_dir] = await _unavailable_global_uids(group)
+            if str(acct.get('uid') or '') in unavailable[base_dir]:
+                stats['skipped'] += 1
+                continue
         scope = accountrisk.scope_of(base_dir)
         acct = {**acct, '_scope': scope}
         await pacer.wait()

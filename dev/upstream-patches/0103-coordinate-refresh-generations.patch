@@ -1,0 +1,370 @@
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index 963437f9dfc7410fc6c2761c948c167fe0992aff..1f7db9926cb39ba64cbbdc43e9ca02bd2f19168a 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -472,11 +472,24 @@ func (a *Auth) SaveAtomic() error {
+ 	return a.saveAtomicLocked(false)
+ }
+ 
++// ErrRefreshAccessExpired 表示响应未能提供可用的访问令牌。若 RT 已轮换，
++// 新 RT 已安全保存，但本次不能当作登录恢复，也不能继续发送过期 AT。
++var ErrRefreshAccessExpired = errors.New("access token still expired after refresh")
++
+ // CommitRefreshLocked 将校验过的成功响应一次提交。调用方持有 a.mu 以及账号
+ // 文件锁，读侧和单飞等待者只能在持久化结束后看到完整的新凭据。
+ func (a *Auth) CommitRefreshLocked(access, refresh, domain string, expires int64) error {
+ 	oldAT, oldRT, oldDomain, oldRealm := a.AccessToken, a.RefreshToken, a.Domain, a.realm
+ 	oldExpiry, oldSuccess := a.ExpiresAt, a.RefreshSucceededAt
++	now := time.Now().Unix()
++	// 不同 AT 缺少有效期时按未知处理，原样返回的 AT 则沿用自己的到期时间。
++	if expires == 0 && access == oldAT {
++		expires = oldExpiry
++	}
++	expired := expires > 0 && expires <= now
++	if expired && access == oldAT && (refresh == "" || refresh == oldRT) {
++		return ErrRefreshAccessExpired
++	}
+ 	a.AccessToken = access
+ 	if refresh != "" {
+ 		a.RefreshToken = refresh
+@@ -484,14 +497,13 @@ func (a *Auth) CommitRefreshLocked(access, refresh, domain string, expires int64
+ 	if domain != "" {
+ 		a.Domain = domain
+ 	}
+-	// 新 AT 缺少可靠的到期时间时记为未知，不能继承旧 AT 的寿命。
+-	if expires > 0 || access != oldAT {
+-		a.ExpiresAt = expires
++	a.ExpiresAt = expires
++	if !expired {
++		a.RefreshSucceededAt = now
+ 	}
+-	a.RefreshSucceededAt = time.Now().Unix()
+ 	if a.FilePath != "" {
+ 		a.backfillRealmLocked()
+-		if err := a.saveAtomicLocked(true); err != nil {
++		if err := a.saveAtomicLocked(!expired); err != nil {
+ 			a.AccessToken, a.RefreshToken, a.Domain, a.realm = oldAT, oldRT, oldDomain, oldRealm
+ 			a.ExpiresAt, a.RefreshSucceededAt = oldExpiry, oldSuccess
+ 			a.refreshWriteFailed = true
+@@ -499,6 +511,9 @@ func (a *Auth) CommitRefreshLocked(access, refresh, domain string, expires int64
+ 		}
+ 	}
+ 	a.refreshWriteFailed = false
++	if expired {
++		return ErrRefreshAccessExpired
++	}
+ 	return nil
+ }
+ 
+diff --git a/internal/auth/refresh_window.go b/internal/auth/refresh_window.go
+index 4ec7cc46616f6cda30ec5eabfa5f9cbad3c9a37b..ee03d389ae685758a5dde76c59030d87f0c9bfdb 100644
+--- a/internal/auth/refresh_window.go
++++ b/internal/auth/refresh_window.go
+@@ -34,6 +34,14 @@ func (r RefreshTiming) LastSuccess(now time.Time) (time.Time, bool) {
+ 	return time.Unix(r.SucceededAt, 0), true
+ }
+ 
++// OlderThan 只用两个有效的刷新时间判断回滚。旧版文件或人工重登可能没有时间，
++// 秒级时间相同也不能据此否决另一进程刚刚写入的凭据。
++func (r RefreshTiming) OlderThan(previous RefreshTiming, now time.Time) bool {
++	_, known := r.LastSuccess(now)
++	_, previousKnown := previous.LastSuccess(now)
++	return known && previousKnown && r.SucceededAt < previous.SucceededAt
++}
++
+ // Due 只缩短原有的提前刷新窗口。未知到期时仅限近期确有成功刷新的令牌防抖。
+ func (r RefreshTiming) Due(now time.Time, within time.Duration) bool {
+ 	last, known := r.LastSuccess(now)
+@@ -49,6 +57,10 @@ func (r RefreshTiming) Due(now time.Time, within time.Duration) bool {
+ 	if !known {
+ 		return true
+ 	}
++	// 仅一秒寿命的令牌也不能在签发当秒再次刷新。真正到期已在上面先判断。
++	if r.SucceededAt == now.Unix() {
++		return false
++	}
+ 	// 只在原有提前窗口内应用寿命上限。按整数秒相减，避免将异常大的
+ 	// Unix 时间戳直接乘以 time.Second 造成 duration 溢出。
+ 	lead := max(int64(1), (r.ExpiresAt-r.SucceededAt)/5)
+diff --git a/internal/auth/refresh_window_test.go b/internal/auth/refresh_window_test.go
+index 5596c03a5838a4ad14f62bceb55116be92d282c1..8aaa7eebf7ee3b900c3533f93feccbe0dd0cc51d 100644
+--- a/internal/auth/refresh_window_test.go
++++ b/internal/auth/refresh_window_test.go
+@@ -20,6 +20,7 @@ func TestRefreshTimingLeadBoundaries(t *testing.T) {
+ 		{"smaller caller window", time.Hour, 10 * time.Minute, 10 * time.Minute},
+ 		{"round down", 14 * time.Second, time.Minute, 2 * time.Second},
+ 		{"one second floor", 4 * time.Second, time.Minute, time.Second},
++		{"one second lifetime", time.Second, time.Minute, 0},
+ 		{"subsecond caller", time.Minute, 300 * time.Millisecond, 300 * time.Millisecond},
+ 		{"exact expiry", time.Minute, 0, 0},
+ 		{"negative window", time.Minute, -time.Minute, 0},
+diff --git a/internal/auth/storage.go b/internal/auth/storage.go
+index fc809b67d1c8dd0a640bdce4ecfe9f80718f02b8..7cd3bbfaedff2cdd57195276a9c96e513acbd196 100644
+--- a/internal/auth/storage.go
++++ b/internal/auth/storage.go
+@@ -10,6 +10,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ // 热加载前后的 *Auth 各有自己的 mu，可能同时回写同一个文件。
+@@ -201,11 +202,23 @@ func (a *Auth) AdoptNewerTokens(disk *Auth) bool {
+ 	next := disk.RefreshSnapshot()
+ 	a.mu.Lock()
+ 	defer a.mu.Unlock()
+-	// 有些成功响应只更新访问令牌，保留原轮换凭据。仅更新文件时间不能证明轮换。
+ 	if !a.sameOwnerLocked(next) || strings.TrimSpace(next.AccessToken) == "" ||
+-		strings.TrimSpace(next.RefreshToken) == "" || next.AccessToken == a.AccessToken {
++		strings.TrimSpace(next.RefreshToken) == "" {
+ 		return false
+ 	}
++	now := time.Now()
++	candidate := next.RefreshTiming()
++	if candidate.OlderThan(RefreshTiming{ExpiresAt: a.ExpiresAt, SucceededAt: a.RefreshSucceededAt}, now) {
++		return false
++	}
++	if next.AccessToken == a.AccessToken {
++		// 原 AT 只有在锁内看到明确的成功时间和有效期，且 RT 已轮换或
++		// 到期时间延长时才能复用。只改文件时间或仅编辑到期时间不算续期。
++		if _, ok := candidate.LastSuccess(now); !ok || next.ExpiresAt <= now.Unix() ||
++			(next.RefreshToken == a.RefreshToken && next.ExpiresAt <= a.ExpiresAt) {
++			return false
++		}
++	}
+ 	a.AccessToken, a.RefreshToken, a.ExpiresAt = next.AccessToken, next.RefreshToken, next.ExpiresAt
+ 	a.RefreshSucceededAt = next.RefreshSucceededAt
+ 	a.refreshWriteFailed = false
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index df94e7755a3fb15fa2f86ad923628cb0c697d1be..5589aca76c06ba119cae0e13b6a9361e06b5c2c6 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1288,6 +1288,14 @@ func (c *Client) refreshTokenOnce(a *auth.Auth, onSuccess func(*auth.Auth)) erro
+ 		return err
+ 	}
+ 	err := c.refreshTokenCore(a, hdrSnapshot)
++	if errors.Is(err, auth.ErrRefreshAccessExpired) {
++		// 只有 RT 轮换时，旧 RT 不可重放。对已经落盘的新凭据退避，
++		// 不能把等待留在旧凭据上，让下一次请求立即再次续期。
++		if next := refreshKey(a.RefreshSnapshot()); next != key {
++			c.finishRefresh(key, time.Now(), nil)
++			key = next
++		}
++	}
+ 	err = c.finishRefresh(key, time.Now(), err)
+ 	if err == nil && onSuccess != nil {
+ 		onSuccess(a)
+@@ -1309,10 +1317,20 @@ func syncRefreshSession(a *auth.Auth) (reused bool, err error) {
+ 	if err != nil {
+ 		return false, ErrRefreshSuperseded
+ 	}
+-	if a.SameRefreshSession(disk) && disk.RefreshSucceededAt <= a.RefreshSucceededAtValue() {
+-		return false, nil
++	now := time.Now()
++	if a.SameRefreshSession(disk) {
++		candidate, previous := disk.RefreshTiming(), a.RefreshTiming()
++		if candidate.OlderThan(previous, now) {
++			return false, ErrRefreshSuperseded
++		}
++		// 同一秒内其他进程可能已续期原令牌。成功时间精度不足以单独区分，
++		// 还要核对有效期是否真的延长，避免再次提交同一份凭据。
++		_, confirmed := candidate.LastSuccess(now)
++		if candidate.SucceededAt <= previous.SucceededAt && (!confirmed || candidate.ExpiresAt <= previous.ExpiresAt) {
++			return false, nil
++		}
+ 	}
+-	if disk.ExpiresAt <= time.Now().Unix() || !validRefreshCredential(disk.AccessToken) ||
++	if disk.ExpiresAt <= now.Unix() || !validRefreshCredential(disk.AccessToken) ||
+ 		!validRefreshCredential(disk.RefreshToken) || !a.AdoptNewerTokens(disk) {
+ 		return false, ErrRefreshSuperseded
+ 	}
+@@ -1413,6 +1431,9 @@ func (c *Client) refreshTokenCore(a, hdrSnapshot *auth.Auth) (err error) {
+ 		return ErrRefreshSuperseded
+ 	}
+ 	if err := a.CommitRefreshLocked(tok.AccessToken, rotated, tok.Domain, tok.ExpiresAt); err != nil {
++		if errors.Is(err, auth.ErrRefreshAccessExpired) {
++			return err
++		}
+ 		return fmt.Errorf("%w: could not persist refreshed credentials", ErrRefreshSuperseded)
+ 	}
+ 	return nil
+diff --git a/internal/upstream/refresh_backoff.go b/internal/upstream/refresh_backoff.go
+index a26466eb9b00bb891a69e0c9b9a2db19e45afa02..2588650d1da0ed9bbaef8a6d9178420cdb17c2e3 100644
+--- a/internal/upstream/refresh_backoff.go
++++ b/internal/upstream/refresh_backoff.go
+@@ -83,6 +83,9 @@ func (c *Client) pendingRefresh(key refreshIdentity, now time.Time) error {
+ }
+ 
+ func temporaryRefreshFailure(err error) (temporary, gateway bool, retryAfter time.Duration) {
++	if errors.Is(err, auth.ErrRefreshAccessExpired) {
++		return true, false, 0
++	}
+ 	var ue *Error
+ 	if errors.As(err, &ue) {
+ 		if ue.Status == 429 || ue.Kind == ErrSoftRate || ue.Kind == ErrAuthRealm || IsAuthFailure(ue.Kind) {
+diff --git a/internal/upstream/refresh_generation_test.go b/internal/upstream/refresh_generation_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6daec8b07a2c9b77c57151aefdbf1d776c322449
+--- /dev/null
++++ b/internal/upstream/refresh_generation_test.go
+@@ -0,0 +1,129 @@
++package upstream
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestRefreshExpiredEchoBacksOffWithCommittedToken(t *testing.T) {
++	for _, rt := range []string{"", "old-rt", "new-rt"} {
++		t.Run("reply-"+rt, func(t *testing.T) {
++			a, _ := refreshFileFixture(t)
++			before, err := auth.ReadAuthFile(a.FilePath)
++			if err != nil {
++				t.Fatal(err)
++			}
++			expectedRT := "old-rt"
++			if rt != "" {
++				expectedRT = rt
++			}
++			sent, successes := 0, 0
++			c := testClient(func(r *http.Request) (*http.Response, error) {
++				sent++
++				if sent == 1 {
++					fields := `"accessToken":"old-at"`
++					if rt != "" {
++						fields += fmt.Sprintf(`,"refreshToken":%q`, rt)
++					}
++					return jsonResp(200, `{"code":0,"data":{`+fields+`}}`), nil
++				}
++				if r.Header.Get("X-Refresh-Token") != expectedRT {
++					t.Fatal("retried with the wrong refresh credential")
++				}
++				return jsonResp(200, `{"code":0,"data":{"accessToken":"live","expiresIn":60}}`), nil
++			})
++			c.OnRefreshSuccess = func(*auth.Auth) { successes++ }
++			first := c.RefreshToken(a)
++			var cause *Error
++			if errors.As(first, &cause) && IsAuthFailure(cause.Kind) {
++				t.Fatal("expired echo was classified as a permanent login failure")
++			}
++			if wait, cached := RefreshBackoff(first); !errors.Is(first, auth.ErrRefreshAccessExpired) ||
++				cached || wait != time.Minute || successes != 0 || !a.NeedsRefresh(0) {
++				t.Fatalf("expired access treated as recovered: err=%v wait=%v", first, wait)
++			}
++			after, err := auth.ReadAuthFile(a.FilePath)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if expectedRT == "old-rt" && !bytes.Equal(before, after) {
++				t.Fatal("unchanged expired credentials modified the account file")
++			}
++			reloaded, err := auth.Parse(after)
++			if err != nil || reloaded.RefreshToken != expectedRT || reloaded.RefreshSucceededAt != 0 || !a.SameRefreshSession(reloaded) {
++				t.Fatal("did not persist just the rotated refresh token")
++			}
++			reloaded.FilePath = a.FilePath
++			retry := c.RefreshToken(reloaded)
++			if wait, cached := RefreshBackoff(retry); wait <= 0 || !cached || sent != 1 || successes != 0 ||
++				!errors.As(retry, &cause) || cause.Kind != ErrServer {
++				t.Fatalf("reload escaped backoff: wait=%v cached=%v sent=%d", wait, cached, sent)
++			}
++			// Advance only the cached deadline. The next successful request must use
++			// the saved RT and honor the shorter lifetime of the returned AT.
++			key := refreshKey(reloaded)
++			delay := c.refreshDelays[key.owner]
++			delay.until = time.Now().Add(-time.Second)
++			c.refreshDelays[key.owner] = delay
++			if err := c.RefreshToken(reloaded); err != nil || sent != 2 || successes != 1 ||
++				reloaded.NeedsRefresh(10*time.Minute) || len(c.refreshDelays) != 0 {
++				t.Fatalf("no recovery after waiting: err=%v sent=%d successes=%d", err, sent, successes)
++			}
++		})
++	}
++}
++
++func TestRefreshDiskVersionAndExpiry(t *testing.T) {
++	now := time.Now().Unix()
++	previous, expiry := now-60, now+60
++	for _, tc := range []struct {
++		name, at, rt     string
++		success, expires int64
++		adopt            bool
++	}{
++		{"older-pair", "past-at", "past-rt", previous - 1, now + 120, false},
++		{"older-same-pair", "old-at", "old-rt", previous - 1, now + 120, false},
++		{"older-rt", "old-at", "past-rt", previous - 1, now + 120, false},
++		{"rt-not-confirmed", "old-at", "next-rt", 0, now + 120, false},
++		{"rt-future-marker", "old-at", "next-rt", now + 3600, now + 7200, false},
++		{"rt-expired", "old-at", "next-rt", now - 3, now - 1, false},
++		{"same-second-rt", "old-at", "next-rt", previous, expiry, true},
++		{"same-second-pair", "next-at", "next-rt", previous, expiry, true},
++		{"same-second-extension", "old-at", "old-rt", previous, now + 120, true},
++		{"confirmed-extension", "old-at", "old-rt", now, now + 120, true},
++		{"confirmed-rt", "old-at", "next-rt", now, expiry, true},
++		{"login-without-marker", "login-at", "login-rt", 0, now + 120, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a, _ := refreshFileFixture(t)
++			a.RefreshSucceededAt, a.ExpiresAt = previous, expiry
++			raw := []byte(fmt.Sprintf(`{"account":{"uid":"u1"},"auth":{"accessToken":%q,"refreshToken":%q,"expiresAt":%d},"refresh_succeeded_at":%d}`, tc.at, tc.rt, tc.expires, tc.success))
++			if err := os.WriteFile(a.FilePath, raw, 0600); err != nil {
++				t.Fatal(err)
++			}
++			c := refreshMustNotSend(t)
++			c.OnRefreshSuccess = func(*auth.Auth) { t.Fatal("disk sync counted as a new refresh") }
++			err := c.RefreshToken(a)
++			var cause *Error
++			if errors.As(err, &cause) || len(c.refreshDelays) != 0 {
++				t.Fatal("disk sync became an upstream failure or backoff")
++			}
++			if tc.adopt {
++				if err != nil || a.AccessToken != tc.at || a.RefreshToken != tc.rt ||
++					a.RefreshSucceededAt != tc.success || a.ExpiresAt != tc.expires {
++					t.Fatalf("valid updated session not adopted: %v", err)
++				}
++			} else if !errors.Is(err, ErrRefreshSuperseded) || a.AccessToken != "old-at" ||
++				a.RefreshToken != "old-rt" || a.RefreshSucceededAt != previous || a.ExpiresAt != expiry {
++				t.Fatalf("unexpected session replaced active credentials: %v", err)
++			}
++		})
++	}
++}
+diff --git a/internal/upstream/refresh_lock_test.go b/internal/upstream/refresh_lock_test.go
+index a26eeb361b7e9748909d66b506dd50cd4a2e60c9..9a7b9e395ba52da596e63282560552ece9afd382 100644
+--- a/internal/upstream/refresh_lock_test.go
++++ b/internal/upstream/refresh_lock_test.go
+@@ -221,8 +221,13 @@ func TestRefreshUnknownExpiryPersistsPerAccessToken(t *testing.T) {
+ 		c := testClient(func(*http.Request) (*http.Response, error) {
+ 			return jsonResp(200, fmt.Sprintf(`{"code":0,"data":{"accessToken":%q,"refreshToken":"new-rt"}}`, at)), nil
+ 		})
+-		if err := c.RefreshToken(a); err != nil {
+-			t.Fatal(err)
++		refreshErr := c.RefreshToken(a)
++		if at == "old-at" {
++			if !errors.Is(refreshErr, auth.ErrRefreshAccessExpired) {
++				t.Fatalf("expired AT reported as renewed: %v", refreshErr)
++			}
++		} else if refreshErr != nil {
++			t.Fatal(refreshErr)
+ 		}
+ 		raw, err := auth.ReadAuthFile(a.FilePath)
+ 		if err != nil {
+@@ -233,7 +238,8 @@ func TestRefreshUnknownExpiryPersistsPerAccessToken(t *testing.T) {
+ 		if at == "old-at" {
+ 			want = 1
+ 		}
+-		if err != nil || disk.ExpiresAt != want || a.ExpiresAt != want || disk.RefreshSucceededAt <= 0 {
++		if err != nil || disk.ExpiresAt != want || a.ExpiresAt != want || disk.RefreshToken != "new-rt" ||
++			(disk.RefreshSucceededAt > 0) != (at == "new-at") || disk.RefreshSucceededAt != a.RefreshSucceededAt {
+ 			t.Fatalf("incorrect expiry after refresh without TTL, want %d: %v", want, err)
+ 		}
+ 	}

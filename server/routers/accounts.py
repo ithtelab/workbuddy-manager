@@ -7,10 +7,10 @@ import hashlib
 import io
 import json
 import logging
-import shutil
 import time
 import zipfile
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
@@ -28,6 +28,7 @@ from ..services import (
 from ..services.creditreserve import (
     CreditReserveConflict, load_account_json, validate_account_keys, validate_credit_reserve,
 )
+from ..services.filelock import RefreshLockBusy, upstream_config_lock
 from ..services.realm import realm_of, resolve_realm, routable_realm, stored_realm, supports_compensation
 from ..services import spendguard, taskpacing
 
@@ -629,6 +630,28 @@ def account_desktop_status(user: dict = Depends(security.require_session_admin))
     return {'ok': True, **desktopswitch.desktop_status()}
 
 
+@contextmanager
+def _account_file_operation():
+    """只翻译文件操作的异常。锁由同步服务函数持有，遇到续期冲突立即返回。"""
+    try:
+        yield
+    except RefreshLockBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or '该账号正在续期，请稍后重试') from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
+    except FileExistsError as exc:
+        detail = '目标分组目录或账号文件冲突' if exc.filename else str(exc)
+        raise HTTPException(status_code=409, detail=detail) from exc
+    except CreditReserveConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except tencent.AuthFileChangedError as exc:
+        raise HTTPException(status_code=409, detail='账号文件正在变更，请刷新列表后重试') from exc
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail='无法修改账号文件，请检查目录权限和文件状态') from exc
+
+
 @router.get('/proxies')
 def available_proxies(user: dict = Depends(security.current_user)) -> dict:
     return {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
@@ -646,13 +669,10 @@ async def account_set_proxy(
     name = name.strip()
     group = _group(upstream_id)
     base_dir = _require_dir(group)
-    try:
+    # 与批量分配、线路改名/删除保持同一顺序：先锁线路表，再锁账号文件。
+    with _account_file_operation(), upstream_config_lock():
         config.account_proxy({'proxy': name})
         result = wb2api.set_account_proxy(filename, name, base_dir)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
     creditsvc.invalidate(auth_dir=base_dir)
     _invalidate_account_cache(group)
     scheduled = reload.request_restart(_reload_target(group))
@@ -679,13 +699,9 @@ async def account_set_weight(
     磁盘改完不重载不生效 —— 与「出口线路」同一套机制。
     """
     group = _group(upstream_id)
-    try:
+    with _account_file_operation():
         result = wb2api.set_account_weight(filename, body.get('weight', 0),
                                            _require_dir(group))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
     security.audit(user, 'update_account_weight', filename, f"weight={result['weight']}")
     _invalidate_account_cache(group)
     scheduled = reload.request_restart(_reload_target(group))
@@ -707,22 +723,12 @@ async def account_credit_reserve(
         raise HTTPException(status_code=400, detail='expected_uid 必须是非空字符串')
     group = _group(upstream_id)
     auth_dir = _require_dir(group)
-    try:
+    with _account_file_operation():
         # FastAPI 的 dict 此时已丢失重复键，需要从缓存的原始请求体复核。
         load_account_json(await request.body())
         result = await asyncio.to_thread(
             wb2api.set_account_credit_reserve, filename, body.get('credit_reserve'), auth_dir,
             expected_uid=body.get('expected_uid'))
-    except CreditReserveConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
-    except tencent.AuthFileChangedError as exc:
-        raise HTTPException(status_code=409, detail='账号文件正在变更，请刷新列表后重试') from exc
-    except OSError as exc:
-        raise HTTPException(status_code=409, detail='账号文件无法更新，请稍后重试') from exc
     if result['changed']:
         _invalidate_account_cache(group)
         security.audit(user, 'update_account_credit_reserve', filename,
@@ -858,15 +864,11 @@ async def account_set_skip_tasks(
             raise HTTPException(status_code=400, detail='upstream_id 不合法') from None
     group = _group(upstream_id)
     auth_dir = _require_dir(group)
-    try:
+    with _account_file_operation():
         # 读整份 JSON + fsync + 原子替换：放到线程里，别在事件循环上做磁盘 I/O。
         result = await asyncio.to_thread(
             wb2api.set_account_skip_tasks,
             filename, bool(body['enabled']), auth_dir, uid=uid)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
     if result['changed']:
         # 与其他写路径一致显式失效：网络/共享文件系统上目录 mtime 可能不够细。
         _invalidate_account_cache(group)
@@ -3958,26 +3960,22 @@ async def account_set_note(
     return {'ok': True, 'uid': uid, 'note': note}
 
 
+def _delete_account_file(filename: str, base_dir: Path) -> str:
+    with _account_file_operation():
+        uid = wb2api.delete_auth_account_uid(filename, base_dir)
+    if uid is None:
+        raise HTTPException(status_code=404, detail='账号文件不存在')
+    if uid:
+        creditsvc.forget(uid, base_dir)
+    return uid
+
+
 @router.delete('/accounts/{filename}')
 async def account_delete(filename: str, upstream_id: int | None = Query(None),
                          user: dict = Depends(security.require_session_admin)) -> dict:
     group = _group(upstream_id)
     base_dir = _require_dir(group)
-    # 删之前先取 uid：快照按 uid 登记，文件没了就查不到是哪条要清（issue #404）。
-    uid = ''
-    try:
-        raw = _load(filename, base_dir)
-        uid = str((raw.get('account', raw) or {}).get('uid') or '')
-    except HTTPException:
-        uid = ''
-    try:
-        removed = wb2api.delete_auth_account(filename, base_dir)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not removed:
-        raise HTTPException(status_code=404, detail='账号文件不存在')
-    if uid:
-        creditsvc.forget(uid, base_dir)
+    _delete_account_file(filename, base_dir)
     _invalidate_account_cache(group)
     reload.request_restart(upstream=_reload_target(group))
     return {'success': True}
@@ -4021,38 +4019,9 @@ async def account_move(
     src_dir = _require_dir(src)
     dst_dir = _require_dir(dst)
 
-    # 找到磁盘上的真实文件（两种形态都试，与 read_account_file_any 同口径）
-    name = str(filename)
-    candidates = ([name, name[: -len('.disabled')]] if name.endswith('.disabled')
-                  else [name, name + '.disabled'])
-    src_path: Path | None = None
-    for cand in candidates:
-        cand_path = wb2api._safe_file(cand, src_dir)
-        if cand_path.exists():
-            src_path = cand_path
-            break
-    if src_path is None:
-        raise HTTPException(status_code=404, detail='账号文件不存在')
-
-    dst_path = dst_dir / src_path.name
-    if dst_path.exists():
-        raise HTTPException(
-            status_code=409,
-            detail=(f'目标分组「{dst["name"]}」里已有同名文件 {src_path.name}；'
-                    '请先处理它（改名或删除）再移动，避免覆盖掉那份凭据'),
-        )
-    try:
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src_path), str(dst_path))
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f'移动失败：{exc}') from exc
-
-    uid = ''
-    try:
-        moved = wb2api._read_account_json(dst_path)
-        uid = str((moved.get('account', moved) or {}).get('uid') or '')
-    except Exception:  # noqa: BLE001 —— 读不出 uid 不影响移动，只是少了重载收尾
-        uid = ''
+    with _account_file_operation():
+        moved_name, moved = wb2api.move_auth_account(filename, src_dir, dst_dir)
+    uid = str((moved.get('account') or {}).get('uid') or moved.get('uid') or '')
     if uid:
         creditsvc.move_session(uid, src_dir, dst_dir, _auth_dict(moved, dst_dir))
     db.move_account_added(uid, src_dir, dst_dir)
@@ -4062,7 +4031,7 @@ async def account_move(
     reload.request_reload_or_restart(uid, upstream=_reload_target(dst))
     return {
         'ok': True,
-        'file': src_path.name,
+        'file': moved_name,
         'uid': uid,
         'from': {'id': src['id'], 'name': src['name']},
         'to': {'id': dst['id'], 'name': dst['name']},
@@ -4149,7 +4118,7 @@ async def _apply_account_disabled_locked(
     if upstreamsvc.uses_local_group_pool(group):
         # 同址独立目录只由本地账号池读取。共享上游的状态位属于默认组，
         # 即使 uid 相同也不能向它发 disable / enable / revive 或请求重载。
-        try:
+        with _account_file_operation():
             if not disabled:
                 raw = wb2api.read_account_file_any(filename, base_dir)
                 uid = str((raw.get('account') or {}).get('uid') or raw.get('uid') or '').strip()
@@ -4158,12 +4127,6 @@ async def _apply_account_disabled_locked(
                 if grouppool.local_account_disabled(group, uid):
                     raise HTTPException(status_code=409, detail='该账号仍被系统禁用，无法启用')
             result = wb2api.set_account_disabled(filename, disabled, base_dir)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail='账号文件不存在') from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except OSError as exc:
-            raise HTTPException(status_code=409, detail='无法修改本地分组的账号文件，请检查目录权限和文件状态') from exc
         _invalidate_account_cache(group)
         return {
             **result, 'ok': True, 'via': 'rename', 'bit_code': 'skipped', 'reload_triggered': False,
@@ -4202,10 +4165,8 @@ async def _apply_account_disabled_locked(
                     'reload_triggered': False,  # 状态位由上游自己管，无需重载
                     'message': f'已停用该账号（{bit_msg}）',
                 }
-        try:
+        with _account_file_operation():
             result = wb2api.set_account_disabled(filename, True, base_dir)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         # 改名属文件动作（`disabled_by_panel` 会出现在列表里），直接失效缓存。
         _invalidate_account_cache(group)
         if result['changed'] and reload_allowed:
@@ -4214,10 +4175,8 @@ async def _apply_account_disabled_locked(
         # 启用：两条路都要清。先解掉改名标记（本地、幂等），再清状态位——
         # 两种机制理论上不会同时命中同一个账号，但手工改过文件、或跨版本
         # 升级后就可能出现叠加态，一起清掉才能保证「点了启用就真的启用」。
-        try:
+        with _account_file_operation():
             result = wb2api.set_account_disabled(filename, False, base_dir)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         renamed_back = bool(result['changed'])
         # 改名回退路径改了 `disabled_by_panel`；状态位路径改了 `manual_disabled`。
         # 两条都让列表缓存作废，后面所有返回分支共用这一处（issue #444）。
@@ -4469,27 +4428,11 @@ async def accounts_batch_delete(
     results: list[dict] = []
     removed_any = False
     for filename in files:
-        uid = ''
         try:
-            raw = _load(filename, base_dir)
-            uid = str((raw.get('account', raw) or {}).get('uid') or '')
-        except HTTPException:
-            uid = ''
-        try:
-            removed = wb2api.delete_auth_account(filename, base_dir)
-        except ValueError as exc:
-            results.append({'file': filename, 'uid': uid, 'ok': False, 'message': str(exc)})
+            uid = _delete_account_file(filename, base_dir)
+        except HTTPException as exc:
+            results.append({'file': filename, 'uid': '', 'ok': False, 'message': str(exc.detail)})
             continue
-        except OSError as exc:
-            results.append({'file': filename, 'uid': uid, 'ok': False,
-                            'message': f'删除失败：{exc}'})
-            continue
-        if not removed:
-            results.append({'file': filename, 'uid': uid, 'ok': False,
-                            'message': '账号文件不存在'})
-            continue
-        if uid:
-            creditsvc.forget(uid, base_dir)
         removed_any = True
         results.append({'file': filename, 'uid': uid, 'ok': True, 'message': '已删除'})
     reload_triggered = False

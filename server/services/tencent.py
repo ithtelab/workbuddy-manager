@@ -513,13 +513,8 @@ def _atomic_write_json(target: Path, payload: dict, *, expected: os.stat_result 
     失败并触发清理，把对方刚写好的内容一并删掉。实测 4 个并发线程全部报错、
     且原账号文件消失。唯一名让每次写各自独立。
 
-    权限**必须显式放宽**：mkstemp 在 Linux 上固定创建 0600，而这里写入的文件是
-    给**上游**读的 —— 宿主部署下本面板以 root 写、上游容器以 uid 10001 读，
-    0600 会让上游读不到该账号（表现为账号加进去了但池里没有）。原来的
-    `write_text` 走 umask（典型 0644），这里要保持同样的可读性。
-
-    为什么不照抄上游 SaveAtomic 的 0o600：上游是「同一个进程既写又读」，
-    0600 自洽；我们是跨 uid 写读，前提不同。
+    新文件只允许属主写、属主与同组用户读。宿主面板使用 root 时，账号目录的
+    属主通常是配套上游服务用户。更新已有文件保留原属主和模式。
     """
     original = expected if expected is not None else (target.stat() if target.exists() else None)
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp',
@@ -529,23 +524,23 @@ def _atomic_write_json(target: Path, payload: dict, *, expected: os.stat_result 
             fh.write(json.dumps(payload, ensure_ascii=False, indent=1))
             fh.flush()
             os.fsync(fh.fileno())
-        if original is not None and hasattr(os, 'chown'):
-            # 属主先对齐：跨 uid 部署（面板以 root 写、上游以 uid 10001 读）时上游
-            # 正是靠属主读文件的，这一步失败必须让调用方知道，不能静默写出一个
-            # 上游读不到的账号文件（表现为「账号加进去了但池里没有」）。
-            os.chown(tmp_name, original.st_uid, -1)
-            try:
-                # 属组只影响附加的组可读性。非 root 只能把文件改到自己所属的组，
-                # 而账号文件的属组常常是上游容器内的 gid（典型 10001）——面板在
-                # 宿主机上属于 workbuddy 组，这一行必然 EPERM。2026-10-26 实测：
-                # 目录属主、权限都正常（mkstemp 与写入都成功），只有这句失败，
-                # 用户看到「账号已授权成功，但写入账号文件失败：Operation not
-                # permitted」并被引去检查一个没问题的目录。属主已经对齐，属组失败
-                # 不影响上游读取（0600 同 uid 即可读），忽略。
-                os.chown(tmp_name, -1, original.st_gid)
-            except PermissionError:
-                pass
-        os.chmod(tmp_name, (original.st_mode & 0o777) if original is not None else 0o644)
+            # 在共享卷上按已打开的文件描述符改权限，避免对被替换后的路径操作。
+            if hasattr(os, 'chown'):
+                owner = original
+                if owner is None and os.geteuid() == 0:
+                    owner = target.parent.stat()
+                if owner is not None:
+                    os.chown(fd, owner.st_uid, -1)
+                    try:
+                        os.chown(fd, -1, owner.st_gid)
+                    except PermissionError:
+                        # 非 root 可能无法加入容器内的同名组。同属主仍可访问。
+                        pass
+            os.chmod(fd if os.name == 'posix' else tmp_name,
+                     (original.st_mode & 0o777) if original is not None else 0o640)
+            written = os.fstat(fd)
+        if not os.path.samestat(written, os.lstat(tmp_name)):
+            raise AuthFileChangedError('账号临时文件已被替换')
         if expected is not None:
             # fsync 可能耗时，最后一刻再核对一次，冲突时同样清理临时文件。
             _check_auth_snapshot(target, expected)
@@ -597,6 +592,20 @@ def same_credentials(raw: dict, expected: dict) -> bool:
     ))
 
 
+class RefreshSnapshotChanged(ValueError):
+    """文件已有别的有效版本，不能把旧请求的结果写回。"""
+
+
+def same_refresh_snapshot(raw: dict, expected: dict) -> bool:
+    """核对完整的续期版本，另一进程也可能只更新了有效期。"""
+    from .wb2api import account_expiry
+    if not same_credentials(raw, expected):
+        return False
+    expiry = (raw.get('auth') or {}).get('expiresAt') or raw.get('expiresAt') or raw.get('expires_at')
+    return all(k not in expected or account_expiry(expected[k]) == account_expiry(value)
+               for k, value in (('expires_at', expiry), ('refresh_succeeded_at', raw.get('refresh_succeeded_at'))))
+
+
 def update_auth_tokens(filename: str, fields: dict,
                        auth_dir: Path | None = None, *, expected: dict | None = None) -> None:
     """就地更新账号文件里的 token 字段，**其余原样保留**（issue #40）。
@@ -626,8 +635,8 @@ def update_auth_tokens(filename: str, fields: dict,
             raise ValueError(f'账号文件无法解析，已放弃写入：{err_text(exc)}') from exc
         if not isinstance(raw, dict):
             raise ValueError('账号文件格式异常，已放弃写入')
-        if expected is not None and not same_credentials(raw, expected):
-            raise ValueError('刷新期间账号凭证已变更，已保留新凭证')
+        if expected is not None and not same_refresh_snapshot(raw, expected):
+            raise RefreshSnapshotChanged('刷新期间账号凭证已变更，已保留新凭证')
 
         auth = raw.get('auth')
         if 'auth' not in raw and 'uid' in raw and any(
@@ -895,7 +904,7 @@ def _refresh_fields(envelope: dict, now: int) -> dict:
         fields['expires_at'] = expiry
     domain = body.get('domain')
     if domain not in (None, ''):
-        # 账号配置允许管理员指定完整 URL，续期响应不能借此改写后续请求目的地。
+        # 续期响应不能通过域名字段改写后续请求地址。
         if not _valid_refresh_token(domain) or len(domain) > 253 or re.search(r'[:/@\\?#]', domain):
             raise ValueError
         fields['domain'] = domain
@@ -977,7 +986,7 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
                     current = wb2api.read_account_file(*auth['_refresh_file'])
                 except (ValueError, OSError):
                     return False, '无法确认当前账号凭证，未发送刷新请求', {}
-                if not same_credentials(current, auth):
+                if not same_refresh_snapshot(current, auth):
                     return False, '账号凭证已变更，请刷新列表后再试', {}
             resp = await client.post(url, headers=headers, follow_redirects=False)
     except (httpx.LocalProtocolError, UnicodeEncodeError):

@@ -133,9 +133,9 @@ class AccountFileLockTest(unittest.TestCase):
     def test_concurrent_proxy_and_weight_keep_both(self) -> None:
         real = self._orig
 
-        def slow_write(path, payload):  # noqa: ANN001, ANN202
+        def slow_write(path, payload, **kwargs):  # noqa: ANN001, ANN202
             time.sleep(0.02)          # 放大「读完之后、写之前」的窗口
-            real(path, payload)
+            real(path, payload, **kwargs)
 
         tencent._atomic_write_json = slow_write
         errors: list[BaseException] = []
