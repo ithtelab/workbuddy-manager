@@ -21,8 +21,11 @@ from ..services import (
     accountcache, accountorder, accountrisk, creditqueue, credits as creditsvc, dailyplan, desktopswitch,
     globalinit, grouppool, modelcatalog, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
-from ..services.realm import realm_of, supports_compensation
-from ..services import taskpacing
+from ..services.creditreserve import (
+    CreditReserveConflict, load_account_json, validate_account_keys, validate_credit_reserve,
+)
+from ..services.realm import realm_of, resolve_realm, supports_compensation
+from ..services import spendguard, taskpacing
 
 logger = logging.getLogger('workbuddy.accounts')
 
@@ -48,6 +51,7 @@ def _uploaded_account(raw: object, filename: str) -> dict:
     """Normalize supported exported account JSON into ``write_auth_file`` input."""
     if not isinstance(raw, dict):
         raise ValueError('账号条目必须是对象')
+    validate_account_keys(raw)
 
     account = raw.get('account') if isinstance(raw.get('account'), dict) else raw
     auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else raw
@@ -100,6 +104,8 @@ def _uploaded_account(raw: object, filename: str) -> dict:
     # **不写**，由 write_auth_file 沿用旧文件的值（覆盖导入不该静默清掉它）。
     if 'skip_tasks' in raw:
         result['skip_tasks'] = raw.get('skip_tasks') is True
+    if 'credit_reserve' in raw:
+        result['credit_reserve'] = validate_credit_reserve(raw['credit_reserve'])
     return result
 
 
@@ -211,7 +217,7 @@ async def upload_accounts(
             content = await upload.read(_ACCOUNT_UPLOAD_MAX_BYTES + 1)
             if len(content) > _ACCOUNT_UPLOAD_MAX_BYTES:
                 raise ValueError('文件不能超过 2 MB')
-            raw = json.loads(content.decode('utf-8-sig'))
+            raw = load_account_json(content.decode('utf-8-sig'))
             for entry in _uploaded_entries(raw):
                 try:
                     account = _uploaded_account(entry, name)
@@ -221,16 +227,10 @@ async def upload_accounts(
                         except ValueError as exc:
                             raise _InvalidUploadProxy(str(exc)) from exc
                     filename, existed = tencent.write_auth_file(
-                        account, auth_dir, allow_overwrite=overwrite)
-                    # Preserve per-account metadata that write_auth_file intentionally does not
-                    # accept from the login flow.
-                    path = auth_dir / filename
-                    saved = json.loads(path.read_text(encoding='utf-8'))
-                    if account['device_token']:
-                        saved['device_token'] = account['device_token']
-                    if account['proxy']:
-                        saved['proxy'] = account['proxy']
-                    tencent._atomic_write_json(path, saved)
+                        account, auth_dir, allow_overwrite=overwrite,
+                        imported_device_token=account['device_token'])
+                    # 账号元数据已随凭据在同一把锁内一次写完，不再用旧快照二次覆盖。
+                    saved = wb2api._read_account_json(auth_dir / filename)
                     if not existed:
                         db.record_account_added(account['uid'], auth_dir)
                     # 国际版账号导入后自动完成地区注册激活 + 领取 trial（非阻断：失败不回滚导入）。
@@ -515,7 +515,7 @@ def _reload_target(group: dict) -> dict | None:
 def account_desktop_status(user: dict = Depends(security.require_session_admin)) -> dict:
     """桌面端登录态状态：是否挂载、是否可写、当前登录 uid、是否可切回。
 
-    前端据此决定是否显示切换按钮 / 引导挂载 / 显示切回图标。只读，不改任何文件。
+    未配置时不读取桌面会话。启用后用临时文件检查目录权限，不改登录态。
     """
     return {'ok': True, **desktopswitch.desktop_status()}
 
@@ -582,6 +582,53 @@ async def account_set_weight(
     return {'ok': True, **result, 'reload_triggered': scheduled}
 
 
+@router.put('/accounts/{filename}/credit-reserve')
+async def account_credit_reserve(
+    filename: str,
+    request: Request,
+    body: dict = Body(...),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """设置单账号的余额保留值（#599），仅显式整数 0 清除。"""
+    if 'upstream_id' in body:
+        raise HTTPException(status_code=400, detail='请通过查询参数指定 upstream_id')
+    if 'expected_uid' in body and body['expected_uid'] is None:
+        raise HTTPException(status_code=400, detail='expected_uid 必须是非空字符串')
+    group = _group(upstream_id)
+    auth_dir = _require_dir(group)
+    try:
+        # FastAPI 的 dict 此时已丢失重复键，需要从缓存的原始请求体复核。
+        load_account_json(await request.body())
+        result = await asyncio.to_thread(
+            wb2api.set_account_credit_reserve, filename, body.get('credit_reserve'), auth_dir,
+            expected_uid=body.get('expected_uid'))
+    except CreditReserveConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail='账号文件不存在') from exc
+    except tencent.AuthFileChangedError as exc:
+        raise HTTPException(status_code=409, detail='账号文件正在变更，请刷新列表后重试') from exc
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail='账号文件无法更新，请稍后重试') from exc
+    if result['changed']:
+        _invalidate_account_cache(group)
+        security.audit(user, 'update_account_credit_reserve', filename,
+                       f"upstream_id={group['id'] or 0} credit_reserve={result['credit_reserve']}")
+    # 配套上游监视账号文件并自动重载，本地分组在下一次请求读取，无需中断服务。
+    return {'ok': True, **result, 'reload_triggered': False}
+
+
+def _require_desktop_switch() -> None:
+    # 未启用时连账号池里的登录凭据也不读取。
+    try:
+        desktopswitch.require_configured()
+    except desktopswitch.DesktopSwitchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post('/accounts/{filename}/switch-desktop')
 async def account_switch_desktop(
     filename: str,
@@ -599,6 +646,7 @@ async def account_switch_desktop(
     这是高危操作（会覆盖真人正在用的桌面登录态），因此要求会话管理员、
     禁止 API Token 调用（安全理由同导出 / 导入）。
     """
+    _require_desktop_switch()
     group = _group(upstream_id)
     auth_dir = _require_dir(group)
     try:
@@ -634,6 +682,7 @@ async def account_switch_desktop_restore(
     user: dict = Depends(security.require_session_admin),
 ) -> dict:
     """把 WorkBuddy 桌面端切回切换前的原账号（恢复整份备份 .info）。"""
+    _require_desktop_switch()
     group = _group(upstream_id)
     auth_dir = _require_dir(group)
     try:
@@ -645,9 +694,14 @@ async def account_switch_desktop_restore(
     product = str(body.get('product') or '').strip().lower() or None
     if product not in ('cn', 'global'):
         raise HTTPException(status_code=400, detail='product 只能是 cn / global')
+    # 旧版客户端只传文件名和产品。即使没有页面快照，也要按账号文件复核桌面当前 UID。
+    expected_uid = desktopswitch.account_uid(raw)
+    current_uid = body.get('current_uid')
+    if not expected_uid or (current_uid is not None and str(current_uid) != expected_uid):
+        raise HTTPException(status_code=409, detail='账号文件已变化，未执行切回。请刷新账号页后重试。')
     try:
         result = desktopswitch.restore_account(
-            product, do_reload=body.get('reload', True) is not False,
+            product, expected_uid=expected_uid, do_reload=body.get('reload', True) is not False,
         )
     except desktopswitch.DesktopSwitchError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1631,8 +1685,8 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
     （`config.route_session_name` 要拿它算会话名）：会话名决定住宅代理的出口 IP，
     不带就等于每次按 uid 现算，界面显示的会话名与真实出口对不上。
     """
-    acct = raw.get('account') or {}
-    auth = raw.get('auth') or {}
+    acct = raw.get('account', raw) or {}
+    auth = raw.get('auth', raw) or {}
     expires_at = wb2api.account_expiry(auth.get('expiresAt'))
     return {
         '_risk_auth_dir': str(directory or config.AUTH_DIR),
@@ -1640,11 +1694,12 @@ def _auth_dict(raw: dict, directory: Path | None = None) -> dict:
         'uid': acct.get('uid', ''),
         'nickname': str(acct.get('nickname') or ''),
         'enterprise_id': acct.get('enterpriseId', ''),
-        'domain': auth.get('domain', ''),
-        'realm': raw.get('realm') or auth.get('realm'),
+        'domain': str(auth.get('domain') or ''),
+        'realm': str(raw.get('realm') or auth.get('realm') or ''),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
         'proxy_session': str(raw.get('proxy_session') or ''),
+        'credit_reserve': raw.get('credit_reserve', 0),
         # 本地过期时刻：积分查询据此区分「令牌过期后的预期 401」与「被上游作废」
         # （issue #546）。与列表的 is_expired 同口径。
         'expires_at': expires_at,
@@ -2558,31 +2613,35 @@ def upstream_logs(limit: int = 200, user: dict = Depends(security.current_user))
     return {'available': lines != [], 'lines': interesting, 'total': len(lines)}
 
 
+def _probe_auth(filename: str, directory: Path) -> dict:
+    auth = _auth_dict(_load(filename, directory), directory)
+    # _load 也支持停用前后的备用文件名。给消费准入传实际路径，余额查询期间
+    # 设置变化时可在发起对话前重新核对；该内部字段不会出现在接口响应中。
+    path = directory / filename
+    if not path.is_file():
+        alternate = (filename.removesuffix('.disabled') if filename.endswith('.disabled')
+                     else filename + '.disabled')
+        path = directory / alternate
+    if path.is_file():
+        auth['_spend_path'] = path
+    return auth
+
+
 @router.post('/accounts/{filename}/test')
 async def account_test(filename: str, upstream_id: int | None = Query(None),
                        user: dict = Depends(security.require_admin)) -> dict:
     group = _group(upstream_id)
     base_dir = _require_dir(group)
-    raw = _load(filename, base_dir)
-    acct = raw.get('account') or {}
-    auth = raw.get('auth') or {}
-    # 探测需要 uid / enterpriseId / domain 以复刻上游请求头，
-    # device_token 用于 X-Device-Token（上游 chat 域同样注入）
-    ok, message = await tencent.probe_account({
-        '_risk_auth_dir': str(base_dir),
-        'access_token': auth.get('accessToken', ''),
-        'uid': acct.get('uid', ''),
-        'enterprise_id': acct.get('enterpriseId', ''),
-        'domain': auth.get('domain', ''),
-        'realm': auth.get('realm'),
-        'device_token': str(raw.get('device_token') or ''),
-        'proxy': str(raw.get('proxy') or ''),
-    })
+    # 单号与批量探测共用同一份认证解析，保留值、线路和所属版本必须与余额核验一致。
+    auth = _probe_auth(filename, base_dir)
+    ok, message = await tencent.probe_account(auth)
+    if not ok and tencent.classify_probe_result(ok, message)[0] == spendguard.CODE:
+        return {'ok': False, 'message': message, 'status': spendguard.CODE}
     if ok:
         # 测活成功 = 这个令牌能正常打到上游，「登录态被作废」不成立：清掉
         # 需重登标记，重登队列里点「ping 测试」后账号能立即离开队列（#546）。
         try:
-            creditsvc.clear_session_dead(str(acct.get('uid') or ''))
+            creditsvc.clear_session_dead(str(auth.get('uid') or ''))
         except Exception:  # noqa: BLE001
             pass
         _invalidate_account_cache(group)
@@ -2618,7 +2677,8 @@ async def probe_models(body: dict = Body(...),
     """账号 × 模型主动探测：一次性回答「这个号能不能用这个模型」（issue #270）。
 
     结果分类与上游错误口径一致：ok / rate（6004 模型限流）/ credit（402 或
-    积分文案）/ auth（401 / 12153）/ no_model（11102，**不算错误**）/ error。
+    积分文案）/ credit_reserve（保留保护跳过）/ auth（401 / 12153）/
+    no_model（11102，**不算错误**）/ error。
 
     限流保护：同一账号内串行、每条之间 600ms；不同账号最多 4 路并发；
     一次最多 60 条组合。看到 6004 也**不重试**（探测不能变成新的限流来源）。
@@ -2656,6 +2716,35 @@ async def probe_models(body: dict = Body(...),
                     '请分批探测'),
         )
 
+    # 批次可排队数分钟。先固定用户选中的分组和账号身份，后续每一条请求都
+    # 重新读取保留值、线路和令牌，不能让旧快照在启用保护后继续消费。
+    group_identity = (group.get('id'), group['base_url'], base_dir.resolve())
+
+    def snapshot(filename: str, directory: Path) -> tuple[dict, dict]:
+        auth = _probe_auth(filename, directory)
+        return auth, {
+            'uid': str(auth['uid'] or ''),
+            'enterprise_id': str(auth['enterprise_id'] or ''),
+            'realm': realm_of(auth),
+            'stored_realm': resolve_realm(auth['realm'], auth['domain']),
+            # _load 允许在 .json 与 .json.disabled 之间回退。批次中途改名停用的
+            # 账号要停止探测，即使回退后还能读出相同的 UID。
+            'direct_file': auth.get('_spend_path') == directory / filename,
+        }
+
+    def current_auth(target: dict) -> dict | None:
+        try:
+            current = _group(upstream_id)
+            directory = _require_dir(current)
+            if (current.get('id'), current['base_url'], directory.resolve()) != group_identity:
+                return None
+            auth, identity = snapshot(target['file'], directory)
+        except (HTTPException, OSError, ValueError):
+            return None
+        if not identity['uid'] or any(target[k] != v for k, v in identity.items()):
+            return None
+        return auth
+
     targets: list[dict] = []
     seen_files: set[str] = set()
     for item in raw_accounts:
@@ -2663,25 +2752,8 @@ async def probe_models(body: dict = Body(...),
         if filename in seen_files:
             continue
         seen_files.add(filename)
-        raw = _load(filename, base_dir)  # 路径校验 + 不存在时报 404
-        acct = raw.get('account') or {}
-        auth = raw.get('auth') or {}
-        targets.append({
-            'file': filename,
-            'uid': str(acct.get('uid') or ''),
-            'nickname': str(acct.get('nickname') or ''),
-            'realm': realm_of(auth),
-            'auth': {
-                '_risk_auth_dir': str(base_dir),
-                'access_token': auth.get('accessToken', ''),
-                'uid': str(acct.get('uid') or ''),
-                'enterprise_id': str(acct.get('enterpriseId') or ''),
-                'domain': str(auth.get('domain') or ''),
-                'realm': auth.get('realm'),
-                'device_token': str(raw.get('device_token') or ''),
-                'proxy': str(raw.get('proxy') or ''),
-            },
-        })
+        auth, identity = snapshot(filename, base_dir)
+        targets.append({'file': filename, 'nickname': auth['nickname'], **identity})
 
     sem = asyncio.Semaphore(min(_PROBE_CONCURRENCY, len(targets)))
     results: list[dict] = []
@@ -2689,22 +2761,34 @@ async def probe_models(body: dict = Body(...),
     async def one(target: dict) -> None:
         lock = _MODEL_PROBE_LOCKS.setdefault((group['base_url'], target['uid']), asyncio.Lock())
         async with sem, lock:
+            stopped = False
             for idx, model in enumerate(models):
-                if idx:
+                if idx and not stopped:
                     await asyncio.sleep(_PROBE_ACCOUNT_GAP_SECONDS)
-                try:
-                    detail = await asyncio.wait_for(
-                        tencent.probe_model(target['auth'], model),
-                        timeout=_PROBE_REQUEST_TIMEOUT,
-                    )
-                except asyncio.TimeoutError:
-                    detail = {'status': 'error', 'code': None,
-                              'message': f'探测超时（>{_PROBE_REQUEST_TIMEOUT}s）',
-                              'latency_ms': _PROBE_REQUEST_TIMEOUT * 1000}
+                auth = None if stopped else await asyncio.to_thread(current_auth, target)
+                if auth is None:
+                    stopped = True
+                    detail = {'status': 'error', 'code': 'account_changed', 'latency_ms': 0,
+                              'message': '账号或分组已变更或不可读，已跳过探测，请刷新列表后重试'}
+                else:
+                    try:
+                        detail = await asyncio.wait_for(
+                            tencent.probe_model(auth, model),
+                            timeout=_PROBE_REQUEST_TIMEOUT,
+                        )
+                    except asyncio.TimeoutError:
+                        detail = {'status': 'error', 'code': None,
+                                  'message': f'探测超时（>{_PROBE_REQUEST_TIMEOUT}s）',
+                                  'latency_ms': _PROBE_REQUEST_TIMEOUT * 1000}
                 if detail.get('status') == 'ok':
-                    recovered, recovery_message, recovery_code = await wb2api.clear_model_block(
-                        target['uid'], model, base_url=group['base_url'],
-                        api_key=group['api_key'])
+                    if upstreamsvc.uses_local_group_pool(group):
+                        recovered = grouppool.clear_local_missing_model(group, target['uid'], model)
+                        recovery_code = 'ok' if recovered else 'rate'
+                        recovery_message = '' if recovered else '已保留分组内的模型限流状态'
+                    else:
+                        recovered, recovery_message, recovery_code = await wb2api.clear_model_block(
+                            target['uid'], model, base_url=group['base_url'],
+                            api_key=group['api_key'])
                     if recovery_code == 'no_route':
                         # admin.enabled 默认 false：没有这条同步通道≠同步失败。
                         detail['gateway_sync_skipped'] = True
@@ -2726,7 +2810,7 @@ async def probe_models(body: dict = Body(...),
     order = {t['file']: i for i, t in enumerate(targets)}
     model_order = {m: i for i, m in enumerate(models)}
     results.sort(key=lambda r: (order.get(r['file'], 0), model_order.get(r['model'], 0)))
-    summary = {k: 0 for k in ('ok', 'rate', 'credit', 'auth', 'no_model', 'error')}
+    summary = {k: 0 for k in ('ok', 'rate', 'credit', spendguard.CODE, 'auth', 'no_model', 'error')}
     for r in results:
         summary[r['status']] = summary.get(r['status'], 0) + 1
     return {'results': results, 'summary': summary, 'requests': len(results)}

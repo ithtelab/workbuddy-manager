@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 
 from .. import config
+from . import spendbalance, spendguard
 from .realm import (
     CN,
     GLOBAL,
@@ -43,6 +44,7 @@ from .realm import (
     supports_checkin,
 )
 
+from .creditreserve import load_account_json, validate_credit_reserve
 from .errtext import err_text
 from .filelock import file_lock
 
@@ -325,7 +327,18 @@ async def poll_login(state: str, realm: Realm | None = None) -> dict:
     }
 
 
-def _atomic_write_json(target: Path, payload: dict) -> None:
+class AuthFileChangedError(OSError):
+    """另一个进程刚更新了账号文件，需要重新读取再尝试。"""
+
+
+def _check_auth_snapshot(target: Path, before: os.stat_result) -> None:
+    after = target.lstat()
+    if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != after.st_size):
+        raise AuthFileChangedError('账号文件正在被其他进程更新')
+
+
+def _atomic_write_json(target: Path, payload: dict, *, expected: os.stat_result | None = None) -> None:
     """把 payload 以**原子替换**方式写到 target（临时文件 + os.replace）。
 
     为什么必须原子（不能直接 write_text）：上游 2026-09-18 起新增了 auths 目录
@@ -356,7 +369,7 @@ def _atomic_write_json(target: Path, payload: dict) -> None:
     为什么不照抄上游 SaveAtomic 的 0o600：上游是「同一个进程既写又读」，
     0600 自洽；我们是跨 uid 写读，前提不同。
     """
-    original = target.stat() if target.exists() else None
+    original = expected if expected is not None else (target.stat() if target.exists() else None)
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp',
                                     dir=str(target.parent))
     try:
@@ -381,6 +394,9 @@ def _atomic_write_json(target: Path, payload: dict) -> None:
             except PermissionError:
                 pass
         os.chmod(tmp_name, (original.st_mode & 0o777) if original is not None else 0o644)
+        if expected is not None:
+            # fsync 可能耗时，最后一刻再核对一次，冲突时同样清理临时文件。
+            _check_auth_snapshot(target, expected)
         os.replace(tmp_name, target)
     except Exception:
         # 失败时清掉临时文件，避免在 auths 目录里留垃圾（它不会被加载，但会让人困惑）
@@ -427,7 +443,7 @@ def update_auth_tokens(filename: str, fields: dict,
         if target.is_symlink():
             raise ValueError('账号文件不能是符号链接')
         try:
-            raw = json.loads(target.read_text(encoding='utf-8'))
+            raw = load_account_json(target.read_text(encoding='utf-8'))
         except FileNotFoundError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -438,7 +454,10 @@ def update_auth_tokens(filename: str, fields: dict,
             raise ValueError('刷新期间账号凭证已变更，已保留新凭证')
 
         auth = raw.get('auth')
-        if not isinstance(auth, dict):
+        if 'auth' not in raw and 'uid' in raw and ('accessToken' in raw or 'refreshToken' in raw):
+            # 上游支持的旧版扁平文件就地续期，避免同时留下两份不同的 token。
+            auth = raw
+        elif not isinstance(auth, dict):
             auth = {}
             raw['auth'] = auth
         if 'access_token' in fields:
@@ -505,17 +524,21 @@ def find_auth_file_for_uid(uid: str, auth_dir: Path | None = None) -> Path | Non
                   + sorted(base.glob('workbuddy*.json.disabled')))
     for path in candidates:
         try:
+            if path.is_symlink() or not path.is_file():
+                continue
             raw = json.loads(path.read_text(encoding='utf-8'))
         except Exception:  # noqa: BLE001 —— 坏文件不参与匹配，交给上层按规范名写
             continue
-        acct = (raw.get('account') if isinstance(raw, dict) else None) or {}
+        # 上游也读取扁平账号，重登时同样必须匹配，不能另建一份没有保留值的副本。
+        acct = raw.get('account', raw) if isinstance(raw, dict) else None
         if isinstance(acct, dict) and str(acct.get('uid') or '') == uid:
             return path
     return None
 
 
 def write_auth_file(account: dict, auth_dir: Path | None = None,
-                    *, allow_overwrite: bool = True) -> tuple[str, bool]:
+                    *, allow_overwrite: bool = True,
+                    imported_device_token: str = '') -> tuple[str, bool]:
     """严格按 workbuddy2api 的嵌套结构落盘，返回 (文件名, 是否覆盖)。
 
     realm 写在 `auth` 对象内（与 domain 同级）——上游就是从这里读的。
@@ -545,29 +568,27 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
     disabled_target = base / f'{target.name}.disabled'
     if not target.exists() and disabled_target.exists():
         target = disabled_target
-    existed = target.exists()
-    if existed and not allow_overwrite:
-        raise AccountExistsError(uid)
     domain = account.get('domain', '')
     resolved = resolve_realm(account.get('realm'), domain)
 
     # 读旧值 → 合并 → 原子写，整体串行：重登/导入不能把别人刚写的字段盖掉。
     with file_lock(target):
-        # 保留旧的 device_token（若有）。读失败不影响主流程。
-        old_device_token = ''
-        old_proxy = ''
-        old_weight = None
-        old_skip_tasks = False
+        if target.is_symlink():
+            raise ValueError('账号文件不能是符号链接')
+        existed = target.exists()
+        if existed and not target.is_file():
+            raise ValueError('账号必须是普通文件')
+        if existed and not allow_overwrite:
+            raise AccountExistsError(uid)
+        # 读不到旧文件就无法确认保留值，不能按 0 重建并静默关闭消费保护。
+        old = {}
         if existed:
             try:
-                old = json.loads(target.read_text(encoding='utf-8'))
-                if isinstance(old, dict):
-                    old_device_token = str(old.get('device_token') or '')
-                    old_proxy = str(old.get('proxy') or '')
-                    old_weight = old.get('weight')
-                    old_skip_tasks = old.get('skip_tasks') is True
-            except Exception:  # noqa: BLE001
-                old_device_token = ''
+                old = load_account_json(target.read_text(encoding='utf-8'))
+            except (OSError, ValueError, RecursionError) as exc:
+                raise ValueError('原账号文件无法读取，已放弃覆盖') from exc
+            if not isinstance(old, dict):
+                raise ValueError('原账号文件格式异常，已放弃覆盖')
 
         payload = {
             'account': {
@@ -583,22 +604,25 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
                 'realm': resolved,
             },
         }
-        if old_device_token:
-            payload['device_token'] = old_device_token
+        # 仅上传路径可显式提供 device_token。与保留值一起落盘，避免在锁外
+        # 再写一遍旧快照，把并发更新的余额设置或令牌盖回去。
+        device_token = imported_device_token or str(old.get('device_token') or '')
+        if device_token:
+            payload['device_token'] = device_token
 
         # 空串同样回退到旧值（`or old_proxy`，而不是只对「键缺失」生效的默认值）：
         # 登录流（account 里通常没有这个键）与**导入流**（`_uploaded_account` 恒带上
         # `'proxy': ''`）两条路都要「文件没提就不动」。否则覆盖导入一份没写 proxy 的
         # 文件会把已绑定的线路**静默清掉**——出口无声改变正是这个功能最忌讳的事
         # （与上面 device_token「读旧文件保留」的语义对齐）。
-        proxy_name = str(account.get('proxy') or old_proxy or '').strip()
+        proxy_name = str(account.get('proxy') or old.get('proxy') or '').strip()
         if proxy_name:
             payload['proxy'] = proxy_name
 
         # 手写权重同 device_token / proxy：文件没提就沿用旧值。
         # 重新登录/覆盖导入是「按响应重建整份文件」，不读旧值就会把
         # 用户设的权重静默清零（#187 的同一条坑）。
-        weight = account.get('weight', old_weight)
+        weight = account.get('weight', old.get('weight'))
         if (isinstance(weight, (int, float)) and not isinstance(weight, bool)
                 and weight > 0):
             payload['weight'] = weight
@@ -606,9 +630,14 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         # 账号级「不参与定时任务」（issue #437）：与 weight 同一套「文件没提就沿用
         # 旧值」的语义。重登 / 覆盖导入是按响应重建整份文件，不保留它就会把用户
         # 的「只转发、不跑任务」静默清掉，企业账号随即又开始白打 400/10001。
-        skip_tasks = account.get('skip_tasks', old_skip_tasks)
+        skip_tasks = account.get('skip_tasks', old.get('skip_tasks'))
         if skip_tasks is True:
             payload['skip_tasks'] = True
+
+        # 重登或覆盖导入省略该键时沿用旧值。仅显式整数 0 可以清除。
+        reserve = validate_credit_reserve(account.get('credit_reserve', old.get('credit_reserve', 0)))
+        if reserve:
+            payload['credit_reserve'] = reserve
 
         # 原子替换的完整理由见 `_atomic_write_json`（热加载读到空文件会误判账号被删）
         _atomic_write_json(target, payload)
@@ -970,6 +999,8 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         # 头走 billing 域（带 X-User-Id / X-Enterprise-Id / X-Tenant-Id 身份头，
         # 对齐上游 BillingHeaders）。企业与个人两条路共用同一份头。
         hdr = _billing_hdr(realm, auth)
+        if auth.get('_spend_check'):
+            hdr['Cache-Control'] = 'no-cache, no-store'
 
         # ── 企业账号：额度不在个人「资源包」体系内 ──────────────
         # 个人端点 get-user-resource 对企业账号恒返回空 Accounts（我校的
@@ -984,15 +1015,19 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         if enterprise_id:
             return await _fetch_enterprise_credits(realm, auth, hdr)
 
+        base = billing_base(realm)
+        options = spendbalance.billing_options(auth, realm, base)
         resp = None
         async with _account_http_client(auth) as client:
             for path in billing_paths(realm, 'user-resource'):
                 resp = await client.post(
-                    f'{billing_base(realm)}{path}', json=body, headers=hdr
+                    f'{base}{path}', json=body, headers=hdr, **options
                 )
                 if resp.status_code != 404:
                     break
         assert resp is not None
+        if auth.get('_spend_check'):
+            return True, spendbalance.read_balance(resp), '查询成功', []
         code, data = _credit_envelope(resp)
         if code != 0 or not data:
             return False, None, f'查询失败 code={code}', []
@@ -1063,10 +1098,14 @@ async def _fetch_enterprise_credits(
     """
     path = '/v2/billing/meter/get-enterprise-user-usage'
     try:
+        base = billing_base(realm)
+        options = spendbalance.billing_options(auth, realm, base)
         async with _account_http_client(auth) as client:
             resp = await client.post(
-                f'{billing_base(realm)}{path}', json={}, headers=hdr
+                f'{base}{path}', json={}, headers=hdr, **options
             )
+        if auth.get('_spend_check'):
+            return True, spendbalance.read_balance(resp, enterprise=True), '查询成功（企业额度）', []
         code, data = _credit_envelope(resp)
         if code != 0 or not isinstance(data, dict):
             return False, None, f'企业额度查询失败 code={code}', []
@@ -1802,6 +1841,7 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
     }
 
     started = _time.time()
+    guard = spendguard.SpendGuard()
     # 路径候选：/v2 优先、/console 兜底（见 realm.chat_paths 的注释）。这里逐个尝试，
     # 触发回落的条件是**渠道校验**或 404/405：2026-10-17 上游给 /v2 加了渠道强校验，
     # 被校验到的请求回「没通过渠道校验」，而官方客户端走的 /console 正常放行 ——
@@ -1810,10 +1850,13 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
         paths = chat_paths(realm)
         # lane='probe'：测活是**用户正在等**的那一次请求，给它独立连接池，
         # 不被并发的批量任务（刷积分/签到）挤到 pool 超时（issue #161）。
-        async with _account_http_client(auth, lane='probe') as client:
-            for idx, path in enumerate(paths):
+        for idx, path in enumerate(paths):
+            if not await guard.allows(auth, chat_model=model, chat_base=base):
+                return False, spendguard.PROBE_MESSAGE
+            async with _account_http_client(auth, lane='probe') as client:
                 async with client.stream(
                     'POST', f'{base}{path}', json=payload, headers=headers,
+                    **guard.request_options,
                 ) as resp:
                     if resp.status_code >= 400:
                         raw = (await resp.aread()).decode('utf-8', errors='replace')
@@ -1873,6 +1916,8 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
         return False, '所有候选路径均不可用'
     except Exception as exc:  # noqa: BLE001
         return False, f'请求异常: {err_text(exc)}'
+    finally:
+        guard.release()
 
 
 
@@ -1885,7 +1930,7 @@ _PROBE_CREDIT_HINTS = ('积分不足', '额度不足', '余额不足', '积分�
 def classify_probe_result(ok: bool, message: str) -> tuple[str, str | None]:
     """把 `probe_account` 的 (ok, message) 映射成结构化状态（issue #270）。
 
-    状态：ok / rate / credit / auth / no_model / error。
+    状态：ok / rate / credit / credit_reserve / auth / no_model / error。
 
     为什么从 message 里回读业务码而不是另起一套请求实现：`probe_account`
     已经是**唯一**的探测请求构造点（渠道校验、路径回落、请求头都在那里），
@@ -1893,6 +1938,8 @@ def classify_probe_result(ok: bool, message: str) -> tuple[str, str | None]:
     """
     if ok:
         return 'ok', None
+    if message == spendguard.PROBE_MESSAGE:
+        return spendguard.CODE, spendguard.CODE
     m = _PROBE_CODE_RE.search(message or '')
     code = m.group(1) if m else None
     text = (message or '').lower()

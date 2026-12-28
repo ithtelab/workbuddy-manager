@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -30,7 +31,7 @@ class ModelRecoverySchedulerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(recovery, '_probe', new=AsyncMock(return_value={'status': 'ok', 'gateway_synced': True})) as probe:
             self.assertEqual((await recovery.run_once(1000))['checked'], 0)
             self.assertEqual((await recovery.run_once(1030))['recovered'], 1)
-            probe.assert_awaited_once_with(self.group, 'workbuddy-u1.json', 'deepseek-v4.1-flash')
+            probe.assert_awaited_once_with(self.group, 'workbuddy-u1.json', 'deepseek-v4.1-flash', 'u1')
             self.assertEqual(recovery._entries, {})
 
     async def test_known_real_quota_is_never_probed_early(self):
@@ -62,6 +63,67 @@ class ModelRecoverySchedulerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(recovery, '_probe', new=AsyncMock()) as probe:
             await recovery.run_once(1000)
             await recovery.run_once(5000)
+            probe.assert_not_awaited()
+
+    async def test_reserve_skip_preserves_model_block_and_failure_count(self):
+        with patch.object(recovery, '_probe', new=AsyncMock(return_value={'status': 'credit_reserve'})) as probe:
+            await recovery.run_once(1000)
+            entry = next(iter(recovery._entries.values()))
+            entry['failures'] = 2
+            self.assertEqual((await recovery.run_once(1030))['recovered'], 0)
+            self.assertEqual(entry['failures'], 2)
+            self.assertGreater(entry['next_at'], 1060)
+            await recovery.run_once(1060)
+            self.assertEqual(probe.await_count, 1)
+
+    async def test_same_address_group_recovers_only_its_own_missing_model(self):
+        from server.routers import accounts
+        from server.services import grouppool
+
+        grouppool.reset_state()
+        self.addCleanup(grouppool.reset_state)
+        self.group.update(id=42, auth_dir=self.temp.name, base_url='http://127.0.0.1:7863')
+        path = Path(self.temp.name) / 'workbuddy-u1.json'
+        path.write_text('{"account":{"uid":"u1"},"auth":{"accessToken":"test"}}', encoding='utf-8')
+        local = grouppool._runtime_for(grouppool._group_key(self.group), 'u1')
+        other = grouppool._runtime_for(grouppool._group_key({**self.group, 'id': 43}), 'u1')
+        until = time.time() + 600
+        local.model_blocks['chat'] = other.model_blocks['chat'] = (until, grouppool._MODEL_MISSING_REASON)
+        local.model_blocks['rate'] = (until, grouppool._MODEL_RATE_REASON)
+        with patch.object(accounts, '_group', return_value=self.group), \
+                patch.object(recovery.upstreamsvc, 'uses_local_group_pool', return_value=True), \
+                patch.object(accounts.accountrisk, 'local_pauses', return_value={}), \
+                patch.object(grouppool.creditsvc, 'snapshot_entries', return_value={}), \
+                patch.object(recovery.wb2api, 'clear_model_block', new=AsyncMock()) as clear, \
+                patch.object(accounts.tencent, 'probe_model', return_value={'status': 'ok'}) as probe:
+            await recovery.run_once(1000)
+            self.assertEqual((await recovery.run_once(1030))['recovered'], 1)
+            self.assertEqual(probe.await_args.args[1], 'chat')
+            manual = await accounts.probe_models(
+                {'accounts': [path.name], 'models': ['rate']}, upstream_id=42, user={'role': 'admin'})
+            self.assertFalse(manual['results'][0]['gateway_synced'])
+            recovery.wb2api.get_status.assert_not_awaited()
+            clear.assert_not_awaited()
+        self.assertEqual(set(local.model_blocks), {'rate'})
+        self.assertEqual(set(other.model_blocks), {'chat'})
+
+    async def test_disabled_or_conflicting_file_is_never_selected_for_recovery(self):
+        with patch.object(recovery.wb2api, 'list_auth_accounts', return_value=[
+                {'file': 'workbuddy-u1.json', 'uid': 'u1', 'credit_reserve_conflict': True},
+                {'file': 'workbuddy-copy.json.disabled', 'uid': 'u1'},
+        ]), patch.object(recovery, '_probe', new=AsyncMock()) as probe:
+            await recovery.run_once(1000)
+            await recovery.run_once(1030)
+            probe.assert_not_awaited()
+
+    async def test_replaced_uid_cannot_receive_a_queued_probe(self):
+        from server.routers import accounts
+
+        with patch.object(accounts, '_group', return_value=self.group), \
+                patch.object(recovery.wb2api, 'read_account_file', return_value={'account': {'uid': 'u2'}}), \
+                patch.object(accounts, 'probe_models', new=AsyncMock()) as probe:
+            await recovery.run_once(1000)
+            self.assertEqual((await recovery.run_once(1030))['recovered'], 0)
             probe.assert_not_awaited()
 
     async def test_missing_admin_route_stops_rechecking(self):

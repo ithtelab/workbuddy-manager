@@ -1,0 +1,237 @@
+diff --git a/internal/pool/initial_state_test.go b/internal/pool/initial_state_test.go
+new file mode 100644
+index 0000000..90a0e2b
+--- /dev/null
++++ b/internal/pool/initial_state_test.go
+@@ -0,0 +1,157 @@
++package pool
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func readInitialState(t *testing.T, path string) stateFile {
++	t.Helper()
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatalf("read initial state: %v", err)
++	}
++	var sf stateFile
++	if err := json.Unmarshal(raw, &sf); err != nil {
++		t.Fatal(err)
++	}
++	return sf
++}
++
++// #598：Windows 停脚本会强制结束进程，不能靠 5s 定时器或退出前的 Flush。
++func TestInitialStateReadyBeforeTraffic(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "data", "state.json")
++	p := New(path)
++	defer p.Close()
++	store := &memStore{}
++	p.SetStore(store)
++	p.RestoreFromSnapshot()
++	p.SyncToDir([]*auth.Auth{{UID: "a"}, {UID: "b"}})
++	sf := readInitialState(t, path)
++	if _, ok := sf.Accounts["b"]; !ok || len(sf.Accounts) != 2 {
++		t.Fatalf("missing initial accounts: %+v", sf.Accounts)
++	}
++	if p.dirty.Load() {
++		t.Fatal("initial snapshot should not schedule another flush")
++	}
++	store.mu.Lock()
++	defer store.mu.Unlock()
++	if len(store.saved) != 0 {
++		t.Fatal("first local write must not replace a Redis backup")
++	}
++}
++
++func TestInitialStateOnFirstHotLoad(t *testing.T) {
++	root := t.TempDir()
++	path := filepath.Join(root, "data", "state.json")
++	p := New(path)
++	defer p.Close()
++	p.SyncToDir(nil)
++	if _, err := os.Stat(path); !os.IsNotExist(err) {
++		t.Fatalf("empty pool should not create state: %v", err)
++	}
++	writeAuthFile(t, root, "fresh", "first")
++	p.reloadAuthDir(root)
++	if _, ok := readInitialState(t, path).Accounts["fresh"]; !ok {
++		t.Fatal("hot-loaded account absent from state")
++	}
++	raw, _ := os.ReadFile(path)
++	if bytes.Contains(raw, []byte("tok-fresh")) || bytes.Contains(raw, []byte("ref-fresh")) {
++		t.Fatal("credentials persisted")
++	}
++}
++
++func TestInitialStatePreservesLocal(t *testing.T) {
++	for _, test := range []struct {
++		name string
++		raw  string
++	}{
++		{"damaged", "{bad JSON"},
++		{"existing", `{"accounts":{"saved":{"credits":50,"manual_disabled":true,"disabled":true}},"extra":"keep"}`},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "state.json")
++			if err := os.WriteFile(path, []byte(test.raw), 0600); err != nil {
++				t.Fatal(err)
++			}
++			p := New(path)
++			defer p.Close()
++			for i := 0; i < 2; i++ {
++				p.SyncToDir([]*auth.Auth{{UID: "saved"}, {UID: "fresh"}})
++				p.Flush()
++			}
++			if got, err := os.ReadFile(path); err != nil || string(got) != test.raw {
++				t.Fatalf("overwrote previous state: %v", err)
++			}
++			if test.name == "existing" {
++				s, ok := p.Status("saved")
++				if !ok || !s.ManualDisabled || !s.Disabled || s.Credits != 50 {
++					t.Fatalf("lost loaded account state: %+v", s)
++				}
++			}
++		})
++	}
++}
++
++func TestInitialStateAfterRedisRestore(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	until := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
++	snap := snapshot{
++		stateFile: stateFile{Accounts: map[string]stateAccount{
++			"restored": {Credits: 97, Disabled: true, ManualDisabled: true, ManualReason: "hold", Until: until},
++		}},
++		SavedAt: time.Now(),
++	}
++	store := &memStore{loadOK: true}
++	store.loadData, _ = json.Marshal(snap)
++	p := New(path)
++	defer p.Close()
++	p.SetStore(store)
++	p.RestoreFromSnapshot()
++	p.SyncToDir([]*auth.Auth{{UID: "restored"}, {UID: "fresh"}})
++	state := readInitialState(t, path).Accounts["restored"]
++	if state.Credits != 97 || !state.Disabled || !state.ManualDisabled || state.ManualReason != "hold" || !state.Until.Equal(until) {
++		t.Fatalf("initial state missed Redis restore: %+v", state)
++	}
++}
++
++func TestInitialStateFailureDoesNotDropAccounts(t *testing.T) {
++	root := t.TempDir()
++	file := filepath.Join(root, "blocked")
++	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	p := New(filepath.Join(file, "state.json"))
++	defer p.Close()
++	p.SyncToDir([]*auth.Auth{{UID: "a"}})
++	if _, ok := p.Status("a"); !ok {
++		t.Fatal("a persistence error must not drop the account")
++	}
++	if raw, err := os.ReadFile(file); err != nil || string(raw) != "keep" {
++		t.Fatal("unrelated file changed")
++	}
++}
++
++// 即使调用方检查时文件缺失，其他写入者也可能已先完成发布。
++func TestInitialStateNeverClobbersConcurrentWriter(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "state.json")
++	if err := os.WriteFile(path, []byte("previous"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := publishInitialState(path, stateFile{}); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := os.ReadFile(path); err != nil || string(got) != "previous" {
++		t.Fatalf("unexpected replacement: %v", err)
++	}
++	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
++		t.Fatal("failed to remove temporary snapshot")
++	}
++}
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index 876df6d..5b5a7fe 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -265,6 +265,56 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
+ 	p.applyAccountsLocked(s.Accounts)
+ }
+ 
++// ensureInitialStateLocked 为首次有账号的池发布真实的本地快照（#598）。
++// SyncToDir 在本地与 Redis 恢复之后执行，空池稍后热加载也走这里。
++// 新增凭证不置 dirty，首次使用前可能一直没有 state.json；原生 Windows
++// 的强制退出也不会触发 Flush。这里只补缺，不更改已有文件或 Redis 快照。
++func (p *Pool) ensureInitialStateLocked() {
++	if p.stateFp == "" || len(p.byUID) == 0 {
++		return
++	}
++	if _, err := os.Lstat(p.stateFp); err == nil {
++		return
++	} else if !os.IsNotExist(err) {
++		p.notePersistFail(err)
++		return
++	}
++	if err := publishInitialState(p.stateFp, p.stateOverviewLocked()); err != nil {
++		p.notePersistFail(err)
++	}
++}
++
++// 先写完临时文件，再用同目录硬链接原子发布。若已有其他写入者抢先落盘，
++// Link 不会像 Rename 一样覆盖对方的快照；文件系统不支持时保留常规落盘路径。
++func publishInitialState(path string, sf stateFile) error {
++	raw, err := json.MarshalIndent(sf, "", "  ")
++	if err != nil {
++		return err
++	}
++	dir := filepath.Dir(path)
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		return err
++	}
++	f, err := os.CreateTemp(dir, ".initial-state-*.tmp")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	if _, err = f.Write(raw); err == nil {
++		err = f.Sync()
++	}
++	if closeErr := f.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return err
++	}
++	if err = os.Link(f.Name(), path); os.IsExist(err) {
++		return nil
++	}
++	return err
++}
++
+ // saveLocked 把内存状态原子落盘（tmp + rename），并 fire-and-forget 镜像一份快照
+ // 到 Redis（择新恢复备份）。失败走 notePersistFail 节流日志。调用方必须已持 p.mu。
+ func (p *Pool) saveLocked() {
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 66d536c..7d8c5e2 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -330,6 +330,8 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
+ 	}
+ 	if changed {
+ 		p.saveLocked()
++	} else {
++		p.ensureInitialStateLocked()
+ 	}
+ }
+ 

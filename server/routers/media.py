@@ -348,6 +348,26 @@ def _safe_task_id(task_id: str) -> tuple[str | None, Response | None]:
     return value, None
 
 
+_LOCAL_MEDIA_MESSAGE = '同址独立账号分组暂不支持图片和视频，请联系管理员为该分组配置独立上游。'
+
+
+def _local_media_error() -> Response:
+    return gateway._oai_error(_LOCAL_MEDIA_MESSAGE, 503, 'api_error', 'local_media_unavailable')
+
+
+def _generation_upstream(request: Request, key: dict, ip: str, model: str | None,
+                         mapped: str | None, protocol: str) -> tuple[dict | None, Response | None]:
+    """本地独立账号池只实现聊天、目录和搜索，不能借默认池的账号生成媒体。"""
+    ua = request.headers.get('user-agent')
+    upstream, err = gateway._upstream_for(
+        key, ip=ip, model=model or '', mapped=mapped or '', ua=ua, protocol=protocol)
+    if err is not None or not upstreamsvc.uses_local_group_pool(upstream):
+        return upstream, err
+    gateway._record(key, ip, model or '', mapped or '', 503, 0, 0, 0, ua, _LOCAL_MEDIA_MESSAGE,
+                    False, protocol=protocol, account_expected=False)
+    return None, _local_media_error()
+
+
 def _video_task_upstream(key_id: int, task_id: str) -> tuple[dict | None, Response | None]:
     """只按提交记录选路；密钥改绑后也不能向其他上游发送任务号。"""
     row = db.query_one(
@@ -360,6 +380,8 @@ def _video_task_upstream(key_id: int, task_id: str) -> tuple[dict | None, Respon
     upstream = _upstream_from_snapshot(row['video_upstream_id'])
     if upstream is None:
         return None, gateway._oai_error('该任务的原上游不可用', 503, 'api_error', 'upstream_unavailable')
+    if upstreamsvc.uses_local_group_pool(upstream):
+        return None, _local_media_error()
     return upstream, None
 
 
@@ -404,9 +426,19 @@ async def _read_response_payload(resp: object, limit: int) -> tuple[object | Non
     if not raw:
         return None, raw
     try:
-        return json.loads(raw), raw
+        payload = json.loads(raw)
     except Exception:  # noqa: BLE001
         return None, raw
+    # 准入被拒时没有真实任务和消费。记账、绑定任务和读取诊断之前丢弃额外字段。
+    if gateway._is_credit_reserve(resp.status_code, payload):
+        return gateway._reserve_error_body(), b''
+    return payload, raw
+
+
+def _media_account_fields(resp: object, payload: object) -> dict:
+    if gateway._is_credit_reserve(resp.status_code, payload):
+        return {'account': None, 'account_expected': False}
+    return {'account': gateway._response_account(resp)}
 
 
 def _passthrough_headers(resp: object) -> dict[str, str]:
@@ -441,6 +473,8 @@ def _json_passthrough(resp: object, payload: object) -> Response:
 def _error_response(resp: object, payload: object, raw: bytes) -> Response:
     """错误响应强制 JSON，绝不能让上游 text/html 原样下发。"""
     status = int(resp.status_code)
+    if gateway._is_credit_reserve(status, payload):
+        return JSONResponse(gateway._reserve_error_body(), status_code=status)
     if payload is not None:
         try:
             return _json_passthrough(resp, payload)
@@ -623,9 +657,7 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
     if body is not None and mapped:
         body['model'] = mapped
 
-    upstream, upstream_err = gateway._upstream_for(
-        key, ip=ip, model=requested_model or '', mapped=mapped or '',
-        ua=request.headers.get('user-agent'), protocol='image')
+    upstream, upstream_err = _generation_upstream(request, key, ip, requested_model, mapped, 'image')
     if upstream_err:
         return upstream_err
     url = f'{upstream["base_url"]}{path}'
@@ -646,8 +678,8 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
         gateway._record(
             key, ip, requested_model or '', mapped or '', int(resp.status_code), pt, ct,
             latency, request.headers.get('user-agent'), error, False, usage=usage,
-            account=gateway._response_account(resp), protocol='image',
-            count_usage=int(resp.status_code) < 400,
+            protocol='image', count_usage=int(resp.status_code) < 400,
+            **_media_account_fields(resp, payload),
         )
         if int(resp.status_code) >= 400:
             return _error_response(resp, payload, response_raw)
@@ -716,9 +748,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
     if mapped:
         body['model'] = mapped
 
-    upstream, upstream_err = gateway._upstream_for(
-        key, ip=ip, model=requested_model or '', mapped=mapped or '',
-        ua=request.headers.get('user-agent'), protocol='video')
+    upstream, upstream_err = _generation_upstream(request, key, ip, requested_model, mapped, 'video')
     if upstream_err:
         return upstream_err
     reservation_id = uuid.uuid4().hex
@@ -767,7 +797,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
             gateway._record(
                 key, ip, requested_model or '', mapped or '', int(resp.status_code), 0, 0,
                 latency, request.headers.get('user-agent'), error or task_error, False,
-                account=gateway._response_account(resp), protocol='video', settled=True,
+                protocol='video', settled=True, **_media_account_fields(resp, payload),
             )
         else:
             attached = db.attach_video_task(
@@ -1220,6 +1250,9 @@ async def reconcile_video_tasks_once(*, now: int | None = None, limit: int = 25)
                 # 分组密钥；宁可等 TTL，也不能向错误账号池发查询。
                 continue
             upstream = _upstream_from_snapshot(row.get('video_upstream_id'))
+            if upstreamsvc.uses_local_group_pool(upstream):
+                # 提交后分组配置变了。等管理员恢复原上游，原有 TTL 仍会释放占槽。
+                continue
             if upstream is None:
                 error = '视频任务绑定的上游已删除或停用，已终态释放占槽'
                 if key_id is None:

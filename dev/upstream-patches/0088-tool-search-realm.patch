@@ -1,0 +1,242 @@
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index a98e056..ad62267 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -242,6 +242,7 @@ func NewHandler(cfg Config) *Handler {
+ 	// agenttool web search 透传（0057）：与 chat 同鉴权面；账号池轮转 +
+ 	// 15001 搜索配额软冷却（见 tool_search.go）。
+ 	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.toolSearch))
++	h.mux.HandleFunc("POST /v1/tools/search/{realm}", h.withAuth(h.toolSearch))
+ 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
+ 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
+ 	h.mux.HandleFunc("GET /v1/stats", h.withAuth(h.stats))
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+index 86b4c99..a87aece 100644
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -3,6 +3,7 @@ package server
+ import (
+ 	"encoding/json"
+ 	"errors"
++	"io"
+ 	"log"
+ 	"net/http"
+ 	"strings"
+@@ -19,6 +20,7 @@ import (
+ 
+ // toolSearchRequest /v1/tools/search 入站请求体。
+ type toolSearchRequest struct {
++	Realm          string   `json:"realm"`
+ 	Query          string   `json:"query"`
+ 	MaxResults     int      `json:"max_results"`
+ 	AllowedDomains []string `json:"allowed_domains"`
+@@ -33,22 +35,36 @@ type toolSearchRequest struct {
+ // 持续 15001 的号会被后续请求反复冷却，自然收敛到“全天不可用”。
+ const toolSearchQuotaCooldown = 10 * time.Minute
+ 
+-// toolSearch handler：POST /v1/tools/search
+-//
+-// 选号语义（与 chatCompletions 的关键差异）：
+-//   - **不走会话粘性**：搜索无上下文，粘住单号会把该号的 15001 搜索日配额打穿。
+-//     每次请求纯轮换（PickExcludingForRealm，reqModel="" → 无模型豁免维度）。
+-//   - realm 支持：请求体 model 字段可带 "[cn:]" / "[global:]" 前缀（与 chat 同协议，
+-//     可选；不传则全池）。
+-//   - 15001（quota_web_search）→ 账号软冷却 + 换号重试；全部号配额耗尽 → 429 透传。
+-//   - global realm：上游无公开 agenttool 域，选到 global 号即跳过（不试错）。
++// Scoped searches require the same realm in both the path and the request.
++// Older servers do not have the scoped route, so a rolling update cannot
++// silently turn a restricted search into an unrestricted one.
++func setSearchAccount(w http.ResponseWriter, r *http.Request, uid string) {
++	const header = "X-WB-Group-Account"
++	w.Header().Del(header)
++	if r.Header.Get("X-WB-Want-Account") != "1" || uid == "" {
++		return
++	}
++	short := logfmt.UID8(uid)
++	for _, c := range short {
++		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
++			return
++		}
++	}
++	w.Header().Set(header, short)
++}
++
+ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 	start := time.Now()
+ 	var req toolSearchRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		writeJSON(w, http.StatusBadRequest, map[string]any{
+-			"error": "invalid request body: " + err.Error(),
+-		})
++	dec := json.NewDecoder(r.Body)
++	if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
++		return
++	}
++	route := r.PathValue("realm")
++	single := route != "" || r.Header.Get("X-WB-Search-Attempts") == "1"
++	if (req.Realm != "" && req.Realm != "cn" && req.Realm != "global") || (route != "" && route != req.Realm) {
++		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or inconsistent search realm"})
+ 		return
+ 	}
+ 	req.Query = strings.TrimSpace(req.Query)
+@@ -97,7 +113,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 	quotaExhausted := 0 // 15001 计数：全部号配额耗尽时末端语义化
+ 
+ 	for i := 0; i < h.cfg.MaxRotate; i++ {
+-		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", "") // 无模型、无粘性、纯轮换
++		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", req.Realm)
+ 		if acct == nil {
+ 			break
+ 		}
+@@ -107,11 +123,24 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 			continue // 在途满：换号
+ 		}
+ 
++		setSearchAccount(w, r, acct.UID)
+ 		resp, err := h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
+ 		h.cfg.Pool.Release(acct.UID)
+ 
+ 		var uerr *upstream.Error
+ 		if errors.As(err, &uerr) {
++			// A scoped client must see provider throttling and credential failures.
++			if single {
++				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr)
++				status := uerr.Status
++				if uerr.Kind == upstream.ErrSoftRate {
++					status = http.StatusTooManyRequests
++				} else if status < 400 || status > 599 {
++					status = http.StatusBadGateway
++				}
++				writeJSON(w, status, map[string]any{"error": "search request was rejected"})
++				return
++			}
+ 			lastStatus = uerr.Status
+ 			lastBody = uerr.Msg
+ 			switch uerr.Kind {
+@@ -137,7 +166,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		if err != nil {
+ 			// 非分类错误（marshal 等本地问题）：透传 500。
+-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
++			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "web search failed"})
+ 			return
+ 		}
+ 
+@@ -151,9 +180,17 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 				// 固定时长软冷却（不走 CooldownSoftRate 的 streak 退避：搜索配额
+ 				// 与请求频率无关，固定 10 分钟即语义；恢复由上游日重置或冷却到期）。
+ 				h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, toolSearchQuotaCooldown, "15001 web search quota")
++				if single {
++					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
++					return
++				}
+ 				log.Printf("INFO: [server] search quota exhausted acct=%s, rotating", logfmt.Label(acct.UID, acct.Nickname))
+ 				continue
+ 			}
++			if single {
++				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "web search failed", "code": resp.Code})
++				return
++			}
+ 			// 其他业务码：原样透传（与 chat 的 error-passthrough 同哲学）。
+ 			writeJSON(w, http.StatusOK, resp)
+ 			return
+diff --git a/internal/server/tool_search_realm_test.go b/internal/server/tool_search_realm_test.go
+new file mode 100644
+index 0000000..43769d8
+--- /dev/null
++++ b/internal/server/tool_search_realm_test.go
+@@ -0,0 +1,93 @@
++package server
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"workbuddy2api/internal/auth"
++)
++
++func TestToolSearchRestrictedRealm(t *testing.T) {
++	const endpoint = "/v1/tools/search"
++	for _, tc := range []struct {
++		path, body, only, account string
++		status                    int
++	}{
++		{"/cn", `{"query":"x","realm":"cn"}`, "", "cn-user1", 200},
++		{"/global", `{"query":"x","realm":"global"}`, "", "gl-user2", 200},
++		{"", `{"query":"x","realm":"global"}`, "", "gl-user2", 200},
++		{"/global", `{"query":"x","realm":"global"}`, "cn", "", 503},
++		{"/cn", `{"query":"x","realm":"cn"}`, "global", "", 503},
++		{"/cn", `{"query":"x","realm":"global"}`, "", "", 400},
++		{"/global", `{"query":"x"}`, "", "", 400},
++		{"/global", `{"query":"x","realm":null}`, "", "", 400},
++		{"/other", `{"query":"x","realm":"other"}`, "", "", 400},
++		{"", `{"query":"x","realm":" cn "}`, "", "", 400},
++		{"/cn", `{"query":"x","realm":"cn"}{"query":"y"}`, "", "", 400},
++	} {
++		rec := &searchRecorder{}
++		var auths []*auth.Auth
++		if tc.only != "global" {
++			auths = append(auths, &auth.Auth{UID: "cn-user1-private", AccessToken: "t", ExpiresAt: 9999999999})
++		}
++		if tc.only != "cn" {
++			auths = append(auths, &auth.Auth{UID: "gl-user2-private", Domain: "www.workbuddy.ai", AccessToken: "t", ExpiresAt: 9999999999})
++		}
++		h := newSearchHandler(newSearchUpstream(t, rec, searchOK), auths...)
++		req := httptest.NewRequest("POST", endpoint+tc.path, strings.NewReader(tc.body))
++		req.Header.Set("X-WB-Want-Account", "1")
++		res := httptest.NewRecorder()
++		h.ServeHTTP(res, req)
++		if got := res.Header().Get("X-WB-Group-Account"); res.Code != tc.status || got != tc.account || (rec.callCount() == 1) != (tc.account != "") || rec.callCount() > 1 {
++			t.Fatalf("path=%s body=%s only=%s got status=%d account=%q calls=%d", tc.path, tc.body, tc.only, res.Code, got, rec.callCount())
++		}
++		for _, b := range rec.requestBodies() {
++			if _, exists := b["realm"]; exists {
++				t.Fatal("realm forwarded")
++			}
++		}
++	}
++}
++
++func TestToolSearchScopeRejectsDowngradeAndHidesIdentifiers(t *testing.T) {
++	rec := &searchRecorder{}
++	h := newSearchHandler(newSearchUpstream(t, rec, `{"code":15001,"msg":"private-data"}`, searchOK),
++		&auth.Auth{UID: "a-private", AccessToken: "t", ExpiresAt: 9999999999}, &auth.Auth{UID: "b-private", AccessToken: "t", ExpiresAt: 9999999999},
++		&auth.Auth{UID: "c-private", Domain: "www.workbuddy.ai", AccessToken: "t", ExpiresAt: 9999999999})
++	h.cfg.APIKey = "local"
++	for _, status := range []int{401, 429} {
++		req := httptest.NewRequest("POST", "/v1/tools/search/cn", strings.NewReader(`{"query":"x","realm":"cn"}`))
++		if status != 401 {
++			req.Header.Set("Authorization", "Bearer local")
++		}
++		res := httptest.NewRecorder()
++		h.ServeHTTP(res, req)
++		if res.Code != status || res.Header().Get("X-WB-Group-Account") != "" || strings.Contains(res.Body.String(), "private") {
++			t.Fatalf("got %d, %s", res.Code, res.Body)
++		}
++	}
++	if rec.callCount() != 1 {
++		t.Fatalf("calls=%d", rec.callCount())
++	}
++	req := searchReq("{}")
++	req.Header.Set("X-WB-Want-Account", "1")
++	res := httptest.NewRecorder()
++	setSearchAccount(res, req, "uid")
++	setSearchAccount(res, req, "a\r\nb")
++	if res.Header().Get("X-WB-Group-Account") != "" {
++		t.Fatal("unsafe account label")
++	}
++}
++
++func TestToolSearchSingleAttemptOnLegacyRoute(t *testing.T) {
++	rec := &searchRecorder{}
++	h := newSearchHandler(newSearchUpstream(t, rec, `{"code":15001,"msg":"private"}`, searchOK),
++		&auth.Auth{UID: "a", AccessToken: "t", ExpiresAt: 9999999999}, &auth.Auth{UID: "b", AccessToken: "t", ExpiresAt: 9999999999})
++	req := searchReq(`{"query":"x"}`)
++	req.Header.Set("X-WB-Search-Attempts", "1")
++	res := httptest.NewRecorder()
++	h.ServeHTTP(res, req)
++	if res.Code != 429 || rec.callCount() != 1 || strings.Contains(res.Body.String(), "private") {
++		t.Fatalf("code=%d calls=%d", res.Code, rec.callCount())
++	}
++}

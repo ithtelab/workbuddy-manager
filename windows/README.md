@@ -41,6 +41,8 @@ v1.0.86 起发布包不再带 `.sig`，仓库里的 `update.ps1` 也从「验签
 
 ## 启动器（安装版）
 
+桌面端账号切换默认关闭。需要时可在安装向导勾选。桌面端升级到 5.13.1 或更高版本后，如果 `.env` 中仍只指定了旧版 `CodeBuddyExtension` 的 `WB_DESKTOP_AUTH_DIR`，请改用 `WB_DESKTOP_CONFIG_DIR=C:/Users/你的用户名`，然后重启管理端。这里要填实际登录桌面端的用户主目录。
+
 `launcher/` 是一个把上面这套脚本包成图形界面的安装器 + 启动器，产出**单文件 exe**：
 
 | 产物 | 作用 |
@@ -86,13 +88,14 @@ powershell -ExecutionPolicy Bypass -File windows\launcher\build.ps1
 默认构建的第三方来源如下：
 
 - **Python**：来自 [Astral python-build-standalone](https://github.com/astral-sh/python-build-standalone)
-  的 CPython 3.11 Windows x64 MSVC `install_only_stripped` 运行时。脚本优先解析最新的
-  3.11 匹配包，网络解析失败时回退到 `3.11.17+20261009`；构建日志会打印实际下载 URL。
+  的 CPython 3.11 Windows x64 MSVC `install_only_stripped` 运行时。当前固定为
+  `3.11.18+20261215`，备用下载工具为 uv 0.14.0。下载后会核对 SHA-256。
   Python 的 `LICENSE.txt` 会随 `.runtime\python\` 一起打包，构建脚本在预置运行时
   缺少该文件时拒绝复用/打包。
 - **上游网关**：从固定的
   [上游源码载体](https://github.com/ithtelab/workbuddy-manager/releases/download/upstream-src/workbuddy2api-src.tar.gz)
-  下载源码，再用 Go 编译 `./cmd/server` 生成 `wb2api.exe`；不是下载上游预编译二进制。
+  下载源码，用 `dev/upstream-source.json` 核对 SHA-256 和源码标识，再用 Go 编译 `./cmd/server` 生成 `wb2api.exe`。
+  正式版和备用便携工具链使用 Go 1.27.5。本机编译仍优先使用已安装的 Go。
   上游源码中的 `upstream\LICENSE` 也会随包分发。
 - **无代码签名**：当前安装器没有 Authenticode 签名，Windows SmartScreen 可能显示
   “Windows 已保护你的电脑”等警告。这不代表安装器必然恶意；请只从可信的项目 Release

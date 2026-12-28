@@ -542,7 +542,8 @@ class _Round:
                     if a and _available(a) and _owned(a, entry):
                         await self.change(uid, False)
             else:
-                snapshot = {row['uid']: row['credits'] for row in credits.snapshot_entries()['accounts']}
+                saved = credits.snapshot_entries(accounts=self.accounts.values(), auth_dir=self.path)
+                snapshot = {row['uid']: row['credits'] for row in saved['accounts']}
                 for realm in ('cn', 'global'):
                     await self.manage_realm(realm, snapshot)
             self.check()

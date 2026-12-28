@@ -204,7 +204,7 @@ class EndpointTest(_Base):
 
         with mock.patch('server.services.wb2api.get_status', zeros), \
                 mock.patch('server.services.credits.snapshot_entries',
-                           lambda: {'accounts': [{'uid': 'a', 'credits': 4000},
+                           lambda **_: {'accounts': [{'uid': 'a', 'credits': 4000},
                                                  {'uid': 'b', 'credits': 6000}]}):
             data = self._usage(token)['body']['data']
         self.assertEqual(data['total_available'], 10000.0)
@@ -218,7 +218,7 @@ class EndpointTest(_Base):
 
         with mock.patch('server.services.wb2api.get_status', zeros), \
                 mock.patch('server.services.credits.snapshot_entries',
-                           lambda: {'accounts': [{'uid': 'a', 'credits': 100},
+                           lambda **_: {'accounts': [{'uid': 'a', 'credits': 100},
                                                  {'uid': '已删除的号', 'credits': 999}]}):
             data = self._usage(token)['body']['data']
         self.assertEqual(data['total_available'], 100.0)
@@ -233,7 +233,7 @@ class EndpointTest(_Base):
         with mock.patch('server.services.wb2api.get_status', offline), \
                 mock.patch('server.services.wb2api.list_auth_accounts', return_value=[{'uid': 'a'}]), \
                 mock.patch('server.services.credits.snapshot_entries',
-                           lambda: {'accounts': [{'uid': 'a', 'credits': 6.4},
+                           lambda **_: {'accounts': [{'uid': 'a', 'credits': 6.4},
                                                  {'uid': 'outside', 'credits': 900}]}):
             data = self._usage(token)['body']['data']
         self.assertEqual(data['total_available'], 6.4)

@@ -13,9 +13,10 @@ fs.watch 感知到文件被替换后会自动重载会话 —— 无需退出 Ap
   Linux   ~/.local/share/CodeBuddyExtension/Data/Public/auth
 配置目录（.workbuddy / .workbuddy-ai）三平台一致，都在 ~ 下。
 
-路径可用环境变量覆盖（便于宿主部署 / 非常规安装位置）：
+默认关闭。原生部署须显式配置路径，容器也可直接挂载对应的登录态目录。
+只改 CDP 端口不代表同意访问桌面登录态。
   WB_DESKTOP_AUTH_DIR     桌面登录态目录，显式指定则完全覆盖平台探测
-  WB_DESKTOP_CONFIG_DIR   产品配置目录的根，默认 ~（其下 .workbuddy / .workbuddy-ai）
+  WB_DESKTOP_CONFIG_DIR   桌面用户主目录（其下 .workbuddy / .workbuddy-ai）
   WB_DESKTOP_CDP_PORT     桌面端 CDP 端口，默认 9351
 
 Docker 部署：容器里的 ~ 是 Linux 路径，看不到宿主的桌面登录态。解法是把宿主
@@ -37,10 +38,13 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import struct
 import tempfile
+import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -65,9 +69,11 @@ def _extension_base_candidates() -> list[Path]:
     迁移时可能残留，探测到哪个真正存在就用哪个。
     """
     system = platform.system()
-    mac = HOME / 'Library/Application Support/CodeBuddyExtension'
-    win = HOME / 'AppData/Local/CodeBuddyExtension'
-    lin = HOME / '.local/share/CodeBuddyExtension'
+    # 服务用户与桌面用户可能不同。明确指定了配置根时，旧版登录态也只在该用户下探测。
+    home = config_dir('cn').parent
+    mac = home / 'Library/Application Support/CodeBuddyExtension'
+    win = home / 'AppData/Local/CodeBuddyExtension'
+    lin = home / '.local/share/CodeBuddyExtension'
     if system == 'Windows':
         ordered = [win, mac, lin]
     elif system == 'Darwin':
@@ -77,7 +83,7 @@ def _extension_base_candidates() -> list[Path]:
     # Windows 上也认 APPDATA/LOCALAPPDATA 环境变量（用户目录被重定向时）。
     for env_name in ('LOCALAPPDATA', 'APPDATA'):
         raw = os.environ.get(env_name, '').strip()
-        if raw:
+        if raw and home == HOME:
             ordered.append(Path(raw).expanduser() / 'CodeBuddyExtension')
     seen: set[str] = set()
     return [p for p in ordered if not (str(p) in seen or seen.add(str(p)))]
@@ -87,9 +93,11 @@ def _default_auth_dir() -> Path:
     """探测登录态目录：优先返回真实存在的候选，否则返回当前平台的标准路径。"""
     # 容器场景：宿主 auth 目录被挂进容器时，挂载点本身就是 auth 目录，
     # 优先用它（内容就是 ~/.../Data/Public/auth 的文件）。
-    container_mount = Path(os.environ.get('WB_DESKTOP_MOUNT_DIR', '')
-                           or str(DEFAULT_CONTAINER_AUTH_DIR))
-    if container_mount.is_dir() and any(container_mount.glob('workbuddy-desktop*.info')):
+    configured_mount = os.environ.get('WB_DESKTOP_MOUNT_DIR', '').strip()
+    if configured_mount:
+        return Path(configured_mount).expanduser()
+    container_mount = DEFAULT_CONTAINER_AUTH_DIR
+    if container_mount.is_dir() and _deployment() == 'docker':
         return container_mount
     candidates = [base / 'Data/Public/auth' for base in _extension_base_candidates()]
     for d in candidates:
@@ -109,10 +117,56 @@ SENSITIVE = {
 
 # 切回备份：切换前把当前 .info 存成固定名备份，只保留一份（切换前的原账号）。
 _RESTORE_SUFFIX = '.wbmgr-restore.json'
+_SESSION_LOCK = threading.Lock()
 
 
 class DesktopSwitchError(RuntimeError):
     """切换失败，message 可直接展示给用户。"""
+
+
+def _deployment() -> str:
+    # WB2API_MODE 描述的是上游，不能拿来判断管理端如何部署。
+    from .updater import in_container
+    if in_container():
+        return 'docker'
+    return 'windows' if platform.system() == 'Windows' else 'native'
+
+
+def _configured(deployment: str) -> bool:
+    """只有明确配置过路径或实际挂载才算启用。普通桌面安装本身不算授权。"""
+    paths = ('WB_DESKTOP_AUTH_DIR', 'WB_DESKTOP_CONFIG_DIR', 'WB_DESKTOP_MOUNT_DIR')
+    if deployment == 'docker':
+        paths += ('WB_DESKTOP_AUTH_HOST', 'WB_DESKTOP_NEW_AUTH_HOST',
+                  'WB_DESKTOP_NEW_AUTH_GLOBAL_HOST')
+    if any(os.environ.get(k, '').strip() not in ('', '/dev/null') for k in paths):
+        return True
+    # Compose 只在宿主机解析 *_HOST，容器里只能看到挂载点。
+    # 默认用 /dev/null 占位，不能用 exists() 把它当已启用。
+    if deployment == 'docker':
+        for directory in (DEFAULT_CONTAINER_AUTH_DIR, *(config_dir(p) / 'auth' for p in PRODUCTS)):
+            try:
+                if directory.is_dir():
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _setup_hint(deployment: str) -> str:
+    if deployment == 'docker':
+        return ('请在宿主机核对 Compose 的桌面端 auth 目录挂载，'
+                '确认管理端容器可以读写该目录，然后重建管理端容器。')
+    if deployment == 'windows':
+        return ('请检查 .env 里的 WB_DESKTOP_CONFIG_DIR 或 WB_DESKTOP_AUTH_DIR 和目录读写权限。'
+                '关闭时移除相应设置。更改后请重启管理端。')
+    return ('请在桌面端所在的主机运行 bash deploy/enable-desktop-switch.sh，'
+            '并检查管理端服务的目录读写权限。关闭时加 --disable。更改后请重启管理端。')
+
+
+def require_configured() -> None:
+    deployment = _deployment()
+    if not _configured(deployment):
+        raise DesktopSwitchError('桌面端切换未启用。' + _setup_hint(deployment))
 
 
 def auth_dir() -> Path:
@@ -120,10 +174,26 @@ def auth_dir() -> Path:
     return Path(raw).expanduser() if raw else _default_auth_dir()
 
 
+def _explicit_dirs() -> tuple[Path | None, Path | None]:
+    """返回显式选择的旧版 auth 目录和桌面用户主目录。绝不猜测成管理端服务用户。"""
+    def setting(key: str) -> Path | None:
+        raw = os.environ.get(key, '').strip()
+        return Path(raw).expanduser() if raw and raw != '/dev/null' else None
+
+    legacy = setting('WB_DESKTOP_AUTH_DIR') or setting('WB_DESKTOP_MOUNT_DIR')
+    profile = setting('WB_DESKTOP_CONFIG_DIR')
+    # 旧版启用脚本把 .workbuddy/auth 写到了 AUTH_DIR。两版桌面端各自的
+    # auth 目录不能当作共享旧路径，更不能把国际版登录态写进国内版目录。
+    if (legacy and legacy.name == 'auth'
+            and legacy.parent.name in ('.workbuddy', '.workbuddy-ai')):
+        profile = profile or legacy.parent.parent
+        legacy = None
+    return legacy, profile
+
+
 def config_dir(product: str) -> Path:
-    raw = os.environ.get('WB_DESKTOP_CONFIG_DIR', '').strip()
-    base = Path(raw).expanduser() if raw else HOME
-    return base / ('.workbuddy' if product == 'cn' else '.workbuddy-ai')
+    _, profile = _explicit_dirs()
+    return (profile or HOME) / ('.workbuddy' if product == 'cn' else '.workbuddy-ai')
 
 
 def auth_paths(product: str) -> list[Path]:
@@ -135,15 +205,17 @@ def auth_paths(product: str) -> list[Path]:
 
     顺序：新路径优先（当前生效），老路径随后（兼容 5.9–5.13.0）。
     """
-    auth_id = PRODUCTS[product]['auth_id']
+    filename = PRODUCTS[product]['auth_id'] + '.info'
+    legacy, profile = _explicit_dirs()
+    # Compose 只有容器内挂载点，旧版目录即使为空也能接收首次切换。
+    # 原生部署只访问选定的路径。仅配置旧路径时不会附带当前服务账号的 HOME。
+    if not legacy and not profile and _deployment() == 'docker':
+        legacy, profile = DEFAULT_CONTAINER_AUTH_DIR, HOME
     out: list[Path] = []
-    # 新路径（5.13.1+）：配置目录/auth/<auth-id>.info
-    new = config_dir(product) / 'auth' / (auth_id + '.info')
-    out.append(new)
-    # 老路径（<=5.13.0）：容器挂载点或 CodeBuddyExtension/Data/Public/auth
-    old = auth_dir() / (auth_id + '.info')
-    if old != new and old not in out:
-        out.append(old)
+    if profile:
+        out.append(config_dir(product) / 'auth' / filename)
+    if legacy and (legacy / filename) not in out:
+        out.append(legacy / filename)
     return out
 
 
@@ -167,12 +239,21 @@ def _jwt_exp(token: Any) -> int | None:
 
 def choose_product(account: dict) -> str:
     """按 realm / domain 推断 CN 版还是国际版。"""
-    auth = account.get('auth') or {}
-    realm = str(auth.get('realm') or '').lower()
-    domain = str(auth.get('domain') or '').lower()
-    if realm in ('global', 'overseas', 'ai') or 'workbuddy.ai' in domain or 'codebuddy.ai' in domain:
+    auth = account.get('auth') or account
+    realm = str(account.get('realm') or auth.get('realm') or '').strip().lower()
+    if realm in PRODUCTS:
+        return realm
+    domain = str(auth.get('domain') or '').strip().lower()
+    if realm in ('overseas', 'ai') or domain in ('workbuddy.ai', 'codebuddy.ai') or domain.endswith(
+            ('.workbuddy.ai', '.codebuddy.ai')):
         return 'global'
     return 'cn'
+
+
+def account_uid(raw: dict) -> str:
+    """账号池兼容旧版扁平格式和当前嵌套格式，切回时不要求凭据仍有效。"""
+    account = raw.get('account', raw) or {}
+    return str(account.get('uid') or account.get('user_id') or account.get('userId') or '').strip()
 
 
 def _normalize_account(raw: dict) -> dict:
@@ -188,10 +269,11 @@ def _normalize_account(raw: dict) -> dict:
                 return src.get(n)
         return None
 
-    src_a = raw.get('account') if isinstance(raw.get('account'), dict) else {}
-    src_auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+    src_a = raw.get('account', raw) or {}
+    src_auth = raw.get('auth', raw) or {}
+    product = choose_product(raw)
     a = {
-        'uid': pick(src_a, 'uid', 'user_id', 'userId'),
+        'uid': account_uid(raw),
         'nickname': pick(src_a, 'nickname', 'nick_name', 'nickName') or '',
         'enterpriseId': pick(src_a, 'enterpriseId', 'enterprise_id') or '',
     }
@@ -199,10 +281,11 @@ def _normalize_account(raw: dict) -> dict:
         'accessToken': pick(src_auth, 'accessToken', 'access_token'),
         'refreshToken': pick(src_auth, 'refreshToken', 'refresh_token'),
         'expiresAt': pick(src_auth, 'expiresAt', 'expires_at'),
-        'domain': pick(src_auth, 'domain') or 'www.codebuddy.cn',
-        'realm': pick(src_auth, 'realm') or 'cn',
+        'domain': pick(src_auth, 'domain') or ('www.workbuddy.ai' if product == 'global' else 'www.codebuddy.cn'),
+        'realm': product,
     }
-    if not a['uid'] or not auth['accessToken'] or not auth['refreshToken']:
+    if not a['uid'] or any(not isinstance(auth[k], str) or not auth[k].strip()
+                           for k in ('accessToken', 'refreshToken')):
         raise DesktopSwitchError('账号文件缺少 uid / accessToken / refreshToken')
     return {'account': a, 'auth': auth}
 
@@ -212,7 +295,10 @@ def build_session(account: dict, prev: dict | None = None) -> dict:
     src_a, src_auth = account['account'], account['auth']
     now_ms = int(time.time() * 1000)
     now_s = now_ms // 1000
-    exp_s = int(src_auth.get('expiresAt') or _jwt_exp(src_auth['accessToken']) or (now_s + 2592000))
+    try:
+        exp_s = int(src_auth.get('expiresAt') or _jwt_exp(src_auth['accessToken']) or (now_s + 2592000))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DesktopSwitchError('账号文件的 expiresAt 格式错误。') from exc
     refresh_exp_s = _jwt_exp(src_auth['refreshToken']) or (exp_s + 2591999)
     auth = {
         'accessToken': src_auth['accessToken'],
@@ -287,17 +373,27 @@ def _atomic_write(path: Path, obj: dict) -> None:
             os.unlink(tmp)
 
 
-def _remove_logout_marker(auth_path: Path) -> None:
-    marker = Path(str(auth_path) + '.logged-out')
-    if marker.exists():
-        try:
-            marker.unlink()
-        except OSError:
-            pass
+def _remove_logout_marker(marker: Path) -> tuple[bytes, int] | None:
+    """记录小型退出标记，后续路径清理失败时可原样恢复。"""
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('invalid logout marker')
+    with marker.open('rb') as stream:
+        content = stream.read(65537)
+    if len(content) > 65536:
+        raise ValueError('oversized logout marker')
+    marker.unlink()
+    return content, info.st_mode & 0o777
 
 
 def _update_snapshot(product: str, session: dict) -> None:
     """首屏骨架缓存：不更新会导致下次冷启动先显示旧账号昵称。"""
+    _, profile = _explicit_dirs()
+    if not profile:
+        return
     p = config_dir(product) / 'storage/skeleton/account-snapshot.json'
     old: dict = {}
     if p.exists():
@@ -309,7 +405,7 @@ def _update_snapshot(product: str, session: dict) -> None:
     primary = {
         'version': 1,
         'uid': acct['uid'],
-        'nickname': acct['nickname'],
+        'nickname': acct.get('nickname') or '',
         'type': acct.get('type', 'personal'),
         'editionType': old.get('editionType', 'free'),
         'isPro': old.get('isPro', False),
@@ -377,42 +473,47 @@ def _cdp_reload(port: int) -> bool:
     return ok
 
 
-def check_writable() -> tuple[bool, str]:
-    """检查桌面登录态目录是否可写（供前端"诊断权限"用）。
-
-    检查所有产品（cn/global）的新旧路径，任一存在且可写即可。
-    返回 (可写, 详情)。沙箱 / Docker 里通常不可写，给出清晰原因。
-    """
-    dirs: list[Path] = []
-    for product in PRODUCTS:
-        for p in auth_paths(product):
-            if p.parent.is_dir() and p.parent not in dirs:
-                dirs.append(p.parent)
-    if not dirs:
-        return False, ('桌面登录态目录不存在（本机未安装 WorkBuddy 桌面端？'
-                       '或容器未挂载宿主 auth 目录？）')
-    first_err = ''
-    for d in dirs:
-        probe = d / '.wb-manager-write-test'
-        try:
-            probe.write_text('')
-            probe.unlink()
-            return True, f'可写：{d}'
-        except Exception as e:
-            first_err = first_err or f'{d}（{type(e).__name__}: {e}）'
-    return False, f'目录不可写：{first_err}'
-
-
-def _session_identity(path: Path) -> dict:
-    """读 .info 的当前登录身份（uid / nickname），失败返回空。"""
-    if not path.is_file():
-        return {}
+def _mounted_paths(product: str) -> list[Path]:
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-        acct = data.get('account') or {}
-        return {'uid': acct.get('uid') or '', 'nickname': _plain_nick(acct.get('nickname'))}
-    except Exception:
-        return {}
+        return [p for p in auth_paths(product) if p.parent.is_dir()]
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DesktopSwitchError('无法访问桌面端登录态目录。' + _setup_hint(_deployment())) from exc
+
+
+def check_writable(paths: list[Path] | None = None,
+                   probes: dict[Path, bool] | None = None) -> tuple[bool, str]:
+    """同一产品的所有已挂载路径都必须可写。不同产品共享的旧目录只探测一次。"""
+    if paths is None:
+        if not _configured(_deployment()):
+            return False, '桌面端切换未启用。'
+        probes = {}
+        for product in PRODUCTS:
+            ready, _ = check_writable(_mounted_paths(product), probes)
+            if ready:
+                return True, ''
+        return False, '没有可写的桌面登录态目录。'
+    if not paths:
+        return False, '桌面登录态目录不存在。'
+    if probes is None:
+        probes = {}
+    for path in paths:
+        directory = path.parent
+        if directory not in probes:
+            try:
+                # 不覆盖同名用户文件，也避免并发查询互相删除探针。
+                with tempfile.NamedTemporaryFile(dir=directory, prefix='.wb-manager-write-test-'):
+                    pass
+                probes[directory] = True
+            except OSError:
+                probes[directory] = False
+        if not probes[directory]:
+            return False, '桌面端登录态目录不可写。'
+    return True, ''
+
+
+def _session_identity(session: dict) -> dict:
+    account = session.get('account') or {}
+    return {'uid': str(account.get('uid') or ''), 'nickname': _plain_nick(account.get('nickname'))}
 
 
 def _plain_nick(nick: Any) -> str:
@@ -426,68 +527,168 @@ def _restore_path(auth_path: Path) -> Path:
     return Path(str(auth_path) + _RESTORE_SUFFIX)
 
 
+def _read_session(path: Path, *, backup: bool = False) -> dict | None:
+    """不存在表示首次登录。读取失败或无效的原会话绝不能视为空白而被覆盖。"""
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError('not a regular file')
+        data = json.loads(path.read_text(encoding='utf-8'))
+        session = data.get('session') if backup else data
+        uid = session.get('account', {}).get('uid')
+        if not uid or (backup and str(data.get('uid')) != str(uid)):
+            raise ValueError('uid')
+        return data
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise DesktopSwitchError('桌面端登录态或备份无法读取，请检查文件后重试。') from exc
+
+
+def _read_files(paths: list[Path]) -> tuple[dict[Path, dict], dict[Path, dict]]:
+    current: dict[Path, dict] = {}
+    backups: dict[Path, dict] = {}
+    for path in paths:
+        session = _read_session(path)
+        if session is not None:
+            current[path] = session
+        backup = _read_session(_restore_path(path), backup=True)
+        if backup is not None:
+            backups[path] = backup
+    # 清理失败、挂载丢失时，不能把一组备份中残余的一份当成旧版单份备份来回填所有路径。
+    if any('batch' in b for b in backups.values()):
+        first = next(iter(backups.values()))
+        if any(not b.get('batch') or b['batch'] != first.get('batch')
+               or b.get('originals') != len(backups) for b in backups.values()):
+            raise DesktopSwitchError('桌面端备份不完整，请检查挂载或清理残留备份后重试。')
+    return current, backups
+
+
 def desktop_status() -> dict:
     """桌面登录态状态：供前端判断是否可切换 / 是否需要引导挂载 / 是否可切回。
 
     返回：
+      configured: 是否明确启用，未启用时不读登录态或测试写入
+      deployment: 管理端部署方式，供前端区分引导
       mounted: 是否探测到真实桌面 auth 目录（容器未挂载时为 False）
       writable: 目录是否可写（只有可写才允许切换）
       auth_dir: 当前使用的路径
       hint: 未就绪时的引导文案
       products: cn/global 各自的当前 uid、是否可切回、备份里的原账号信息
     """
-    d = auth_dir()
-    # 5.13.1+ 新路径 ~/.workbuddy/auth 也要算"已挂载/存在"
-    dirs = [p.parent for product in PRODUCTS for p in auth_paths(product) if p.parent.is_dir()]
-    mounted = bool(dirs)
-    writable = False
-    hint = ''
-    if not mounted:
-        hint = ('未检测到 WorkBuddy 桌面端登录态目录。若 manager 运行在容器中，'
-                '请把宿主 auth 目录挂载到 /host-workbuddy-auth '
-                '（见 docker-compose.yml 的 WB_DESKTOP_AUTH_HOST），然后重建容器。')
-    else:
-        writable, detail = check_writable()
-        if not writable:
-            hint = detail
-
+    deployment = _deployment()
+    configured = _configured(deployment)
     products: dict[str, dict] = {}
-    for key, meta in PRODUCTS.items():
-        # 从新路径优先读当前登录身份，读不到再退回老路径
+    dirs: list[Path] = []
+    probes: dict[Path, bool] = {}
+    for key in PRODUCTS:
         current: dict = {}
-        auth_path = auth_paths(key)[0]
-        for p in auth_paths(key):
-            ident = _session_identity(p)
-            if ident.get('uid'):
-                current = ident
-                auth_path = p
-                break
-        rp = _restore_path(auth_path)
         backup: dict = {}
-        # 备份可能写在任意一条路径旁（取决于切换时哪条存在），把所有路径的备份都找一遍；
-        # 只查 auth_path 那条会漏 —— 典型：global 备份在老路径、uid 从新路径读到。
-        rp = next((_restore_path(p) for p in auth_paths(key)
-                   if _restore_path(p).is_file()), rp)
-        if rp.is_file():
+        paths: list[Path] = []
+        writable = invalid = False
+        if configured:
             try:
-                b = json.loads(rp.read_text(encoding='utf-8'))
-                backup = {'uid': b.get('uid') or '', 'nickname': _plain_nick(b.get('nickname'))}
-            except Exception:
-                backup = {}
+                paths = _mounted_paths(key)
+                if paths:
+                    dirs.extend(p.parent for p in paths)
+                    writable, _ = check_writable(paths, probes)
+                    sessions, backups = _read_files(paths)
+                    if sessions:
+                        current = _session_identity(next(iter(sessions.values())))
+                    # 旧路径可能有备份，但当前登录身份已经迁到新路径。
+                    if backups and current and all(
+                            str(s['account']['uid']) == str(current['uid']) for s in sessions.values()):
+                        backup = next(iter(backups.values()))
+            except DesktopSwitchError:
+                invalid = bool(paths)
+                writable = False
         products[key] = {
+            'mounted': bool(paths), 'writable': writable, 'invalid': invalid,
             'current_uid': current.get('uid', ''),
             'current_nickname': current.get('nickname', ''),
-            'can_restore': bool(backup.get('uid')),
-            'restore_uid': backup.get('uid', ''),
-            'restore_nickname': backup.get('nickname', ''),
+            'can_restore': bool(backup) and writable,
+            'restore_uid': str(backup.get('uid') or ''),
+            'restore_nickname': _plain_nick(backup.get('nickname')),
         }
+    # 旧前端仍读顶层状态。新前端仅展示该账号所属产品实际可用的操作。
+    writable = any(p['writable'] for p in products.values())
+    hint = ''
+    if configured and not writable:
+        if any(p['invalid'] for p in products.values()):
+            hint = '桌面端登录态或备份无法读取，请检查文件后重试。'
+        else:
+            hint = ('桌面端登录态目录不可写。' if dirs else '未检测到桌面端登录态目录。')
+            hint += _setup_hint(deployment)
     return {
-        'mounted': mounted,
-        'writable': writable,
-        'auth_dir': str(d),
-        'hint': hint,
-        'products': products,
+        'configured': configured, 'deployment': deployment,
+        'mounted': bool(dirs), 'writable': writable,
+        'auth_dir': str(dirs[0]) if dirs else '',
+        'hint': hint, 'products': products,
     }
+
+
+def _action_paths(product: str) -> list[Path]:
+    paths = _mounted_paths(product)
+    writable, reason = check_writable(paths)
+    if not writable:
+        raise DesktopSwitchError(reason + _setup_hint(_deployment()))
+    return paths
+
+
+def _save_originals(current: dict[Path, dict]) -> None:
+    """多路径可能已有不同的会话，每个原件都成功备份后才允许写入。"""
+    saved: list[Path] = []
+    batch = uuid.uuid4().hex
+    try:
+        for path, session in current.items():
+            backup = _restore_path(path)
+            _atomic_write(backup, {
+                'session': session, **_session_identity(session), 'saved_at': int(time.time()),
+                'batch': batch, 'originals': len(current),
+            })
+            saved.append(backup)
+    except (OSError, ValueError, TypeError) as exc:
+        for backup in saved:
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise DesktopSwitchError('无法备份桌面端原登录态，已取消切换。') from exc
+
+
+def _write_sessions(targets: dict[Path, dict], current: dict[Path, dict]) -> None:
+    """新旧路径全部成功才算完成。部分失败时回滚已写路径，保留原备份供重试。"""
+    written: list[Path] = []
+    removed: dict[Path, tuple[bytes, int]] = {}
+    try:
+        for path, session in targets.items():
+            _atomic_write(path, session)
+            written.append(path)
+        for path in written:
+            marker = Path(str(path) + '.logged-out')
+            original = _remove_logout_marker(marker)
+            if original is not None:
+                removed[marker] = original
+    except (OSError, ValueError, TypeError) as exc:
+        rollback_failed = False
+        for marker, (content, mode) in removed.items():
+            try:
+                # 不覆盖桌面端在本次操作期间新建的标记。
+                fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(content)
+            except OSError:
+                rollback_failed = True
+        for path in reversed(written):
+            try:
+                if path in current:
+                    _atomic_write(path, current[path])
+                else:
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError, TypeError):
+                rollback_failed = True
+        message = ('桌面端登录态写入失败，部分路径无法回滚，请检查文件和备份。' if rollback_failed
+                   else '桌面端登录态写入失败，未完成操作，请检查目录权限后重试。')
+        raise DesktopSwitchError(message) from exc
 
 
 def switch_account(raw_account: dict, *, product: str | None = None,
@@ -498,74 +699,26 @@ def switch_account(raw_account: dict, *, product: str | None = None,
     product: cn / global / None（None 时按账号推断）。
     返回 {'uid','product','auth_file','reload_triggered','message'}。
     """
+    require_configured()
     account = _normalize_account(raw_account)
     chosen = product or choose_product(account)
     if chosen not in PRODUCTS:
         raise DesktopSwitchError(f'不支持的产品：{chosen}')
 
-    paths = auth_paths(chosen)
-    writable_paths = [p for p in paths if p.parent.is_dir()]
-    if not writable_paths:
-        raise DesktopSwitchError(
-            f'桌面登录态目录不存在：{[str(p.parent) for p in paths]}。'
-            '切换功能需要在装有 WorkBuddy 桌面端的宿主机上运行；'
-            'Docker 部署请设置 WB_DESKTOP_AUTH_DIR 指向宿主机的 auth 目录。')
-    # 只有至少一个目标目录可写才允许切换
-    writable, detail = check_writable()
-    if not writable:
-        raise DesktopSwitchError(f'桌面登录态不可写，禁止切换：{detail}')
-
-    # 优先从新路径读旧会话（5.13.1+ 生效），读不到再退回老路径；
-    # 备份 / 继承字段都基于这个"真实生效"的会话。
-    auth_path = writable_paths[0]
-    for p in writable_paths:
-        if p.is_file():
-            auth_path = p
-            break
-
-    uid = account['account']['uid']
-    prev: dict | None = None
-    if auth_path.exists():
+    with _SESSION_LOCK:
+        paths = _action_paths(chosen)
+        current, backups = _read_files(paths)
+        uid = account['account']['uid']
+        session = build_session(account, next(iter(current.values()), None))
+        # 连续切换只备份第一次的会话，直至完整切回后才重新建立备份。
+        if not backups and current:
+            _save_originals(current)
+        _write_sessions({p: session for p in paths}, current)
+        written = [str(p) for p in paths]
         try:
-            prev = json.loads(auth_path.read_text(encoding='utf-8'))
+            _update_snapshot(chosen, session)
         except Exception:
-            prev = None
-    # 切换前整份备份当前 .info（含原账号 token）：切回时必须连同凭据一起恢复。
-    # 关键：备份只在"还没有备份"时写一次 —— 连续切换多个账号时不能覆盖，
-    # 否则备份变成"上一个账号"，点切回就回不到最初的那个账号了。
-    # 备份在 restore_account 成功后才删除，届时会重新建立新的"最初账号"备份。
-    restore_paths = [_restore_path(p) for p in paths]
-    has_backup = any(rp.is_file() for rp in restore_paths)
-    if not has_backup and prev is not None:
-        try:
-            # 写到当前生效 .info 旁边的备份（auth_path 一定存在且可写）
-            _atomic_write(_restore_path(auth_path), {
-                'session': prev,
-                'uid': (prev.get('account') or {}).get('uid') or '',
-                'nickname': (prev.get('account') or {}).get('nickname') or '',
-                'saved_at': int(time.time()),
-            })
-        except Exception:
-            pass  # 备份失败不阻断切换
-    session = build_session(account, prev)
-
-    # 双写：新路径（当前生效）+ 老路径（兼容旧版）。哪个目录存在写哪个，
-    # 目录不存在就跳过（容器里可能只挂了其中一个）。
-    written: list[str] = []
-    errors: list[str] = []
-    for p in writable_paths:
-        try:
-            _remove_logout_marker(p)
-            _atomic_write(p, session)
-            written.append(str(p))
-        except Exception as e:
-            errors.append(f'{p}: {e}')
-    if not written:
-        raise DesktopSwitchError(f'写入桌面登录态失败：{"; ".join(errors)}')
-    try:
-        _update_snapshot(chosen, session)
-    except Exception:
-        pass
+            pass
 
     reloaded = _cdp_reload(cdp_port()) if do_reload else False
     name = account['account'].get('nickname') or uid
@@ -585,49 +738,34 @@ def switch_account(raw_account: dict, *, product: str | None = None,
     }
 
 
-def restore_account(product: str, *, do_reload: bool = True) -> dict:
+def restore_account(product: str, *, do_reload: bool = True,
+                    expected_uid: str | None = None) -> dict:
     """从备份切回切换前的原账号。备份不存在 / 不可写时拒绝。"""
+    require_configured()
     if product not in PRODUCTS:
         raise DesktopSwitchError(f'不支持的产品：{product}')
-    paths = auth_paths(product)
-    # 备份写在哪个路径就从哪个路径读（切换时对每个可写路径都做了备份）
-    rp = next((_restore_path(p) for p in paths if _restore_path(p).is_file()), None)
-    if rp is None:
-        raise DesktopSwitchError('没有可切回的备份（本次会话之前未做过切换）')
-    writable, detail = check_writable()
-    if not writable:
-        raise DesktopSwitchError(f'桌面登录态不可写，禁止切回：{detail}')
-    try:
-        backup = json.loads(rp.read_text(encoding='utf-8'))
-    except Exception as e:
-        raise DesktopSwitchError(f'备份文件损坏：{e}') from e
-    prev_uid = str(backup.get('uid') or '')
-    session = backup.get('session')
-    if not prev_uid or not isinstance(session, dict):
-        raise DesktopSwitchError('备份缺少会话或 uid，无法切回')
-    # 直接恢复整份原始 .info（含原账号 token）——uid 与凭据必须来自同一账号。
-    # 双写所有存在的路径，并清除所有备份。
-    written = 0
-    for p in paths:
-        if not p.parent.is_dir():
-            continue
+    with _SESSION_LOCK:
+        paths = _action_paths(product)
+        current, backups = _read_files(paths)
+        if expected_uid is not None and (not current or any(
+                str(s['account']['uid']) != expected_uid for s in current.values())):
+            raise DesktopSwitchError('桌面端当前账号已变化，未执行切回。请刷新账号页后重试。')
+        if not backups:
+            raise DesktopSwitchError('没有可切回的备份（本次会话之前未做过切换）')
+        # 旧版只备份一次。兼容备份在旧路径、当前会话在新路径的迁移场景。
+        backup = next(iter(backups.values()))
+        prev_uid = str(backup['uid'])
+        targets = {p: backups.get(p, backup)['session'] for p in paths}
+        _write_sessions(targets, current)
         try:
-            _remove_logout_marker(p)
-            _atomic_write(p, session)
-            written += 1
+            _update_snapshot(product, targets[paths[0]])
         except Exception:
             pass
-    if not written:
-        raise DesktopSwitchError('切回失败：所有目标路径都不可写')
-    try:
-        _update_snapshot(product, session)
-    except Exception:
-        pass
-    for p in paths:
         try:
-            _restore_path(p).unlink()
-        except Exception:
-            pass
+            for path in backups:
+                _restore_path(path).unlink(missing_ok=True)
+        except OSError as exc:
+            raise DesktopSwitchError('已恢复登录态，但无法清除备份。请检查目录权限后再切换。') from exc
     reloaded = _cdp_reload(cdp_port()) if do_reload else False
     # nickname 可能是 WorkBuddy 的加密信封（{$wbEncrypted:1,...}），直接显示会很难看；
     # 只显示纯文本昵称，加密时用 uid 兜底。

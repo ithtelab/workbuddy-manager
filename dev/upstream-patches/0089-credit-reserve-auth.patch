@@ -1,0 +1,827 @@
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index 0f728d3..d112232 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -4,12 +4,12 @@ package auth
+ 
+ import (
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"log"
+ 	"math"
+ 	"os"
+ 	"path/filepath"
+-	"sort"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -70,6 +70,13 @@ type Auth struct {
+ 	// 面板的「临时停用」会把账号摘出池子、连转发也停掉，不满足「只是别跑任务」。
+ 	// 本字段只在 Parse 时写入、之后不变（热加载整体替换 *Auth），读侧无需加锁。
+ 	SkipTasks bool
++
++	// CreditReserve 顶层 credit_reserve，0/缺省关闭。热加载时随 *Auth 整体替换。
++	CreditReserve int64
++
++	// 受 mu 保护。防止旧对象写回时复活已停用账号，或覆盖别的进程轮换后的凭证。
++	storedTokens [32]byte
++	onDisk       bool
+ }
+ 
+ // 手写权重的取值区间：低于 MinWeight 等于「几乎不用」（但仍留一丝机会，与
+@@ -292,6 +299,12 @@ func Parse(raw []byte) (*Auth, error) {
+ 	if err := json.Unmarshal(raw, &probe); err != nil {
+ 		return nil, fmt.Errorf("storage_parse_error: %w", err)
+ 	}
++	// encoding/json 会忽略大小写匹配结构体字段，面板只读取精确键名。
++	for k := range probe {
++		if k != "credit_reserve" && strings.EqualFold(k, "credit_reserve") {
++			return nil, errInvalidCreditReserve
++		}
++	}
+ 	var a Auth
+ 	if _, nested := probe["auth"]; nested {
+ 		var n struct {
+@@ -316,6 +329,8 @@ func Parse(raw []byte) (*Auth, error) {
+ 			Weight float64 `json:"weight"`
+ 			// SkipTasks 顶层 skip_tasks（不参与定时任务，面板写入；见 Auth.SkipTasks）。
+ 			SkipTasks bool `json:"skip_tasks"`
++
++			Reserve creditReserve `json:"credit_reserve"`
+ 		}
+ 		if err := json.Unmarshal(raw, &n); err != nil {
+ 			return nil, fmt.Errorf("storage_parse_error: %w", err)
+@@ -333,6 +348,8 @@ func Parse(raw []byte) (*Auth, error) {
+ 			ProxyName:    strings.TrimSpace(n.Proxy),
+ 			Weight:       sanitizeWeight(n.Weight),
+ 			SkipTasks:    n.SkipTasks,
++
++			CreditReserve: n.Reserve.value,
+ 		}
+ 	} else {
+ 		var f struct {
+@@ -353,6 +370,8 @@ func Parse(raw []byte) (*Auth, error) {
+ 			Weight float64 `json:"weight"`
+ 			// SkipTasks 顶层 skip_tasks（不参与定时任务，面板写入；见 Auth.SkipTasks）。
+ 			SkipTasks bool `json:"skip_tasks"`
++
++			Reserve creditReserve `json:"credit_reserve"`
+ 		}
+ 		if err := json.Unmarshal(raw, &f); err != nil {
+ 			return nil, fmt.Errorf("storage_parse_error: %w", err)
+@@ -370,11 +389,14 @@ func Parse(raw []byte) (*Auth, error) {
+ 			ProxyName:    strings.TrimSpace(f.Proxy),
+ 			Weight:       sanitizeWeight(f.Weight),
+ 			SkipTasks:    f.SkipTasks,
++
++			CreditReserve: f.Reserve.value,
+ 		}
+ 	}
+ 	if strings.TrimSpace(a.AccessToken) == "" {
+ 		return nil, fmt.Errorf("parse_error: missing accessToken")
+ 	}
++	a.storedTokens = a.tokenVersion()
+ 	return &a, nil
+ }
+ 
+@@ -409,33 +431,24 @@ func (a *Auth) SaveAtomic() error {
+ 	if a.DeviceToken != "" {
+ 		doc["device_token"] = a.DeviceToken
+ 	}
+-	// ProxyName 同理非空才写回：**刷新 token 会整份重建文件**，不保留就等于把面板
+-	// 绑好的出口线路静默解绑（出口随之改变，而这类变化没人会发现）。空值不写，
+-	// 避免在没绑线路的文件里引入空键。
++	// 新建账号时只写显式配置的策略。刷新已有文件时，saveMerged
++	// 将优先保留磁盘上的最新值（包含已删除的键）。
+ 	if a.ProxyName != "" {
+ 		doc["proxy"] = a.ProxyName
+ 	}
+-	// Weight 同理只在非零时写回（issue #187）：刷新 token 会整份重建文件，
+-	// 不保留等于把用户设的权重静默清零。0 = 未设置，不写键（面板把 1 当默认，
+-	// 手改过的文件也不会因此多出 weight: 1 这种噪音）。
+ 	if a.Weight != 0 {
+ 		doc["weight"] = a.Weight
+ 	}
+-	// SkipTasks 只在 true 时写回：false / 缺省不落键，老文件不会被加上噪音键。
+-	// 刷新 token 会整份重建文件，不保留就等于把「不参与定时任务」静默清掉
+-	// （企业账号随即又开始在签到上白打 400/10001）。
+ 	if a.SkipTasks {
+ 		doc["skip_tasks"] = true
+ 	}
+-	raw, err := json.MarshalIndent(doc, "", "  ")
+-	if err != nil {
+-		return err
++	if a.CreditReserve < 0 || a.CreditReserve > MaxCreditReserve {
++		return errInvalidCreditReserve
+ 	}
+-	tmp := a.FilePath + ".tmp"
+-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+-		return err
++	if a.CreditReserve > 0 {
++		doc["credit_reserve"] = a.CreditReserve
+ 	}
+-	return os.Rename(tmp, a.FilePath)
++	return a.saveMerged(doc)
+ }
+ 
+ // AuthFileGlob auth 文件的统一 glob 模式（宽侧：workbuddy*.json）。
+@@ -449,20 +462,52 @@ const AuthFileGlob = "workbuddy*.json"
+ // 供 cmd 运维工具复用：只列文件、不解析不迁移（LoadDir 才做 backfill 等副作用），
+ // 保持 signin/credit/trial 原有的「逐文件 Parse、损坏即跳过/报行错」流程不变。
+ func LoadAuthFiles(dir string) ([]string, error) {
+-	files, err := filepath.Glob(filepath.Join(dir, AuthFileGlob))
++	return authFiles(dir, false)
++}
++
++// LoadAuthFilesStrict 供 watcher 复用相同的文件清单；保留目录错误以及
++// 所有匹配项，由 ReadAuthFile 统一拒绝非常规文件。
++func LoadAuthFilesStrict(dir string) ([]string, error) {
++	return authFiles(dir, true)
++}
++
++func authFiles(dir string, strict bool) ([]string, error) {
++	// 只对文件名做 glob，目录名中的 [ 等字符应按字面处理。
++	entries, err := os.ReadDir(dir)
++	if os.IsNotExist(err) && !strict {
++		return nil, nil
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	sort.Strings(files)
++	var files []string
++	for _, e := range entries { // os.ReadDir 已按文件名排序。
++		if match, _ := filepath.Match(AuthFileGlob, e.Name()); match && (strict || e.Type().IsRegular()) {
++			files = append(files, filepath.Join(dir, e.Name()))
++		}
++	}
+ 	return files, nil
+ }
+ 
+-// LoadDir 扫描并解析 dir 下 workbuddy*.json；解析失败的文件静默跳过（启动日志由调用方统计）。
++// LoadDir 扫描并解析 dir 下 workbuddy*.json，跳过坏文件。非法保底配置会单独告警。
+ // 顺带做 realm 标识存量迁移：对空 realm 的 auth 自动 backfill（原始 domain 推断）并 SaveAtomic
+ // 落盘，一次性把旧文件补上 realm 键。单个文件写失败不阻断启动（log WARN 继续），
+ // 避免历史 auth 目录个别文件不可写时整个服务起不来。
+ func LoadDir(dir string) ([]*Auth, error) {
+-	files, err := LoadAuthFiles(dir)
++	return LoadDirWithReader(dir, nil)
++}
++
++// LoadDirWithReader 供 watcher 在读取同一份字节时计算指纹。非空 read 应封装
++// ReadAuthFile，并让临时 I/O 错误中止本轮同步，以免误删仍在使用的账号。
++func LoadDirWithReader(dir string, read func(string) ([]byte, error)) ([]*Auth, error) {
++	strict := read != nil
++	if !strict {
++		read = ReadAuthFile
++	}
++	files, err := LoadAuthFilesStrict(dir)
++	if os.IsNotExist(err) && !strict {
++		return nil, nil
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -471,15 +516,24 @@ func LoadDir(dir string) ([]*Auth, error) {
+ 	seenUID := make(map[string]string, len(files))
+ 	var out []*Auth
+ 	for _, f := range files {
+-		raw, err := os.ReadFile(f)
++		raw, err := read(f)
+ 		if err != nil {
++			if errors.Is(err, ErrUnsafeAuthFile) {
++				log.Printf("WARN: [auth] 跳过 %q：%v", filepath.Base(f), ErrUnsafeAuthFile)
++			} else if strict {
++				return nil, err
++			}
+ 			continue
+ 		}
+ 		a, err := Parse(raw)
+ 		if err != nil {
++			if errors.Is(err, errInvalidCreditReserve) {
++				log.Printf("WARN: [auth] 跳过 %q：%v", filepath.Base(f), errInvalidCreditReserve)
++			}
+ 			continue
+ 		}
+ 		a.FilePath = f
++		a.onDisk = true
+ 		if prev, ok := seenUID[a.UID]; ok {
+ 			log.Printf("WARN: uid %s duplicated across %s and %s — 后者覆盖（不同 realm 同名 UID？）",
+ 				logfmt.Label(a.UID, a.Nickname), prev, f)
+@@ -489,6 +543,9 @@ func LoadDir(dir string) ([]*Auth, error) {
+ 			if changed, r := a.BackfillRealm(); changed {
+ 				if err := a.SaveAtomic(); err != nil {
+ 					log.Printf("WARN: auth %s realm backfill save: %v", logfmt.Label(a.UID, a.Nickname), err)
++					if errors.Is(err, os.ErrNotExist) {
++						continue // 读取后已被移除或停用，不让旧快照重新进池。
++					}
+ 				} else if r == "global" {
+ 					log.Printf("auth %s 存量迁移: 补 realm=global（domain=%s）", logfmt.Label(a.UID, a.Nickname), a.Domain)
+ 				}
+diff --git a/internal/auth/auth_test.go b/internal/auth/auth_test.go
+index 8042eda..f964053 100644
+--- a/internal/auth/auth_test.go
++++ b/internal/auth/auth_test.go
+@@ -185,8 +185,8 @@ func TestLoadDirBackfillsRealm(t *testing.T) {
+ 	}
+ }
+ 
+-// TestLoadDirBackfillWriteFailureDoesNotBlock 单个文件 backfill 落盘失败（tmp 预置目录
+-// 使 WriteFile 失败）不阻断启动：其他文件照常迁移，LoadDir 不向上抛错。
++// TestLoadDirBackfillWriteFailureDoesNotBlock 单个文件在读取后被停用，backfill
++// 落盘失败不阻断启动：其他文件照常迁移，LoadDir 不向上抛错。
+ // （历史纯 CN auth 目录一次性迁移时，个别文件不可写不应让整个服务起不来。）
+ func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
+ 	t.Parallel()
+@@ -195,21 +195,26 @@ func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
+ 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-g1.json"), []byte(good), 0o600); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	// 预置同名 .tmp 目录 → SaveAtomic 的 os.WriteFile(".tmp") 报 is a directory。
+-	if err := os.Mkdir(filepath.Join(dir, "workbuddy-c1.json.tmp"), 0o700); err != nil {
+-		t.Fatal(err)
+-	}
+ 	bad := `{"auth":{"accessToken":"at","refreshToken":"r","expiresAt":1},"account":{"uid":"c1"}}`
+ 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-c1.json"), []byte(bad), 0o600); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 
+-	list, err := LoadDir(dir)
++	list, err := LoadDirWithReader(dir, func(path string) ([]byte, error) {
++		raw, err := ReadAuthFile(path)
++		if err == nil && filepath.Base(path) == "workbuddy-c1.json" {
++			err = os.Rename(path, path+".disabled")
++		}
++		return raw, err
++	})
+ 	if err != nil {
+ 		t.Fatalf("load err=%v want nil (write failure must not block startup)", err)
+ 	}
+-	if len(list) != 2 {
+-		t.Fatalf("want 2 accounts loaded, got %d", len(list))
++	if _, err := os.Stat(filepath.Join(dir, "workbuddy-c1.json")); !os.IsNotExist(err) {
++		t.Fatalf("backfill recreated a disabled account: %v", err)
++	}
++	if len(list) != 1 || list[0].UID != "g1" {
++		t.Fatalf("only the still-enabled account should load, got %d", len(list))
+ 	}
+ 	// 好文件迁移成功
+ 	raw, _ := os.ReadFile(filepath.Join(dir, "workbuddy-g1.json"))
+diff --git a/internal/auth/credit_reserve.go b/internal/auth/credit_reserve.go
+new file mode 100644
+index 0000000..3c1d5ae
+--- /dev/null
++++ b/internal/auth/credit_reserve.go
+@@ -0,0 +1,26 @@
++package auth
++
++import (
++	"errors"
++	"strconv"
++)
++
++// MaxCreditReserve 与面板的积分保底上限一致。
++const MaxCreditReserve = 1_000_000
++
++var errInvalidCreditReserve = errors.New("credit_reserve 必须是 0..1000000 的整数")
++
++// 直接解码进 int64 时 null 会被当作零。重复键也不能以后一个值静默关掉保护。
++type creditReserve struct {
++	set   bool
++	value int64
++}
++
++func (r *creditReserve) UnmarshalJSON(raw []byte) error {
++	v, err := strconv.ParseInt(string(raw), 10, 64)
++	if r.set || err != nil || v < 0 || v > MaxCreditReserve {
++		return errInvalidCreditReserve
++	}
++	r.set, r.value = true, v
++	return nil
++}
+diff --git a/internal/auth/credit_reserve_test.go b/internal/auth/credit_reserve_test.go
+new file mode 100644
+index 0000000..5318e30
+--- /dev/null
++++ b/internal/auth/credit_reserve_test.go
+@@ -0,0 +1,262 @@
++package auth
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++)
++
++func TestCreditReserveParse(t *testing.T) {
++	for _, base := range []string{`{"accessToken":"a"`, `{"auth":{"accessToken":"a"}`} {
++		for _, want := range []int64{-1, 0, 1, 75, MaxCreditReserve} {
++			raw := base
++			if want == -1 { // 缺省
++				want = 0
++			} else {
++				raw += `,"credit_reserve":` + strconv.FormatInt(want, 10)
++			}
++			a, err := Parse([]byte(raw + "}"))
++			if err != nil || a.CreditReserve != want {
++				t.Fatalf("parse %s: want %d, err=%v", raw, want, err)
++			}
++		}
++		for _, bad := range []string{`null`, `false`, `true`, `"secret"`, `"20"`, `1.0`, `1e2`, `-1`,
++			`1000001`, `9223372036854775808`, `{}`, `[]`, `77,"credit_reserve":0`} {
++			_, err := Parse([]byte(base + `,"credit_reserve":` + bad + "}"))
++			if !errors.Is(err, errInvalidCreditReserve) || strings.Contains(err.Error(), "secret") {
++				t.Errorf("invalid reserve %s: %v", bad, err)
++			}
++		}
++		if _, err := Parse([]byte(base + `,"Credit_Reserve":0}`)); !errors.Is(err, errInvalidCreditReserve) {
++			t.Errorf("ambiguous key: %v", err)
++		}
++	}
++}
++
++func TestCreditReserveNewFile(t *testing.T) {
++	for _, reserve := range []int64{0, 125, MaxCreditReserve, -1, MaxCreditReserve + 1} {
++		path := filepath.Join(t.TempDir(), "workbuddy-u.json")
++		a := &Auth{UID: "u", FilePath: path, AccessToken: "a", CreditReserve: reserve}
++		err := a.SaveAtomic()
++		if reserve < 0 || reserve > MaxCreditReserve {
++			if !errors.Is(err, errInvalidCreditReserve) {
++				t.Fatalf("saved invalid value %d: %v", reserve, err)
++			}
++			continue
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++		raw := mustRead(t, path)
++		b, err := Parse(raw)
++		if err != nil || b.CreditReserve != reserve || (reserve == 0 && bytes.Contains(raw, []byte("credit_reserve"))) {
++			t.Fatalf("roundtrip %d: %s %v", reserve, raw, err)
++		}
++	}
++}
++
++func putReserveFile(t *testing.T, path, raw string) {
++	t.Helper()
++	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func loadReserveAccount(t *testing.T, dir string) *Auth {
++	t.Helper()
++	list, err := LoadDir(dir)
++	if err != nil || len(list) != 1 {
++		t.Fatalf("LoadDir got %d accounts: %v", len(list), err)
++	}
++	return list[0]
++}
++
++func TestCreditReserveRefreshHonorsDisk(t *testing.T) {
++	for _, tc := range []struct {
++		name, field string
++		want        int64
++	}{
++		{"changed", `,"credit_reserve":92`, 92},
++		{"zero", `,"credit_reserve":0`, 0},
++		{"removed", "", 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u.json")
++			putReserveFile(t, path, `{"uid":"u","accessToken":"a","refreshToken":"r","credit_reserve":50,"weight":2,"skip_tasks":true,"extra":9007199254740993}`)
++			old := loadReserveAccount(t, dir) // 触发旧扁平文件的 realm 迁移
++			migrated := mustRead(t, path)
++			if old.CreditReserve != 50 || !bytes.Contains(migrated, []byte("9007199254740993")) ||
++				bytes.Count(migrated, []byte("accessToken")) != 1 || loadReserveAccount(t, dir).CreditReserve != 50 {
++				t.Fatalf("backfill lost account metadata: %s", migrated)
++			}
++
++			// 面板在刷新期间更新保底、线路、权重、昵称，并移除 skip_tasks。
++			putReserveFile(t, path, `{"auth":{"accessToken":"a","refreshToken":"r","realm":"cn","extra":9007199254740993},
++				"account":{"uid":"u","nickname":"edited","label":"team"},"proxy":"updated","weight":7,
++				"device_token":"new-device","disabled":true,"plugin":{"key":"value"}`+tc.field+`}`)
++			old.AccessToken, old.RefreshToken, old.ExpiresAt = "new-a", "new-r", 123
++			if err := old.SaveAtomic(); err != nil {
++				t.Fatal(err)
++			}
++			got := loadReserveAccount(t, dir)
++			if got.CreditReserve != tc.want || old.CreditReserve != 50 || got.AccessToken != "new-a" || got.RefreshToken != "new-r" ||
++				got.ExpiresAt != 123 || got.Weight != 7 || got.SkipTasks || got.ProxyName != "updated" ||
++				got.DeviceToken != "new-device" || got.Nickname != "edited" {
++				t.Fatalf("wrong merged account: %s", mustRead(t, path))
++			}
++			var doc map[string]json.RawMessage
++			if err := json.Unmarshal(mustRead(t, path), &doc); err != nil {
++				t.Fatal(err)
++			}
++			if (doc["credit_reserve"] == nil) != (tc.field == "") || string(doc["disabled"]) != "true" ||
++				!bytes.Contains(doc["plugin"], []byte("value")) || !bytes.Contains(doc["account"], []byte("team")) ||
++				!bytes.Contains(doc["auth"], []byte("9007199254740993")) {
++				t.Fatalf("lost fields: %s", mustRead(t, path))
++			}
++		})
++	}
++}
++
++func TestCreditReserveStaleSaveRefused(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u.json")
++	putReserveFile(t, path, `{"uid":"u","accessToken":"a","credit_reserve":100}`)
++	a := loadReserveAccount(t, dir)
++	a.AccessToken = "new"
++	for _, changed := range []string{
++		`{"uid":"u","accessToken":"a","credit_reserve":null}`,
++		`{"uid":"other","accessToken":"a","credit_reserve":10}`,
++		`{"uid":"u","accessToken":"newer","credit_reserve":20}`,
++		`{`,
++	} {
++		putReserveFile(t, path, changed)
++		if err := a.SaveAtomic(); err == nil || string(mustRead(t, path)) != changed {
++			t.Fatalf("clobbered %s", changed)
++		}
++	}
++	if err := os.Rename(path, path+".disabled"); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.SaveAtomic(); err == nil {
++		t.Fatal("recreated disabled account")
++	}
++	if err := os.Remove(path + ".disabled"); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.SaveAtomic(); err == nil {
++		t.Fatal("recreated deleted account")
++	}
++	if _, err := os.Stat(path); !os.IsNotExist(err) {
++		t.Fatalf("unexpected account: %v", err)
++	}
++}
++
++func TestCreditReserveRefreshAfterTokenAdoption(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u.json")
++	putReserveFile(t, path, `{"uid":"u","accessToken":"a","refreshToken":"r","credit_reserve":100}`)
++	a := loadReserveAccount(t, dir)
++	if a.AdoptNewerTokens(&Auth{UID: "other", AccessToken: "b", RefreshToken: "s"}) {
++		t.Fatal("adopted credentials from different UID")
++	}
++	putReserveFile(t, path, `{"uid":"u","accessToken":"b","refreshToken":"s","credit_reserve":200}`)
++	if !a.AdoptNewerTokens(loadReserveAccount(t, dir)) {
++		t.Fatal("did not adopt newer credentials")
++	}
++	a.AccessToken, a.RefreshToken = "c", "t"
++	if err := a.SaveAtomic(); err != nil {
++		t.Fatal(err)
++	}
++	if got := loadReserveAccount(t, dir); got.AccessToken != "c" || got.RefreshToken != "t" || got.CreditReserve != 200 {
++		t.Fatalf("unexpected account: %s", mustRead(t, path))
++	}
++}
++
++func TestCreditReserveConcurrentRefresh(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u.json")
++	putReserveFile(t, path, `{"uid":"u","accessToken":"a","credit_reserve":70}`)
++	old := loadReserveAccount(t, dir)
++	putReserveFile(t, path, `{"uid":"u","accessToken":"a","realm":"cn","credit_reserve":90}`)
++	current := loadReserveAccount(t, dir)
++	old.AccessToken, current.AccessToken = "old-refresh", "new-refresh"
++
++	start := make(chan struct{})
++	done := make(chan error, 2)
++	for _, a := range []*Auth{old, current} {
++		go func(a *Auth) {
++			<-start
++			done <- a.SaveAtomic()
++		}(a)
++	}
++	close(start)
++	// 真实读侧没有获取 a.mu。-race 会检出写回时原地更新只读配置的错误。
++	if old.CreditReserve != 70 || current.CreditReserve != 90 {
++		t.Fatal("mutated policy without reload")
++	}
++	e1, e2 := <-done, <-done
++	if (e1 == nil) == (e2 == nil) || !errors.Is(errors.Join(e1, e2), errStorageChanged) {
++		t.Fatalf("only one credential rotation should win: %v / %v", e1, e2)
++	}
++	if got := loadReserveAccount(t, dir); got.CreditReserve != 90 || got.AccessToken == "a" {
++		t.Fatalf("unexpected account: %s", mustRead(t, path))
++	}
++}
++
++func TestCreditReserveStrictLoad(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "[accounts]")
++	if _, err := LoadAuthFilesStrict(dir); !os.IsNotExist(err) {
++		t.Fatalf("missing directory: %v", err)
++	}
++	if list, err := LoadDir(dir); len(list) != 0 || err != nil {
++		t.Fatalf("legacy startup: %v", err)
++	}
++	fake := filepath.Join(dir, "workbuddy-directory.json")
++	if err := os.MkdirAll(fake, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	large := filepath.Join(dir, "workbuddy-large.json")
++	putReserveFile(t, large, "")
++	if err := os.Truncate(large, MaxAuthFileBytes+1); err != nil {
++		t.Fatal(err)
++	}
++	for _, bad := range []string{fake, large} {
++		if _, err := ReadAuthFile(bad); !errors.Is(err, ErrUnsafeAuthFile) {
++			t.Fatalf("unsafe file %s: %v", bad, err)
++		}
++	}
++	putReserveFile(t, filepath.Join(dir, "workbuddy-invalid.json"), `{"accessToken":"x","credit_reserve":null}`)
++	path := filepath.Join(dir, "workbuddy-u.json")
++	putReserveFile(t, path, `{"uid":"u","accessToken":"a","realm":"cn","credit_reserve":82}`)
++	list, err := LoadDirWithReader(dir, ReadAuthFile)
++	if err != nil || len(list) != 1 || list[0].CreditReserve != 82 {
++		t.Fatalf("strict load got %d: %v", len(list), err)
++	}
++	_, err = LoadDirWithReader(dir, func(string) ([]byte, error) { return nil, os.ErrPermission })
++	if !errors.Is(err, os.ErrPermission) {
++		t.Fatalf("transient I/O error was swallowed: %v", err)
++	}
++}
++
++func TestCreditReserveRefusesSymlink(t *testing.T) {
++	dir := t.TempDir()
++	path, link := filepath.Join(dir, "target.json"), filepath.Join(dir, "workbuddy-link.json")
++	raw := `{"uid":"u","accessToken":"a","credit_reserve":80}`
++	putReserveFile(t, path, raw)
++	if err := os.Symlink(path, link); err != nil {
++		t.Skipf("symlinks unavailable: %v", err)
++	}
++	if _, err := ReadAuthFile(link); !errors.Is(err, ErrUnsafeAuthFile) {
++		t.Fatalf("symlink read: %v", err)
++	}
++	a := &Auth{FilePath: link, UID: "u", AccessToken: "b"}
++	if err := a.SaveAtomic(); !errors.Is(err, ErrUnsafeAuthFile) || string(mustRead(t, path)) != raw {
++		t.Fatalf("symlink write: %v", err)
++	}
++}
+diff --git a/internal/auth/storage.go b/internal/auth/storage.go
+new file mode 100644
+index 0000000..9bf66bb
+--- /dev/null
++++ b/internal/auth/storage.go
+@@ -0,0 +1,210 @@
++package auth
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++)
++
++// 热加载前后的 *Auth 各有自己的 mu，可能同时回写同一个文件。
++var saveMu sync.Mutex
++
++var errStorageChanged = errors.New("auth file changed, reload before saving")
++
++// MaxAuthFileBytes 为面板的 2 MiB 导入上限留出格式化空间。
++const MaxAuthFileBytes = 4 << 20
++
++// ErrUnsafeAuthFile 表示应跳过的非普通文件或超大文件。
++var ErrUnsafeAuthFile = errors.New("auth file is not regular or exceeds 4 MiB")
++
++// ReadAuthFile 拒绝符号链接，核对实际打开的文件，并限制读取期间增长的文件。
++func ReadAuthFile(path string) ([]byte, error) {
++	fi, err := os.Lstat(path)
++	if err != nil {
++		return nil, err
++	}
++	if !fi.Mode().IsRegular() || fi.Size() > MaxAuthFileBytes {
++		return nil, ErrUnsafeAuthFile
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	actual, err := f.Stat()
++	if err != nil {
++		return nil, err
++	}
++	if !os.SameFile(fi, actual) {
++		return nil, errStorageChanged
++	}
++	raw, err := io.ReadAll(io.LimitReader(f, MaxAuthFileBytes+1))
++	if err != nil {
++		return nil, err
++	}
++	if len(raw) > MaxAuthFileBytes {
++		return nil, ErrUnsafeAuthFile
++	}
++	return raw, nil
++}
++
++// 只保留上次读写时的凭证指纹，避免长期持有轮换前的明文。
++func (a *Auth) tokenVersion() [32]byte {
++	raw, _ := json.Marshal([2]string{a.AccessToken, a.RefreshToken})
++	return sha256.Sum256(raw)
++}
++
++// AdoptNewerTokens 在跨进程刷新重试前采纳刚从磁盘解析出的凭证。
++// 同时记录写回基线。面板设置仍由热加载整体替换，不原地修改。
++func (a *Auth) AdoptNewerTokens(disk *Auth) bool {
++	if disk == nil || disk == a || disk.UID != a.UID {
++		return false
++	}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if disk.RefreshToken == "" || disk.RefreshToken == a.RefreshToken {
++		return false
++	}
++	a.AccessToken, a.RefreshToken, a.ExpiresAt = disk.AccessToken, disk.RefreshToken, disk.ExpiresAt
++	if disk.Domain != "" {
++		a.Domain = disk.Domain
++	}
++	a.storedTokens, a.onDisk = disk.tokenVersion(), true
++	return true
++}
++
++// 手工停用会把 .json 改名成 .json.disabled。旧刷新任务不能复活它。
++func (a *Auth) readForSave() ([]byte, error) {
++	raw, err := ReadAuthFile(a.FilePath)
++	if os.IsNotExist(err) && !a.onDisk {
++		if _, disabledErr := os.Lstat(a.FilePath + ".disabled"); os.IsNotExist(disabledErr) {
++			return nil, nil // 全新文件
++		}
++		return nil, errStorageChanged
++	}
++	return raw, err
++}
++
++// 刷新只拥有凭证字段。磁盘中的策略（含新值、显式 0 及删除键）、账号信息、
++// 插件扩展字段均优先，避免旧内存把新设置重置。UseNumber 避免大整数失真。
++func (a *Auth) mergeStored(before []byte, fresh map[string]any) (map[string]any, error) {
++	if before == nil {
++		return fresh, nil
++	}
++	disk, err := Parse(before)
++	if err != nil {
++		return nil, err
++	}
++	if disk.UID != a.UID {
++		return nil, errStorageChanged
++	}
++	if a.storedTokens != [32]byte{} && disk.storedTokens != a.storedTokens && disk.storedTokens != a.tokenVersion() {
++		return nil, errStorageChanged
++	}
++	var doc map[string]any
++	dec := json.NewDecoder(bytes.NewReader(before))
++	dec.UseNumber()
++	if err := dec.Decode(&doc); err != nil {
++		return nil, err
++	}
++	credentials, nested := doc["auth"].(map[string]any)
++	if !nested {
++		// 存量扁平文件沿用 SaveAtomic 的嵌套化迁移，不在顶层留下旧凭证。
++		credentials = make(map[string]any)
++		doc["auth"] = credentials
++		account, _ := doc["account"].(map[string]any)
++		if account == nil {
++			account = make(map[string]any)
++			doc["account"] = account
++		}
++		account["uid"], account["enterpriseId"], account["nickname"] = disk.UID, disk.EnterpriseID, disk.Nickname
++		for k := range doc {
++			switch strings.ToLower(k) {
++			case "accesstoken", "refreshtoken", "expiresat", "domain", "realm", "uid", "enterpriseid", "nickname":
++				delete(doc, k)
++			}
++		}
++	}
++	// 结构体解码接受大小写变体；别在新键旁边保留另一份旧 token。
++	for k := range credentials {
++		switch strings.ToLower(k) {
++		case "accesstoken", "refreshtoken", "expiresat", "domain", "realm":
++			delete(credentials, k)
++		}
++	}
++	for k, v := range fresh["auth"].(map[string]any) {
++		credentials[k] = v
++	}
++	if disk.realm != "" {
++		credentials["realm"] = disk.realm
++	}
++	return doc, nil
++}
++
++// 调用方持 a.mu。临时文件不匹配账号 glob，替换前再次核对磁盘内容。
++func (a *Auth) saveMerged(fresh map[string]any) error {
++	saveMu.Lock()
++	defer saveMu.Unlock()
++	// 临时文件写入期间若面板刚好改了策略，重新读取并合并一次。
++	// 若实际改动的是凭证或 UID，重试仍会被 mergeStored 拒绝。
++	err := a.saveLatest(fresh)
++	if errors.Is(err, errStorageChanged) {
++		err = a.saveLatest(fresh)
++	}
++	return err
++}
++
++func (a *Auth) saveLatest(fresh map[string]any) error {
++	before, err := a.readForSave()
++	if err != nil {
++		return err
++	}
++	if before != nil {
++		a.onDisk = true
++	}
++	doc, err := a.mergeStored(before, fresh)
++	if err != nil {
++		return err
++	}
++	raw, err := json.MarshalIndent(doc, "", "  ")
++	if err != nil {
++		return err
++	}
++	if len(raw) > MaxAuthFileBytes {
++		raw, err = json.Marshal(doc)
++		if err != nil {
++			return err
++		}
++		if len(raw) > MaxAuthFileBytes {
++			return ErrUnsafeAuthFile
++		}
++	}
++	tmp, err := os.CreateTemp(filepath.Dir(a.FilePath), ".auth-*.tmp")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(tmp.Name())
++	_, writeErr := tmp.Write(raw)
++	closeErr := tmp.Close()
++	if writeErr != nil || closeErr != nil {
++		return errors.Join(writeErr, closeErr)
++	}
++	current, err := a.readForSave()
++	if err != nil {
++		return err
++	}
++	if (before == nil) != (current == nil) || !bytes.Equal(before, current) {
++		return errStorageChanged
++	}
++	if err := os.Rename(tmp.Name(), a.FilePath); err != nil {
++		return err
++	}
++	a.storedTokens, a.onDisk = a.tokenVersion(), true
++	return nil
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index d93d773..072db05 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -13,7 +13,6 @@ import (
+ 	"io"
+ 	"log"
+ 	"net/http"
+-	"os"
+ 	"regexp"
+ 	"strings"
+ 	"sync"
+@@ -1261,7 +1260,7 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
+ 	if a == nil || a.FilePath == "" {
+ 		return false
+ 	}
+-	raw, err := os.ReadFile(a.FilePath)
++	raw, err := auth.ReadAuthFile(a.FilePath)
+ 	if err != nil {
+ 		return false
+ 	}
+@@ -1269,18 +1268,7 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
+ 	if err != nil || disk.RefreshToken == "" {
+ 		return false
+ 	}
+-	a.Lock()
+-	changed := disk.RefreshToken != a.RefreshToken
+-	if changed {
+-		a.AccessToken = disk.AccessToken
+-		a.RefreshToken = disk.RefreshToken
+-		a.ExpiresAt = disk.ExpiresAt
+-		if disk.Domain != "" {
+-			a.Domain = disk.Domain
+-		}
+-	}
+-	a.Unlock()
+-	return changed
++	return a.AdoptNewerTokens(disk)
+ }
+ 
+ // refreshTokenCore 一次实际刷新：读 RT 快照 → 打上游 → 校验未变后写回。

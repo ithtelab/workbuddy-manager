@@ -293,7 +293,9 @@ class ToolSearchRoute(unittest.TestCase):
         self._patch_common(key={'name': 'k'},
                            upstream={'base_url': 'http://up', 'api_key': 'gk'},
                            up_exc=ConnectionError('refused'))
-        resp = _run(gateway.tools_search(_request(b'{"query":"q"}')))
+        # Keep the diagnostic path independent of the operator's local database.
+        with mock.patch.object(gateway, '_upstream_hint', return_value=''):
+            resp = _run(gateway.tools_search(_request(b'{"query":"q"}')))
         self.assertEqual(resp.status_code, 502)
         self.recorded.assert_called_once()
         self.assertEqual(self.recorded.call_args.args[4], 502)

@@ -120,6 +120,81 @@ class MarkerCommitTest(unittest.TestCase):
         self.assertEqual(self._marker(), NEW_ID, '重建成功后没把上游标识落盘')
         self.assertIn('上游标识已同步', self.rep.text())
 
+    def test_partial_sync_is_retryable_and_never_marks_success(self) -> None:
+        rebuild = mock.Mock(return_value=True)
+        self._wire(rebuild)
+        compose = self.up / 'docker-compose.yml'
+        custom = b'services: {}\r\n# keep this network\r\n'
+        compose.write_bytes(custom)
+        old_files = set(self.up.iterdir())
+        replace = self.mod.os.replace
+
+        def full_disk(src, dst):
+            if Path(dst) == self.up / 'VERSION.txt':
+                raise OSError('disk full')
+            return replace(src, dst)
+
+        with mock.patch.object(self.mod.os, 'replace', side_effect=full_disk):
+            with self.assertRaisesRegex(RuntimeError, r'VERSION\.txt'):
+                self.mod.update_upstream(self.rep)
+        rebuild.assert_not_called()
+        self.assertEqual(self._marker(), OLD_ID)
+        self.assertEqual((self.up / 'VERSION.txt').read_bytes(), b'old\n')
+        self.assertEqual(compose.read_bytes(), custom)
+        self.assertEqual(set(self.up.iterdir()), old_files)
+        self.mod.update_upstream(self.rep)
+        self.assertEqual(self._marker(), NEW_ID)
+        self.assertEqual((self.up / 'VERSION.txt').read_bytes(), b'new\n')
+        self.assertEqual(compose.read_bytes(), custom)
+        self.mod.update_upstream(self.rep)
+        rebuild.assert_called_once()
+
+    def test_source_id_with_missing_compose_is_incomplete(self) -> None:
+        rebuild = mock.Mock(return_value=True)
+        self._wire(rebuild)
+        (self.bundle / 'docker-compose.yml').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'docker-compose.yml'):
+            self.mod.update_upstream(self.rep)
+        rebuild.assert_not_called()
+        self.assertEqual(self._marker(), OLD_ID)
+
+    def test_sync_does_not_follow_script_directory_into_user_data(self) -> None:
+        rebuild = mock.Mock(return_value=True)
+        self._wire(rebuild)
+        data = self.up / 'data'
+        data.mkdir()
+        (data / 'helper.py').write_bytes(b'preserve')
+        (self.bundle / 'scripts').mkdir()
+        (self.bundle / 'scripts' / 'helper.py').write_bytes(b'new')
+        try:
+            (self.up / 'scripts').symlink_to(data, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f'无法在临时目录创建链接 {exc}')
+        with self.assertRaisesRegex(RuntimeError, 'helper.py'):
+            self.mod.update_upstream(self.rep)
+        rebuild.assert_not_called()
+        self.assertEqual((data / 'helper.py').read_bytes(), b'preserve')
+        self.assertEqual(self._marker(), OLD_ID)
+
+    def test_unreadable_user_compose_never_overwritten(self) -> None:
+        rebuild = mock.Mock(return_value=True)
+        self._wire(rebuild)
+        compose = self.up / 'docker-compose.yml'
+        compose.write_bytes(b'services: {}\n# custom\n')
+        read = Path.read_bytes
+
+        def deny(path, *args, **kwargs):
+            if path == compose:
+                raise PermissionError('read denied')
+            return read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'read_bytes', deny):
+            with self.assertRaisesRegex(RuntimeError, 'docker-compose.yml'):
+                self.mod.update_upstream(self.rep)
+        rebuild.assert_not_called()
+        self.assertEqual(compose.read_bytes(), b'services: {}\n# custom\n')
+        self.assertEqual(self._marker(), OLD_ID)
+
     def test_marker_kept_when_rebuild_raises(self) -> None:
         """构建失败（IO 打满 / 被重启打断）时标识保持旧值，交给界面提示不一致。"""
         def boom(rep):
@@ -167,9 +242,11 @@ class MarkerCommitTest(unittest.TestCase):
 
     def test_marker_write_failure_is_reported(self) -> None:
         """标记写不进去要单独报错（issue #240：目录不是持久化挂载 / 无写权限）。"""
-        with mock.patch.object(Path, 'write_text', side_effect=OSError('read-only')):
+        with mock.patch.object(self.mod.os, 'replace', side_effect=OSError('read-only')):
             ok = self.mod._write_upstream_marker(self.bundle, self.rep)
         self.assertFalse(ok)
+        self.assertEqual(self._marker(), OLD_ID)
+        self.assertFalse(list(self.up.glob('.wb-sync-*')))
         self.assertIn('上游标识写入失败', self.rep.levels('error'))
 
     def test_marker_missing_in_package_is_tolerated(self) -> None:

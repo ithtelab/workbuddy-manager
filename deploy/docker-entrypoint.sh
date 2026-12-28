@@ -59,6 +59,9 @@ case "$PUID$PGID" in
         ;;
 esac
 
+# shadow 也接受前面补零的数字，不能让 00 绕过下面的 root 保护。
+case "$PUID" in *[1-9]*) ;; *) PUID=0 ;; esac
+case "$PGID" in *[1-9]*) ;; *) PGID=0 ;; esac
 if [ "$PUID" = "0" ] || [ "$PGID" = "0" ]; then
     echo "[entrypoint] 挂载目录归 root 所有，回落 10001 启动（不以 root 运行业务进程）" >&2
     echo "[entrypoint] 若确实要以 root 运行，请设 WB_FIX_OWNERSHIP=0 并在 compose 写 user: \"0:0\"" >&2
@@ -123,24 +126,42 @@ if [ "${WB_FIX_OWNERSHIP:-1}" = "1" ] && [ "$(id -u)" = "0" ]; then
     if [ "$(id -g app 2>/dev/null || echo '')" != "$PGID" ]; then
         groupmod -o -g "$PGID" app
     fi
+    # shadow 改 UID/GID 时会递归修改目标 home 的属主。/app 下还有宿主的
+    # 桌面登录目录，甚至可能挂着 /dev/null。先把 home 指向不存在的位置，
+    # 随后只改回路径，不搬文件。第二步也能恢复上次在两条命令间中断的启动。
+    detached_home=/nonexistent/workbuddy-manager
     if [ "$(id -u app 2>/dev/null || echo '')" != "$PUID" ]; then
-        usermod -o -u "$PUID" -g "$PGID" app
+        if [ -e "$detached_home" ] || [ -L "$detached_home" ]; then
+            echo "[entrypoint] 临时 home 已存在，无法安全调整 app 用户" >&2
+            exit 1
+        fi
+        usermod -o -u "$PUID" -g "$PGID" -d "$detached_home" app
+    fi
+    if [ "$(awk -F: '$1 == "app" {print $6; exit}' /etc/passwd)" = "$detached_home" ]; then
+        usermod -d /app app
     fi
 
-    # /app 是镜像内容，也是容器内更新与 pip --user 的落点。属主不对就整棵改一次：
-    # 只改顶层的话，以新身份运行时改不动 10001 拥有的那些文件，更新功能会坏。
+    # 只递归处理镜像和就地更新写入的内容，保留 .workbuddy/auth 和
+    # .workbuddy-ai/auth 的原始权限。数据卷在下面单独处理。
+    fix_app=0
     if needs_fix /app; then
+        fix_app=1
         echo "[entrypoint] 修正 /app 属主 → $PUID:$PGID" >&2
-        chown -R "$PUID:$PGID" /app 2>/dev/null || warn_fail /app
+        for d in /app/server /app/web /app/deploy /app/upstream /app/.local \
+                 /app/.version /app/README.md /app/README.en.md /app/CHANGELOG.md; do
+            [ -e "$d" ] || continue
+            chown -Rh "$PUID:$PGID" "$d" 2>/dev/null || warn_fail "$d"
+        done
+        chown -h "$PUID:$PGID" /app 2>/dev/null || warn_fail /app
     fi
 
     # 数据目录递归修正。必须递归、也必须逐个看一眼：老部署里这些子目录可能已由
     # 上一次运行建成了 10001，之后换成 PUID=1026 时，只看顶层会误判「已经对了」
     # 而跳过 —— 结果 manager 目录仍是 10001，业务进程照样 Permission denied。
     for d in /app/data /opt/workbuddy/manager /opt/workbuddy/workbuddy2api; do
-        if needs_fix "$d"; then
+        if needs_fix "$d" || { [ "$d" = /app/data ] && [ "$fix_app" = 1 ]; }; then
             echo "[entrypoint] 修正 $d 属主 → $PUID:$PGID" >&2
-            chown -R "$PUID:$PGID" "$d" 2>/dev/null || warn_fail "$d"
+            chown -Rh "$PUID:$PGID" "$d" 2>/dev/null || warn_fail "$d"
         fi
     done
 

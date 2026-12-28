@@ -292,7 +292,7 @@ def _failed(message: str, status: int, err_type: str = 'api_error',
 
 def _http_error_response(failure: gateway._UpstreamFailure) -> JSONResponse:
     """开流前收到 HTTP 错误，保留模型缺失语义、上游建议和重试时间。"""
-    if failure.missing_model:
+    if failure.missing_model or failure.credit_reserved:
         return failure.openai_response()
     response = _failed(_upstream_error_text(failure.body, fallback=failure.text[:500]),
                        failure.status, hint=gateway._error_hint(failure.body))
@@ -1828,6 +1828,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             except Exception:  # noqa: BLE001
                 data = None
             failure = gateway._http_failure(resp, data)
+            if failure and failure.credit_reserved:
+                data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
             error = failure.text[:500] if failure else None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
@@ -1836,7 +1838,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error, False,
-                usage=usage, effort=effort, protocol='responses', **gateway._account_fields(resp),
+                usage=usage, effort=effort, protocol='responses', **gateway._account_fields(resp, failure),
             )
             # 客户端视角：Responses 客户端实际收到的报文（翻译后的形态）。
             client_doc = None
@@ -1909,7 +1911,6 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         account_expected=gateway._account_expected_after_error(exc), protocol='responses')
         return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
-    account_fields = gateway._account_fields(resp)
 
     # 上游直接报错：**开流之前**用真实状态码回掉。
     # 若开始流式（HTTP 200 已定），状态码就没法再改了——错误只能裹进事件里，
@@ -1918,9 +1919,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency, ua,
-                        failure.text[:500], True, effort=effort, protocol='responses', **account_fields)
+                        failure.text[:500], True, effort=effort, protocol='responses',
+                        **gateway._account_fields(resp, failure))
         return _http_error_response(failure)
 
+    account_fields = gateway._account_fields(resp)
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，拼不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
     # 回给客户端的那条流（Responses 事件）。`raw_stream` 是上游 OpenAI 形态，

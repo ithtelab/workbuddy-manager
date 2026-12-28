@@ -42,7 +42,8 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         self.patch(queue, '_running', None)
         self.patch(queue, '_scheduler', None)
         self.patch(wb2api, '_session_dead_cached', lambda: self.dead)
-        self.patch(credits, 'snapshot_entries', lambda: {'accounts': self.snapshots})
+        self.read_snapshot = credits.snapshot_entries
+        self.patch(credits, 'snapshot_entries', lambda **_: {'accounts': self.snapshots})
         self.patch(queue.accountcache, 'invalidate', mock.Mock())
         self.patch(taskrun, 'is_running', mock.Mock(return_value=False))
         self.patch(updater, 'is_running', mock.Mock(return_value=False))
@@ -172,6 +173,19 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([w[:2] for w in self.writes], [('2', False), ('3', True), ('1', False)])
         self.assertEqual(result['last_round']['active'], 2)
         self.assertEqual(result['managed'], 2)
+
+    async def test_candidate_order_ignores_other_groups_snapshot_for_same_uid(self):
+        self.save(slots=1)
+        for i in range(3):
+            self.account(str(i), 100 + i)
+        await self.run_once()
+        self.queries.clear()
+        self.values['2'] = 0
+        self.patch(credits, 'snapshot_entries', self.read_snapshot)
+        credits.record_balance('0', '', 150, scope=credits._billing_scope({}, self.default['auth_dir']))
+        credits.record_balance('1', '', 900, scope=credits._billing_scope({}, self.root / 'other'))
+        await self.run_once()
+        self.assertEqual(self.queries, ['2', '0'])
 
     async def test_one_slot_enable_before_disable_and_unknown_candidate_untouched(self):
         self.save(slots=1)

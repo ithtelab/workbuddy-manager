@@ -16,7 +16,7 @@ import {
 import {fmtDateTime} from '@/lib/format';
 import {useT} from '@/lib/i18n/provider';
 import {notify} from '@/lib/toast';
-import type {CreditQueueStatus} from '@/lib/types';
+import type {CreditQueuePlan, CreditQueueStatus} from '@/lib/types';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 
 function GroupResult({group}: {group: CreditQueueStatus['groups'][number]}) {
@@ -51,6 +51,35 @@ function GroupResult({group}: {group: CreditQueueStatus['groups'][number]}) {
 }
 
 type Action = 'save' | 'run' | 'restore';
+
+// 只演示首轮分配。状态接口不返回账号名单，编辑参数时也不应触发查分或运行队列。
+function QueueExample({plan}: {plan: CreditQueuePlan}) {
+  const t = useT();
+  const total = 10;
+  const active = Math.min(total, plan.slots);
+  return (
+    <aside className="max-w-2xl space-y-2 rounded-2xl bg-background/80 p-3.5 text-xs leading-5"
+           aria-labelledby="credit-queue-example">
+      <h4 id="credit-queue-example" className="font-medium">{t('creditQueue.example', {total})}</h4>
+      <div className="flex gap-1" aria-hidden="true">
+        {Array.from({length: total}, (_, i) => (
+          <span key={i} className={'h-1.5 flex-1 rounded-full ' + (i < active ? 'bg-primary' : 'bg-muted-foreground/25')} />
+        ))}
+      </div>
+      <div className="flex flex-wrap justify-between gap-x-3 tabular-nums">
+        <span className="font-medium">{t('creditQueue.keep', {n: active})}</span>
+        <span className="text-muted-foreground">{t('creditQueue.standby', {n: total - active})}</span>
+      </div>
+      <p className="text-muted-foreground">
+        {t('creditQueue.nextCheck', {minutes: plan.interval_minutes})}{' '}
+        {plan.threshold === 0
+          ? t('creditQueue.noThreshold')
+          : t('creditQueue.below', {threshold: plan.threshold})}
+      </p>
+      {plan.threshold > 0 && <p className="text-muted-foreground">{t('creditQueue.shortfall')}</p>}
+    </aside>
+  );
+}
 
 export function CreditQueueSection() {
   const t = useT();
@@ -97,6 +126,7 @@ export function CreditQueueSection() {
   const managed = groups.reduce((sum, g) => sum + g.managed + g.pending, 0);
   const exempt = groups.reduce((sum, g) => sum + g.exempt, 0);
   const locked = action !== null || restoring || failed || stale;
+  const retryRestore = groups.some((g) => g.last_round?.restore && g.managed + g.pending > 0);
   const showDetails = dirty || plan.enabled || !!managed || running || groups.some((g) => g.last_round?.restore);
 
   async function perform(which: Action) {
@@ -140,13 +170,14 @@ export function CreditQueueSection() {
           <Label htmlFor="credit-queue-enabled" id="credit-queue-title" className="text-xs font-medium">
             {t('creditQueue.title')}
           </Label>
-          <p className="text-xs leading-5 text-muted-foreground">{t('creditQueue.scope')}</p>
+          <p className="text-xs leading-5 text-muted-foreground">{t('creditQueue.intro')}</p>
         </div>
       </div>
       {failed && <LoadError onRetry={load} message={t('creditQueue.loadFailed')} />}
       {stale && <p className="text-xs text-amber-800 dark:text-amber-300" role="alert">{t('creditQueue.stale')}</p>}
       {showDetails && (
         <>
+          {form.enabled && <p className="text-xs leading-5 text-muted-foreground">{t('creditQueue.scope')}</p>}
           {form.enabled && (
             <div className="grid max-w-2xl gap-3 sm:grid-cols-3">
               {QUEUE_FIELDS.map((key) => {
@@ -154,10 +185,10 @@ export function CreditQueueSection() {
                 const id = 'credit-queue-' + key;
                 const valid = queueFieldValid(key, form[key]);
                 return (
-                  <div className="min-w-0 space-y-1.5" key={key}>
+                  <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_7rem] items-center gap-x-3 gap-y-1 sm:block sm:space-y-1.5" key={key}>
                     <Label className="text-xs leading-5" htmlFor={id}>{t(`creditQueue.${key}`)}</Label>
                     <Input id={id} type="number" inputMode="numeric" value={form[key]} min={min} max={max}
-                           step={1} required disabled={locked} className="bg-background tabular-nums"
+                           step={1} required disabled={locked} className="row-span-2 bg-background tabular-nums"
                            aria-describedby={id + '-range'} aria-invalid={!valid}
                            onChange={(e) => setDraft({...form, [key]: e.target.value})} />
                     <p id={id + '-range'} className={'text-xs ' + (valid ? 'text-muted-foreground' : 'text-destructive')}>
@@ -168,11 +199,17 @@ export function CreditQueueSection() {
               })}
             </div>
           )}
-          <p className="text-xs leading-5 text-muted-foreground">{t('creditQueue.rules')}</p>
+          {next?.enabled && <QueueExample plan={next} />}
+          {form.enabled && <p className="text-xs leading-5 text-muted-foreground">{t('creditQueue.rules')}</p>}
+          {(form.enabled || plan.enabled) && (
+            <p className="text-xs leading-5 text-muted-foreground">
+              {t('creditQueue.turnOff', {restore: t('creditQueue.restore')})}
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             {(dirty || (exempt > 0 && plan.enabled)) && (
               confirmSave ? (
-                <ConfirmDialog trigger={save} title={t('creditQueue.enableTitle')}
+                <ConfirmDialog trigger={save} title={t(plan.enabled ? 'creditQueue.reclaimTitle' : 'creditQueue.enableTitle')}
                                description={t('creditQueue.enableBody', {slots: form.slots})}
                                confirmDisabled={locked || !next} confirmText={saveLabel}
                                onConfirm={() => perform('save')} />
@@ -207,9 +244,9 @@ export function CreditQueueSection() {
               {running && t(restoring ? 'creditQueue.restoring' : 'creditQueue.running')}
             </span>
           </div>
-          {!plan.enabled && managed > 0 && (
-            <p className="text-xs leading-5 text-amber-800 dark:text-amber-300">
-              {t('creditQueue.remaining', {n: managed})}
+          {!plan.enabled && !running && managed > 0 && (
+            <p className={'text-xs leading-5 ' + (retryRestore ? 'text-amber-800 dark:text-amber-300' : 'text-muted-foreground')}>
+              {t(retryRestore ? 'creditQueue.remaining' : 'creditQueue.parked', {n: managed})}
             </p>
           )}
           {groups.some((g) => g.pending > 0) && (

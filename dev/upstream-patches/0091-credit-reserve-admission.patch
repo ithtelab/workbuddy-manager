@@ -1,0 +1,951 @@
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index d112232..c1f0c11 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -511,9 +511,10 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error)) ([]*Auth,
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	// seenUID 重复 UID 检测：同 UID 出现在多个文件时（双 realm 同名 UID 概率近零）
+-	// 打 WARN 告警含两文件路径，由「后载入者胜出」保持现状行为（不改变加载结果）。
+-	seenUID := make(map[string]string, len(files))
++	// Preserve the legacy duplicate rule only for unprotected accounts.
++	// A stale copy of the same UID must never negate an operator's reserve.
++	seenUID := make(map[string]*Auth, len(files))
++	conflicts := make(map[string]bool)
+ 	var out []*Auth
+ 	for _, f := range files {
+ 		raw, err := read(f)
+@@ -534,11 +535,15 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error)) ([]*Auth,
+ 		}
+ 		a.FilePath = f
+ 		a.onDisk = true
+-		if prev, ok := seenUID[a.UID]; ok {
+-			log.Printf("WARN: uid %s duplicated across %s and %s — 后者覆盖（不同 realm 同名 UID？）",
+-				logfmt.Label(a.UID, a.Nickname), prev, f)
++		if prev := seenUID[a.UID]; prev != nil {
++			if a.CreditReserve > 0 || prev.CreditReserve > 0 || conflicts[a.UID] {
++				conflicts[a.UID] = true
++				log.Printf("WARN: uid %s duplicated across %q and %q，配置了保留积分，本次不加载，请移走重复账号文件", logfmt.UID8(a.UID), prev.FilePath, f)
++			} else {
++				log.Printf("WARN: uid %s duplicated across %q and %q，保留后加载的配置", logfmt.UID8(a.UID), prev.FilePath, f)
++			}
+ 		}
+-		seenUID[a.UID] = f
++		seenUID[a.UID] = a
+ 		if a.RealmStored() == "" {
+ 			if changed, r := a.BackfillRealm(); changed {
+ 				if err := a.SaveAtomic(); err != nil {
+@@ -553,5 +558,14 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error)) ([]*Auth,
+ 		}
+ 		out = append(out, a)
+ 	}
++	if len(conflicts) > 0 {
++		unique := out[:0]
++		for _, a := range out {
++			if !conflicts[a.UID] {
++				unique = append(unique, a)
++			}
++		}
++		out = unique
++	}
+ 	return out, nil
+ }
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index fd04bc2..5008f3d 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -37,6 +37,7 @@ type Status struct {
+ 	Realm         string             `json:"realm,omitempty"`
+ 	Nickname      string             `json:"nickname,omitempty"`
+ 	Credits       int64              `json:"credits"`
++	CreditReserve int64              `json:"credit_reserve"`
+ 	Cooling       bool               `json:"cooling"`
+ 	CoolKind      string             `json:"cool_kind,omitempty"`
+ 	CoolRemaining int64              `json:"cool_remaining_sec,omitempty"`
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 7d8c5e2..4e29fc1 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -233,8 +233,13 @@ func (p *Pool) SetMaxInFlightGlobal(n int) {
+ }
+ 
+ // inFlightLimit 报告账号的生效在途上限（global 分档优先，回落 maxInFlight）；
+-// 0 = 不限。调用方需已持 p.mu（或快照过 limit，见 Acquire 注释）。
++// 0 = 不限。调用方需已持 p.mu。启用保留积分的账号单独限制为 1。
+ func (p *Pool) inFlightLimit(e *entry) int {
++	// Serialize protected generations within this process. A later request
++	// must not be admitted against the same concurrent balance check.
++	if e.a.CreditReserve > 0 {
++		return 1
++	}
+ 	if p.maxInFlightGlobal > 0 && e.a.Realm() == "global" {
+ 		return p.maxInFlightGlobal
+ 	}
+@@ -253,26 +258,34 @@ func (p *Pool) SetStore(s StoreSnapshotter) {
+ // 名额用 entry.inFlight 原子自增，满额返回 false。上限按账号 realm 分档
+ // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
+ func (p *Pool) Acquire(uid string) bool {
++	return p.acquire(uid, nil) != nil
++}
++
++// Lease couples the reservation to the selected account and its actual entry.
++// Removing and re-adding a UID cannot charge the replacement for an old release.
++func (p *Pool) Lease(a *auth.Auth) func() {
++	e := p.acquire(a.UID, a)
++	if e == nil {
++		return nil
++	}
++	return sync.OnceFunc(e.release)
++}
++
++func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
+ 	p.mu.RLock()
+-	e, ok := p.byUID[uid]
+-	if !ok {
+-		p.mu.RUnlock()
+-		return false
++	defer p.mu.RUnlock()
++	e := p.byUID[uid]
++	if e == nil || selected != nil && e.a != selected {
++		return nil
+ 	}
+ 	limit := p.inFlightLimit(e)
+-	p.mu.RUnlock()
+-	if limit <= 0 {
+-		// 不限：计数仍累加（供状态观测），但永不拒绝。
+-		e.inFlight.Add(1)
+-		return true
+-	}
+ 	for {
+ 		cur := e.inFlight.Load()
+-		if cur >= int64(limit) {
+-			return false
++		if limit > 0 && cur >= int64(limit) {
++			return nil
+ 		}
+ 		if e.inFlight.CompareAndSwap(cur, cur+1) {
+-			return true
++			return e
+ 		}
+ 	}
+ }
+@@ -285,6 +298,10 @@ func (p *Pool) Release(uid string) {
+ 	if !ok {
+ 		return
+ 	}
++	e.release()
++}
++
++func (e *entry) release() {
+ 	for {
+ 		cur := e.inFlight.Load()
+ 		if cur <= 0 {
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index b13115f..18b16e5 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -518,10 +518,11 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
+ 		RateLimitedModels: p.rateLimitedModelsLocked(e, now),
+ 		// 成本台账（P1-anti-monopoly）：每模型一行（modelCost 内 TTL 未过期的
+ 		// 条目），运维据此自查「为什么总选它」；只读遍历零风险，过期即消失。
+-		ModelCosts: p.modelCostsStatusLocked(e, now),
+-		Realm:      e.a.Realm(),
+-		Nickname:   e.a.Nickname,
+-		Credits:    e.credits,
++		ModelCosts:    p.modelCostsStatusLocked(e, now),
++		Realm:         e.a.Realm(),
++		Nickname:      e.a.Nickname,
++		Credits:       e.credits,
++		CreditReserve: e.a.CreditReserve,
+ 		// Cooling 口径含连败降权（degradeUntil）：降权期账号不可选，运维在 /status
+ 		// 应看到它处于非健康态（CoolRemaining 取三截止最远者，与 healthy 或门同口径）。
+ 		Cooling:          now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil) || e.refreshRiskActive(now),
+diff --git a/internal/server/credit_reserve.go b/internal/server/credit_reserve.go
+new file mode 100644
+index 0000000..2c8dbcd
+--- /dev/null
++++ b/internal/server/credit_reserve.go
+@@ -0,0 +1,124 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"strings"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// One budget per incoming request. A local admission refusal is not an
++// upstream failure and does not use up a paid attempt. Bound preflight work
++// independently, even if the operator configured a very large account pool.
++type creditChecks struct {
++	denied  int
++	elapsed time.Duration
++}
++
++const (
++	reserveCheckLimit = 8
++	reserveCheckTime  = 6 * time.Second
++)
++
++func (c *creditChecks) more(ctx context.Context) bool {
++	return ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
++}
++
++func (c *creditChecks) reject() bool {
++	c.denied++
++	return false
++}
++
++// Never use a case-insensitive, ambiguous or missing model field as evidence
++// that an outbound chat is free. Check the actual payload after rewrites.
++func singleChatModel(body []byte, expected string) string {
++	if expected == "" || strings.TrimSpace(expected) != expected {
++		return ""
++	}
++	d := json.NewDecoder(bytes.NewReader(body))
++	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
++		return ""
++	}
++	found := false
++	for d.More() {
++		tok, err := d.Token()
++		key, ok := tok.(string)
++		if err != nil || !ok {
++			return ""
++		}
++		if strings.EqualFold(key, "model") {
++			var name string
++			if found || key != "model" || d.Decode(&name) != nil || name != expected {
++				return ""
++			}
++			found = true
++		} else if d.Decode(new(json.RawMessage)) != nil {
++			return ""
++		}
++	}
++	if tok, err := d.Token(); err != nil || tok != json.Delim('}') || !found || d.Decode(new(any)) != io.EOF {
++		return ""
++	}
++	return expected
++}
++
++// The watcher replaces every Auth when any file changes. A change to another
++// file is harmless, a changed billing identity or policy is not.
++func (h *Handler) sameCreditAccount(a *auth.Auth) bool {
++	cur := h.cfg.Pool.AuthByUID(a.UID)
++	return cur == a || (cur != nil && cur.CreditReserve == a.CreditReserve &&
++		cur.Realm() == a.Realm() && cur.EnterpriseID == a.EnterpriseID &&
++		cur.FilePath == a.FilePath && cur.AccessTokenValue() == a.AccessTokenValue())
++}
++
++func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, model string, body []byte) bool {
++	if !h.sameCreditAccount(a) || ctx.Err() != nil {
++		return c.reject()
++	}
++	if a.CreditReserve == 0 {
++		return true
++	}
++	if a.CreditReserve < 0 || !c.more(ctx) {
++		return c.reject()
++	}
++	start := time.Now()
++	probe, cancel := context.WithTimeout(ctx, reserveCheckTime-c.elapsed)
++	defer cancel()
++	ok, err := h.cfg.Upstream.CheckCreditReserve(probe, a, a.CreditReserve, singleChatModel(body, model))
++	c.elapsed += time.Since(start)
++	if err != nil || !ok || probe.Err() != nil || !h.sameCreditAccount(a) {
++		return c.reject()
++	}
++	return true
++}
++
++// Existing non-chat operations return only after a search or a submission
++// has finished. Release before handling the response (including video polls).
++// Media without a reserve keeps the original concurrency rules.
++func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, search bool, send func()) bool {
++	if search || a.CreditReserve != 0 {
++		release := h.cfg.Pool.Lease(a)
++		if release == nil {
++			if a.CreditReserve != 0 {
++				c.reject()
++			}
++			return false
++		}
++		defer release()
++	}
++	if !c.allow(ctx, h, a, "", nil) {
++		return false
++	}
++	send()
++	return true
++}
++
++func reserveUnavailable(w http.ResponseWriter) {
++	writeOpenAIError(w, http.StatusServiceUnavailable, "credit_reserve",
++		"No eligible account passed the credit reserve check. Check the balance and model pricing.")
++}
+diff --git a/internal/server/credit_reserve_test.go b/internal/server/credit_reserve_test.go
+new file mode 100644
+index 0000000..024377a
+--- /dev/null
++++ b/internal/server/credit_reserve_test.go
+@@ -0,0 +1,357 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/session"
++	"workbuddy2api/internal/upstream"
++)
++
++const reserveChatBody = `{"model":"glm-5.2","messages":[{"role":"user","content":"hello"}],"metadata":{"conversation_id":"conv-1"}}`
++const reserveSearchBody = `{"query":"example","realm":"cn"}`
++
++func postWithReserve(h *Handler, path, body string) *httptest.ResponseRecorder {
++	r := httptest.NewRequest("POST", path, strings.NewReader(body))
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, r)
++	return w
++}
++
++func reserveAuth(uid string, n int64) *auth.Auth {
++	return &auth.Auth{UID: uid, AccessToken: "test-" + uid, ExpiresAt: 9999999999, CreditReserve: n}
++}
++
++type reserveTransport struct {
++	balance, price       string
++	onCheck              func()
++	onSend               func()
++	probes, models, sent atomic.Int32
++}
++
++func (x *reserveTransport) client() *upstream.Client {
++	c := upstream.New()
++	c.SanitizeFingerprints = false
++	c.GzipBody = false
++	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
++		body, kind := sseOK, "text/event-stream"
++		switch {
++		case strings.HasSuffix(r.URL.Path, "/billing/meter/get-user-resource"):
++			if x.onCheck != nil {
++				x.onCheck()
++			}
++			x.probes.Add(1)
++			body = fmt.Sprintf(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CapacityRemain":%s}]}}}}`, x.balance)
++			kind = "application/json"
++		case r.URL.Path == "/v3/config":
++			x.models.Add(1)
++			body = fmt.Sprintf(`{"code":0,"data":{"models":[{"id":"glm-5.2","credits":"%s"}]}}`, x.price)
++			kind = "application/json"
++		default:
++			x.sent.Add(1)
++			if x.onSend != nil {
++				x.onSend()
++			}
++			if strings.Contains(r.URL.Path, "search") {
++				body, kind = searchOK, "application/json"
++			}
++			if strings.Contains(r.URL.Path, "images") {
++				body, kind = imageOK, "application/json"
++			}
++		}
++		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{kind}}, Body: io.NopCloser(strings.NewReader(body))}, nil
++	})
++	c.HTTP.Transport = rt
++	c.ChatHTTP.Transport = rt
++	return c
++}
++
++func TestCreditReserveAdmission(t *testing.T) {
++	for _, tc := range []struct {
++		label                 string
++		floor                 int64
++		balance, price        string
++		status                int
++		checks, catalog, work int32
++	}{
++		{"off", 0, "bad", "", 200, 0, 0, 1},
++		{"above", 10, "10.000001", "", 200, 1, 0, 1},
++		{"equal paid", 10, "10", "x1", 503, 1, 1, 0},
++		{"below unknown", 10, "1", "", 503, 1, 1, 0},
++		{"missing balance", 10, "null", "x0", 503, 1, 0, 0},
++		{"malformed balance", 10, "not-json", "x0", 503, 1, 0, 0},
++		{"exact verified free", 10, "0", "x0.00", 200, 1, 1, 1},
++	} {
++		t.Run(tc.label, func(t *testing.T) {
++			a := reserveAuth("local", tc.floor)
++			fake := &reserveTransport{balance: tc.balance, price: tc.price}
++			h := newSearchHandler(fake.client(), a)
++			res := postWithReserve(h, "/v1/chat/completions", reserveChatBody)
++			if res.Code != tc.status || fake.probes.Load() != tc.checks || fake.models.Load() != tc.catalog || fake.sent.Load() != tc.work {
++				t.Fatalf("code=%d probes=%d models=%d sent=%d body=%s", res.Code, fake.probes.Load(), fake.models.Load(), fake.sent.Load(), res.Body)
++			}
++			if tc.status == 503 {
++				assertJSONErrorCode(t, res.Body.String(), "credit_reserve")
++			}
++			if s, _ := h.cfg.Pool.Status(a.UID); s.Cooling || s.Disabled || s.ManualDisabled || len(h.cfg.Pool.AvailableUIDs()) != 1 {
++				t.Fatal("refusal changed health or leaked lease")
++			}
++		})
++	}
++}
++
++func TestCreditReserveBlocksToolsAndGeneration(t *testing.T) {
++	for _, tc := range []struct{ path, body string }{
++		{"/v1/tools/search", reserveSearchBody}, {"/v1/tools/search/cn", reserveSearchBody},
++		{"/v1/images/generations", `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`},
++		{"/v1/images/edits", `{"model":"cn:hunyuan-image-alpha-edit","prompt":"edit","image":"data:image/png;base64,AAAA"}`},
++		{"/v1/videos/generations", `{"model":"cn:minimax-video-h3","prompt":"x","seconds":4,"wait":false}`},
++		{"/v1/videos", `{"model":"cn:minimax-video-h3","prompt":"x","seconds":4,"wait":false}`},
++	} {
++		t.Run(tc.path, func(t *testing.T) {
++			a, b := reserveAuth("cn-acct", 5), reserveAuth("global", 0)
++			b.Domain = "www.workbuddy.ai"
++			fake := &reserveTransport{balance: "5", price: "x0"}
++			h := newSearchHandler(fake.client(), a, b)
++			res := postWithReserve(h, tc.path, tc.body)
++			if res.Code != 503 || fake.probes.Load() != 1 || fake.models.Load() != 0 || fake.sent.Load() != 0 {
++				t.Fatalf("status=%d probes=%d catalog=%d sent=%d body=%s", res.Code, fake.probes.Load(), fake.models.Load(), fake.sent.Load(), res.Body)
++			}
++			assertJSONErrorCode(t, res.Body.String(), "credit_reserve")
++			if res.Header().Get("X-WB-Group-Account") != "" || len(h.cfg.Pool.AvailableUIDs()) != 2 {
++				t.Fatal("attribution or lease leaked")
++			}
++		})
++	}
++}
++
++func TestCreditReserveRechecksStickyAndReplenishment(t *testing.T) {
++	a := reserveAuth("local", 10)
++	fake := &reserveTransport{balance: "9", price: "x1"}
++	store := newBindStore()
++	sess := session.New(session.Config{TTL: time.Minute, Store: store, Available: func() []string { return []string{"local"} }})
++	h := NewHandler(Config{Pool: testPoolWith(a), Session: sess, Upstream: fake.client()})
++	sess.Bind("conv-1", a.UID)
++	res := postWithReserve(h, "/v1/chat/completions", reserveChatBody)
++	if _, ok := store.lastUID("conv-1"); ok || res.Code != 503 || fake.sent.Load() != 0 {
++		t.Fatalf("sticky after refusal=%v %d", ok, res.Code)
++	}
++	fake.balance = "11"
++	if res = postWithReserve(h, "/v1/chat/completions", reserveChatBody); res.Code != 200 || fake.sent.Load() != 1 || fake.probes.Load() != 2 {
++		t.Fatalf("replenished: %d %s", res.Code, res.Body)
++	}
++	fake.balance = "9"
++	if res = postWithReserve(h, "/v1/chat/completions", reserveChatBody); res.Code != 503 || fake.sent.Load() != 1 || fake.probes.Load() != 3 {
++		t.Fatalf("depleted: %d", res.Code)
++	}
++	h.cfg.Pool.SyncToDir([]*auth.Auth{reserveAuth("local", 0)})
++	if res = postWithReserve(h, "/v1/chat/completions", reserveChatBody); res.Code != 200 || fake.sent.Load() != 2 || fake.probes.Load() != 3 {
++		t.Fatalf("reset: %d", res.Code)
++	}
++}
++
++func TestCreditReserveLocalSkipsDoNotExhaustAttempts(t *testing.T) {
++	a, b := reserveAuth("a", 10), reserveAuth("b", 0)
++	fake := &reserveTransport{balance: "9", price: "x1"}
++	store := newBindStore()
++	sess := session.New(session.Config{TTL: time.Minute, Store: store, Available: func() []string { return []string{"a", "b"} }})
++	h := NewHandler(Config{Pool: testPoolWith(a, b), Session: sess, Upstream: fake.client(), MaxRotate: 1})
++	sess.Bind("conv-1", "a")
++	res := postWithReserve(h, "/v1/chat/completions", reserveChatBody)
++	if uid, _ := store.lastUID("conv-1"); res.Code != 200 || uid != "b" || fake.probes.Load() != 1 || fake.sent.Load() != 1 {
++		t.Fatalf("code=%d uid=%q probes=%d sent=%d", res.Code, uid, fake.probes.Load(), fake.sent.Load())
++	}
++}
++
++func TestCreditReserveWhileInFlight(t *testing.T) {
++	for _, phase := range []string{"preflight", "stream"} {
++		t.Run(phase, func(t *testing.T) {
++			started := make(chan struct{})
++			unblock := make(chan struct{})
++			block := func() { close(started); <-unblock }
++			fake := &reserveTransport{balance: "100"}
++			if phase == "preflight" {
++				fake.onCheck = block
++			} else {
++				fake.onSend = block
++			}
++			a := reserveAuth("user", 5)
++			h := newSearchHandler(fake.client(), a)
++			done := make(chan int, 1)
++			go func() {
++				done <- postWithReserve(h, "/v1/chat/completions", `{"model":"glm-5.2","stream":true,"messages":[]}`).Code
++			}()
++			select {
++			case <-started:
++			case <-time.After(5 * time.Second):
++				close(unblock)
++				t.Fatal("first request never arrived")
++			}
++			next := postWithReserve(h, "/v1/tools/search/cn", reserveSearchBody)
++			close(unblock)
++			if code := <-done; code != 200 || next.Code != 503 || fake.probes.Load() != 1 || fake.sent.Load() != 1 || len(h.cfg.Pool.AvailableUIDs()) != 1 {
++				t.Fatalf("first=%d second=%d probes=%d sent=%d", code, next.Code, fake.probes.Load(), fake.sent.Load())
++			}
++		})
++	}
++}
++func TestCreditReservePolicyChangeWhileChecking(t *testing.T) {
++	a := reserveAuth("local", 5)
++	fake := &reserveTransport{balance: "10"}
++	h := newSearchHandler(fake.client(), a)
++	fake.onCheck = func() { h.cfg.Pool.SyncToDir([]*auth.Auth{reserveAuth("local", 20)}) }
++	res := postWithReserve(h, "/v1/chat/completions", reserveChatBody)
++	if res.Code != 503 || fake.sent.Load() != 0 || len(h.cfg.Pool.AvailableUIDs()) != 1 {
++		t.Fatal("stale policy used")
++	}
++}
++func TestCreditReserveCancelAndBound(t *testing.T) {
++	fake := &reserveTransport{balance: "0"}
++	var auths []*auth.Auth
++	for i := 0; i < reserveCheckLimit*2; i++ {
++		auths = append(auths, reserveAuth(fmt.Sprintf("acct-%d", i), 20))
++	}
++	h := newSearchHandler(fake.client(), auths...)
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	var checks creditChecks
++	if checks.allow(ctx, h, auths[0], "", nil) || fake.probes.Load() != 0 {
++		t.Fatal("probe ran on canceled request")
++	}
++	res := postWithReserve(h, "/v1/tools/search/cn", reserveSearchBody)
++	if res.Code != 503 || fake.sent.Load() != 0 || fake.probes.Load() != reserveCheckLimit {
++		t.Fatalf("preflight limit: %d", fake.probes.Load())
++	}
++}
++func TestCreditReserveStrictChatModel(t *testing.T) {
++	for _, tc := range []string{`{"model":"m","model":"m"}`, `{"Model":"m"}`, `{"model":"m","MODEL":"other"}`, `{"model":"m"} {}`, `{"model":"m "}`, `{"model":null}`, `{"model":"m",`} {
++		if singleChatModel([]byte(tc), "m") != "" {
++			t.Fatal(tc)
++		}
++	}
++	if singleChatModel([]byte(`{"messages":[{"model":"other"}],"model":"m"}`), "m") != "m" {
++		t.Fatal("ordinary model lost")
++	}
++}
++func TestCreditReserveLeaseLifecycle(t *testing.T) {
++	a := reserveAuth("same", 5)
++	p := testPoolWith(a)
++	lease := p.Lease(a)
++	if lease == nil || p.Acquire(a.UID) {
++		t.Fatal("reserve must serialize")
++	}
++	p.SyncToDir(nil)
++	b := reserveAuth("same", 5)
++	p.Add(b)
++	if p.Lease(a) != nil {
++		t.Fatal("stale account leased")
++	}
++	next := p.Lease(b)
++	if next == nil {
++		t.Fatal("replacement not leasable")
++	}
++	lease()
++	lease()
++	if p.Acquire(b.UID) {
++		t.Fatal("stale release affected replacement")
++	}
++	next()
++	if !p.Acquire(b.UID) {
++		t.Fatal("lease not returned")
++	}
++	p.Release(b.UID)
++}
++
++func TestCreditReserveRejectsConflictingCopies(t *testing.T) {
++	for _, protect := range []int{-1, 0, 1, 2} {
++		dir := t.TempDir()
++		for i := 0; i < 4; i++ {
++			uid, n := "same", 0
++			if i == 3 {
++				uid = "unrelated"
++			}
++			if i == protect {
++				n = 25
++			}
++			raw := fmt.Sprintf(`{"uid":"%s","realm":"cn","accessToken":"x","credit_reserve":%d}`, uid, n)
++			err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("workbuddy-%d.json", i)), []byte(raw), 0600)
++			if err != nil {
++				t.Fatal(err)
++			}
++		}
++		all, err := auth.LoadDir(dir)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if protect < 0 && len(all) != 4 {
++			t.Fatal("unprotected legacy pool changed")
++		}
++		if protect >= 0 && (len(all) != 1 || all[0].UID != "unrelated") {
++			t.Fatalf("duplicate for %d remains eligible", protect)
++		}
++	}
++}
++func TestCreditReserveStatusTracksLoadedPolicy(t *testing.T) {
++	h := newSearchHandler((&reserveTransport{}).client(), reserveAuth("local", 0))
++	for _, points := range []int64{0, 200, 100, 0} {
++		h.cfg.Pool.SyncToDir([]*auth.Auth{reserveAuth("local", points)})
++		res := httptest.NewRecorder()
++		h.ServeHTTP(res, httptest.NewRequest("GET", "/status", nil))
++		var data struct {
++			Accounts []struct {
++				Reserve *int64 `json:"credit_reserve"`
++			} `json:"accounts"`
++		}
++		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &data) != nil || len(data.Accounts) != 1 || data.Accounts[0].Reserve == nil || *data.Accounts[0].Reserve != points {
++			t.Fatalf("missing runtime reserve %d", points)
++		}
++	}
++}
++func TestCreditReserveAllowsNonChatAboveFloor(t *testing.T) {
++	fake := &reserveTransport{balance: "6"}
++	h := newSearchHandler(fake.client(), reserveAuth("local", 5))
++	if res := postWithReserve(h, "/v1/tools/search/cn", reserveSearchBody); res.Code != 200 {
++		t.Fatal(res.Code)
++	}
++	if res := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`); res.Code != 200 {
++		t.Fatal(res.Code)
++	}
++	if fake.probes.Load() != 2 || fake.models.Load() != 0 || fake.sent.Load() != 2 || len(h.cfg.Pool.AvailableUIDs()) != 1 {
++		t.Fatal("incorrect dispatch or lease accounting")
++	}
++}
++
++func TestCreditReserveNoAttributionRowWhenDenied(t *testing.T) {
++	prev := chatLogEnabled
++	chatLogEnabled = true
++	defer func() { chatLogEnabled = prev }()
++	fake := &reserveTransport{balance: "0", price: "x1"}
++	h := newSearchHandler(fake.client(), reserveAuth("local", 10))
++	start := chatSeq.Load()
++	if res := postWithReserve(h, "/v1/chat/completions", reserveChatBody); res.Code != 503 {
++		t.Fatal(res.Code)
++	}
++	if res := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`); res.Code != 503 {
++		t.Fatal(res.Code)
++	}
++	if res := postVideo(t, h, `{"prompt":"x","seconds":4,"wait":false}`); res.Code != 503 {
++		t.Fatal(res.Code)
++	}
++	if chatSeq.Load() != start {
++		t.Fatal("denied preflight generated an account row")
++	}
++	fake.balance = "20"
++	if res := postWithReserve(h, "/v1/chat/completions", reserveChatBody); res.Code != 200 || chatSeq.Load() != start+1 {
++		t.Fatal("ordinary request lost its account row")
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index ad62267..8788a5b 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -792,18 +792,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	reqHasImage := hasImagePart(body)
+ 
+ 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
+-	var heldUID string
+-	defer func() {
+-		if heldUID != "" {
+-			h.cfg.Pool.Release(heldUID)
+-		}
+-	}()
++	var release func()
+ 	releaseHeld := func() {
+-		if heldUID != "" {
+-			h.cfg.Pool.Release(heldUID)
+-			heldUID = ""
++		if release != nil {
++			release()
++			release = nil
+ 		}
+ 	}
++	defer releaseHeld()
+ 	// unbindSticky 解绑当前会话粘性号（stickyUID 非空时）。供「粘性号不可用/被抢」与 fail 共用。
+ 	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
+ 	unbindSticky := func() {
+@@ -911,6 +907,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		hotAccounts = h.largeExclusions(time.Now())
+ 	}
+ 
++	var guard creditChecks
+ 	modelBlocksCleared := false
+ 	for i := 0; i < h.cfg.MaxRotate; i++ {
+ 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+@@ -943,12 +940,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				acct = h.pickForEffectiveRealm(tried, bareModel, realm, crossMode)
+ 			}
+ 		}
+-		// 记账在选号之后统一做：粘性路径同样要计数，否则「一直粘同一个号」永远不会
+-		// 把预算用满，预算机制形同虚设（ResolveForModel 在无绑定时会预分配号，
+-		// 首条请求走的就是粘性分支）。
+-		if acct != nil && (rotateMode || budgetMode) {
+-			h.noteLargeUse(acct.UID, time.Now())
+-		}
+ 		if acct == nil {
+ 			// 自愈：全池被同一个模型挡死时，几乎都是上游**瞬时** 11102（模型注册表
+ 			// 抖动 / 灰度切换），而不是所有账号真的缺这个模型。6h 起的指数退避会把
+@@ -961,7 +952,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 只要另一个 realm 还有账号，全池判据就永远非空，自愈永不触发；而本次请求
+ 			// 的 realm 池已被负缓存全挡，于是固定 503（换任何模型都一样，逐个被打成
+ 			// 负缓存）。realm 为空时该变体退化为全池语义，单 realm 部署行为不变。
+-			if !modelBlocksCleared && bareModel != "" && len(h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm)) == 0 {
++			if guard.denied == 0 && !modelBlocksCleared && bareModel != "" && len(h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm)) == 0 {
+ 				if n := h.cfg.Pool.ClearModelBlocks(bareModel); n > 0 {
+ 					modelBlocksCleared = true
+ 					tried = map[string]bool{}
+@@ -972,13 +963,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			st.status = http.StatusServiceUnavailable
+ 			break
+ 		}
+-		st.uid = acct.UID
+-		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
+-		st.nick = acct.Nickname
+ 		tried[acct.UID] = true
+ 
+ 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
+-		if !h.cfg.Pool.Acquire(acct.UID) {
++		release = h.cfg.Pool.Lease(acct)
++		if release == nil {
+ 			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
+ 			// 满载粘性号再浪费一次粘性命中往返（语义与 fail()/粘性命中-nil 的解绑一致）。
+ 			if stickyUID != "" && acct.UID == stickyUID {
+@@ -990,7 +979,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 			continue // 最后一个名额被并发抢走 → 换号
+ 		}
+-		heldUID = acct.UID
+ 
+ 		// token 临近过期 → 先 refresh（失败冷却换号）
+ 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
+@@ -1017,6 +1005,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 		}
+ 
++		if !guard.allow(r.Context(), h, acct, bareModel, body) {
++			fail(acct.UID)
++			if !guard.more(r.Context()) {
++				break
++			}
++			i-- // No generation was attempted.
++			continue
++		}
++		st.uid = acct.UID
++		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
++		st.nick = acct.Nickname
++		if rotateMode || budgetMode {
++			h.noteLargeUse(acct.UID, time.Now())
++		}
++
+ 		// 客户端 IP 透传（仅 PassthroughIP 开启）：按请求取首段作为参数传入 ChatStream，
+ 		// 不再读写共享字段——并发请求各自携带独立 IP，互不串扰（issue：ClientIP 竞态）。
+ 		var clientIP string
+@@ -1321,6 +1324,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		fillStatFromUsage(st, resp)
+ 		return
+ 	}
++	if guard.denied > 0 && lastErr == nil {
++		st.status = http.StatusServiceUnavailable
++		st.reserveDenied = true
++		reserveUnavailable(w)
++		return
++	}
+ 	// 末端错误透传（error-passthrough）：上游返回的错误原样透传，不再规范化成固定文案。
+ 	//
+ 	// 背景：此前把上游原始错误文本统一改写，防账号 UID / 上游内部错误码（11128 / 12153 /
+diff --git a/internal/server/images.go b/internal/server/images.go
+index 40fa575..9d2d71a 100644
+--- a/internal/server/images.go
++++ b/internal/server/images.go
+@@ -73,6 +73,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 	st := &chatStat{start: start, model: bare, mode: imageMode(edit), toks: -1}
+ 	defer st.done()
+ 	tried := map[string]bool{}
++	var guard creditChecks
+ 	var lastErr error
+ 	for attempt := 0; attempt < imageAttempts; attempt++ {
+ 		if r.Context().Err() != nil {
+@@ -85,13 +86,21 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 			break
+ 		}
+ 		tried[a.UID] = true
+-		st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
+-
+ 		var data []byte
+-		if edit {
+-			data, err = h.cfg.Upstream.ImageEditsContext(r.Context(), a, json.RawMessage(out))
+-		} else {
+-			data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
++		if !guard.submit(r.Context(), h, a, false, func() {
++			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
++
++			if edit {
++				data, err = h.cfg.Upstream.ImageEditsContext(r.Context(), a, json.RawMessage(out))
++			} else {
++				data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
++			}
++		}) {
++			if !guard.more(r.Context()) {
++				break
++			}
++			attempt-- // No submission was attempted.
++			continue
+ 		}
+ 		if err != nil {
+ 			lastErr = err
+@@ -124,6 +133,12 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 
+ 	status, code := http.StatusBadGateway, "upstream_error"
+ 	var ue *upstream.Error
++	if guard.denied > 0 && lastErr == nil {
++		st.status = http.StatusServiceUnavailable
++		st.reserveDenied = true
++		reserveUnavailable(w)
++		return
++	}
+ 	switch {
+ 	case len(tried) == 0:
+ 		status, code = http.StatusServiceUnavailable, "no_account"
+diff --git a/internal/server/logging.go b/internal/server/logging.go
+index cb3f917..9f2cf6f 100644
+--- a/internal/server/logging.go
++++ b/internal/server/logging.go
+@@ -48,7 +48,8 @@ type chatStat struct {
+ 	// task 视频任务号；异步提交与后续轮询日志靠它串起来。
+ 	task string
+ 
+-	logged bool
++	logged        bool
++	reserveDenied bool // no upstream operation to correlate with a panel request
+ }
+ 
+ // newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
+@@ -70,6 +71,12 @@ func (s *chatStat) done() {
+ 	}
+ 	s.logged = true
+ 	total := time.Since(s.start)
++	if s.reserveDenied {
++		// The panel records these rejections without deferred log matching.
++		// A row here could fill in another request of the same model/second.
++		recordChatMetric(s, total)
++		return
++	}
+ 	switch s.mode {
+ 	case "image", "edit", "video":
+ 		logMediaRow(total, s)
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+index a87aece..08883a7 100644
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -108,6 +108,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	tried := map[string]bool{}
++	var guard creditChecks
+ 	var lastBody string
+ 	var lastStatus int
+ 	quotaExhausted := 0 // 15001 计数：全部号配额耗尽时末端语义化
+@@ -119,14 +120,21 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		// realm 由账号本身决定（agentToolSearchBase 分域），CN/global 都可搜。
+ 		tried[acct.UID] = true
+-		if !h.cfg.Pool.Acquire(acct.UID) {
+-			continue // 在途满：换号
++		var resp *upstream.AgentToolSearchResponse
++		var err error
++		if !guard.submit(r.Context(), h, acct, true, func() {
++			setSearchAccount(w, r, acct.UID)
++			resp, err = h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
++		}) {
++			if !guard.more(r.Context()) {
++				break
++			}
++			if acct.CreditReserve > 0 {
++				i--
++			}
++			continue
+ 		}
+ 
+-		setSearchAccount(w, r, acct.UID)
+-		resp, err := h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
+-		h.cfg.Pool.Release(acct.UID)
+-
+ 		var uerr *upstream.Error
+ 		if errors.As(err, &uerr) {
+ 			// A scoped client must see provider throttling and credential failures.
+@@ -205,6 +213,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	if guard.denied > 0 && quotaExhausted == 0 && lastStatus == 0 && lastBody == "" {
++		reserveUnavailable(w)
++		return
++	}
+ 	// 轮转结束仍无成功。
+ 	if quotaExhausted > 0 {
+ 		// 全池搜索配额耗尽：429 + 语义化提示（DSH 插件按此提示用户）。
+diff --git a/internal/server/videos.go b/internal/server/videos.go
+index a93fa0c..d2c8cc1 100644
+--- a/internal/server/videos.go
++++ b/internal/server/videos.go
+@@ -409,6 +409,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 	st := &chatStat{start: start, model: bare, mode: "video", toks: -1}
+ 	defer st.done()
+ 	tried := map[string]bool{}
++	var guard creditChecks
+ 	var lastErr error
+ 	for attempt := 0; attempt < videoAttempts; attempt++ {
+ 		if r.Context().Err() != nil {
+@@ -421,9 +422,18 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 			break
+ 		}
+ 		tried[a.UID] = true
+-		st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
+-
+-		data, err := h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
++		var data []byte
++		if !guard.submit(r.Context(), h, a, false, func() {
++			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
++
++			data, err = h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
++		}) {
++			if !guard.more(r.Context()) {
++				break
++			}
++			attempt-- // No submission was attempted.
++			continue
++		}
+ 		if err != nil {
+ 			lastErr = err
+ 			var ue *upstream.Error
+@@ -497,6 +507,12 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 
+ 	status, code := http.StatusBadGateway, "upstream_error"
+ 	var ue *upstream.Error
++	if guard.denied > 0 && lastErr == nil {
++		st.status = http.StatusServiceUnavailable
++		st.reserveDenied = true
++		reserveUnavailable(w)
++		return
++	}
+ 	switch {
+ 	case len(tried) == 0:
+ 		status, code = http.StatusServiceUnavailable, "no_account"

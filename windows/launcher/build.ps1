@@ -5,8 +5,8 @@
 #
 # 第三方来源与发布注意事项：
 # - Python 默认取 Astral 的 python-build-standalone：CPython 3.11、Windows x64
-#   MSVC、install_only_stripped；优先解析最新匹配发行包，失败回退到固定的
-#   3.11.17+20261009。实际构建 URL 会在构建日志中打印，LICENSE.txt 必须随运行时保留。
+#   MSVC、install_only_stripped，固定发行包与 SHA-256。构建日志会打印下载 URL。
+#   LICENSE.txt 必须随运行时保留。
 # - 上游网关从固定 Release 载体下载源码包，再用 Go 在本机编译 ./cmd/server；不下载
 #   上游预编译 wb2api.exe，upstream/LICENSE 随 payload 分发。
 # - 生成的安装器没有 Authenticode 代码签名，Windows SmartScreen 可能显示警告。
@@ -39,21 +39,31 @@ $webCacheMeta = Join-Path $repoRoot '.tools\cache\web-build.json'
 $upstreamCacheMeta = Join-Path $repoRoot '.tools\cache\upstream-build.json'
 $buildScriptPath = Join-Path $scriptDir 'build.ps1'
 $WebBuildRecipeVersion = '3'
-$UpstreamBuildRecipeVersion = '2'
-$RuntimeBuildRecipeVersion = '3'
+$UpstreamBuildRecipeVersion = '3'
+$RuntimeBuildRecipeVersion = '4'
 
 $UpstreamSrcUrl = 'https://github.com/ithtelab/workbuddy-manager/releases/download/upstream-src/workbuddy2api-src.tar.gz'
-$UvUrl = 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip'
-$GoToolchainUrl = 'https://go.dev/dl/go1.27.0.windows-amd64.zip'
+$UvUrl = 'https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip'
+$UvSha256 = '4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f'
+$PythonRuntimeUrl = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.11.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz'
+$PythonRuntimeSha256 = '6d08094757f2f7a0dc7bd6f64bdbd4cab2210c4ba203344cd496b1d506c0379e'
+$GoToolchainUrl = 'https://go.dev/dl/go1.27.5.windows-amd64.zip'
+$GoToolchainSha256 = 'd32fac0b088b92c35df5c230fd5e8a71f3b68c5196c5c53dd349cbcb989e1847'
 # 显式用 Windows 自带 bsdtar：PATH 里的 GNU tar 会把 C:\ 路径当作「远程主机:路径」
 $TarExe = Join-Path $env:WINDIR 'System32\tar.exe'
 
 function Write-Step($message) { Write-Host ('[BUILD] ' + $message) -ForegroundColor Cyan }
 function Write-Warn2($message) { Write-Host ('[WARN]  ' + $message) -ForegroundColor Yellow }
 
-function Invoke-Curl($url, $outPath) {
-    & curl.exe -sL --fail --connect-timeout 20 -o $outPath $url
+function Invoke-Curl($url, $outPath, $expectedSha256) {
+    if ($expectedSha256 -cnotmatch '^[a-f0-9]{64}$') {
+        throw [System.IO.InvalidDataException]::new('缺少有效的下载摘要。')
+    }
+    & curl.exe -sSL --fail --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 20 -o $outPath $url
     if ($LASTEXITCODE -ne 0) { throw ('下载失败：' + $url) }
+    if ((Get-FileSha256 $outPath) -cne $expectedSha256) {
+        throw [System.IO.InvalidDataException]::new('SHA-256 校验失败，已停止构建。请核对下载来源和版本。')
+    }
 }
 
 # robocopy 的退出码 0-7 都属于成功（1 表示复制了文件），8 起才是错误
@@ -301,19 +311,6 @@ function Trim-PythonRuntime($pyDir) {
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-# python-build-standalone 的 tag 每次发版都变：优先动态解析 latest，失败退回固定版本
-function Resolve-PythonRuntimeUrl {
-    $fallback = 'https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.11.17%2B20261009-x86_64-pc-windows-msvc-install_only_stripped.tar.gz'
-    try {
-        $latest = & curl.exe -s --connect-timeout 10 'https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest'
-        if ($LASTEXITCODE -eq 0 -and $latest) {
-            $joined = ($latest -join ' ')
-            $m = [regex]::Match($joined, '"browser_download_url":\s*"(https://[^"]+cpython-3\.11[^"]*x86_64-pc-windows-msvc-install_only_stripped\.tar\.gz)"')
-            if ($m.Success) { return $m.Groups[1].Value }
-        }
-    } catch { }
-    return $fallback
-}
 # 找本机已有的 Go；没有则由 Find-GoToolchain 下载便携工具链。
 function Find-ExistingGoToolchain {
     $go = Get-Command go.exe -ErrorAction SilentlyContinue
@@ -342,8 +339,8 @@ function Find-GoToolchain {
     $existing = Find-ExistingGoToolchain
     if ($existing) { return $existing }
     Write-Step '本机未安装 Go，下载便携工具链（约 80MB）…'
-    $zip = Join-Path $env:TEMP 'wb-go-portable.zip'
-    Invoke-Curl $GoToolchainUrl $zip
+    $zip = Join-Path $env:TEMP ('wb-go-portable-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    Invoke-Curl $GoToolchainUrl $zip $GoToolchainSha256
     New-Item -ItemType Directory (Join-Path $repoRoot '.tools') -Force | Out-Null
     Expand-Archive $zip (Join-Path $repoRoot '.tools') -Force
     Remove-Item $zip -Force
@@ -367,12 +364,18 @@ if (-not $SkipUpstream) {
     # 只判「本地有没有 go.mod」会把旧树一直用下去：资产换了、补丁加了，而源码树哈希 /
     # Go 版本 / 构建脚本三项缓存指纹一个都不变，于是下载与编译双双跳过，装出来的仍是
     # 几十个补丁之前的 exe。
-    $tarPath = Join-Path $env:TEMP 'wb-upstream-src.tar.gz'
+    $tarPath = Join-Path $env:TEMP ('wb-upstream-src-' + [Guid]::NewGuid().ToString('N') + '.tar.gz')
+    $pinPath = Join-Path $repoRoot 'dev\upstream-source.json'
+    $pin = Get-Content -Raw -LiteralPath $pinPath -Encoding UTF8 | ConvertFrom-Json
+    if ($pin.upstream_id -cnotmatch '^[a-f0-9]{64}$') { throw '上游源码标识缺失或格式无效' }
     $assetSha = ''
     try {
-        Invoke-Curl $UpstreamSrcUrl $tarPath
-        $assetSha = Get-FileSha256 $tarPath
+        Invoke-Curl $UpstreamSrcUrl $tarPath $pin.sha256
+        $assetSha = $pin.sha256
+    } catch [System.IO.InvalidDataException] {
+        throw
     } catch {
+        if ($env:GITHUB_ACTIONS -eq 'true') { throw }
         # 离线/网络抖动：沿用本地源码树，不让构建整体失败；本地也没有树时下面会明确报错。
         Write-Warn2 ('取不到上游源码包，沿用本地源码树：' + $_.Exception.Message)
         if (Test-Path -LiteralPath $tarPath) { Remove-Item -LiteralPath $tarPath -Force }
@@ -390,6 +393,10 @@ if (-not $SkipUpstream) {
         try {
             & $TarExe -xzf $tarPath -C $extractTmp
             if ($LASTEXITCODE -ne 0) { throw '上游源码解压失败' }
+            $idPath = Join-Path $extractTmp 'workbuddy2api\.upstream-id'
+            if ((Get-Content -LiteralPath $idPath -Raw -Encoding UTF8).Trim() -cne $pin.upstream_id) {
+                throw '上游源码标识与本版本不匹配'
+            }
             New-Item -ItemType Directory $upstreamDir -Force | Out-Null
             # 只覆盖源码：auths/ 是真实账号授权，data/ 是运行状态，config.json 含 api_key。
             # 资产里本来就没有这些，仍显式排除，免得打包口径变了把用户数据冲掉。
@@ -403,6 +410,8 @@ if (-not $SkipUpstream) {
     }
     if (Test-Path -LiteralPath $tarPath) { Remove-Item -LiteralPath $tarPath -Force }
 
+    $loadedId = Get-Content -LiteralPath (Join-Path $upstreamDir '.upstream-id') -Raw -Encoding UTF8
+    if ($loadedId.Trim() -cne $pin.upstream_id) { throw '上游缓存与本版本不匹配，请联网重新构建。' }
     $upstreamExe = Join-Path $upstreamDir 'wb2api.exe'
     $upstreamSourceHash = Get-TreeHash $upstreamDir $upstreamHashExcludeRegex
     if (-not $upstreamSourceHash) { throw '上游源码指纹为空，无法判断构建输入' }
@@ -467,7 +476,7 @@ $pyRoot = $null
 $uvExeStaged = $null
 if (-not $SkipRuntime) {
     $requirementsHash = Get-RequirementsHash
-    $runtimeSourceUrl = Resolve-PythonRuntimeUrl
+    $runtimeSourceUrl = $PythonRuntimeUrl
 
     # 同一项目重复构建时直接复用已预装依赖的运行时，不访问下载源、不重复 pip install。
     # requirements、Python 来源或运行时瘦身配方变化都会让缓存失效。
@@ -485,8 +494,8 @@ if (-not $SkipRuntime) {
         try {
             $sourceUrl = $runtimeSourceUrl
             Write-Step ('下载 Python 3.11 独立运行时（stripped）：' + $sourceUrl)
-            $tarPath = Join-Path $env:TEMP 'wb-python-runtime.tar.gz'
-            Invoke-Curl $sourceUrl $tarPath
+            $tarPath = Join-Path $env:TEMP ('wb-python-runtime-' + [Guid]::NewGuid().ToString('N') + '.tar.gz')
+            Invoke-Curl $sourceUrl $tarPath $PythonRuntimeSha256
             $pyStage = Join-Path $env:TEMP ('wb-python-' + [Guid]::NewGuid().ToString('N'))
             New-Item -ItemType Directory $pyStage -Force | Out-Null
             & $TarExe -xzf $tarPath -C $pyStage
@@ -497,6 +506,8 @@ if (-not $SkipRuntime) {
             Prepare-PythonRuntime $pyRoot
             $pyRoot = Save-PythonRuntimeCache $pyRoot $requirementsHash $sourceUrl $RuntimeBuildRecipeVersion $buildScriptHash
             $runtimeOk = $true
+        } catch [System.IO.InvalidDataException] {
+            throw
         } catch {
             Write-Warn2 $_.Exception.Message
             $pyRoot = $null
@@ -535,8 +546,8 @@ if (-not $runtimeOk) {
         $uvExeStaged = $uvSource
     } else {
         Write-Step '下载 uv.exe（兜底运行时准备工具）…'
-        $uvZip = Join-Path $env:TEMP 'wb-uv.zip'
-        Invoke-Curl $UvUrl $uvZip
+        $uvZip = Join-Path $env:TEMP ('wb-uv-' + [Guid]::NewGuid().ToString('N') + '.zip')
+        Invoke-Curl $UvUrl $uvZip $UvSha256
         $uvTmp = Join-Path $env:TEMP ('wb-uv-' + [Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory $uvTmp -Force | Out-Null
         Expand-Archive $uvZip $uvTmp -Force

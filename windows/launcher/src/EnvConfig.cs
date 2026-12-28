@@ -96,41 +96,55 @@ namespace WorkBuddyLauncher
             File.WriteAllLines(envPath, lines.ToArray(), new UTF8Encoding(false));
         }
 
-        /// 桌面端账号切换（可选）：幂等写 WB_DESKTOP_AUTH_DIR 到 .env。
-        /// 路径含空格（"Application Support"）但 .env 的解析按整行取值，无需加引号。
-        /// 取消启用时传 null/空，删掉该行（恢复默认关闭，不留下半截配置）。
-        private static readonly Regex DesktopAuthDirLine =
-            new Regex(@"^\s*WB_DESKTOP_AUTH_DIR\s*=\s*.*$");
+        // 覆盖安装保留已有设置，包括用户手动填写的自定义路径。
+        private static readonly Regex DesktopPathLine =
+            new Regex(@"^\s*(?:export\s+)?WB_DESKTOP_(?:AUTH_DIR|CONFIG_DIR|MOUNT_DIR)\s*=\s*(.*)$");
 
-        public static void WriteDesktopAuthDir(string envPath, string authDir)
+        private static bool IsLocalDesktopRoot(string root)
         {
-            var lines = new List<string>();
-            if (File.Exists(envPath)) { lines.AddRange(File.ReadAllLines(envPath, Encoding.UTF8)); }
-
-            bool set = false;
-            for (int i = 0; i < lines.Count; i++)
-            {
-                if (DesktopAuthDirLine.IsMatch(lines[i]))
-                {
-                    if (string.IsNullOrWhiteSpace(authDir)) { lines.RemoveAt(i); i--; }
-                    else { lines[i] = "WB_DESKTOP_AUTH_DIR=" + authDir; }
-                    set = true;
-                }
-            }
-            if (!set && !string.IsNullOrWhiteSpace(authDir))
-            {
-                lines.Add("# WorkBuddy 桌面端账号切换（安装向导勾选启用）");
-                lines.Add("WB_DESKTOP_AUTH_DIR=" + authDir);
-            }
-            File.WriteAllLines(envPath, lines.ToArray(), new UTF8Encoding(false));
+            // 自动探测只接受本机绝对路径，避免 UNC、换行和 dotenv 注释/变量展开。
+            return !string.IsNullOrWhiteSpace(root) && Regex.IsMatch(root, @"^[A-Za-z]:[\\/]")
+                && root.IndexOfAny(Path.GetInvalidPathChars()) < 0 && !root.Contains("${")
+                && !Regex.IsMatch(root, @"\s#|[\\/]\.{1,2}(?:[\\/]|$)");
         }
 
-        /// Windows 桌面端 auth 目录（WorkBuddy app.asar 确认）：%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth
-        public static string DefaultDesktopAuthDir()
+        private static string DefaultDesktopAuthDir(string local)
         {
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (string.IsNullOrWhiteSpace(local)) { return null; }
-            return System.IO.Path.Combine(local, "CodeBuddyExtension", "Data", "Public", "auth");
+            if (!IsLocalDesktopRoot(local)) { return null; }
+            return Path.Combine(local, "CodeBuddyExtension", "Data", "Public", "auth");
+        }
+
+        /// 仅在勾选时调用。只检查目录是否存在，不读取登录态。
+        public static bool WriteDesktopAuthDir(string envPath, string profile, string local)
+        {
+            if (File.Exists(envPath))
+            {
+                foreach (string line in File.ReadLines(envPath, Encoding.UTF8))
+                {
+                    Match match = DesktopPathLine.Match(line);
+                    if (!match.Success) { continue; }
+                    string value = match.Groups[1].Value.Trim().Trim('"', '\'').Trim();
+                    if (value.Length > 0 && !value.StartsWith("#")) { return true; }
+                }
+            }
+
+            var entries = new List<string>();
+            if (IsLocalDesktopRoot(profile) &&
+                (Directory.Exists(Path.Combine(profile, ".workbuddy", "auth")) ||
+                 Directory.Exists(Path.Combine(profile, ".workbuddy-ai", "auth"))))
+            {
+                // 5.13.1+ 国内版和国际版的 auth 目录各自独立，写共同的用户目录。
+                entries.Add("WB_DESKTOP_CONFIG_DIR=" + profile);
+            }
+            string authDir = DefaultDesktopAuthDir(local);
+            if (authDir != null && Directory.Exists(authDir))
+            {
+                entries.Add("WB_DESKTOP_AUTH_DIR=" + authDir);
+            }
+            if (entries.Count == 0) { return false; }
+            File.AppendAllText(envPath, "\r\n# WorkBuddy 桌面端账号切换（安装向导勾选启用）\r\n" +
+                string.Join("\r\n", entries).Replace('\\', '/') + "\r\n", new UTF8Encoding(false));
+            return true;
         }
 
         /// 探测与打开浏览器用的主机：把监听地址归一化为**本机可连接**的地址。

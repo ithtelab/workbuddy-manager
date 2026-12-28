@@ -44,11 +44,32 @@
    新增行时（0009 → 0010 就是），按内容判定会误报「没打」，清单记录的是事实；
 4. 重打包：`dev/pack_fixed_upstream_src.py <那份树> -o <输出> --stamp '<一句话>'`
    —— 它会按序号依次应用全部补丁（已应用的会跳过），再打成 `workbuddy2api-src.tar.gz`；
-5. 验收：解开新包 `go build ./...` + `go test ./...`（必要时加 `-race`）、
-   包内 `scripts/` 的 Python 用例，然后
-   `gh release upload upstream-src <包> --clobber` 覆盖载体 Release；
+5. 验收时把本次附件的 SHA-256 和包内 `.upstream-id` 分别填到 `dev/upstream-source.json` 的
+   `sha256` 和 `upstream_id`。在仓库根目录运行下面的重放检查，确认通过后将这份记录与补丁一同提交。
+   PR 验证通过后，备份原附件，再执行 `gh release upload upstream-src <包> --clobber` 覆盖载体 Release。
+   发布作业和 Windows 安装器都在解压前校验附件。请上传校验过的原文件，重新压缩后的字节可能不同。
 6. 记录：上传后核对资产的 **size 与 sha256** 与本地一致，并把「基线摘要 → 产出摘要」
    写进该功能自己的 docs（如 `docs/random-daily-tasks.md`、`docs/credit-exhausted-cooldown.md`）。
+
+#### 从已发布的源码复查补丁
+
+上游补丁的 PR 检查使用本仓库的 [v2.13.2 完整发布包](https://github.com/ithtelab/workbuddy-manager/releases/download/v2.13.2/workbuddy-manager-v2.13.2.tar.gz)
+作为固定基线，先校验包摘要，再只提取其中的上游源码。需要 Python 3.12 或以上、Git 和 Go。依赖已缓存时可设置 `GOPROXY=off`。
+
+```sh
+python dev/verify_paired_upstream.py /path/to/workbuddy-manager-v2.13.2.tar.gz
+python dev/verify_paired_upstream.py /path/to/workbuddy-manager-v2.13.2.tar.gz \
+  --release-asset /path/to/workbuddy2api-src.tar.gz
+```
+
+第一条命令检查补丁是否能按顺序重放、重复应用和打包，运行 Go 构建、单测、静态检查及脚本测试。
+发版用第二条命令，额外核对准备上传的附件及其源码标识，并在该附件解出的目录执行检查。
+固定基线所含的 86 个补丁必须保留原样。升级基线时请同时更新检查脚本里的版本、摘要、源码标识和工作流里的下载地址。
+
+v2.14.0 的 0087 至 0094 号补丁基于 v2.13.2 同期的上游附件，原 SHA-256 为
+`bb22ba73645da4ce8fdd0cf757c9dac05de46e267e7911d26538a0ff55b426af`，新 SHA-256 为
+`99dd5bac5cfaaa81b175958d1c9bd951d86378785ac7cc7485a99ac4f9a4f9a6`。新源码标识为
+`0dbbbf9efd7bf4eedf25f44c100785e311e8c3c8101530f0ce0ab38edc57e8c8`。
 
 **顺序要求**：重打包必须在**当次面板发版之前**完成 —— CI 是从载体 Release 取
 `upstream/` 塞进发布包的，晚一步设备装到的就还是旧上游。面板侧只加字段不算完成：

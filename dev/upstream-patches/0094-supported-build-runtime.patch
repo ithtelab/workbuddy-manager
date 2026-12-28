@@ -1,0 +1,31 @@
+diff --git a/Dockerfile b/Dockerfile
+index 3dd65b6..0aee0a2 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -1,5 +1,5 @@
+ # syntax=docker/dockerfile:1
+-FROM golang:1.26-alpine AS build
++FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
+ # go mod download 默认走 proxy.golang.org，国内网络不可达时上游容器构建失败，
+ # 面板更新因此停在“同步随包上游”的重建步骤。默认改走 goproxy.cn（公共 CDN，
+ # 海外同样可达，回源走 direct）。要换代理时用构建参数覆盖：
+@@ -7,8 +7,8 @@ FROM golang:1.26-alpine AS build
+ ARG GOPROXY=https://goproxy.cn,direct
+ ENV GOPROXY=${GOPROXY}
+ WORKDIR /src
+-COPY go.mod ./
+-RUN go mod download
++COPY go.mod go.sum ./
++RUN go mod download && go mod verify
+ COPY . .
+ # 一次编译全部二进制（工具进镜像，容器内可直接跑脚本）。全部 -trimpath -s -w。
+ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/wb2api ./cmd/server \
+@@ -18,7 +18,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/wb2api ./cmd/serve
+  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/trial_bin ./cmd/trial \
+  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/activity_bin ./cmd/activity
+ 
+-FROM alpine:3.20
++FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+ # Alpine 官方 CDN 在国内经常超时（面板重建上游会卡到 900s）。构建参数可覆盖：
+ #   docker compose build --build-arg APK_MIRROR=dl-cdn.alpinelinux.org
+ ARG APK_MIRROR=mirrors.aliyun.com

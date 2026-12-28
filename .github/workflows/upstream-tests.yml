@@ -1,0 +1,54 @@
+name: Upstream Tests
+
+on:
+  pull_request:
+    paths:
+      - 'dev/upstream-patches/**'
+      - 'dev/upstream-source.json'
+      - 'dev/apply_upstream_patches.py'
+      - 'dev/pack_upstream_src.py'
+      - 'dev/pack_fixed_upstream_src.py'
+      - 'dev/verify_paired_upstream.py'
+      - 'dev/test_verify_paired_upstream.py'
+      - '.gitattributes'
+      - '.github/workflows/upstream-tests.yml'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          # 与正式版校验和 Windows 编译工具链保持一致。
+          go-version: '1.27.5'
+          cache: false
+
+      - name: 验证基线检查和补丁回归用例
+        run: python -B -m unittest dev.test_verify_paired_upstream -v
+
+      - name: 用已发布的稳定版重放补丁并验证新打包的上游
+        env:
+          GOPROXY: https://proxy.golang.org
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/workbuddy-manager-v2.13.2.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 33554432 \
+            https://github.com/ithtelab/workbuddy-manager/releases/download/v2.13.2/workbuddy-manager-v2.13.2.tar.gz \
+            --output "$archive"
+          python -B dev/verify_paired_upstream.py "$archive"

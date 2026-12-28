@@ -377,6 +377,31 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                             self.assertIn('event: error', r.text)
                             self.assertLess(r.text.index('event: error'), r.text.index('event: message_stop'))
 
+    def test_credit_reserve_keeps_code_without_private_data_or_account_backfill(self) -> None:
+        from server import db
+
+        raw = json.dumps({'error': {'code': 'credit_reserve', 'message': 'private-name balance 789',
+                                    'gateway_hint': 'private-name'},
+                          'usage': {'credit': 12, 'prompt_tokens': 123}})
+        requests = [(path, self._body(stream=stream))
+                    for path in ('/v1/chat/completions', '/v1/responses') for stream in (True, False)]
+        requests.append(('/v1/tools/search', {'query': 'test'}))
+        for path, body in requests:
+            with self.subTest(path=path, stream=body.get('stream')):
+                with mock.patch.object(gateway.tap_svc, 'capture') as capture:
+                    r = self._post(body, 503, raw, path)
+                self.assertEqual(r.status_code, 503, r.text)
+                self.assertEqual(r.json()['error']['code'], 'credit_reserve')
+                self.assertNotIn('private-name', r.text)
+                self.assertNotIn('789', r.text)
+                self.assertNotIn('private-name', str(capture.call_args))
+                row = db.query_one('SELECT status, error, account_expected, account, credit, prompt_tokens '
+                                   'FROM request_logs ORDER BY id DESC LIMIT 1')
+                self.assertEqual((row['status'], row['account_expected'], row['prompt_tokens']), (503, 0, 0))
+                self.assertFalse(row['account'])
+                self.assertIsNone(row['credit'])
+                self.assertNotIn('private-name', row['error'])
+
     def test_unavailable_bindings_keep_internal_identity_in_panel_only(self) -> None:
         from server import db, upstreamsvc
 
