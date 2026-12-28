@@ -26,7 +26,7 @@ import time
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
 from .. import config, db, security, upstreamsvc
@@ -198,10 +198,14 @@ async def optimize_prompt(request: Request,
     error = None
     if resp.status_code >= 400:
         error = media._error_text(parsed, response_raw)
+    reserved = gateway._is_credit_reserve(resp.status_code, parsed)
     gateway._record(None, ip, model_sent, '', resp.status_code,
                     int(usage.get('prompt_tokens') or 0),
                     int(usage.get('completion_tokens') or 0),
-                    latency, ua, error, False, usage=usage)
+                    latency, ua, error, False, usage=usage, account_expected=not reserved)
+    if reserved:
+        # 原有测试台读取 detail，同时保留协议错误码供客户端识别。
+        return JSONResponse({'detail': error, **gateway._reserve_error_body()}, status_code=503)
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code,
                                     detail=error or f'上游返回 {resp.status_code}')
@@ -264,8 +268,8 @@ async def _studio_image_authorized(request: Request, edit: bool) -> Response:
             payload.get('usage') if isinstance(payload, dict) else None)
         error = None if resp.status_code < 400 else media._error_text(payload, response_raw)
         gateway._record(None, ip, requested_model, mapped_model, resp.status_code, pt, ct, latency, ua,
-                        error, False, usage=usage, account=gateway._response_account(resp),
-                        protocol='image', count_usage=resp.status_code < 400)
+                        error, False, usage=usage, protocol='image', count_usage=resp.status_code < 400,
+                        **media._media_account_fields(resp, payload))
         if resp.status_code >= 400:
             return media._error_response(resp, payload, response_raw)
         if payload is None:
@@ -368,9 +372,9 @@ async def _studio_video_submit_authorized(request: Request) -> Response:
             task_status = 'queued' if task_id else ''
         error = None if resp.status_code < 400 else media._error_text(payload, response_raw)
         gateway._record(None, ip, requested_model, mapped_model, resp.status_code, 0, 0, latency, ua,
-                        error or task_error, False, account=gateway._response_account(resp),
-                        protocol='video', task_id=task_id or None,
-                        task_status=task_status or None, settled=not bool(task_id))
+                        error or task_error, False, protocol='video', task_id=task_id or None,
+                        task_status=task_status or None, settled=not bool(task_id),
+                        **media._media_account_fields(resp, payload))
         if task_id and (media._completed(task_status) or media._failed(task_status)):
             _observe_studio_video(ip=ip, ua=ua, payload=payload, status=resp.status_code,
                                   latency=latency, fallback_id=task_id,

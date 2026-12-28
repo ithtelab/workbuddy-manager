@@ -11,7 +11,7 @@ import re
 import time
 
 from .. import config, upstreamsvc
-from . import updater, wb2api
+from . import grouppool, spendguard, updater, wb2api
 
 logger = logging.getLogger(__name__)
 INTERVAL = 30
@@ -41,9 +41,22 @@ def _load() -> None:
         _entries = {}
 
 
-async def _probe(group: dict, filename: str, model: str) -> dict:
+async def _probe(group: dict, filename: str, model: str, uid: str) -> dict:
     # 与手动探测共用分类、并发保护和成功同步，不另写一套上游请求。
-    from ..routers.accounts import probe_models
+    from ..routers.accounts import _group, probe_models
+
+    # 排队期间文件可能已改名或被同名替换。不能将旧账号的待复查项落到新账号。
+    current = _group(group['id'])
+    directory = Path(group['auth_dir'])
+    if (not current.get('enabled') or current.get('base_url') != group['base_url']
+            or current.get('auth_dir') != group['auth_dir']):
+        return {'status': 'skipped', 'code': 'account_changed'}
+    try:
+        raw = wb2api.read_account_file(filename, directory)
+    except (OSError, ValueError):
+        return {'status': 'skipped', 'code': 'account_changed'}
+    if str((raw.get('account') or raw).get('uid') or '') != uid:
+        return {'status': 'skipped', 'code': 'account_changed'}
     result = await probe_models({'accounts': [filename], 'models': [model]},
                                 upstream_id=group['id'], user={'role': 'admin'})
     return result['results'][0]
@@ -61,12 +74,17 @@ async def run_once(now: float | None = None) -> dict:
         if not group.get('enabled') or not group.get('auth_dir'):
             continue
         try:
-            status = await wb2api.get_status(base_url=group['base_url'], api_key=group['api_key'])
+            if upstreamsvc.uses_local_group_pool(group):
+                status = await asyncio.to_thread(grouppool.group_pool_status, group)
+            else:
+                status = await wb2api.get_status(base_url=group['base_url'], api_key=group['api_key'])
             if not status.get('connected'):
                 # 未连接不是模型恢复；保留退避记录，避免重新连接后立刻重复探测。
                 active.update(k for k in _entries if k.startswith(str(group['id']) + '|'))
                 continue
-            files = {a['uid']: a['file'] for a in wb2api.list_auth_accounts(Path(group['auth_dir']))}
+            files = {a['uid']: a['file'] for a in wb2api.list_auth_accounts(Path(group['auth_dir']))
+                     if not a.get('disabled_by_panel') and not a.get('invalid_reason')
+                     and not a.get('credit_reserve_conflict') and not a['file'].endswith('.disabled')}
             for account in status.get('accounts', []):
                 uid = account.get('uid')
                 if account.get('disabled') or account.get('manual_disabled') or account.get('cooling') or uid not in files:
@@ -97,8 +115,13 @@ async def run_once(now: float | None = None) -> dict:
         checked += 1
         entry = _entries[key]
         try:
-            result = await _probe(group, filename, model)
-            if result.get('status') == 'ok' and result.get('gateway_sync_skipped'):
+            result = await _probe(group, filename, model, uid)
+            if result.get('code') == 'account_changed':
+                del _entries[key]
+            elif result.get('status') == spendguard.CODE:
+                # 积分保护未发起对话。保留原模型状态和失败次数，避免频繁重查余额。
+                entry['next_at'] = now + 300
+            elif result.get('status') == 'ok' and result.get('gateway_sync_skipped'):
                 # 上游没注册管理接口（admin.enabled=false）：探测成功也无从解除
                 # 网关负缓存，继续复查只会白打上游请求。
                 del _entries[key]

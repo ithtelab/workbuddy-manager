@@ -73,31 +73,31 @@ def _amounts(key: dict, pool_credits: float) -> tuple[float, float, float]:
     return total, 0.0, total
 
 
-def _snapshot_total(uids: set[str]) -> float:
+def _snapshot_total(members: dict[str, dict], auth_dir: str) -> float:
     """快照表跨分组、跨版本，且包含已删除账号，必须先限定本次有权查看的 uid。"""
-    if not uids:
+    if not members:
         return 0.0
     try:
-        rows = credits.snapshot_entries().get('accounts') or []
+        rows = credits.snapshot_entries(accounts=members.values(), auth_dir=auth_dir).get('accounts') or []
     except Exception:  # noqa: BLE001
         return 0.0
     return sum(_number(row.get('credits')) for row in rows
-               if isinstance(row, dict) and str(row.get('uid')) in uids)
+               if isinstance(row, dict) and str(row.get('uid')) in members)
 
 
 def _in_scope(row: dict, scope: str) -> bool:
     return scope == 'merged' or balance_realm.normalize_realm(row.get('realm') or 'cn') == scope
 
 
-def _local_members(auth_dir: str, scope: str) -> set[str]:
+def _local_members(auth_dir: str, scope: str) -> dict[str, dict]:
     """只看配置的分组目录；未配置时不能借用默认目录。"""
     if not auth_dir:
-        return set()
+        return {}
     try:
         rows = wb2api.list_auth_accounts(Path(auth_dir))
     except (OSError, ValueError, TypeError, AttributeError):
-        return set()
-    return {str(row['uid']) for row in rows if row.get('uid') and _in_scope(row, scope)
+        return {}
+    return {str(row['uid']): row for row in rows if row.get('uid') and _in_scope(row, scope)
             and not row.get('disabled_by_panel') and not row.get('invalid_reason')}
 
 
@@ -129,17 +129,21 @@ async def _pool_credits(key: dict, scope: str) -> float | None:
         members = await asyncio.to_thread(_local_members, auth_dir, scope)
         if not members:
             return None
-        total = _snapshot_total(members)
+        total = _snapshot_total(members, auth_dir)
     else:
         rows = [r for r in accounts if isinstance(r, dict) and _in_scope(r, scope)]
         total = sum(_number(row.get('credits')) for row in rows)
         if not total and rows and not local_group:
             # 上游重启后可能暂时整池报 0。默认实例用其池内 uid，独立远端还需
             # 核对本地分组目录。同址分组的 status 本身已经读取过本地快照。
-            members = {str(row['uid']) for row in rows if row.get('uid')}
-            if not upstream.get('is_default'):
-                members &= await asyncio.to_thread(_local_members, auth_dir, scope)
-            total = _snapshot_total(members)
+            local = await asyncio.to_thread(_local_members, auth_dir, scope)
+            members = {}
+            for row in rows:
+                uid = str(row.get('uid') or '')
+                if uid and (upstream.get('is_default') or uid in local):
+                    # /status 不一定有账单域及企业标识，优先用本地文件核对。
+                    members[uid] = local.get(uid, row)
+            total = _snapshot_total(members, auth_dir)
     _pool_cache[marker] = (now, target, total)
     return total
 

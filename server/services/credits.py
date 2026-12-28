@@ -16,18 +16,23 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import re
 import time
 import uuid
+from collections.abc import Iterable
+from pathlib import Path
 
-from .. import db
-from . import tencent
+from .. import config, db
+from . import realm, tencent
 
-# uid -> (查询时间戳, 是否成功, 积分值, 消息, 到期列表)
+# uid -> 账单来源 -> (查询时间戳, 是否成功, 积分值, 消息, 到期列表)
+# 同一 UID 可在不同分组使用个人和企业账单。按 UID 清除时所有来源一起失效。
 # 到期列表跟着积分一起缓存：两者出自同一次账单请求，分开放会出现「余额是刚查的、
 # 到期时间还是上一分钟那次查询的」这种自相矛盾的展示。
-_cache: dict[str, tuple[float, bool, int | float | None, str, list[dict]]] = {}
+_CacheEntry = tuple[float, bool, int | float | None, str, list[dict]]
+_cache: dict[str, dict[str, _CacheEntry]] = {}
 TTL_SECONDS = 60
 # 只让最后发起的查询修改登录标记和快照。重登/续期后忽略旧凭证的迟到结果，
 # 避免并发打开多个页面的一批 401 被当成多次独立确认。
@@ -40,9 +45,20 @@ _SNAP_KEY = 'credits_snapshot'
 _MAX_DELTA = 1_000_000
 
 
-def cached_credits(uid: str) -> tuple[bool, int | float | None, str, list[dict]] | None:
+def _billing_scope(auth: dict, auth_dir: str | Path | None = None) -> str:
+    """只用账单身份和目录做来源标记，不将凭据或宿主机路径写入设置表。"""
+    directory = auth_dir or auth.get('_risk_auth_dir') or config.AUTH_DIR
+    domain = str(auth.get('domain') or '').strip()
+    stored = realm.resolve_realm(auth.get('_stored_realm') or auth.get('realm'), domain)
+    version = realm.realm_of(auth)
+    source = (str(Path(directory)), stored, version, realm.billing_base(version), domain,
+              str(auth.get('enterprise_id') or '').strip())
+    return hashlib.sha256(json.dumps(source).encode()).hexdigest()
+
+
+def cached_credits(uid: str, *, scope: str | None = None) -> tuple[bool, int | float | None, str, list[dict]] | None:
     """命中未过期的缓存则返回，否则 None。"""
-    item = _cache.get(uid)
+    item = _cache.get(uid, {}).get(scope or _billing_scope({}))
     if not item:
         return None
     ts, ok, credits, message, expiries = item
@@ -51,9 +67,9 @@ def cached_credits(uid: str) -> tuple[bool, int | float | None, str, list[dict]]
     return ok, credits, message, expiries
 
 
-def cache_age(uid: str) -> int | None:
+def cache_age(uid: str, *, scope: str | None = None) -> int | None:
     """缓存已存在多少秒（未命中返回 None），用于界面标注「x 秒前」。"""
-    item = _cache.get(uid)
+    item = _cache.get(uid, {}).get(scope or _billing_scope({}))
     if not item:
         return None
     return max(0, int(time.time() - item[0]))
@@ -113,7 +129,7 @@ def _package_balances(packages: list[list[int]]) -> dict[int, int]:
 
 
 def record_balance(uid: str, nickname: str, credits: int | float | None,
-                   expiries: list[dict] | None = None) -> int | None:
+                   expiries: list[dict] | None = None, *, scope: str | None = None) -> int | None:
     """记录一次余额；写一条积分获取流水并返回本次入账额度。
 
     收入判据（issue #393）优先用**积分包出现**而不是余额净增：签到发 100、同一天
@@ -134,6 +150,10 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
     now = int(time.time())
     snap = _load_snapshot()
     prev_raw = snap.get(uid)
+    if isinstance(prev_raw, dict) and prev_raw.get('billing_scope', scope) != scope:
+        # 个人余额与企业配额不能相减。保留旧快照的按 UID 汇总口径，
+        # 账单来源切换时只重建基线，不把差额记成签到收益。
+        prev_raw = None
     prev = _snapshot_value(prev_raw)
     prev_packages = None
     if isinstance(prev_raw, dict):
@@ -155,6 +175,8 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
         prev_packages = None
     previous_observation = prev_raw.get('observation_id', prev_raw.get('at', 0)) if isinstance(prev_raw, dict) else 0
     entry = {'credits': value, 'at': now, 'observation_id': uuid.uuid4().hex}
+    if scope:
+        entry['billing_scope'] = scope
     if packages is not None:
         entry['packages'] = packages
     snap[uid] = entry
@@ -374,11 +396,12 @@ async def get_credits(
     真实查询成功且 record=True 时，顺带比对余额并记录积分变动流水。
     """
     uid = str(auth.get('uid') or '')
+    scope = _billing_scope(auth)
     if uid and not force:
-        hit = cached_credits(uid)
+        hit = cached_credits(uid, scope=scope)
         if hit is not None:
             ok, credits, message, expiries = hit
-            return ok, credits, f'{message}（缓存）', True, cache_age(uid), expiries
+            return ok, credits, f'{message}（缓存）', True, cache_age(uid, scope=scope), expiries
 
     ticket = object()
     if uid:
@@ -403,13 +426,17 @@ async def get_credits(
                 note_session_failure(uid)
         # 仅缓存成功结果：失败往往是临时网络问题，不该被缓存住
         if ok:
-            _cache[uid] = (time.time(), ok, credits, message, expiries)
+            now = time.time()
+            entries = {k: item for k, item in _cache.get(uid, {}).items()
+                       if now - item[0] <= TTL_SECONDS}
+            entries[scope] = (now, ok, credits, message, expiries)
+            _cache[uid] = entries
         else:
             _cache.pop(uid, None)
 
     if ok and record:
         try:
-            record_balance(uid, nickname, credits, expiries)
+            record_balance(uid, nickname, credits, expiries, scope=scope)
         except Exception:  # noqa: BLE001
             pass
 
@@ -462,7 +489,8 @@ def _snapshot_time(raw: object) -> int | None:
     return None
 
 
-def snapshot_entries() -> dict:
+def snapshot_entries(*, accounts: Iterable[dict] | None = None,
+                     auth_dir: str | Path | None = None) -> dict:
     """已登记的积分快照（**只读本地记录，不触发任何上游查询**）。
 
     给管理端的只读查询用：面板平时已经在记录余额（`record_balance`），这里只是把
@@ -470,9 +498,18 @@ def snapshot_entries() -> dict:
     标注为「已登记」而不是实时余额 —— 这也是它不查上游的原因：既省一次账单请求，
     也不会因为别人刷新页面就给上游加压。
     """
+    # 分组调用只取归属已核对的账号。升级前的记录没有来源，仍按已有 UID 归属过滤。
+    sources = None if accounts is None else {
+        str(a['uid']): _billing_scope(a, auth_dir) for a in accounts if a.get('uid')
+    }
     snap = _load_snapshot()
     rows: list[dict] = []
     for uid, raw in snap.items():
+        if sources is not None:
+            if uid not in sources:
+                continue
+            if isinstance(raw, dict) and raw.get('billing_scope', sources[uid]) != sources[uid]:
+                continue
         value = _snapshot_value(raw)
         if value is None:
             continue

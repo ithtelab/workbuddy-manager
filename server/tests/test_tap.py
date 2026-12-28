@@ -448,6 +448,25 @@ class DbTest(unittest.TestCase):
         self.assertNotIn('abcdef123456', upstream_auth)
         self.assertEqual(req['upstream_headers']['Content-Type'], 'application/json')
 
+    def test_old_anthropic_keys_hidden_from_details_raw_and_export(self) -> None:
+        tap.save_settings({'enabled': True})
+        turn_id = self._capture()
+        self.assertIsNotNone(turn_id)
+        raw = json.dumps({'headers': {'X-Anthropic-API-Key': 'example-private"token'},
+                          'upstream_headers': {'x-anthropic-api-key': 'another-private'},
+                          'body': _body()})
+        for text in (raw, raw[:-4], raw[:raw.index('token')], raw[:raw.index('token') - 1]):
+            with self.subTest(size=len(text)):
+                db.execute('UPDATE tap_turns SET request_json = ? WHERE id = ?', (text, turn_id))
+                view = tap.turn_view(turn_id)
+                self.assertNotIn('private', str(view))
+                self.assertNotIn('private', tap.export_html(view['session_id']))
+                if text == raw:
+                    self.assertEqual(view['request']['body'], _body())
+                    self.assertIn('***', view['request']['headers']['X-Anthropic-API-Key'])
+        self.assertEqual(tap._safe_request_text('{"X-Anthropic-Api-Key":"wbk_12***"}'),
+                         '{"X-Anthropic-Api-Key":"wbk_12***"}')
+
     def test_capture_stores_client_response_for_translators(self) -> None:
         """Anthropic / Responses 的「客户端视角」是翻译后的报文，不能等同上游原文。"""
         tap.save_settings({'enabled': True})

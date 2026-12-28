@@ -62,7 +62,7 @@ _PRUNE_EVERY = 32
 _SECRET_HEADERS = frozenset({
     'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'apikey',
     'x-goog-api-key', 'cookie', 'set-cookie', 'x-auth-token', 'x-access-token',
-    'anthropic-api-key', 'openai-api-key', 'x-stainless-api-key',
+    'anthropic-api-key', 'x-anthropic-api-key', 'openai-api-key', 'x-stainless-api-key',
 })
 
 # 脱敏：正文里的令牌形态。顺序有意义 —— 先打码带前缀的完整形态，再收拾
@@ -1241,11 +1241,29 @@ def _loads(text: str | None) -> tuple[object | None, bool]:
         return None, False
 
 
+# 旧记录可能在 body 或请求头中途截断。显示、对比和导出都先过滤原文，
+# 避免只处理可解析的 JSON 后，仍把未打码的 request_raw 返回给浏览器。
+_STORED_ANTHROPIC_KEY = re.compile(r'("x-anthropic-api-key"\s*:\s*")((?:[^"\\]|\\.)*)', re.I)
+
+
+def _safe_request_text(text: str | None) -> str | None:
+    if not text:
+        return text
+
+    def hide(match: re.Match[str]) -> str:
+        if re.fullmatch(r'[a-zA-Z0-9_.-]{0,6}\*{3}', match[2]):
+            return match[0]
+        return match[1] + '***'
+
+    return _STORED_ANTHROPIC_KEY.sub(hide, text)
+
+
 def turn(turn_id: int) -> dict | None:
     row = db.query_one('SELECT * FROM tap_turns WHERE id = ?', (turn_id,))
     if not row:
         return None
-    request, request_ok = _loads(row['request_json'])
+    request_text = _safe_request_text(row['request_json'])
+    request, request_ok = _loads(request_text)
     recon, _ = _loads(row['recon_json'])
     usage, _ = _loads(row['usage_json'])
     response, response_ok = _loads(row['response_text'])
@@ -1285,8 +1303,8 @@ def turn(turn_id: int) -> dict | None:
         'request_ok': request_ok,
         # 截断时 request_json 本身就是原文（diff 的兜底路径要用它）；
         # 未截断时 request_raw 为 None，界面直接用解析好的 request。
-        'request_raw': None if request_ok else row['request_json'],
-        'request_text': row['request_json'],
+        'request_raw': None if request_ok else request_text,
+        'request_text': request_text,
         # 摘要（截断前算的）：diff 在截断场景改用它
         'request_digest': _loads(row['request_digest'])[0]
         if 'request_digest' in row.keys() else None,

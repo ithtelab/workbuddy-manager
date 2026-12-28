@@ -39,6 +39,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from .. import config, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
 from ..services import grouppool, imagebudget, tap as tap_svc, upstreamtimeout
+from ..services.anthropic_search import (
+    InvalidSearchResult,
+    build_web_search_message as _build_web_search_message,
+    extract_web_search_query as _extract_web_search_query,
+    search_payload,
+)
 # responses 只为复用推理凭据的编解码（`_encode_credential` / `_decode_credential`）：
 # Anthropic 的 `signature` 与 Responses 的 `encrypted_content` 语义完全相同——
 # 都是「客户端原样搬来搬去的不透明串」，两边编解码必须一致，否则同一轮对话在
@@ -978,6 +984,107 @@ class _StreamTranslator:
 MAX_SSE_BUFFER = 1 << 20
 
 
+def _error_stream(doc: dict) -> bytes:
+    """失败不生成空的成功消息或虚构的消耗量。"""
+    return _event('error', doc) + _event('message_stop', {'type': 'message_stop'})
+
+
+def _web_search_stream(doc: dict) -> bytes:
+    """agenttool 一次返回完整 JSON。复用同一份结果编码 SSE，不重发搜索请求。"""
+    if doc['type'] == 'error':
+        return _error_stream(doc)
+    start = {**doc, 'content': [], 'stop_reason': None,
+             'usage': {'input_tokens': 0, 'output_tokens': 0}}
+    events = [_event('message_start', {'type': 'message_start', 'message': start})]
+    for index, block in enumerate(doc['content']):
+        delta = None
+        if block['type'] == 'server_tool_use':
+            delta = {'type': 'input_json_delta', 'partial_json': json.dumps(block['input'], ensure_ascii=False)}
+            block = {**block, 'input': {}}
+        elif block['type'] == 'text':
+            delta = {'type': 'text_delta', 'text': block['text']}
+            block = {**block, 'text': ''}
+        # web_search_tool_result 在 start 里带完整结果，不另发 delta。
+        events.append(_event('content_block_start', {
+            'type': 'content_block_start', 'index': index, 'content_block': block}))
+        if delta:
+            events.append(_event('content_block_delta', {
+                'type': 'content_block_delta', 'index': index, 'delta': delta}))
+        events.append(_event('content_block_stop', {'type': 'content_block_stop', 'index': index}))
+    events.append(_event('message_delta', {
+        'type': 'message_delta', 'delta': {'stop_reason': doc['stop_reason'], 'stop_sequence': None},
+        'usage': doc['usage']}))
+    return b''.join(events) + _event('message_stop', {'type': 'message_stop'})
+
+
+async def _serve_web_search(request: Request, key: dict, ip: str, model: str, mapped: str | None,
+                            stream: bool, client_body: object, query: str, tool: dict) -> Response:
+    """鉴权、模型权限和频控已在 messages 执行。仅向该密钥绑定的上游提交搜索参数。"""
+    started = time.monotonic()
+    ua = request.headers.get('user-agent')
+    headers: dict = {}
+    payload = data = account = doc = error = retry_after = None
+    status, err_type = 502, 'api_error'
+    try:
+        path, payload = gateway._search_target(key, search_payload(query, tool), mapped or model)
+    except ValueError as exc:
+        status, error, err_type = 400, str(exc), 'invalid_request_error'
+    else:
+        try:
+            upstream = upstreamsvc.resolve_for_key(key)
+            headers = gateway._search_headers(upstream)
+            resp = await gateway._post_search(upstream, path, payload, headers)
+            account = gateway._response_account(resp)
+            if resp.status_code == 429:
+                status, error, err_type = 429, '网页搜索配额不足或请求过于频繁', 'rate_limit_error'
+                retry_after = gateway._search_retry_after(resp)
+            elif not 200 <= resp.status_code < 300:
+                status = 503 if resp.status_code == 503 else 502
+                error = f'上游网页搜索失败（HTTP {resp.status_code}）'
+                if status == 503:
+                    try:
+                        failure = gateway._http_failure(resp, resp.json())
+                    except ValueError:
+                        failure = None
+                    if failure and failure.credit_reserved:
+                        # 仅复用网关识别并脱敏的额度保护信封，不透传任意业务错误。
+                        doc = {'type': 'error', **failure.body}
+                        error, account = failure.text, None
+            else:
+                data = resp.json()
+                doc = _build_web_search_message(model, payload, data)
+                status = 200
+        except upstreamsvc.UpstreamUnavailable as exc:
+            status, error = 503, exc.public_message
+        except InvalidSearchResult as exc:
+            error = str(exc)
+        except (asyncio.CancelledError, GeneratorExit):
+            status, error = 499, gateway.CLIENT_DISCONNECTED
+            raise
+        except Exception as exc:  # noqa: BLE001 - 网关异常和业务信封均可能含有敏感信息
+            logger.warning('网页搜索未返回有效结果（%s）', type(exc).__name__)
+            error = '上游网页搜索失败或返回无效数据'
+    finally:
+        if error and status != 499 and doc is None:
+            doc = {'type': 'error', 'error': {'type': err_type, 'message': error}}
+        content = _web_search_stream(doc) if stream and doc else None
+        usage = doc.get('usage') if doc else None
+        latency = int((time.monotonic() - started) * 1000)
+        gateway._record(key, ip, model, mapped or '', status, 0, 0, latency, ua, error, stream,
+                        usage=usage, protocol='anthropic', account=account, account_expected=False)
+        tap_svc.capture(
+            body=client_body, headers=request.headers.items(), key=key, ua=ua,
+            path='/v1/messages', protocol='anthropic', status=status, latency_ms=latency,
+            stream=stream, payload=data if not error else None, usage=usage, error=error,
+            upstream_body=payload, upstream_headers=headers, trace_id=headers.get('X-Trace-ID'),
+            client_response=content.decode() if content else doc,
+        )
+    response_headers = gateway._retry_after_header(retry_after)
+    if stream:
+        return Response(content, status_code=status, media_type='text/event-stream', headers=response_headers)
+    return JSONResponse(doc, status_code=status, headers=response_headers)
+
+
 @router.post('/v1/messages')
 async def messages(request: Request):
     """Anthropic Messages API。"""
@@ -1013,6 +1120,9 @@ async def messages(request: Request):
 
     ua = request.headers.get('user-agent')
     stream = bool(body.get('stream'))
+    search = _extract_web_search_query(body)
+    if search:
+        return await _serve_web_search(request, key, ip, model, mapped, stream, client_body, *search)
     # 客户端是否启用了扩展思考（Anthropic 的 `thinking: {type:'enabled'}`）。
     # 只有启用时才在响应里回 thinking 块——没启用的客户端不处理这种块，
     # 多出来可能被当成协议异常（issue #36 的建议，也与官方行为一致）。
@@ -1073,6 +1183,8 @@ async def messages(request: Request):
             except Exception:  # noqa: BLE001
                 data = None
             failure = gateway._http_failure(resp, data)
+            if failure and failure.credit_reserved:
+                data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
             error = failure.text[:500] if failure else None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
@@ -1081,13 +1193,13 @@ async def messages(request: Request):
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error, False,
-                usage=usage, effort=effort, protocol='anthropic', **gateway._account_fields(resp),
+                usage=usage, effort=effort, protocol='anthropic', **gateway._account_fields(resp, failure),
             )
             # 抓包：body 是 Anthropic 原形（客户端意图），payload 是转换后真正
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
             # 客户端视角：Anthropic 客户端实际收到的报文（翻译后的形态）。
             # 与 `payload`（上游原文）是两份东西，抓包页要能对着看。
-            client_doc = None
+            client_doc = {'type': 'error', **failure.body} if failure and failure.credit_reserved else None
             if status_code < 400:
                 try:
                     client_doc = to_anthropic_response(
@@ -1105,6 +1217,8 @@ async def messages(request: Request):
                 trace_id=trace_id, client_response=client_doc,
             )
             if failure:
+                if failure.credit_reserved:
+                    return JSONResponse(client_doc, status_code=status_code, headers=failure.headers)
                 response = _err(
                     responses._upstream_error_text(failure.body, fallback=failure.text[:500]),
                     failure.status, 'not_found_error' if failure.missing_model else 'api_error',
@@ -1153,12 +1267,16 @@ async def messages(request: Request):
         failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
         latency = int((time.time() - started) * 1000)
         error = failure.text[:500]
-        translator = _StreamTranslator(model, thinking=want_thinking)
-        content = _event('error', {
-            'type': 'error',
-            'error': {'type': 'not_found_error' if failure.missing_model else 'api_error',
-                      'message': error},
-        }) + b''.join(translator.finish(None, force=True))
+        if failure.credit_reserved:
+            account_fields = gateway._account_fields(resp, failure)
+            content = _error_stream({'type': 'error', **failure.body})
+        else:
+            translator = _StreamTranslator(model, thinking=want_thinking)
+            content = _event('error', {
+                'type': 'error',
+                'error': {'type': 'not_found_error' if failure.missing_model else 'api_error',
+                          'message': error},
+            }) + b''.join(translator.finish(None, force=True))
         gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency,
                         ua, error, True, effort=effort, protocol='anthropic', **account_fields)
         tap_svc.capture(
