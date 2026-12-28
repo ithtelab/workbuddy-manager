@@ -5,6 +5,7 @@ import asyncio
 import base64
 from collections import deque
 import datetime
+import hashlib
 import ipaddress
 import json
 import logging
@@ -2020,7 +2021,59 @@ def _mask(v: str) -> str:
     return v[:6] + '*' * max(0, len(v) - 10) + v[-4:] if len(v) > 12 else '******'
 
 
-def load_upstream_config() -> dict:
+class _DuplicateKeys(dict):
+    """普通 JSON 对象仍用 dict，只给含同名键的对象保留歧义信息。"""
+
+    def __init__(self, items: list[tuple[str, object]]) -> None:
+        super().__init__()
+        self.duplicates = set()
+        for key, value in items:
+            if key in self:
+                self.duplicates.add(key)
+            self[key] = value
+
+
+def _config_object(items: list[tuple[str, object]]) -> dict:
+    obj = dict(items)
+    return obj if len(obj) == len(items) else _DuplicateKeys(items)
+
+
+def _duplicate_prompt_keys(cfg: dict) -> bool:
+    """重写整份文件会把重复的键合并。遇到重复键时先请管理员修复。"""
+    if isinstance(cfg, _DuplicateKeys) and 'prompt' in cfg.duplicates:
+        return True
+    prompt = cfg.get('prompt')
+    if not isinstance(prompt, dict):
+        return False
+    rules = prompt.get('models')
+    return (isinstance(prompt, _DuplicateKeys) or isinstance(rules, _DuplicateKeys)
+            or (isinstance(rules, dict) and any(isinstance(r, _DuplicateKeys) for r in rules.values())))
+
+
+def _prompt_revision(prompt: dict) -> str:
+    """只比较提示词段，调度、线路等独立编辑不会触发冲突。"""
+    value = json.dumps(prompt, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(value.encode('ascii')).hexdigest()
+
+
+def _validated_prompt(cfg: dict) -> dict:
+    """Go 接收忽略大小写的字段名。遇到歧义时隐藏整段，避免泄漏正文或覆盖原规则。"""
+    if _duplicate_prompt_keys(cfg) or any(k != 'prompt' and k.casefold() == 'prompt' for k in cfg):
+        raise ValueError('上游提示词配置存在重复键或大小写不规范，请检查配置文件')
+    prompt = cfg.get('prompt', {})
+    if not isinstance(prompt, dict):
+        raise ValueError('prompt 必须是 JSON 对象')
+    fields = ('mode', 'file', 'models')
+    if any(k not in fields and k.casefold() in fields for k in prompt):
+        raise ValueError('上游提示词字段名必须小写，请检查配置文件')
+    # 仅回显面板支持的字段。手写的扩展字段保留在文件中，不下发到浏览器。
+    known = {k: prompt[k] for k in fields if k in prompt}
+    if isinstance(known.get('mode'), str) and not known['mode'].strip():
+        known['mode'] = 'passthrough'
+    return _sanitize_section('prompt', known)
+
+
+def load_upstream_config(*, include_model_prompts: bool = False) -> dict:
     """读取 workbuddy2api 的 config.json，敏感字段一律掩码。
 
     读不到时返回 available=False 并附带原因，供前端明确提示并禁止保存，
@@ -2037,7 +2090,7 @@ def load_upstream_config() -> dict:
         error = f'未找到上游配置文件 {path}'
     else:
         try:
-            loaded = json.loads(path.read_text(encoding='utf-8'))
+            loaded = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_config_object)
             if isinstance(loaded, dict):
                 cfg = loaded
             else:
@@ -2070,8 +2123,19 @@ def load_upstream_config() -> dict:
     view['reasoning_as_content'] = cfg.get('reasoning_as_content', True) is not False
     # 只放界面能编辑的那些配置段（与 save_upstream_config 的允许集合一致）
     for section in _EDITABLE_SECTIONS:
-        if section in cfg and isinstance(cfg[section], dict):
+        if section != 'prompt' and section in cfg and isinstance(cfg[section], dict):
             view[section] = cfg[section]
+    try:
+        prompt = _validated_prompt(cfg)
+    except ValueError:
+        view['prompt_invalid'] = True
+    else:
+        if include_model_prompts:
+            view['prompt_revision'] = _prompt_revision(cfg.get('prompt', {}))
+        else:
+            prompt.pop('models', None)
+        if 'prompt' in cfg:
+            view['prompt'] = prompt
 
     if 'api_key' in cfg:
         view['api_key_masked'] = _mask(str(cfg.get('api_key') or ''))
@@ -2195,12 +2259,46 @@ def _check_float(key: str, raw: object) -> float:
 _DURATION_RE = re.compile(r'^\d+\s*(s|m|h)$', re.IGNORECASE)
 
 
+def _model_prompts(raw: object) -> dict:
+    """与上游 internal/prompt.Rules.Validate 的 UTF-8 字节限制保持一致。"""
+    if not isinstance(raw, dict) or len(raw) > 256:
+        raise ValueError('prompt.models 必须是对象，最多 256 个模型')
+    rules = {}
+    total = 0
+    for model, rule in raw.items():
+        if (not isinstance(model, str) or not model or len(model.encode()) > 256
+                or re.search(r'[\s\x00-\x1f\x7f-\x9f]', model)):
+            raise ValueError('模型 ID 最多 256 字节，不能包含空白或控制字符')
+        if not isinstance(rule, dict) or rule.keys() - {'mode', 'text'}:
+            raise ValueError('模型规则仅支持 mode 和 text')
+        mode, text = rule.get('mode'), rule.get('text', '')
+        if mode not in ('passthrough', 'append', 'custom'):
+            raise ValueError('模型提示词模式无效')
+        if not isinstance(text, str) or '\x00' in text:
+            raise ValueError('提示词必须为文本')
+        if mode == 'passthrough':
+            if text:
+                raise ValueError('透传模式不接受提示词正文')
+            rules[model] = {'mode': mode}
+            continue
+        size = len(text.encode())
+        if not text.strip() or size > 65536:
+            raise ValueError('每个模型的提示词不能为空，最多 64 KiB')
+        total += size
+        if total > 1048576:
+            raise ValueError('模型提示词总大小不能超过 1 MiB')
+        rules[model] = {'mode': mode, 'text': text}
+    return rules
+
+
 def _sanitize_section(section: str, incoming: dict) -> dict:
     """校验并归一化要写入的字段，挡住会把配置写坏的非法值。
 
     前端已经做了校验，这里再做一层兜底：错的数据宁可拒绝（抛错），
     也不要写进上游配置触发容器启动失败。
     """
+    if section == 'prompt' and incoming.keys() - {'mode', 'file', 'models'}:
+        raise ValueError('提示词配置仅支持小写的 mode、file 和 models')
     out = dict(incoming)
     for key, raw in incoming.items():
         if key in _HOURS_KEYS:
@@ -2218,12 +2316,16 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if not _DURATION_RE.match(raw.strip()):
                 raise ValueError(f'{key} 时长格式有误，应为 30s / 10m / 2h')
             out[key] = raw.strip()
+        elif section == 'prompt' and key == 'models':
+            out[key] = _model_prompts(raw)
         elif section == 'prompt' and key == 'mode':
             # 上游对非法值是**启动报错**（cmd/server/config.go:429
             # 「prompt.mode: %q 不是合法值」），所以这里必须拦——填错就保存成功、
             # 然后上游起不来，正是本节注释里点名的最坏形态。
             # 可达路径：`POST /api/settings/upstream` 直接透传 body，不经前端表单。
-            val = str(raw or '').strip().lower()
+            if not isinstance(raw, str):
+                raise ValueError('系统提示词模式必须是字符串')
+            val = raw.strip().lower()
             if val not in ('passthrough', 'custom', 'append'):
                 raise ValueError('系统提示词模式只能是 passthrough / custom / append')
             out[key] = val
@@ -2237,8 +2339,10 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             #   · 含换行/控制字符 —— 路径不可能有；
             #   · 超过 255 字节 —— 文件名的硬上限（用户看到的报错就是 file name too long）。
             # 长度按**字节**算：中文一个字三字节，几十个字的提示词就超了。
-            val = str(raw or '')
-            if any(ch in val for ch in ('\n', '\r', '\x00')):
+            if not isinstance(raw, str):
+                raise ValueError('提示词文件路径必须是字符串')
+            val = raw
+            if _has_control_chars(val):
                 raise ValueError(
                     '这一栏要填文件路径，不是提示词正文。正文请先写进一个文件，'
                     '再填该文件在上游容器内的路径，例如 /app/data/prompt-custom.txt'
@@ -2399,19 +2503,22 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
 
 
 class UpstreamConfigConflict(ValueError):
-    """管理员读取设置后，另一个写入者已修改同一开关。"""
+    """管理员读取设置后，另一个写入者已修改同一配置。"""
 
 
-def _settings_except_single_account(cfg: dict) -> str:
+def _settings_except_watched(cfg: dict) -> str:
     """高级编辑器会提交整段配置。比较实际变动，区分布尔值与数字。"""
-    pool = dict(cfg.get('pool', {}))
-    pool.pop('single_account', None)
-    return json.dumps({**cfg, 'pool': pool}, sort_keys=True)
+    rest = dict(cfg)
+    rest.pop('prompt', None)
+    pool = rest.get('pool', {})
+    if isinstance(pool, dict):
+        rest['pool'] = {k: v for k, v in pool.items() if k != 'single_account'}
+    return json.dumps(rest, sort_keys=True)
 
 
 @upstream_config_lock()
-def save_upstream_config(patch: dict) -> dict:
-    """仅允许改写 schedule / pool / cooldown / features / upstash 等非敏感段。
+def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) -> dict:
+    """仅允许改写面板支持的配置段，默认不回显模型提示词。
 
     配置读不到时直接拒绝，绝不基于空 dict 生成新文件覆盖真实配置。
     """
@@ -2419,12 +2526,29 @@ def save_upstream_config(patch: dict) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f'未找到上游配置文件 {path}，已取消保存')
 
+    # 进程内锁无法约束外部编辑。普通文件在原子替换前再核对一次，沿用特殊挂载的读写方式。
+    before = path.lstat()
     try:
-        cfg = json.loads(path.read_text(encoding='utf-8'))
+        cfg = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_config_object)
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f'上游配置文件解析失败，已取消保存: {exc}') from exc
     if not isinstance(cfg, dict):
         raise ValueError('上游配置文件不是合法的 JSON 对象，已取消保存')
+
+    if _duplicate_prompt_keys(cfg):
+        raise ValueError('上游提示词配置存在重复键，请先检查配置文件，已取消保存')
+    if any(k != 'prompt' and k.casefold() == 'prompt' for k in patch):
+        raise ValueError('请使用小写的 prompt 字段名')
+    if 'prompt' in patch:
+        if not isinstance(patch['prompt'], dict):
+            raise ValueError('prompt 必须是 JSON 对象')
+        _validated_prompt(cfg)
+    if 'expected_prompt_revision' in patch:
+        revision = patch['expected_prompt_revision']
+        if 'prompt' not in patch or not isinstance(revision, str) or not revision:
+            raise ValueError('expected_prompt_revision 必须是与 prompt 一起提交的非空字符串')
+        if _prompt_revision(cfg.get('prompt', {})) != revision:
+            raise UpstreamConfigConflict('提示词已被其他操作修改，请刷新页面后重新核对')
 
     pool = patch.get('pool', {})
     if not isinstance(pool, dict) or ('pool' in patch and not isinstance(cfg.get('pool', {}), dict)):
@@ -2435,12 +2559,12 @@ def save_upstream_config(patch: dict) -> dict:
             raise ValueError('expected_single_account 必须是与 pool.single_account 一起提交的布尔值')
         if cfg.get('pool', {}).get('single_account', False) is not expected:
             raise UpstreamConfigConflict('单账号设置已被其他操作修改，请刷新页面后重试')
-    previous = None
     if 'single_account' in pool:
         if any(k.casefold() == 'single_account' and k != 'single_account'
                for k in cfg.get('pool', {})):
             raise ValueError('上游配置中的 pool.single_account 字段名必须小写，请先检查配置文件')
-        previous = _settings_except_single_account(cfg)
+    watched = 'single_account' in pool or 'prompt' in patch
+    previous = _settings_except_watched(cfg) if watched else None
 
     for field in _EDITABLE_SECTIONS:
         if field in patch and isinstance(patch[field], dict):
@@ -2459,7 +2583,7 @@ def save_upstream_config(patch: dict) -> dict:
     #
     # 只在本次 patch **确实带了 prompt 段**时校验：老配置可能正停在
     # custom + 空文件（升级前留下的），用户改签到时不该被一个他没碰的字段拦住。
-    if isinstance(patch.get('prompt'), dict):
+    if isinstance(patch.get('prompt'), dict) and patch['prompt'].keys() != {'models'}:
         prompt_cfg = cfg.get('prompt')
         if isinstance(prompt_cfg, dict):
             mode = str(prompt_cfg.get('mode') or 'passthrough').strip().lower()
@@ -2515,14 +2639,21 @@ def save_upstream_config(patch: dict) -> dict:
     # 原子写（issue：审计 2026-10-18）：直接 write_text 会先截断再写，保存的瞬间
     # 并发的网关请求可能读到半截文件（api_key / 代理线路回退为空），进程崩溃还会
     # 留下坏配置。与账号文件同一套 tmp + os.replace。
-    from .tencent import _atomic_write_json
-    _atomic_write_json(path, cfg)
+    from .tencent import AuthFileChangedError, _atomic_write_json
+    try:
+        _atomic_write_json(path, cfg, expected=before if S_ISREG(before.st_mode) else None)
+    except AuthFileChangedError as exc:
+        raise UpstreamConfigConflict('上游配置已被其他进程修改，请刷新页面后重新核对') from exc
     # 保存后立即让 realm 的配置缓存失效：否则 global.enabled / 两个 base 的改动
     # 最长要 10 秒后才生效，用户会以为没保存成功
     _realm.invalidate()
-    result = load_upstream_config()
-    if previous is not None and previous == _settings_except_single_account(cfg):
-        result['_single_account_only'] = True
+    result = load_upstream_config(include_model_prompts=include_model_prompts)
+    # 同一把锁内核对回读结果。文件也可能被其他进程替换，不能把对方的版本当作本次回执。
+    if (include_model_prompts and 'prompt' in patch
+            and result.get('prompt_revision') != _prompt_revision(cfg['prompt'])):
+        raise UpstreamConfigConflict('未能确认本次提示词已保存，请刷新页面后重新核对')
+    if watched and previous == _settings_except_watched(cfg):
+        result['_watched_only'] = True
     return result
 
 

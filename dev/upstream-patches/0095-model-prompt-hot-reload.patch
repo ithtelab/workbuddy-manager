@@ -1,0 +1,471 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index 036be4c..118158c 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -156,7 +156,8 @@ type Config struct {
+ 		Mode string `json:"mode"` // "custom" / "append" / "passthrough"
+ 		// File 提示词文件路径；空 = 中性兜底 prompt.Degraded（issue #498 起不再内置人设）；
+ 		// 路径非空但不可读 → 启动报错（fail fast，避免静默回落到兜底文本）。
+-		File string `json:"file"`
++		File   string       `json:"file"`
++		Models prompt.Rules `json:"models,omitempty"`
+ 	} `json:"prompt"`
+ 
+ 	// PromptText 解析后的系统提示词文本（custom/append 模式使用）。
+@@ -614,6 +615,9 @@ func (c *Config) normalize() error {
+ // prompt.Degraded 中性兜底（issue #498：不再有随二进制分发的人设文本）。
+ // passthrough 模式不加载文本（透传客户端原始 system，文本在降级时用 prompt.Degraded）。
+ func (c *Config) normalizePrompt() error {
++	if err := c.Prompt.Models.Validate(); err != nil {
++		return err
++	}
+ 	switch m := strings.ToLower(strings.TrimSpace(c.Prompt.Mode)); m {
+ 	case "", "passthrough":
+ 		c.Prompt.Mode = "passthrough" // 缺省 passthrough：默认透传客户端原始 system
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 0bdf57f..0c30082 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -16,6 +16,7 @@ import (
+ 
+ 	"workbuddy2api/internal/auth"
+ 	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/prompt"
+ 	"workbuddy2api/internal/redisstore"
+ 	"workbuddy2api/internal/scheduler"
+ 	"workbuddy2api/internal/server"
+@@ -165,8 +166,13 @@ func main() {
+ 	// 上游逐词扩充黑名单时改 config.json 重启即可，不必重编译镜像。
+ 	// 空表 = 只用内置静态表（行为与旧版一致）。
+ 	upstream.ConfigureSanitize(cfg.Features.SanitizeExtraFeatures, cfg.Features.SanitizeExtraRewrites)
+-	// 配置变更时热重载词表（issue #396）：重启会断在途请求，而词表是整体替换语义。
++	var modelRules prompt.ModelRules
++	modelRules.Store(cfg.Prompt.Mode, cfg.PromptText, cfg.Prompt.Models)
+ 	if *cfgPath != "" {
++		stopPromptWatch := make(chan struct{})
++		defer close(stopPromptWatch)
++		go watchPromptConfig(*cfgPath, stopPromptWatch, &modelRules)
++		// 配置变更时热重载词表（issue #396）：重启会断在途请求，而词表是整体替换语义。
+ 		stopSanitizeWatch := make(chan struct{})
+ 		defer close(stopSanitizeWatch)
+ 		go watchSanitizeConfig(*cfgPath, stopSanitizeWatch)
+@@ -282,6 +288,7 @@ func main() {
+ 		CreditFloor:              cfg.Pool.CreditFloor,
+ 		PromptMode:               cfg.Prompt.Mode,
+ 		PromptText:               cfg.PromptText,
++		ModelRules:               &modelRules,
+ 		// global realm 开关（handler 侧第三道闸：modelList 据此决定是否列 global 名单）。
+ 		GlobalEnabled: cfg.Global.Enabled,
+ 		// 模型白名单/黑名单：聊天、模型列表与媒体入口共用同一判定。
+diff --git a/cmd/server/model_prompts_test.go b/cmd/server/model_prompts_test.go
+new file mode 100644
+index 0000000..c136c4f
+--- /dev/null
++++ b/cmd/server/model_prompts_test.go
+@@ -0,0 +1,93 @@
++package main
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"workbuddy2api/internal/prompt"
++)
++
++func TestModelPromptsReload(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "config.json")
++	var rules prompt.ModelRules
++	w := promptWatcher{target: &rules}
++	reload := func(data string, want bool) {
++		t.Helper()
++		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if (w.refresh(path) == nil) != want {
++			t.Fatal("unexpected reload result")
++		}
++	}
++	check := func(model, bare, wantMode, wantText string) {
++		t.Helper()
++		mode, text := rules.Resolve(model, bare, "append", "fallback")
++		if mode != wantMode || text != wantText {
++			t.Fatalf("unexpected prompt for %q: %q %q", model, mode, text)
++		}
++	}
++	reload(`{"prompt":{"models":{"alpha":{"mode":"custom","text":"A"},"global:alpha":{"mode":"passthrough"}}}}`, true)
++	check("global:alpha", "alpha", "passthrough", "")
++	check("cn:alpha", "alpha", "custom", "A")
++	check("beta", "beta", "passthrough", "")
++	reload(`{"prompt":{"models":{"alpha":{"mode":"append","text":" "}}}}`, false)
++	check("alpha", "alpha", "custom", "A")
++	reload(`{"prompt":{"models":{}}}`, true)
++	check("alpha", "alpha", "passthrough", "")
++}
++
++func TestGlobalPromptReload(t *testing.T) {
++	t.Setenv("WB2A_PROMPT_MODE", "")
++	t.Setenv("WB2A_PROMPT_FILE", "")
++	dir := t.TempDir()
++	path, first, second := filepath.Join(dir, "config.json"), filepath.Join(dir, "one.txt"), filepath.Join(dir, "two.txt")
++	var rules prompt.ModelRules
++	w := promptWatcher{target: &rules}
++	write := func(name, text string) {
++		t.Helper()
++		if err := os.WriteFile(name, []byte(text), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	check := func(wantErr bool, mode, text, override string) {
++		t.Helper()
++		if err := w.refresh(path); (err != nil) != wantErr {
++			t.Fatalf("refresh: %v", err)
++		}
++		for _, id := range []string{"other", "model"} {
++			m, s := rules.Resolve(id, id, "append", "start")
++			if id == "model" && override != "" {
++				if m != "custom" || s != override {
++					t.Fatalf("lost override %q %q", m, s)
++				}
++			} else if m != mode || s != text {
++				t.Fatalf("%s got %q %q", id, m, s)
++			}
++		}
++	}
++	write(first, "AAA")
++	write(path, fmt.Sprintf(`{"prompt":{"mode":"append","file":%q,"models":{"model":{"mode":"custom","text":"M"}}}}`, first))
++	check(false, "append", "AAA", "M")
++	check(false, "append", "AAA", "M")
++	write(second, "BBB")
++	if err := os.Rename(second, first); err != nil {
++		t.Fatal(err)
++	}
++	check(false, "append", "BBB", "M")
++	write(path, fmt.Sprintf(`{"prompt":{"mode":"custom","file":%q}}`, second))
++	check(true, "append", "BBB", "M")
++	write(second, "NEW")
++	check(false, "custom", "NEW", "")
++	write(second, "EDITED")
++	check(false, "custom", "EDITED", "")
++	write(path, `{"prompt":`)
++	check(true, "custom", "EDITED", "")
++	if err := os.Remove(second); err != nil {
++		t.Fatal(err)
++	}
++	write(path, `{"prompt":{"mode":"passthrough"}}`)
++	check(false, "passthrough", "", "")
++}
+diff --git a/cmd/server/prompt_reload.go b/cmd/server/prompt_reload.go
+new file mode 100644
+index 0000000..11e7735
+--- /dev/null
++++ b/cmd/server/prompt_reload.go
+@@ -0,0 +1,74 @@
++package main
++
++import (
++	"log"
++	"os"
++	"time"
++
++	"workbuddy2api/internal/prompt"
++)
++
++const promptWatchInterval = 5 * time.Second
++
++// 只监听当前使用的文件。独立于代理表，修改提示词正文不会重建线路连接池。
++type promptWatcher struct {
++	config, file os.FileInfo
++	filePath     string
++	target       *prompt.ModelRules
++}
++
++func samePromptFile(a, b os.FileInfo) bool {
++	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
++}
++
++func (w *promptWatcher) refresh(path string) error {
++	config, err := os.Stat(path)
++	if err != nil {
++		return err
++	}
++	var file os.FileInfo
++	if w.filePath != "" {
++		// 旧文件即使已删除，也允许 config.json 切换到新文件或透传。
++		file, _ = os.Stat(w.filePath)
++	}
++	if samePromptFile(config, w.config) && (w.filePath == "" || samePromptFile(file, w.file)) {
++		return nil
++	}
++	// 沿用启动时的环境变量优先级、模式校验和文件加载。失败不更新
++	// 时间戳，下轮自动重试，即使只是补上了之前缺失的文件。
++	cfg, err := Load(path)
++	if err != nil {
++		return err
++	}
++	nextPath := ""
++	if cfg.Prompt.Mode != "passthrough" {
++		nextPath = cfg.Prompt.File
++	}
++	if nextPath != w.filePath {
++		// 只缓存读取前取得的元数据，首次切换路径后再复核一次。
++		file = nil
++	}
++	w.target.Store(cfg.Prompt.Mode, cfg.PromptText, cfg.Prompt.Models)
++	w.config, w.filePath, w.file = config, nextPath, file
++	log.Printf("系统提示词已热重载：模式=%s，模型规则=%d", cfg.Prompt.Mode, len(cfg.Prompt.Models))
++	return nil
++}
++
++func watchPromptConfig(path string, stop <-chan struct{}, rules *prompt.ModelRules) {
++	w := promptWatcher{target: rules}
++	ticker := time.NewTicker(promptWatchInterval)
++	defer ticker.Stop()
++	failed := false
++	for {
++		select {
++		case <-stop:
++			return
++		case <-ticker.C:
++			err := w.refresh(path)
++			if err != nil && !failed {
++				log.Print("WARN: 系统提示词热重载失败，保留原规则并重试。请检查配置和提示词文件是否可读")
++			}
++			failed = err != nil
++		}
++	}
++}
+diff --git a/internal/prompt/rules.go b/internal/prompt/rules.go
+new file mode 100644
+index 0000000..a02ed08
+--- /dev/null
++++ b/internal/prompt/rules.go
+@@ -0,0 +1,74 @@
++package prompt
++
++import (
++	"fmt"
++	"strings"
++	"sync/atomic"
++	"unicode"
++)
++
++// A missing rule inherits the global prompt. An explicit passthrough opts out.
++type Rule struct {
++	Mode string `json:"mode"`
++	Text string `json:"text,omitempty"`
++}
++
++type Rules map[string]Rule
++
++func (rules Rules) Validate() error {
++	if len(rules) > 256 {
++		return fmt.Errorf("prompt.models: at most 256 rules")
++	}
++	size := 0
++	for id, r := range rules {
++		if len(id) == 0 || len(id) > 256 || strings.ContainsRune(id, 0) || strings.IndexFunc(id, unicode.IsSpace) >= 0 {
++			return fmt.Errorf("prompt.models: invalid model ID")
++		}
++		switch r.Mode {
++		case "passthrough":
++			if r.Text != "" {
++				return fmt.Errorf("prompt.models: passthrough does not take text")
++			}
++		case "append", "custom":
++			if strings.TrimSpace(r.Text) == "" || len(r.Text) > 65536 || strings.ContainsRune(r.Text, 0) {
++				return fmt.Errorf("prompt.models: expected 1..65536 bytes of text")
++			}
++		default:
++			return fmt.Errorf("prompt.models: unsupported mode")
++		}
++		size += len(r.Text)
++	}
++	if size > 1048576 {
++		return fmt.Errorf("prompt.models: total text exceeds 1 MiB")
++	}
++	return nil
++}
++
++// Global and per-model settings are published together. A request resolves
++// once, before retries, even when both settings change in the same save.
++type snapshot struct {
++	global Rule
++	models Rules
++}
++
++type ModelRules struct{ current atomic.Pointer[snapshot] }
++
++func (m *ModelRules) Store(mode, text string, rules Rules) {
++	m.current.Store(&snapshot{global: Rule{Mode: mode, Text: text}, models: rules})
++}
++
++func (m *ModelRules) Resolve(requested, bare, mode, text string) (string, string) {
++	if m != nil {
++		if snapshot := m.current.Load(); snapshot != nil {
++			rule, ok := snapshot.models[requested]
++			if !ok {
++				rule, ok = snapshot.models[bare]
++			}
++			if !ok {
++				rule = snapshot.global
++			}
++			return rule.Mode, rule.Text
++		}
++	}
++	return mode, text
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index a98e056..31aff91 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -58,6 +58,7 @@ type Config struct {
+ 	PromptMode string
+ 	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
+ 	PromptText string
++	ModelRules *prompt.ModelRules
+ 
+ 	// CrossRealm 裸模型跨域负载均衡模式："off"（默认，裸名走 cn）/ "merge"（双域合池）/ "cn_first"（国内优先溢出国际）。
+ 	CrossRealm string
+@@ -827,15 +828,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
+ 	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
+ 	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
++	promptMode, promptText := h.cfg.ModelRules.Resolve(peek.Model, bareModel, h.cfg.PromptMode, h.cfg.PromptText)
+ 	degradedApplied := false
+ 	// 11128 请求级抢救：把 system 文本搬进首条 user 只做一次（搬两次没有意义，
+ 	// 第二次仍被拦说明触发词在 user 侧或请求其它部分）。
+ 	systemMoved := false
+-	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
+-		body = prompt.Rewrite(body, h.cfg.PromptText)
+-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
+-		body = prompt.Append(body, h.cfg.PromptText)
+-	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active() {
++	if promptMode == "custom" && promptText != "" {
++		body = prompt.Rewrite(body, promptText)
++	} else if promptMode == "append" && promptText != "" && !h.degrade.Active() {
++		body = prompt.Append(body, promptText)
++	} else if (promptMode == "passthrough" || promptMode == "append") && h.degrade.Active() {
+ 		body = prompt.Rewrite(body, prompt.Degraded)
+ 		degradedApplied = true
+ 	}
+@@ -1061,7 +1063,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 停止换号，避免同一报文连坐整个账号池。
+ 			if upstream.IsChannelCheck(string(respBody)) {
+ 				if kind == upstream.ErrAccountFault && !systemMoved &&
+-					(h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") {
++					(promptMode == "passthrough" || promptMode == "append") {
+ 					if moved, ok := prompt.MoveSystemToUser(body); ok {
+ 						body = moved
+ 						systemMoved = true
+@@ -1083,7 +1085,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
+ 			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
+ 			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
+-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
++			if kind == upstream.ErrContentBlocked && (promptMode == "passthrough" || promptMode == "append") && !degradedApplied {
+ 				h.degrade.Trigger()
+ 				body = prompt.Rewrite(body, prompt.Degraded)
+ 				degradedApplied = true
+diff --git a/internal/server/model_prompts_test.go b/internal/server/model_prompts_test.go
+new file mode 100644
+index 0000000..a763e6d
+--- /dev/null
++++ b/internal/server/model_prompts_test.go
+@@ -0,0 +1,95 @@
++package server
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/prompt"
++)
++
++func TestModelPromptsOnWire(t *testing.T) {
++	for _, tc := range []struct {
++		mode                   string
++		client, custom, global bool
++	}{
++		{"append", true, true, false}, {"custom", false, true, false},
++		{"passthrough", true, false, false}, {"inherit", true, false, true},
++	} {
++		t.Run(tc.mode, func(t *testing.T) {
++			var rules prompt.ModelRules
++			if tc.mode != "inherit" {
++				r := prompt.Rule{Mode: tc.mode}
++				if tc.custom {
++					r.Text = "MODEL_MARK"
++				}
++				rules.Store("append", "GLOBAL_MARK", prompt.Rules{"glm-5.2": r})
++			}
++			var sent string
++			up := newFakeUpstream(t, func(string) (int, string, bool) { return 400, `{"code":11115,"msg":"prompt is too long"}`, false })
++			orig := up.HTTP.Transport
++			up.HTTP.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
++				buf, err := io.ReadAll(req.Body)
++				if err != nil {
++					return nil, err
++				}
++				sent = string(buf)
++				req.Body = io.NopCloser(strings.NewReader(sent))
++				return orig.RoundTrip(req)
++			})
++			p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "fake", ExpiresAt: 9999999999})
++			h := NewHandler(Config{Pool: p, Upstream: up, ModelRules: &rules, PromptMode: "append", PromptText: "GLOBAL_MARK"})
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"system","content":"CLIENT_MARK"},{"role":"user","content":"USER_MARK"}]}`)))
++			for marker, want := range map[string]bool{"USER_MARK": true, "CLIENT_MARK": tc.client, "MODEL_MARK": tc.custom, "GLOBAL_MARK": tc.global} {
++				if strings.Contains(sent, marker) != want || strings.Count(sent, marker) > 1 {
++					t.Fatalf("%s: got %s, status %d", marker, sent, rec.Code)
++				}
++			}
++		})
++	}
++}
++
++// Reuse the same live handler: changing the default must not fall back to
++// startup data, duplicate a system message, or override a model rule.
++func TestGlobalPromptSwapOnWire(t *testing.T) {
++	var rules prompt.ModelRules
++	var sent string
++	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
++	orig := up.HTTP.Transport
++	up.HTTP.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
++		buf, err := io.ReadAll(req.Body)
++		if err != nil {
++			return nil, err
++		}
++		sent = string(buf)
++		req.Body = io.NopCloser(strings.NewReader(sent))
++		return orig.RoundTrip(req)
++	})
++	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "fake", ExpiresAt: 9999999999})
++	h := NewHandler(Config{Pool: p, Upstream: up, ModelRules: &rules, PromptMode: "append", PromptText: "START_MARK"})
++	for _, mode := range []string{"append", "custom", "passthrough"} {
++		text := "GLOBAL_MARK"
++		if mode == "passthrough" {
++			text = ""
++		}
++		rules.Store(mode, text, prompt.Rules{"deepseek-v4.1-flash": {Mode: "append", Text: "MODEL_MARK"}})
++		for _, model := range []string{"deepseek-v4.1-flash", "cn:deepseek-v4-flash", "cn:glm-5.3-flash"} {
++			rec := httptest.NewRecorder()
++			sent = ""
++			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"system","content":"CLIENT_MARK"},{"role":"user","content":"USER_MARK"}]}`)))
++			if rec.Code != 200 {
++				t.Fatalf("status %d", rec.Code)
++			}
++			special := model == "deepseek-v4.1-flash"
++			for marker, want := range map[string]bool{"CLIENT_MARK": special || mode != "custom", "USER_MARK": true, "START_MARK": false, "MODEL_MARK": special, "GLOBAL_MARK": !special && mode != "passthrough"} {
++				if strings.Contains(sent, marker) != want || strings.Count(sent, marker) > 1 {
++					t.Fatalf("%s %s: %s", mode, model, sent)
++				}
++			}
++		}
++	}
++}

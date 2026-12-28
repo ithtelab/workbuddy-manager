@@ -4,7 +4,7 @@
 
 **腾讯 CodeBuddy 账号池管理控制台 · OpenAI 兼容反代网关**
 
-面向 [`workbuddy2api`](https://github.com/Sliverkiss/workbuddy2api) 的 Web 管理端：扫码纳管、定时签到与保活、密钥分发、IP 与模型白名单、日志与用量统计；上游源码随发布包分发（MIT），迁移见[部署指南](deploy/README.md#〇上游源码从哪来随发布包分发)。
+WorkBuddy Manager 提供扫码纳管、定时签到与保活、密钥分发、IP 与模型白名单、日志与用量统计。本仓库同时维护 Web 管理端和配套的 `workbuddy2api`。上游源码沿用 MIT 许可，随[正式发布包](https://github.com/ithtelab/workbuddy-manager/releases/latest)分发。安装和迁移见[部署指南](deploy/README.md#〇上游源码从哪来随发布包分发)。
 
 ![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
@@ -80,12 +80,14 @@
 - **账号分组** —— 多个账号池分组管理，列表、签到、密钥各自独立
 - **积分与到期** —— 实时余额、按余额分级着色、快过期积分倒计时
 - **保留积分** —— 每个账号可单独设置下限，默认关闭。达到下限时仅接收已确认零倍率的聊天请求。[适用范围与限制](docs/features.md#账号管理)
+- **单账号接单** —— 可让同一版本的会话和模型共用一个账号，查看当前账号、冷却和重新登录提示。默认关闭。[接替条件](docs/features.md#账号管理)
 - **任务记录** —— 签到 / 旅行 / 活跃 / 保活的执行结果与积分流水分页可查
 
 ### 反代网关（对外 `/v1`）
 
 - **OpenAI 兼容** —— 标准 SDK 直连，流式与非流式都支持
 - **Claude Code 网页搜索** —— 支持独立搜索请求、流式结果和分组密钥
+- **[按模型设置系统提示词](docs/model-prompts.md)** —— 按模型选择追加、替换或透传，新请求会自动使用更新后的规则
 - **多密钥分发** —— 每把密钥独立设版本、有效期、IP 数、IP / 模型白名单与额度
 - **模型别名映射** —— 把下游在用的名字映到实际模型，迁移无感
 - **模型中心** —— 账号可用模型单列一页：上下文、最大输出、思考档位
@@ -343,7 +345,7 @@ CI 会构建前端、打包产物、从 CHANGELOG 提取对应版本段落作为
 
 - [**LINUX DO**](https://linux.do) —— 本项目的发布与交流社区
 - [**linux-do/cdk**](https://github.com/linux-do/cdk)（MIT）—— 界面设计令牌与浮动底栏组件来源，本项目 UI 视觉与其保持一致
-- [**Sliverkiss/workbuddy2api**](https://github.com/Sliverkiss/workbuddy2api) —— 底层账号池与 OpenAI 兼容代理（MIT；源码随本项目的发布包分发，版权归原作者）
+- **Sliverkiss/workbuddy2api** —— 底层账号池与 OpenAI 兼容代理的原项目。配套版本保留原作者的 MIT 许可和版权声明，源码随本项目发布包分发。
 - [**lbjlaq/Antigravity-Manager**](https://github.com/lbjlaq/Antigravity-Manager) —— 管理端功能形态参考
 
 ---

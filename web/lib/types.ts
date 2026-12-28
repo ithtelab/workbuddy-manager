@@ -291,6 +291,9 @@ export interface SingleAccountSlot {
 
 export interface UpstreamStatus {
   connected: boolean;
+  /** 仅配套上游提供。加载失败时本轮保留上一份规则。 */
+  prompt_reload?: boolean;
+  prompt_reload_error?: boolean;
   accounts?: Record<string, unknown>[];
   cooling?: number;
   disabled?: number;
@@ -1217,6 +1220,9 @@ export interface UpstreamConfig {
   features?: Record<string, unknown>;
   session_sticky?: Record<string, unknown>;
   prompt?: Record<string, unknown>;
+  /** 仅会话管理员可读。保存时附上开始编辑时的版本，避免整组覆盖他人修改。 */
+  prompt_revision?: string;
+  prompt_invalid?: boolean;
   server?: Record<string, unknown>;
   upstream?: Record<string, unknown>;
   /** 国际版（workbuddy.ai）路由：enabled / chat_base / billing_base */

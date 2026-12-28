@@ -19,6 +19,8 @@ const sources = {
   '@/lib/use-async-data': compile('lib/use-async-data.ts'),
   '@/lib/settings-tabs': compile('lib/settings-tabs.ts'),
   '@/lib/upstream-schedule': compile('lib/upstream-schedule.ts'),
+  '@/lib/model-prompts': compile('lib/model-prompts.ts'),
+  '@/components/settings/ModelPromptRules': compile('components/settings/ModelPromptRules.tsx'),
   '@/components/common/settings/SingleAccountField': compile('components/common/settings/SingleAccountField.tsx'),
   layout: compile('app/(main)/settings/layout.tsx'),
 };
@@ -31,7 +33,7 @@ const connected = {
   },
 };
 
-async function mount(t, pool = {}, admin = true, status = connected) {
+async function mount(t, pool = {}, admin = true, status = connected, config = {}) {
   const dom = new JSDOM('<div id="root"></div>', {pretendToBeVisual: true});
   const globals = {window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true};
   const previous = Object.getOwnPropertyDescriptors(globalThis);
@@ -48,12 +50,16 @@ async function mount(t, pool = {}, admin = true, status = connected) {
   });
 
   const api = {
-    reads: 0, writes: [], events: [], status, config: {available: true, pool},
+    reads: 0, writes: [], events: [], status, config: {available: true, pool, ...config},
     upstream: async () => api.config,
     saveUpstream: async body => {
       api.writes.push(body);
-      api.config = {available: true, pool: {...api.config.pool, ...body.pool}};
-      return api.config;
+      if (body.prompt) {
+        api.config = {...api.config, prompt: {...api.config.prompt, ...body.prompt}, prompt_revision: 'updated'};
+        return api.config;
+      }
+      api.config = {...api.config, pool: {...api.config.pool, ...body.pool}};
+      return {available: true, pool: api.config.pool};
     },
     modelMap: async () => ({}), users: async () => [],
   };
@@ -64,7 +70,7 @@ async function mount(t, pool = {}, admin = true, status = connected) {
     'next/navigation': {usePathname: () => '/settings/upstream'},
     '@/lib/auth-context': {useAuth: () => ({isAdmin: admin})},
     '@/lib/display-prefs': {getExpiryDailyGroup: () => false},
-    '@/lib/i18n/provider': {useI18n: () => ({locale: 'zh-CN', t: tr, tp: tr})},
+    '@/lib/i18n/provider': {useI18n: () => ({locale: 'zh-CN', t: tr, tp: tr}), useT: () => tr},
     '@/lib/i18n': {t: tr, tp: tr},
     '@/lib/toast': {notify},
     '@/lib/api': {
@@ -72,8 +78,10 @@ async function mount(t, pool = {}, admin = true, status = connected) {
       upstreamApi: {status: async () => { api.reads++; return api.status; }, models: async () => ({models: []})},
     },
     '@/components/ui/tabs': {Tabs: ({children}) => children, TabsContent: ({value, children}) => value === 'upstream' && children},
+    '@/components/ui/input': {Input: 'input'},
     '@/components/ui/textarea': {Textarea: 'textarea'},
-    '@/components/ui/button': {Button: ({children, onClick, disabled}) => h('button', {onClick, disabled}, children)},
+    '@/components/ui/button': {Button: ({children, onClick, disabled, 'aria-label': label}) =>
+      h('button', {onClick, disabled, 'aria-label': label}, children)},
     '@/components/ui/switch': {Switch: ({onCheckedChange, ...props}) =>
       h('input', {...props, type: 'checkbox', onChange: event => onCheckedChange(event.target.checked)})},
   };
@@ -104,7 +112,7 @@ async function mount(t, pool = {}, admin = true, status = connected) {
     return {input, write};
   };
   const refresh = () => act(async () => document.dispatchEvent(new window.Event('visibilitychange')));
-  return {api, control, text, click, save, advanced, refresh};
+  return {api, control, text, click, save, advanced, refresh, button};
 }
 
 test('default off, drafts do not poll, structured save sends only changed fields, JSON can disable', async t => {
@@ -198,4 +206,135 @@ test('a stale page or unsupported write never claims success or starts status po
   await save();
   assert.deepEqual(api.events.at(-1), ['err', 'singleAccount.readbackFailed']);
   assert.equal(api.reads, 0);
+});
+
+// 两组设置共用同一个页面，同时编辑时必须保留另一组的草稿与原始版本。
+const original = {
+  prompt_revision: 'initial',
+  prompt: {mode: 'passthrough', models: {example: {mode: 'append', text: 'original'}}},
+};
+const promptCard = () => document.querySelector('[data-setting="prompt"]');
+const ruleText = () => promptCard().querySelector('textarea');
+const editText = (input, text) => act(async () => {
+  Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(input, text);
+  input.dispatchEvent(new window.Event('input', {bubbles: true}));
+});
+
+test('saving either editor preserves other drafts, even when readback omits prompts and refresh fails', async t => {
+  const {api, control, click, save, button} = await mount(t, {}, true, connected, original);
+  api.upstream = async () => { throw Error('offline'); };
+  await editText(ruleText(), 'local draft');
+  await click(control());
+  await save();
+  assert.equal(ruleText().value, 'local draft');
+  assert.equal(control().checked, true);
+  await click(control());
+  await click(button('common.save', promptCard()));
+  assert.deepEqual(api.writes[1], {
+    prompt: {models: {example: {mode: 'append', text: 'local draft'}}},
+    expected_prompt_revision: 'initial',
+  });
+  assert.equal(button('settings.revert', promptCard()), undefined);
+  assert.equal(ruleText().value, 'local draft');
+  assert.equal(control().checked, false);
+  await save();
+  assert.deepEqual(api.writes[2], {pool: {single_account: false}, expected_single_account: true});
+  assert.equal(ruleText().value, 'local draft');
+  await editText(ruleText(), 'next draft');
+  await click(button('common.save', promptCard()));
+  assert.equal(api.writes[3].expected_prompt_revision, 'updated');
+});
+
+test('adding a rule focuses the new ID and deleting the last rule explicitly clears the map', async t => {
+  const {api, click, button} = await mount(t, {}, true, connected, original);
+  await click(button('modelPrompts.add', promptCard()));
+  const rows = promptCard().querySelectorAll('fieldset');
+  assert.equal(rows.length, 2);
+  assert.equal(document.activeElement, rows[1].querySelector('input'));
+  await click(rows[1].querySelector('button[aria-label="modelPrompts.remove"]'));
+  assert.equal(button('settings.revert', promptCard()), undefined);
+  await click(rows[0].querySelector('button[aria-label="modelPrompts.remove"]'));
+  await click(button('common.save', promptCard()));
+  assert.deepEqual(api.writes, [{prompt: {models: {}}, expected_prompt_revision: 'initial'}]);
+  assert.equal(ruleText(), null);
+});
+
+test('409 preserves the draft until explicit revert, then shows new rules', async t => {
+  const {api, click, button} = await mount(t, {}, true, connected, original);
+  await editText(ruleText(), 'unsaved');
+  api.saveUpstream = async body => {
+    api.writes.push(body);
+    api.config = {...original, prompt_revision: 'other', prompt: {models: {example: {mode: 'append', text: 'new'}}}};
+    throw Object.assign(Error('changed'), {response: {status: 409}});
+  };
+  await click(button('common.save', promptCard()));
+  assert.equal(api.writes[0].expected_prompt_revision, 'initial');
+  assert.equal(ruleText().value, 'unsaved');
+  assert.equal(button('common.save', promptCard()).disabled, true);
+  assert.deepEqual(api.events.at(-1), ['err', 'modelPrompts.conflict']);
+  await click(button('settings.revert', promptCard()));
+  assert.equal(ruleText().value, 'new');
+});
+
+test('advanced prompt JSON edits only global fields and honors the original revision', async t => {
+  const {api, click, button, advanced, control, save} = await mount(t, {}, true, connected, original);
+  await advanced();
+  const prompt = document.querySelector('textarea[aria-label="prompt"]');
+  const submit = () => click(button('common.save', prompt.parentElement));
+  assert.deepEqual(JSON.parse(prompt.value), {mode: 'passthrough'});
+  await editText(prompt, '{"models":{}}');
+  await submit();
+  assert.equal(api.writes.length, 0);
+  assert.deepEqual(api.events.at(-1), ['err', 'modelPrompts.globalOnly']);
+  await editText(prompt, '{"mode":"custom","file":"rules.txt"}');
+  await click(control());
+  await save();
+  assert.equal(JSON.parse(prompt.value).file, 'rules.txt');
+  await submit();
+  assert.deepEqual(api.writes[1], {prompt: {mode: 'custom', file: 'rules.txt'}, expected_prompt_revision: 'initial'});
+  assert.equal(ruleText().value, 'original');
+  assert.equal(api.config.prompt.models.example.text, 'original');
+});
+
+test('mismatched prompt readback retains the draft without reporting success', async t => {
+  const {api, click, button} = await mount(t, {}, true, connected, original);
+  api.saveUpstream = async () => ({prompt: {models: {}}, prompt_revision: 'unexpected'});
+  await editText(ruleText(), 'unsaved');
+  await click(button('common.save', promptCard()));
+  assert.equal(ruleText().value, 'unsaved');
+  assert.deepEqual(api.events, [['err', 'modelPrompts.readbackFailed']]);
+});
+
+test('invalid prompts disable only the affected section', async t => {
+  const {api, click, control, button, save} = await mount(t, {}, true, connected,
+    {...original, prompt: {models: {broken: null}}});
+  assert.equal(button('common.save', promptCard()).disabled, true);
+  assert.equal(ruleText(), null);
+  await click(control());
+  await save();
+  assert.deepEqual(api.writes, [{pool: {single_account: true}, expected_single_account: false}]);
+});
+
+test('viewers are never given an editor or prompt text in the advanced pane', async t => {
+  const {advanced} = await mount(t, {}, false, connected, original);
+  assert.equal(ruleText(), null);
+  await advanced();
+  const json = document.querySelector('textarea[aria-label="prompt"]');
+  assert.ok(json.disabled);
+  assert.doesNotMatch(json.value, /models|original/);
+});
+
+test('one status check after saving reports a failed prompt reload', async t => {
+  const {api, click, button} = await mount(t, {}, true, {connected: true, prompt_reload: true, prompt_reload_error: true}, original);
+  const delayed = [];
+  const setTimeout = window.setTimeout.bind(window);
+  window.setTimeout = (fn, ms) => ms === 6000 ? delayed.push(fn) : setTimeout(fn, ms);
+  await editText(ruleText(), 'content');
+  await click(button('common.save', promptCard()));
+  assert.equal(api.reads, 0);
+  assert.equal(delayed.length, 1);
+  await act(async () => delayed.shift()());
+  assert.equal(api.reads, 1);
+  assert.match(promptCard().textContent, /modelPrompts.reloadFailed/);
+  assert.equal(delayed.length, 0);
 });

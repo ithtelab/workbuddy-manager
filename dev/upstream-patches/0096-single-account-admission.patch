@@ -1,8 +1,8 @@
 diff --git a/cmd/server/config.go b/cmd/server/config.go
-index 036be4c057429331a30b8769f343b9f9be1dae58..182fba41178baa99fa59516bf94b9554ddebfde7 100644
+index 118158c3ba3539e87ea4119a3ced8decadf60e0f..0f369315aa8be7d5975fc57da94f5e88460e1441 100644
 --- a/cmd/server/config.go
 +++ b/cmd/server/config.go
-@@ -180,6 +180,7 @@ type Config struct {
+@@ -181,6 +181,7 @@ type Config struct {
  		LargeRequestBudget int `json:"large_request_budget"`
  		// LargeRequestBudgetWindow 预算的滑动窗口，默认 "120s"。
  		LargeRequestBudgetWindow string `json:"large_request_budget_window"`
@@ -10,7 +10,7 @@ index 036be4c057429331a30b8769f343b9f9be1dae58..182fba41178baa99fa59516bf94b9554
  		CrossRealm               string `json:"cross_realm"`          // 跨域负载均衡："off"（默认）/ "merge" / "cn_first"
  		CreditFloor              int64  `json:"credit_floor"`         // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
  		MaxInFlight              int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
-@@ -287,15 +288,26 @@ func Default() *Config {
+@@ -288,15 +289,26 @@ func Default() *Config {
  
  // Load 从文件读，再用 WB2A_* env 覆盖。
  func Load(path string) (*Config, error) {
@@ -43,10 +43,10 @@ index 036be4c057429331a30b8769f343b9f9be1dae58..182fba41178baa99fa59516bf94b9554
  	applyEnv(c)
  	if err := c.normalize(); err != nil {
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index 8430dd9c01dc63701401eff466c02cb8aba20487..cfc34cd6b2b0cd6e445913aa0d9eece979b01520 100644
+index ae2a88a1b5292c71702836c52cc8c83476d92c30..0d3b2ea3b119b50a0e69e8eaa41b0cb5de78be85 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -99,6 +99,8 @@ func main() {
+@@ -100,6 +100,8 @@ func main() {
  	p.SetCreditExhausted(cfg.CreditExhaustedDur) // 积分耗尽后的冷却时长（credit_exhausted，0 = 旧行为）               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
  	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
  	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
@@ -946,10 +946,10 @@ index 2c8dbcdbb3bca9e01384144221dfde56bb5dd074..cece377d10162370b859c9696670c8da
  	}
  	send()
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1728e821e 100644
+index d133af00cf44a3beabc362e8b3b2499835c71f17..4a3a3d398dbb7940332e965843739488e14609fa 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -329,6 +329,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+@@ -330,6 +330,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
  	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
  	writeJSON(w, http.StatusOK, map[string]any{
  		"accounts":       h.cfg.Pool.List(),
@@ -957,7 +957,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  		"total":          total,
  		"healthy":        healthy,
  		"cooling":        cooling,
-@@ -728,6 +729,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -729,6 +730,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
  	// 裸名 → ("cn", 原串)，CN 现状零回归。
  	realm, bareModel, crossMode := h.ResolveEffectiveModel(peek.Model)
@@ -970,7 +970,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  
  	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
  	st := newChatStat(time.Now(), body, peek.Stream)
-@@ -768,7 +775,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -769,7 +776,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  		stickyKey = session.StickyFallbackKey(body)
  	}
  	stickyUID := ""
@@ -979,7 +979,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  		// 传给 ResolveForModel 的是**完整**模型名（peek.Model，含 realm 前缀）。
  		// 粘性命中校验走 injected AvailableForModel 闭包 → 闭包内部 resolveModel 剥前缀
  		// 得 realm+bare，再按 realm 过滤可用集合。若传已剥前缀的 bareModel，闭包对裸名
-@@ -912,9 +919,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -914,9 +921,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  	for i := 0; i < h.cfg.MaxRotate; i++ {
  		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
  		var acct *auth.Auth
@@ -995,7 +995,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
  				unbindSticky()
  			}
-@@ -952,7 +964,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -954,7 +966,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			// 只要另一个 realm 还有账号，全池判据就永远非空，自愈永不触发；而本次请求
  			// 的 realm 池已被负缓存全挡，于是固定 503（换任何模型都一样，逐个被打成
  			// 负缓存）。realm 为空时该变体退化为全池语义，单 realm 部署行为不变。
@@ -1004,7 +1004,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  				if n := h.cfg.Pool.ClearModelBlocks(bareModel); n > 0 {
  					modelBlocksCleared = true
  					tried = map[string]bool{}
-@@ -973,7 +985,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -975,7 +987,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			if stickyUID != "" && acct.UID == stickyUID {
  				unbindSticky()
  			}
@@ -1013,7 +1013,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
  				break
  			}
-@@ -993,7 +1005,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -995,7 +1007,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  					h.cfg.Pool.NoteError(acct.UID)
  				}
  				fail(acct.UID)
@@ -1022,7 +1022,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  					break // ctx 取消：终止轮转（refresh 失败换号退避，WAF P0-2）
  				}
  				continue
-@@ -1007,7 +1019,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1009,7 +1021,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  
  		if !guard.allow(r.Context(), h, acct, bareModel, body) {
  			fail(acct.UID)
@@ -1031,7 +1031,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  				break
  			}
  			i-- // No generation was attempted.
-@@ -1028,7 +1040,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1030,7 +1042,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  		}
  		// 传 r.Context()：客户端断连/请求取消立即中断在途上游调用并释放租约，
  		// 不再让"幽灵请求"占满账号在途名额直到 IdleTimeout。
@@ -1052,7 +1052,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
  		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
  		// 抖动换号分支；防御分支（terr 为 nil 但 status>=400，如 ErrNone 兜底）回落
-@@ -1044,9 +1068,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1046,9 +1070,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			// 上游 client 已打 transport error 日志。
  			st.status = http.StatusServiceUnavailable
  			lastErr = terr
@@ -1072,25 +1072,25 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  				break // ctx 取消：终止轮转（传输层错误换号退避，WAF P0-2）
  			}
  			continue
-@@ -1064,7 +1097,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1066,7 +1099,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			// 请求级抢救（system 文本搬进首条 user），仍被拦就透传原始拒绝并
  			// 停止换号，避免同一报文连坐整个账号池。
  			if upstream.IsChannelCheck(string(respBody)) {
 -				if kind == upstream.ErrAccountFault && !systemMoved &&
 +				if !single && kind == upstream.ErrAccountFault && !systemMoved &&
- 					(h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") {
+ 					(promptMode == "passthrough" || promptMode == "append") {
  					if moved, ok := prompt.MoveSystemToUser(body); ok {
  						body = moved
-@@ -1087,7 +1120,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1089,7 +1122,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
  			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
  			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
--			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
-+			if !single && kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
+-			if kind == upstream.ErrContentBlocked && (promptMode == "passthrough" || promptMode == "append") && !degradedApplied {
++			if !single && kind == upstream.ErrContentBlocked && (promptMode == "passthrough" || promptMode == "append") && !degradedApplied {
  				h.degrade.Trigger()
  				body = prompt.Rewrite(body, prompt.Degraded)
  				degradedApplied = true
-@@ -1234,7 +1267,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1236,7 +1269,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
  				break
  			}
@@ -1099,7 +1099,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  				break // ctx 取消：终止轮转（分类错误换号退避，WAF P0-2）
  			}
  			continue
-@@ -1246,7 +1279,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1248,7 +1281,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
  		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
  		// 大请求同样绑定：轮换关闭时必须让它吃到前缀缓存，否则长上下文每轮都整段重算。
@@ -1108,7 +1108,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  			h.cfg.Session.Bind(stickyKey, acct.UID)
  		}
  		if peek.Stream {
-@@ -1383,6 +1416,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1385,6 +1418,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  			hint = h.hintOf(ue.Kind, earliestRateBody, bareModel, reqHasImage, ue)
  		}
  	}
@@ -1129,7 +1129,7 @@ index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1
  	writeOpenAIErrorHint(w, status, code, msg, hint)
  	st.status = status
  }
-@@ -1858,6 +1905,9 @@ func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm st
+@@ -1860,6 +1907,9 @@ func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm st
  }
  
  func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {

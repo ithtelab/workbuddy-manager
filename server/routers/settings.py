@@ -26,30 +26,74 @@ def _settings_view(result: dict) -> dict:
     return result
 
 
-async def _single_account_reload() -> dict:
-    """只改单账号设置时，配套上游会监听文件。Docker 单文件挂载需重新挂载。"""
+async def _restart_settings() -> dict:
+    """仅 Docker 部署依赖容器控制权限，原生脚本和 systemd 有各自的重启入口。"""
+    if config.WB2API_MODE == 'docker' and not await asyncio.to_thread(updater.can_control_docker):
+        return {
+            'reload_scheduled': False,
+            'reload_hint': (
+                '配置已写入，当前环境无法控制 Docker。请在宿主机重启上游容器。'
+                '使用 Compose 时请按实际服务名执行 docker compose restart <上游服务名>。'
+            ),
+        }
+    if reload.request_restart():
+        return {'reload_scheduled': True}
+    return {'reload_scheduled': False, 'reload_hint': '配置已写入，未能安排自动重载，请手动重启上游服务。'}
+
+
+async def _settings_reload(body: dict, watched_only: bool) -> dict:
+    """同一笔保存只检查一次状态和挂载。旧版全局提示词仍需原有重启流程。"""
+    single = 'single_account' in body.get('pool', {})
+    prompt = body.get('prompt')
+    if not single and prompt is None:
+        return await _restart_settings()
+
     try:
         status = await asyncio.wait_for(wb2api.get_status(), timeout=3)
     except asyncio.TimeoutError:
         status = {}
-    if not status.get('connected'):
-        return {'reload_scheduled': False, 'reload_hint': '配置已保存，暂时无法连接上游。请在恢复后核对单账号状态。'}
-    state = status.get('single_account')
-    if not isinstance(state, dict) or not isinstance(state.get('enabled'), bool):
-        return {'reload_scheduled': False, 'reload_hint': '配置已保存，当前上游未提供单账号状态。请升级配套上游。'}
 
-    # 线路表和该开关共用同一个配置文件，原子替换时的挂载要求相同。
-    result = await reload.proxy_routes_changed()
-    if result.get('reload_hint') == 'manual':
-        result['reload_hint'] = '配置已保存，单文件挂载需要在宿主机重启上游容器才能读取新配置。'
-    elif result.get('reload_hint') == 'unknown':
-        result['reload_hint'] = '配置已保存，无法确认挂载方式。若单账号状态未更新，请检查挂载并重启上游容器。'
+    restart = not watched_only
+    watching = False
+    hints = []
+    if not status.get('connected'):
+        hints.append('暂时无法连接上游，请在恢复后核对运行状态。')
+    else:
+        if single:
+            state = status.get('single_account')
+            if isinstance(state, dict) and isinstance(state.get('enabled'), bool):
+                watching = True
+            else:
+                hints.append('当前上游未提供单账号状态，请升级配套上游。')
+        if prompt is not None:
+            if status.get('prompt_reload') is True:
+                watching = True
+                if status.get('prompt_reload_error') is True:
+                    hints.append('上一次提示词热更新失败，请检查配置及上游提示词文件是否可读。')
+            else:
+                if 'models' in prompt:
+                    hints.append('当前上游不支持按模型设置提示词，请升级配套上游。')
+                if 'mode' in prompt or 'file' in prompt:
+                    restart = True
+    if restart:
+        result = await _restart_settings()
+    elif watching:
+        result = await reload.watched_config_changed()
+        if result.get('reload_hint') == 'manual':
+            result['reload_hint'] = '配置已保存，单文件挂载需要在宿主机重启上游容器才能读取新配置。'
+        elif result.get('reload_hint') == 'unknown':
+            result['reload_hint'] = '配置已保存，无法确认挂载方式。若未生效，请检查挂载并重启上游容器。'
+    else:
+        result = {'reload_scheduled': False}
+    if hints:
+        result['reload_hint'] = result.get('reload_hint', '配置已保存。') + ''.join(hints)
     return result
 
 
 @router.get('/settings/upstream')
-def get_upstream(user: dict = Depends(security.current_user)) -> dict:
-    return _settings_view(wb2api.load_upstream_config())
+def get_upstream(request: Request, user: dict = Depends(security.current_user)) -> dict:
+    session_admin = user.get('role') == 'admin' and getattr(request.state, 'token_id', None) is None
+    return _settings_view(wb2api.load_upstream_config(include_model_prompts=session_admin))
 
 
 @router.post('/settings/upstream')
@@ -58,9 +102,11 @@ async def save_upstream(body: dict, request: Request,
     # 必须是 async：同步路由会被 FastAPI 放进线程池执行，那里没有事件循环，
     # 无法调度后台重载任务（request_restart 将拿不到 running loop）。
     try:
-        result = await asyncio.to_thread(wb2api.save_upstream_config, body)
+        result = await asyncio.to_thread(wb2api.save_upstream_config, body, include_model_prompts=True)
     except (FileNotFoundError, wb2api.UpstreamConfigConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail='上游配置保存失败，请检查目录权限和磁盘空间') from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 改上游配置会影响全部账号行为，且可能写入 device_token/base 等敏感项，必须留痕。
@@ -70,27 +116,15 @@ async def save_upstream(body: dict, request: Request,
     # 审计保留开关的值，不将未识别的标量（例如误填的连接凭据）复制进日志。
     top_keys = ','.join(sorted(
         f'{k}={v}' if isinstance(v, bool) else k
-        for k, v in body.items() if not isinstance(v, dict) and k not in ('listen', 'expected_single_account')
+        for k, v in body.items() if not isinstance(v, dict)
+        and k not in ('listen', 'expected_single_account', 'expected_prompt_revision')
     ))
     single = body.get('pool', {}).get('single_account')
     security.audit(user, 'update_upstream', '',
                    f'段={sections}' + (f'；顶层={top_keys}' if top_keys else '')
                    + (f'；pool.single_account={single}' if isinstance(single, bool) else '')
                    + f'；来源 {client_ip(request)}')
-    if result.pop('_single_account_only', False):
-        result.update(await _single_account_reload())
-        return _settings_view(result)
-    # 只有 Docker 路径才依赖容器控制权限。原生脚本和 systemd 有各自的重启入口。
-    if config.WB2API_MODE == 'docker' and not await asyncio.to_thread(updater.can_control_docker):
-        result['reload_scheduled'] = False
-        result['reload_hint'] = (
-            '配置已写入，当前环境无法控制 Docker。请在宿主机重启上游容器。'
-            '使用 Compose 时请按实际服务名执行 docker compose restart <上游服务名>。'
-        )
-    else:
-        result['reload_scheduled'] = reload.request_restart()
-        if not result['reload_scheduled']:
-            result['reload_hint'] = '配置已写入，未能安排自动重载，请手动重启上游服务。'
+    result.update(await _settings_reload(body, result.pop('_watched_only', False)))
     return _settings_view(result)
 
 
