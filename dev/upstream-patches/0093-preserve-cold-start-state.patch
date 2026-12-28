@@ -1,0 +1,413 @@
+diff --git a/cmd/activity/main.go b/cmd/activity/main.go
+index fa6ac4b..3f6ed06 100644
+--- a/cmd/activity/main.go
++++ b/cmd/activity/main.go
+@@ -72,7 +72,8 @@ func main() {
+ 	}
+ 	log.Printf("activity count=%d", c.Schedule.ActivityReportCount)
+ 
+-	auths, err := auth.LoadDir(c.AuthDir)
++	// 一次性命令无法等待挂载恢复。读取失败时中止，避免覆盖共享状态。
++	auths, err := auth.LoadDirWithReader(c.AuthDir, auth.ReadAuthFile)
+ 	if err != nil {
+ 		log.Fatalf("load auths: %v", err)
+ 	}
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 0bdf57f..8430dd9 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -49,12 +49,6 @@ func main() {
+ 		}
+ 	}
+ 
+-	auths, err := auth.LoadDir(cfg.AuthDir)
+-	if err != nil {
+-		log.Fatalf("load auths: %v", err)
+-	}
+-	log.Printf("loaded %d account(s) from %s", len(auths), cfg.AuthDir)
+-
+ 	// global realm 路由开关（config global.enabled，缺省 true）：注入 auth 包全局闸。
+ 	// Realm()/IsGlobal() 先过此闸——显式 false 时恒 cn（逃生门：纯 CN 锁定的第一道闸）。
+ 	auth.SetGlobalEnabled(cfg.Global.Enabled)
+@@ -67,16 +61,14 @@ func main() {
+ 	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
+ 	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
+ 
+-	p := pool.New(cfg.StateFile)
+-	defer p.Close() // 进程退出前停后台落盘 goroutine + 最后补一次落盘（FIX-4:goroutine 泄漏）
+-	p.SetStore(store)
+-	p.RestoreFromSnapshot() // 择新恢复：Redis 快照比本地新才采用，否则本地优先
+-	p.SyncToDir(auths)      // 与 auths 目录对齐：新账号加入、已删除文件账号剔除（状态保留）
+-
+-	// auths 目录热加载：新增凭证文件自动进池，免去「加完账号手动重启网关」。
+-	// 启动时的 SyncToDir 已建立基线，监听只在后续目录内容变化时触发（见 pool/watch.go）。
+-	stopWatch := p.StartAuthDirWatch(cfg.AuthDir)
++	p, stopWatch, err := pool.NewWatched(cfg.StateFile, cfg.AuthDir, store)
++	if err != nil {
++		log.Fatalf("load auths: %v", err)
++	}
++	defer p.Close()
+ 	defer stopWatch()
++	total, _, _, _, _ := p.CountsDetailed()
++	log.Printf("loaded %d account(s) from %s", total, cfg.AuthDir)
+ 
+ 	// 熔断器 + 在途上限 + 三因子加权调优（从 config 注入，非正值回退默认）。
+ 	p.SetBreaker(cfg.Pool.BreakerThreshold, cfg.BreakerCooldownDur, cfg.BreakerCooldownMaxD)
+diff --git a/internal/pool/cold_start_test.go b/internal/pool/cold_start_test.go
+new file mode 100644
+index 0000000..ce94b2f
+--- /dev/null
++++ b/internal/pool/cold_start_test.go
+@@ -0,0 +1,238 @@
++package pool
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func coldStateFixture(t *testing.T, path string) []byte {
++	t.Helper()
++	sf := stateFile{Accounts: map[string]stateAccount{
++		"cool":    {Credits: 87, CoolKind: CoolHard, Until: time.Now().Add(time.Hour), Reason: "fixture", ErrTotal: 4},
++		"held":    {ManualDisabled: true, ManualReason: "hold"},
++		"removed": {Credits: 97},
++	}}
++	raw, err := json.Marshal(sf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++	return raw
++}
++
++func checkWaitingPool(t *testing.T, p *Pool) {
++	t.Helper()
++	if p.AuthByUID("removed") != nil || len(p.List()) != 0 || len(p.AvailableUIDs()) != 0 || p.PickExcludingForRealm(nil, "", "") != nil {
++		t.Fatal("restored state was exposed without credentials")
++	}
++}
++
++func TestColdStartKeepsStateWithoutCredentials(t *testing.T) {
++	for _, name := range []string{"missing", "unset", "new-missing", "new-unset"} {
++		t.Run(name, func(t *testing.T) {
++			root := t.TempDir()
++			dir := filepath.Join(root, "auths")
++			if name == "unset" || name == "new-unset" {
++				dir = ""
++			}
++			path := filepath.Join(root, "state.json")
++			var before []byte
++			if name == "missing" || name == "unset" {
++				before = coldStateFixture(t, path)
++			}
++			store := &memStore{}
++			p, stop, err := NewWatched(path, dir, store)
++			if err != nil {
++				t.Fatal(err)
++			}
++			checkWaitingPool(t, p)
++			p.Flush()
++			stop()
++			p.Close()
++			raw, err := os.ReadFile(path)
++			if before == nil {
++				if !os.IsNotExist(err) {
++					t.Fatal("missing directory created an empty state file")
++				}
++			} else if err != nil || !bytes.Equal(raw, before) {
++				t.Fatal("missing directory erased or rewrote persisted state")
++			}
++			store.mu.Lock()
++			defer store.mu.Unlock()
++			if len(store.saved) != 0 {
++				t.Fatal("empty pool mirrored to Redis")
++			}
++		})
++	}
++}
++
++func TestColdStartRestoresAfterLateMount(t *testing.T) {
++	for _, name := range []string{"local", "late-state", "redis"} {
++		t.Run(name, func(t *testing.T) {
++			root := t.TempDir()
++			path := filepath.Join(root, "state.json")
++			dir := filepath.Join(root, "auths")
++			store := &memStore{}
++			if name != "late-state" {
++				coldStateFixture(t, path)
++			}
++			if name == "redis" {
++				sf := readInitialState(t, path)
++				account := sf.Accounts["cool"]
++				account.Credits = 181
++				sf.Accounts["cool"] = account
++				store.loadOK = true
++				store.loadData, _ = json.Marshal(snapshot{stateFile: sf, SavedAt: time.Now().Add(time.Hour)})
++			}
++			p, stop, err := newWatched(path, dir, store, 10*time.Millisecond)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer p.Close()
++			defer stop()
++			checkWaitingPool(t, p)
++			p.Flush()
++			if name == "late-state" {
++				coldStateFixture(t, path)
++			}
++			pending := filepath.Join(root, "preparing")
++			if err := os.Mkdir(pending, 0700); err != nil {
++				t.Fatal(err)
++			}
++			writeAuthFile(t, pending, "cool", "one")
++			writeAuthFile(t, pending, "held", "two")
++			if err := os.Rename(pending, dir); err != nil {
++				t.Fatal(err)
++			}
++			deadline := time.Now().Add(3 * time.Second)
++			for p.AuthByUID("cool") == nil {
++				if time.Now().After(deadline) {
++					t.Fatal("watch failed to load late directory")
++				}
++				time.Sleep(5 * time.Millisecond)
++			}
++			if p.AuthByUID("removed") != nil || len(p.List()) != 2 || p.PickExcludingForRealm(nil, "", "") != nil {
++				t.Fatal("stale or frozen account became selectable")
++			}
++			status := statusByUID(t, p, "cool")
++			if !status.Cooling || status.ErrTotal != 4 || !statusByUID(t, p, "held").ManualDisabled {
++				t.Fatal("restored account lost protection or counters")
++			}
++			expected := int64(87)
++			if name == "redis" {
++				expected = 181
++			}
++			if status.Credits != expected {
++				t.Fatalf("got %v credits, want %d", status.Credits, expected)
++			}
++			stop()
++			p.Flush()
++			sf := readInitialState(t, path)
++			if _, ok := sf.Accounts["removed"]; ok || len(sf.Accounts) != 2 {
++				t.Fatal("removed credentials not reconciled")
++			}
++		})
++	}
++}
++
++func TestColdStartHonorsReadableDirectory(t *testing.T) {
++	for _, name := range []string{"empty", "new-empty", "first", "restored", "memory"} {
++		t.Run(name, func(t *testing.T) {
++			root := t.TempDir()
++			path := filepath.Join(root, "state.json")
++			if name == "empty" || name == "restored" {
++				coldStateFixture(t, path)
++			}
++			if name != "empty" && name != "new-empty" {
++				writeAuthFile(t, root, "cool", "one")
++			}
++			if name == "memory" {
++				path = ""
++			}
++			p, stop, err := NewWatched(path, root, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer p.Close()
++			defer stop()
++			if name == "new-empty" {
++				checkWaitingPool(t, p)
++				if _, err := os.Stat(path); !os.IsNotExist(err) {
++					t.Fatal("unused pool created state")
++				}
++				return
++			}
++			if name == "empty" {
++				checkWaitingPool(t, p)
++				if len(readInitialState(t, path).Accounts) != 0 {
++					t.Fatal("real empty directory must clear stale state")
++				}
++				return
++			}
++			if a := p.AuthByUID("cool"); a == nil || a.AccessToken != "tok-cool" {
++				t.Fatal("valid credentials not loaded synchronously")
++			}
++			if statusByUID(t, p, "cool").Cooling != (name == "restored") {
++				t.Fatal("unexpected initial protection")
++			}
++			if name != "memory" && len(readInitialState(t, path).Accounts) != 1 {
++				t.Fatal("first local snapshot missing")
++			}
++		})
++	}
++}
++
++func TestColdStartRejectsNonDirectory(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "not-a-directory")
++	if err := os.WriteFile(path, []byte("not a dir"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if p, stop, err := NewWatched("", path, nil); err == nil {
++		stop()
++		p.Close()
++		t.Fatal("invalid configuration was treated as a missing directory")
++	}
++}
++
++type interruptedColdStore struct {
++	memStore
++	onLoad func()
++}
++
++func (s *interruptedColdStore) LoadState() ([]byte, bool) {
++	s.onLoad()
++	return nil, false
++}
++
++func TestColdStartRechecksMountAfterSnapshot(t *testing.T) {
++	root := t.TempDir()
++	dir := filepath.Join(root, "auths")
++	path := filepath.Join(root, "state.json")
++	before := coldStateFixture(t, path)
++	if err := os.Mkdir(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	writeAuthFile(t, dir, "removed", "fixture")
++	store := &interruptedColdStore{onLoad: func() {
++		if err := os.Rename(dir, filepath.Join(root, "disconnected")); err != nil {
++			t.Error(err)
++		}
++	}}
++	p, stop, err := NewWatched(path, dir, store)
++	if err != nil {
++		t.Fatal(err)
++	}
++	stop()
++	defer p.Close()
++	checkWaitingPool(t, p)
++	p.Flush()
++	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, before) {
++		t.Fatal("lost mount damaged existing state")
++	}
++}
+diff --git a/internal/pool/watch.go b/internal/pool/watch.go
+index b394f55..a8944dc 100644
+--- a/internal/pool/watch.go
++++ b/internal/pool/watch.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"hash"
+ 	"log"
++	"os"
+ 	"path/filepath"
+ 	"sync"
+ 	"time"
+@@ -15,6 +16,31 @@ import (
+ 	"workbuddy2api/internal/auth"
+ )
+ 
++// NewWatched 创建服务端账号池。仅在目录首次完整可读时恢复状态，
++// 防止尚未挂载的目录被当成空目录并清除冷却或手动停用记录。
++func NewWatched(stateFp, dir string, store StoreSnapshotter) (*Pool, func(), error) {
++	return newWatched(stateFp, dir, store, 5*time.Second)
++}
++
++func newWatched(stateFp, dir string, store StoreSnapshotter, interval time.Duration) (*Pool, func(), error) {
++	if dir != "" {
++		if _, err := auth.LoadAuthFilesStrict(dir); err != nil {
++			// Windows 对普通文件调用 ReadDir 可能也会报告路径不存在。
++			if _, statErr := os.Stat(dir); !os.IsNotExist(err) || !os.IsNotExist(statErr) {
++				return nil, nil, err
++			}
++		}
++	}
++	p := New("")
++	p.stateFp = stateFp
++	p.SetStore(store)
++	if stateFp != "" {
++		p.startFlusher()
++	}
++	state := authWatch{restore: stateFp != ""}
++	return p, state.start(p, dir, interval), nil
++}
++
+ // StartAuthDirWatch 在接收请求前再同步一次，覆盖首次加载与开始监听之间的写入。
+ // 目录暂时不可读时保留已有池并重试。停止函数可重复调用，返回后不再更新池。
+ func (p *Pool) StartAuthDirWatch(dir string) func() {
+@@ -22,11 +48,14 @@ func (p *Pool) StartAuthDirWatch(dir string) func() {
+ }
+ 
+ func (p *Pool) startAuthDirWatch(dir string, watchInterval time.Duration) func() {
++	return (&authWatch{}).start(p, dir, watchInterval)
++}
++
++func (state *authWatch) start(p *Pool, dir string, watchInterval time.Duration) func() {
+ 	if dir == "" {
+ 		log.Printf("[watch] auths 目录未配置，跳过热加载监听")
+ 		return func() {}
+ 	}
+-	var state authWatch
+ 	state.poll(p, dir)
+ 	log.Printf("[watch] auths 目录监听已启用（每 %s 检查一次）", watchInterval)
+ 
+@@ -53,17 +82,22 @@ func (p *Pool) startAuthDirWatch(dir string, watchInterval time.Duration) func()
+ type authWatch struct {
+ 	last          string
+ 	ready, failed bool
++	restore       bool
+ }
+ 
+ func (s *authWatch) poll(p *Pool, dir string) {
+ 	// 未变化时只计算指纹，不重新解析或替换池里的凭证。
+ 	var fp string
+ 	ok := true
+-	if s.ready {
++	if s.ready || s.restore {
+ 		fp, ok = dirFingerprint(dir)
+ 	}
+ 	if ok && (!s.ready || s.last != fp) {
+-		fp, ok = p.reloadAuthDir(dir)
++		if !s.ready && s.restore {
++			fp, ok = p.restoreAuthDir(dir)
++		} else {
++			fp, ok = p.reloadAuthDir(dir)
++		}
+ 	}
+ 	if !ok {
+ 		if !s.failed {
+@@ -78,6 +112,28 @@ func (s *authWatch) poll(p *Pool, dir string) {
+ 	s.last, s.ready, s.failed = fp, true, false
+ }
+ 
++// 在独立的临时池中恢复状态，避免把只有 UID 的占位条目交给选号或定时任务。
++// 目录重新核对成功才整体移交。读取磁盘和 Redis 时不持有服务池的锁。
++func (p *Pool) restoreAuthDir(dir string) (string, bool) {
++	p.mu.RLock()
++	pending := &Pool{stateFp: p.stateFp, store: p.store, byUID: make(map[string]*entry)}
++	p.mu.RUnlock()
++	pending.load()
++	pending.RestoreFromSnapshot()
++	fp, ok := pending.reloadAuthDir(dir)
++	if !ok {
++		return "", false
++	}
++	p.mu.Lock()
++	p.byUID = pending.byUID
++	p.persistFails = pending.persistFails
++	if pending.dirty.Load() {
++		p.dirty.Store(true)
++	}
++	p.mu.Unlock()
++	return fp, true
++}
++
+ // reloadAuthDir 只提交完整读取、核对过的快照。读取期间可能发生停用、
+ // 凭证更新或首次补写 realm。变化时重读一次，持续变化则留待下一轮。
+ func (p *Pool) reloadAuthDir(dir string) (string, bool) {

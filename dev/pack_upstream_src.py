@@ -78,7 +78,13 @@ def _lf_text(raw: bytes) -> bytes:
 
 def _iter_files(root: Path) -> list[Path]:
     out: list[Path] = []
-    for p in sorted(root.rglob('*')):
+    # v2.13.2 在 Windows 按路径分量忽略大小写排序。显式保留该顺序，
+    # 让 Linux 的回归检查和本机打包得到同一个 .upstream-id。
+    def order(path: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        parts = path.relative_to(root).parts
+        return tuple(part.lower() for part in parts), parts
+
+    for p in sorted(root.rglob('*'), key=order):
         if not p.is_file():
             continue
         rel = p.relative_to(root)

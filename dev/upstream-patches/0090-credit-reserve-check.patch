@@ -1,0 +1,816 @@
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index d93d773..cac9190 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -914,6 +914,11 @@ type Client struct {
+ 	GlobalEnabled bool
+ }
+ 
++const (
++	defaultChatBaseCN    = "https://copilot.tencent.com"
++	defaultBillingBaseCN = "https://www.codebuddy.cn"
++)
++
+ // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：禁 h2 /
+ // TLS 握手超时 / 短 keepalive 探测，参数见 transport.go）。
+ func New() *Client {
+@@ -923,8 +928,8 @@ func New() *Client {
+ 		ChatHTTP:             &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+ 		SanitizeFingerprints: true,
+ 		GzipBody:             true,
+-		ChatBaseCN:           "https://copilot.tencent.com",
+-		BillingBaseCN:        "https://www.codebuddy.cn",
++		ChatBaseCN:           defaultChatBaseCN,
++		BillingBaseCN:        defaultBillingBaseCN,
+ 	}
+ }
+ 
+@@ -2072,16 +2077,9 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
+ 	return out, nil
+ }
+ 
+-// fetchV3Models 单路探测 /v3/config（CN/global 双域通用，按 chatBase 切 base）。
+-// 解析口径与 parseGlobalModelNames 对象形态一致（data.models[].id 优先、disabled 剔除、
+-// 全字段落 ModelInfo）；v3 独有的 contextWindow/agent modelTags 额外字段自然忽略。
+-// CN 侧不按 agents[cli] 过滤（与 global 探测口径一致：v3 面取全量 models）——
+-// 实测 CN v3 51 模型含大量非 cli 面模型，cli 过滤后与 console 口径才有可比性；
+-// 但 mergeModelInfos 以 enterprise（已 cli 过滤）为 secondary 补缺，v3 全量条目中
+-// 只有企业端点缺失的 id 会进并集，实际生效口径仍是「cli 面并集」。
+-func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
++func (c *Client) newV3Request(ctx context.Context, a *auth.Auth) (*http.Request, error) {
+ 	url := c.chatBase(a) + v3ConfigPath
+-	req, err := http.NewRequest(http.MethodGet, url, nil)
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -2093,6 +2091,21 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+ 		req.Header.Set("User-Agent", c.legacyCLIUA(a))
+ 	}
+ 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
++	return req, nil
++}
++
++// fetchV3Models 单路探测 /v3/config（CN/global 双域通用，按 chatBase 切 base）。
++// 解析口径与 parseGlobalModelNames 对象形态一致（data.models[].id 优先、disabled 剔除、
++// 全字段落 ModelInfo）；v3 独有的 contextWindow/agent modelTags 额外字段自然忽略。
++// CN 侧不按 agents[cli] 过滤（与 global 探测口径一致：v3 面取全量 models）——
++// 实测 CN v3 51 模型含大量非 cli 面模型，cli 过滤后与 console 口径才有可比性；
++// 但 mergeModelInfos 以 enterprise（已 cli 过滤）为 secondary 补缺，v3 全量条目中
++// 只有企业端点缺失的 id 会进并集，实际生效口径仍是「cli 面并集」。
++func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
++	req, err := c.newV3Request(context.Background(), a)
++	if err != nil {
++		return nil, err
++	}
+ 	resp, err := c.HTTP.Do(req)
+ 	if err != nil {
+ 		return nil, err
+@@ -2245,13 +2258,9 @@ type userResourceResp struct {
+ 	} `json:"Response"`
+ }
+ 
+-// getUserResourceBody 发 get-user-resource 请求并解析响应（两消费方共享：请求体构造
+-// 与解析逻辑原本 100% 重复）。realm 感知继承 billingMeterPaths：global 账号打
+-// workbuddy.ai /billing/meter/*（404 fallback /v2），CN 账号维持
+-// /v2/billing/meter/get-user-resource（现状逐字，零回归）。
+-func (c *Client) getUserResourceBody(a *auth.Auth) (*userResourceResp, error) {
++func userResourceRequestBody() map[string]any {
+ 	now := time.Now()
+-	body := map[string]any{
++	return map[string]any{
+ 		"PageNumber":               1,
+ 		"PageSize":                 100,
+ 		"ProductCode":              "p_tcaca",
+@@ -2259,6 +2268,14 @@ func (c *Client) getUserResourceBody(a *auth.Auth) (*userResourceResp, error) {
+ 		"PackageEndTimeRangeBegin": now.Format(packageEndLayout),
+ 		"PackageEndTimeRangeEnd":   now.Add(365 * 101 * 24 * time.Hour).Format(packageEndLayout),
+ 	}
++}
++
++// getUserResourceBody 发 get-user-resource 请求并解析响应（两消费方共享：请求体构造
++// 与解析逻辑原本 100% 重复）。realm 感知继承 billingMeterPaths：global 账号打
++// workbuddy.ai /billing/meter/*（404 fallback /v2），CN 账号维持
++// /v2/billing/meter/get-user-resource（现状逐字，零回归）。
++func (c *Client) getUserResourceBody(a *auth.Auth) (*userResourceResp, error) {
++	body := userResourceRequestBody()
+ 	data, err := c.billingMeterJSON(a, c.billingMeterPaths(a), http.MethodPost, body)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/internal/upstream/credit_reserve.go b/internal/upstream/credit_reserve.go
+new file mode 100644
+index 0000000..e11e8d9
+--- /dev/null
++++ b/internal/upstream/credit_reserve.go
+@@ -0,0 +1,337 @@
++package upstream
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"math"
++	"net/http"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++	"unicode/utf8"
++
++	"workbuddy2api/internal/auth"
++)
++
++const (
++	reserveEnterprisePath = "/v2/billing/meter/get-enterprise-user-usage"
++	reserveScale          = 1_000_000
++	reserveMaxBody        = 1 << 20
++)
++
++var (
++	errReserveUnknown = errors.New("credit reserve could not be verified")
++	zeroMultiplier    = regexp.MustCompile(`^x0(?:\.0+)?$`)
++)
++
++// CheckCreditReserve 只读的请求前准入。floor 是整数积分；空 chatModel 表示
++// 搜索、媒体等不能按聊天目录判价的请求。余额未知时连免费例外也不放行。
++// 这是一次实时快照，不预计本次消费，也不修改选号权重、冷却或缓存。
++func (c *Client) CheckCreditReserve(ctx context.Context, a *auth.Auth, floor int64, chatModel string) (ok bool, err error) {
++	if floor <= 0 {
++		return true, nil
++	}
++	if err := ctx.Err(); err != nil {
++		return false, err
++	}
++	if c == nil || a == nil {
++		return false, errReserveUnknown
++	}
++	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
++	defer cancel()
++
++	token, domain, realm := a.AccessTokenValue(), a.DomainValue(), a.Realm()
++	enterprise := a.EnterpriseID != ""
++	// 保底只信任当前账号的官方域。global 对话声明 X-No-Enterprise-Id，
++	// 企业账单无法证明它实际使用的额度；也不能把 global 凭证送到 CN。
++	billing, chat := defaultBillingBaseCN, defaultChatBaseCN
++	if realm == "global" {
++		if enterprise {
++			return false, errReserveUnknown
++		}
++		billing, chat = defaultGlobalBase, defaultGlobalBase
++	}
++	if strings.TrimSpace(token) == "" || strings.TrimSpace(a.EnterpriseID) != a.EnterpriseID ||
++		(strings.Contains(domain, "://") && strings.TrimRight(domain, "/") != chat) ||
++		realm != auth.ResolveRealm(a.RealmStored(), domain) || c.billingBase(a) != billing || c.chatBase(a) != chat {
++		return false, errReserveUnknown
++	}
++	// 保活可能在两个请求之间刷新 token / domain。决策不得跨凭据或跨域。
++	current := func() bool {
++		return a.AccessTokenValue() == token && a.DomainValue() == domain && a.Realm() == realm
++	}
++	defer func() {
++		if ctx.Err() != nil {
++			ok, err = false, ctx.Err()
++		} else if !current() {
++			ok, err = false, errReserveUnknown
++		}
++	}()
++
++	base, err := c.clientFor(a, false)
++	if err != nil {
++		return false, errReserveUnknown
++	}
++	client := &http.Client{
++		Transport: base.Transport, Timeout: base.Timeout,
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++	paths, payload := c.billingMeterPaths(a), userResourceRequestBody()
++	if enterprise {
++		paths, payload = []string{reserveEnterprisePath}, map[string]any{}
++	}
++	body, err := json.Marshal(payload)
++	if err != nil {
++		return false, errReserveUnknown
++	}
++	var data json.RawMessage
++	for i, path := range paths {
++		req, err := http.NewRequestWithContext(ctx, http.MethodPost, billing+path, bytes.NewReader(body))
++		if err != nil {
++			return false, errReserveUnknown
++		}
++		c.BillingHeaders(req, a)
++		if !current() || req.Header.Get("Authorization") != "Bearer "+token {
++			return false, errReserveUnknown
++		}
++		var status int
++		data, status, err = readReserveData(client, req)
++		if status == http.StatusNotFound && i+1 < len(paths) {
++			continue
++		}
++		if err != nil {
++			return false, err
++		}
++		break
++	}
++	remain, err := reserveBalance(data, enterprise)
++	if err != nil {
++		return false, err
++	}
++	if floor <= math.MaxInt64/reserveScale && remain > floor*reserveScale {
++		return true, nil
++	}
++	if chatModel == "" || strings.TrimSpace(chatModel) != chatModel {
++		return false, nil
++	}
++
++	// 只认本次 /v3/config 的唯一精确 ID。副目录可能同 ID 不同价格；
++	// FetchModels 还会回退、合并、写缓存，不能用于这个判定。
++	req, err := c.newV3Request(ctx, a)
++	if err != nil || req.URL.String() != chat+v3ConfigPath || !current() ||
++		req.Header.Get("Authorization") != "Bearer "+token {
++		return false, errReserveUnknown
++	}
++	if enterprise {
++		req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
++		req.Header.Set("X-Tenant-Id", a.EnterpriseID)
++	}
++	data, _, err = readReserveData(client, req)
++	if err != nil {
++		return false, err
++	}
++	return reserveFreeChat(data, chatModel)
++}
++
++func reserveFreeChat(data json.RawMessage, chatModel string) (bool, error) {
++	var catalog struct{ Models []dynModelEntry }
++	if json.Unmarshal(data, &catalog) != nil || len(catalog.Models) == 0 {
++		return false, errReserveUnknown
++	}
++	found := false
++	for _, m := range catalog.Models {
++		if m.ID != chatModel {
++			continue
++		}
++		if found || m.Disabled || m.MaxOutputTokens < 0 || nonChatModel(m.ID, m.MaxOutputTokens, m.Tags) ||
++			!zeroMultiplier.MatchString(m.Credits) {
++			return false, nil
++		}
++		found = true
++	}
++	return found, nil
++}
++
++// 不能复用 doJSON 的宽松默认 code=0 或含响应片段的错误。总超时覆盖
++// 404 重试与后续目录查询；对解压后的正文额外读 1 字节，拒绝截断。
++func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, int, error) {
++	if req.Context().Err() != nil {
++		return nil, 0, req.Context().Err()
++	}
++	req.Header.Set("Cache-Control", "no-cache, no-store")
++	resp, err := client.Do(req)
++	if err != nil {
++		return nil, 0, errReserveUnknown
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return nil, resp.StatusCode, errReserveUnknown
++	}
++	if age := resp.Header.Get("Age"); age != "" && age != "0" {
++		return nil, 0, errReserveUnknown
++	}
++	raw, err := io.ReadAll(io.LimitReader(resp.Body, reserveMaxBody+1))
++	var envelope struct {
++		Code *int
++		Data json.RawMessage
++	}
++	if err != nil || len(raw) > reserveMaxBody || req.Context().Err() != nil ||
++		json.Unmarshal(raw, &envelope) != nil || envelope.Code == nil || *envelope.Code != 0 ||
++		len(envelope.Data) == 0 || !utf8.Valid(raw) || !reserveValidFields(req.Context(), raw) {
++		return nil, 0, errReserveUnknown
++	}
++	return envelope.Data, resp.StatusCode, nil
++}
++
++// encoding/json 会合并重复键，可能把付费条目覆盖为免费，或混合两份账单。
++// null 对字符串、bool 等字段也会静默保留零值。按结构逐层检查，显式限制深度。
++func reserveValidFields(ctx context.Context, raw []byte) bool {
++	dec := json.NewDecoder(bytes.NewReader(raw))
++	dec.UseNumber()
++	var visit func(int, string) bool
++	visit = func(depth int, field string) bool {
++		if depth > 48 || ctx.Err() != nil {
++			return false
++		}
++		t, err := dec.Token()
++		if err != nil {
++			return false
++		}
++		if t == nil {
++			switch field {
++			case "CAPACITYUNIT", "ORIGINUNIT", "CYCLEENDTIME", "TOTALCOUNT", "DISABLED", "TAGS", "MAXOUTPUTTOKENS":
++				return false
++			}
++		}
++		if t != json.Delim('{') && t != json.Delim('[') {
++			return true
++		}
++		keys := make(map[string]bool)
++		for dec.More() {
++			var key string
++			if t == json.Delim('{') {
++				k, err := dec.Token()
++				name, ok := k.(string)
++				if err != nil || !ok {
++					return false
++				}
++				key = strings.ToUpper(name)
++				if keys[key] {
++					return false
++				}
++				keys[key] = true
++			}
++			if !visit(depth+1, key) {
++				return false
++			}
++		}
++		_, err = dec.Token()
++		return err == nil
++	}
++	return visit(0, "")
++}
++
++// 整数保底与小数账单用相同的百万分之一积分比较。区别缺省、null、
++// 明确 0；不接收字符串、负值、指数、超出精度或溢出的数字。
++type reserveAmount struct {
++	units int64
++	set   bool
++}
++
++func (v *reserveAmount) UnmarshalJSON(raw []byte) error {
++	if len(raw) == 0 || len(raw) > 32 || raw[0] < '0' || raw[0] > '9' {
++		return errReserveUnknown
++	}
++	whole, fraction, _ := strings.Cut(string(raw), ".")
++	fraction = strings.TrimRight(fraction, "0")
++	if len(fraction) > 6 {
++		return errReserveUnknown
++	}
++	units, err := strconv.ParseInt(whole+fraction+"000000"[len(fraction):], 10, 64)
++	if err != nil {
++		return errReserveUnknown
++	}
++	v.units, v.set = units, true
++	return nil
++}
++
++func reserveBalance(data json.RawMessage, enterprise bool) (int64, error) {
++	now := time.Now()
++	active := func(end string) bool {
++		if end == "" {
++			return true
++		}
++		at, err := time.ParseInLocation(packageEndLayout, strings.Replace(end, "T", " ", 1), softRateResetLoc)
++		return err == nil && at.After(now)
++	}
++	if enterprise {
++		// 企业专用接口的 credit 是本周期已用，limitNum 是分配额度。
++		// 不限量(-1)与未知的响应均不构成可核验的数值余额。
++		var e struct {
++			LimitNum, Credit reserveAmount
++			CycleEndTime     string
++		}
++		if json.Unmarshal(data, &e) != nil || !e.LimitNum.set || !e.Credit.set ||
++			e.Credit.units > e.LimitNum.units || !active(e.CycleEndTime) {
++			return 0, errReserveUnknown
++		}
++		return e.LimitNum.units - e.Credit.units, nil
++	}
++	var resource struct {
++		Response struct {
++			Error json.RawMessage
++			Data  struct {
++				TotalCount *int
++				Accounts   []struct {
++					CapacityUnit, OriginUnit, CycleEndTime                    string
++					CapacitySize, CapacityUsed, CapacityRemain                reserveAmount
++					CycleCapacitySize, CycleCapacityUsed, CycleCapacityRemain reserveAmount
++				}
++			}
++		}
++	}
++	if json.Unmarshal(data, &resource) != nil || resource.Response.Error != nil {
++		return 0, errReserveUnknown
++	}
++	page := resource.Response.Data
++	if len(page.Accounts) > 100 || (page.TotalCount != nil && *page.TotalCount != len(page.Accounts)) {
++		return 0, errReserveUnknown
++	}
++	var total int64
++	found := false
++	for _, item := range page.Accounts {
++		if !isCreditPackage(item.CapacityUnit, item.OriginUnit) {
++			continue
++		}
++		if !isCreditPackage("", item.OriginUnit) {
++			return 0, errReserveUnknown
++		}
++		size, used, remain := item.CapacitySize.units, item.CapacityUsed.units, item.CapacityRemain
++		if item.CycleCapacitySize.units > 0 {
++			size, used, remain = item.CycleCapacitySize.units, item.CycleCapacityUsed.units, item.CycleCapacityRemain
++		} else if item.CycleCapacityRemain.units > 0 || item.CycleCapacityUsed.units > 0 {
++			return 0, errReserveUnknown
++		}
++		if !remain.set || (size > 0 && (used > size || remain.units > size)) || !active(item.CycleEndTime) {
++			return 0, errReserveUnknown
++		}
++		// 周期包与普通包都取保守值 min(remain, size-used)，复用既有口径。
++		r, _, _ := packageRemainUsed(respAccount{
++			CycleCapacitySize: size, CycleCapacityUsed: used, CycleCapacityRemain: remain.units,
++			CapacityRemain: remain.units,
++		})
++		if r > math.MaxInt64-total {
++			return 0, errReserveUnknown
++		}
++		total += r
++		found = true
++	}
++	if !found {
++		return 0, errReserveUnknown
++	}
++	return total, nil
++}
+diff --git a/internal/upstream/credit_reserve_test.go b/internal/upstream/credit_reserve_test.go
+new file mode 100644
+index 0000000..4f0698e
+--- /dev/null
++++ b/internal/upstream/credit_reserve_test.go
+@@ -0,0 +1,368 @@
++package upstream
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"math"
++	"net/http"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// All checks use an in-memory RoundTripper, including tests for the official
++// host allowlist. An accidental redirect or an extra lookup fails the test.
++func reserveTestClient(rt rtFunc) *Client {
++	c := New()
++	c.GlobalEnabled = true
++	c.HTTP.Transport = rt
++	return c
++}
++
++func reservePackages(rows string) string {
++	return `{"code":0,"data":{"Response":{"Data":{"Accounts":[` + rows + `]}}}}`
++}
++
++func reserveModels(rows string) string {
++	return `{"code":0,"data":{"models":[` + rows + `]}}`
++}
++
++func TestCreditReserveDisabledAndUntrusted(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	c := reserveTestClient(func(*http.Request) (*http.Response, error) {
++		t.Fatal("disabled, canceled or untrusted check sent a request")
++		return nil, nil
++	})
++	for _, floor := range []int64{0, -1} {
++		if ok, err := c.CheckCreditReserve(ctx, nil, floor, ""); !ok || err != nil {
++			t.Errorf("floor %d got %t %v", floor, ok, err)
++		}
++	}
++	a := &auth.Auth{AccessToken: "test-token", UID: "test-account"}
++	if ok, err := c.CheckCreditReserve(ctx, a, 1, "m"); ok || !errors.Is(err, context.Canceled) {
++		t.Fatalf("canceled got %t %v", ok, err)
++	}
++	for _, account := range []*auth.Auth{
++		nil, {}, {AccessToken: " "}, {AccessToken: "test", EnterpriseID: " "},
++		{AccessToken: "test", EnterpriseID: "team", Domain: "www.workbuddy.ai"},
++		{AccessToken: "test", Domain: "https://elsewhere.invalid"},
++		{AccessToken: "test", ProxyName: "missing-proxy-for-reserve-test"},
++	} {
++		if ok, err := c.CheckCreditReserve(context.Background(), account, 1, "m"); ok || err == nil {
++			t.Error("accepted missing credential, mismatched realm or route")
++		}
++	}
++	c.BillingBaseCN = "https://www.codebuddy.cn@elsewhere.invalid"
++	if ok, err := c.CheckCreditReserve(context.Background(), a, 1, ""); ok || err == nil {
++		t.Error("untrusted billing base accepted")
++	}
++	a.Domain = "www.workbuddy.ai"
++	c.ChatBaseGlobal = "https://www.workbuddy.ai.elsewhere.invalid"
++	if ok, err := c.CheckCreditReserve(context.Background(), a, 1, "m"); ok || err == nil {
++		t.Error("untrusted catalog base accepted")
++	}
++}
++
++func TestCreditReservePersonal(t *testing.T) {
++	const floor int64 = 50
++	for _, tt := range []struct {
++		name, rows     string
++		allow, unknown bool
++	}{
++		{"strictly above", `{"CapacityRemain":50.000001}`, true, false},
++		{"equal", `{"CapacityRemain":50}`, false, false},
++		{"explicit zero", `{"CapacityRemain":0}`, false, false},
++		{"sum exactly", `{"CapacityRemain":49.7},{"CapacityRemain":0.1},{"CapacityRemain":0.2}`, false, false},
++		{"credits only", `{"CapacityUnit":"point","CapacityRemain":15000},{"OriginUnit":"credit","CapacityRemain":10}`, false, false},
++		{"cycle wins", `{"CapacityRemain":2000,"CycleCapacitySize":100,"CycleCapacityRemain":50}`, false, false},
++		{"used correction", `{"CycleCapacitySize":100,"CycleCapacityRemain":99,"CycleCapacityUsed":50}`, false, false},
++		{"sum", `{"CapacityRemain":45},{"CycleCapacitySize":100,"CycleCapacityRemain":65,"CycleCapacityUsed":94}`, true, false},
++		{"empty", "", false, true},
++		{"unit conflict", `{"CapacityUnit":"credits","OriginUnit":"point","CapacityRemain":250}`, false, true},
++		{"null unit", `{"CapacityUnit":null,"CapacityRemain":500}`, false, true},
++		{"point only", `{"CapacityUnit":"point","CapacityRemain":900}`, false, true},
++		{"missing one", `{"CapacityRemain":200},{}`, false, true},
++		{"missing cycle", `{"CycleCapacitySize":100,"CapacityRemain":100}`, false, true},
++		{"negative", `{"CapacityRemain":-10},{"CapacityRemain":200}`, false, true},
++		{"null size", `{"CycleCapacitySize":null,"CapacityRemain":200}`, false, true},
++		{"exceeds size", `{"CycleCapacitySize":100,"CycleCapacityRemain":200}`, false, true},
++		{"string", `{"CapacityRemain":"999"}`, false, true},
++		{"exponent", `{"CapacityRemain":1e5}`, false, true},
++		{"excess precision", `{"CapacityRemain":50.0000001}`, false, true},
++		{"sum overflow", `{"CapacityRemain":9223372036854},{"CapacityRemain":1}`, false, true},
++		{"value overflow", `{"CapacityRemain":9223372036854.775808}`, false, true},
++		{"duplicate key", `{"CapacityRemain":0,"capacityRemain":500}`, false, true},
++		{"expired", `{"CycleEndTime":"2001-01-02 15:04:05","CapacityRemain":100}`, false, true},
++		{"invalid expiration", `{"CycleEndTime":"bad","CapacityRemain":100}`, false, true},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			calls := 0
++			c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				var payload struct {
++					PageNumber, PageSize int
++					ProductCode          string
++				}
++				if r.Method != http.MethodPost || r.URL.String() != defaultBillingBaseCN+billingMeterPathV2 ||
++					r.Header.Get("Authorization") != "Bearer test-token" || r.Header.Get("X-User-Id") != "uid" ||
++					json.NewDecoder(r.Body).Decode(&payload) != nil ||
++					payload.PageNumber != 1 || payload.PageSize != 100 || payload.ProductCode != "p_tcaca" {
++					t.Fatal("wrong billing identity, path or payload")
++				}
++				return jsonResp(200, reservePackages(tt.rows)), nil
++			})
++			model := ""
++			if tt.allow || tt.unknown {
++				model = "m" // neither a positive balance nor a lookup error may probe a catalog
++			}
++			ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{AccessToken: "test-token", UID: "uid"}, floor, model)
++			if ok != tt.allow || (err != nil) != tt.unknown || calls != 1 {
++				t.Fatalf("got %t %v (%d calls)", ok, err, calls)
++			}
++		})
++	}
++}
++
++func TestCreditReserveFreeRequiresFreshExactChatID(t *testing.T) {
++	for _, tt := range []struct {
++		name, rows string
++		allow      bool
++	}{
++		{"zero", `{"id":"m","credits":"x0"}`, true},
++		{"zero decimal", `{"id":"m","credits":"x0.00"}`, true},
++		{"paid", `{"id":"m","credits":"x0.0001"}`, false},
++		{"tag", `{"id":"m","tags":["badge:限时免费"]}`, false},
++		{"bare number", `{"id":"m","credits":0}`, false},
++		{"bare string", `{"id":"m","credits":"0"}`, false},
++		{"padding", `{"id":"m","credits":"x0 "}`, false},
++		{"suffix", `{"id":"m","credits":"x0.00 credits"}`, false},
++		{"case", `{"id":"M","credits":"x0"}`, false},
++		{"name", `{"name":"m","credits":"x0"}`, false},
++		{"missing state", `{"id":"m","credits":"x0","disabled":null}`, false},
++		{"disabled", `{"id":"m","credits":"x0","disabled":true}`, false},
++		{"media", `{"id":"m","credits":"x0","tags":["text-to-image"]}`, false},
++		{"tiny output", `{"id":"m","credits":"x0","maxOutputTokens":128}`, false},
++		{"duplicate model", `{"id":"m","credits":"x0"},{"id":"m","credits":"x0"}`, false},
++		{"mixed", `{"id":"m","credits":"x0"},{"id":"m","credits":"x5"}`, false},
++		{"duplicate price", `{"id":"m","credits":"x3","credits":"x0"}`, false},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			calls := 0
++			c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if r.Header.Get("Authorization") != "Bearer test" || r.Header.Get("Cache-Control") == "" {
++					t.Fatal("missing identity or freshness requirement")
++				}
++				switch calls {
++				case 1:
++					return jsonResp(200, reservePackages(`{"CapacityRemain":0}`)), nil
++				case 2:
++					if r.Method != http.MethodGet || r.URL.String() != defaultChatBaseCN+v3ConfigPath {
++						t.Fatalf("unexpected catalog destination %q", r.URL.Host)
++					}
++					return jsonResp(200, reserveModels(tt.rows)), nil
++				}
++				t.Fatal("unexpected extra request")
++				return nil, nil
++			})
++			ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{AccessToken: "test"}, math.MaxInt64, "m")
++			if ok != tt.allow || (ok && err != nil) || calls != 2 {
++				t.Fatalf("got %t %v (%d calls)", ok, err, calls)
++			}
++		})
++	}
++}
++
++func TestCreditReserveEnterprise(t *testing.T) {
++	for _, tt := range []struct {
++		fields         string
++		allow, unknown bool
++	}{
++		{`"limitNum":100,"credit":39.999999`, true, false},
++		{`"limitNum":100,"credit":40`, false, false},
++		{`"limitNum":100,"credit":90`, false, false},
++		{`"limitNum":-1,"credit":0`, false, true},
++		{`"limitNum":100,"credit":101`, false, true},
++		{`"limitNum":100,"credit":null`, false, true},
++		{`"limitNum":100`, false, true},
++		{`"limitNum":100,"credit":0,"cycleEndTime":"2001-01-02T15:04:05"`, false, true},
++	} {
++		c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++			b, err := io.ReadAll(r.Body)
++			if err != nil || string(b) != "{}" || r.URL.String() != defaultBillingBaseCN+reserveEnterprisePath ||
++				r.Header.Get("X-Enterprise-Id") != "team" || r.Header.Get("X-Tenant-Id") != "team" {
++				t.Fatal("bad enterprise request")
++			}
++			return jsonResp(200, `{"code":0,"data":{`+tt.fields+`}}`), nil
++		})
++		ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{AccessToken: "test", EnterpriseID: "team"}, 60, "")
++		if ok != tt.allow || (err != nil) != tt.unknown {
++			t.Errorf("%s got %t %v", tt.fields, ok, err)
++		}
++	}
++}
++
++func TestCreditReserveGlobal404AndFreshPrices(t *testing.T) {
++	var calls int
++	c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++		want := []string{billingMeterPath, billingMeterPathV2, v3ConfigPath}[calls%3]
++		calls++
++		if r.URL.String() != defaultGlobalBase+want || r.Header.Get("Authorization") != "Bearer test" {
++			t.Fatal("wrong global route or token")
++		}
++		switch want {
++		case billingMeterPath:
++			return jsonResp(404, "missing"), nil
++		case billingMeterPathV2:
++			return jsonResp(200, reservePackages(`{"CapacityRemain":5}`)), nil
++		}
++		if calls == 3 {
++			return jsonResp(200, v3Fixture), nil
++		}
++		return jsonResp(200, reserveModels(`{"id":"deepseek-v4.1-flash","credits":"x1"}`)), nil
++	})
++	for _, want := range []bool{true, false} {
++		ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{AccessToken: "test", Domain: "www.workbuddy.ai"}, 5, "deepseek-v4.1-flash")
++		if ok != want || err != nil {
++			t.Fatalf("want %t got %t %v", want, ok, err)
++		}
++	}
++	if calls != 6 {
++		t.Fatalf("calls %d", calls)
++	}
++}
++
++func TestCreditReserveRejectsUntrustedResponses(t *testing.T) {
++	const secret = "private-response"
++	valid := reservePackages(`{"CapacityRemain":100}`)
++	for _, tt := range []struct {
++		status int
++		body   string
++	}{
++		{0, ""},
++		{307, valid},
++		{429, valid},
++		{500, valid},
++		{200, `{"code":0,"data":null}`},
++		{200, `{"code":7,"msg":"private-response"}`},
++		{200, strings.Replace(valid, `"code":0,`, "", 1)},
++		{200, strings.Replace(valid, `"code":0`, `"code":7,"code":0`, 1)},
++		{200, strings.Replace(valid, `"Accounts":`, `"TotalCount":2,"Accounts":`, 1)},
++		{200, valid + strings.Repeat(" ", reserveMaxBody)},
++		{200, valid + secret},
++	} {
++		calls := 0
++		c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if tt.status == 0 {
++				return nil, errors.New(secret)
++			}
++			resp := jsonResp(tt.status, tt.body)
++			resp.Header.Set("Location", "https://elsewhere.invalid/"+secret)
++			return resp, nil
++		})
++		ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{AccessToken: secret, Domain: "workbuddy.ai"}, 50, "m")
++		if ok || err == nil || strings.Contains(err.Error(), secret) || calls != 1 {
++			t.Fatalf("status %d got %t %v (%d calls)", tt.status, ok, err, calls)
++		}
++	}
++}
++
++func TestCreditReserveCancellationAndTokenChange(t *testing.T) {
++	for _, stage := range []string{"billing", "catalog", "changed"} {
++		t.Run(stage, func(t *testing.T) {
++			a := &auth.Auth{AccessToken: "initial"}
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			calls := 0
++			c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) > 5*time.Second {
++					t.Fatal("missing deadline")
++				}
++				if stage == "changed" {
++					a.Lock()
++					a.AccessToken = "different"
++					a.Unlock()
++				} else if stage == "billing" || r.URL.Path == v3ConfigPath {
++					cancel()
++					if r.Context().Err() == nil {
++						t.Fatal("lost cancellation")
++					}
++					return nil, r.Context().Err()
++				}
++				return jsonResp(200, reservePackages(`{"CapacityRemain":0}`)), nil
++			})
++			ok, err := c.CheckCreditReserve(ctx, a, 1, "m")
++			if ok || err == nil || stage != "changed" && !errors.Is(err, context.Canceled) ||
++				stage == "catalog" && calls != 2 || stage != "catalog" && calls != 1 {
++				t.Fatalf("got %t %v (%d calls)", ok, err, calls)
++			}
++		})
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
++	defer cancel()
++	c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++		<-r.Context().Done()
++		return nil, r.Context().Err()
++	})
++	if ok, err := c.CheckCreditReserve(ctx, &auth.Auth{AccessToken: "test"}, 1, "m"); ok || !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("deadline got %t %v", ok, err)
++	}
++}
++
++func TestCreditReserveConcurrentAccounts(t *testing.T) {
++	c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++		if r.URL.Path != v3ConfigPath {
++			return jsonResp(200, reservePackages(`{"CapacityRemain":1}`)), nil
++		}
++		price := "x1"
++		if r.Header.Get("Authorization") == "Bearer free" && r.URL.Host == "copilot.tencent.com" {
++			price = "x0"
++		}
++		return jsonResp(200, reserveModels(fmt.Sprintf(`{"id":"m","credits":%q}`, price))), nil
++	})
++	accounts := []*auth.Auth{{AccessToken: "free"}, {AccessToken: "paid"}, {AccessToken: "free", Domain: "workbuddy.ai"}}
++	var wg sync.WaitGroup
++	for i := 0; i < 48; i++ {
++		wg.Add(1)
++		go func(a *auth.Auth) {
++			defer wg.Done()
++			ok, err := c.CheckCreditReserve(context.Background(), a, 1, "m")
++			if ok != (a == accounts[0]) || err != nil {
++				t.Errorf("cross-account decision got %t %v", ok, err)
++			}
++		}(accounts[i%len(accounts)])
++	}
++	wg.Wait()
++}
++
++func TestCreditReserveRejectsStaleAndFailedCatalog(t *testing.T) {
++	for _, status := range []int{200, 302, 404, 500} {
++		calls := 0
++		c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if calls == 1 {
++				return jsonResp(200, `{"code":0,"data":{"limitNum":200,"credit":200}}`), nil
++			}
++			if r.URL.Path != v3ConfigPath || r.Header.Get("X-Enterprise-Id") != "team" || r.Header.Get("X-Tenant-Id") != "team" {
++				t.Fatal("wrong enterprise catalog")
++			}
++			resp := jsonResp(status, reserveModels(`{"id":"m","credits":"x0"}`))
++			resp.Header.Set("Age", "10")
++			resp.Header.Set("Location", "https://elsewhere.invalid")
++			return resp, nil
++		})
++		ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{AccessToken: "test", EnterpriseID: "team"}, 50, "m")
++		if ok || err == nil || calls != 2 {
++			t.Errorf("catalog status %d got %t %v (%d calls)", status, ok, err, calls)
++		}
++	}
++}
