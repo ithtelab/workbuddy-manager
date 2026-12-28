@@ -79,11 +79,13 @@
 - **有效期监控** —— 进度条 + 临期预警；一键续期、连通性探测、手动签到
 - **账号分组** —— 多个账号池分组管理，列表、签到、密钥各自独立
 - **积分与到期** —— 实时余额、按余额分级着色、快过期积分倒计时
+- **保留积分** —— 每个账号可单独设置下限，默认关闭。达到下限时仅接收已确认零倍率的聊天请求。[适用范围与限制](docs/features.md#账号管理)
 - **任务记录** —— 签到 / 旅行 / 活跃 / 保活的执行结果与积分流水分页可查
 
 ### 反代网关（对外 `/v1`）
 
 - **OpenAI 兼容** —— 标准 SDK 直连，流式与非流式都支持
+- **Claude Code 网页搜索** —— 支持独立搜索请求、流式结果和分组密钥
 - **多密钥分发** —— 每把密钥独立设版本、有效期、IP 数、IP / 模型白名单与额度
 - **模型别名映射** —— 把下游在用的名字映到实际模型，迁移无感
 - **模型中心** —— 账号可用模型单列一页：上下文、最大输出、思考档位
@@ -188,13 +190,11 @@
 docker run -d --name workbuddy-manager -p 127.0.0.1:7864:7864 -v /opt/workbuddy-manager/data:/app/data ghcr.io/ithtelab/workbuddy-manager:latest
 ```
 
-> 可选：要用「切换到 WorkBuddy 桌面端登录账号」，再加一条挂载把宿主 auth 目录
-> 挂进容器（默认不加 = 关闭，按钮置灰并给引导）：
-> `-v "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth:/host-workbuddy-auth"`
-> （macOS；Windows 用 `~/AppData/Local/...`，Linux 用 `~/.local/share/...`）。
-> 用 compose 部署时，跑 `bash deploy/enable-desktop-switch.sh` 可**自动检测系统**
-> 并把对应平台的路径写进 `.env`（`--disable` 关闭、`--path` 手动指定），
-> 再 `docker compose up -d` 即可。
+> **桌面端账号切换默认关闭。** 无需切换的服务器不用配置，账号页会隐藏按钮和提示。
+> 如需启用，在装有桌面端的宿主机上运行 `bash deploy/enable-desktop-switch.sh`，
+> 再用原来的 Compose 文件执行 `up -d` 重建容器。使用 `docker run` 时，只挂载已有的
+> `auth` 目录。5.13.1+ 国内版挂到 `/app/.workbuddy/auth`，国际版挂到
+> `/app/.workbuddy-ai/auth`，旧版挂到 `/host-workbuddy-auth`。
 
 **③ 服务器一键脚本（装依赖、拉包、配 systemd）**
 
@@ -204,12 +204,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 
 装完浏览器打开 `http://<服务器>:7864`，首次启动的日志里会打印初始管理员密码。
 
-> **可选：WorkBuddy 桌面端账号切换**（账号页操作列新增的切换按钮）。原生 systemd
-> 部署时加 `--enable-desktop-switch`，脚本会检测当前系统、算出桌面登录态目录
-> （macOS `~/Library/Application Support/...`、Linux `~/.local/share/...`），写入
-> `.env` 的 `WB_DESKTOP_AUTH_DIR` 并放宽 systemd 权限：
-> `sudo bash deploy/install.sh --enable-desktop-switch`。
-> 默认不启用；Docker 部署请改用 compose 的 `WB_DESKTOP_AUTH_HOST` 挂载。
+> **从旧版升级**时，已填写的桌面路径和现有挂载继续生效。此前依靠自动探测的用户，
+> 请在桌面端所在主机的项目目录运行 `bash deploy/enable-desktop-switch.sh`，
+> 确认管理端服务有权读写登录目录，然后重启管理端。关闭时加 `--disable` 并再次重启。
+> Windows 可在安装时勾选「启用 WorkBuddy 桌面端账号切换」。部署方式和手动配置见
+> [桌面端账号切换](deploy/README.md#桌面端账号切换)。
 
 > 上游源码随发布包一起分发，装完即可用。反向代理与 HTTPS、端口收敛、Windows 原生
 > 部署（无需 Docker）、本地开发等细节见 [部署指南](deploy/README.md) 与

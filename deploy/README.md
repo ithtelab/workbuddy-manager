@@ -180,13 +180,34 @@ docker compose -f docker-compose.full.yml up -d
   入口脚本会自动把 socket 的属组授予业务进程，不必手工填 `DOCKER_GID`。
   未挂载时，请求日志的账号列可能留空，需重启容器的配置变更请在宿主机上操作。
 
-**可选：桌面端账号切换**（默认关闭）。要用账号页的切换按钮，在 `.env` 里设置
-`WB_DESKTOP_AUTH_HOST` 为宿主 auth 目录（full compose 已预置挂载，未设置时挂
-`/dev/null`，按钮置灰并给引导）：
+### 桌面端账号切换
+
+默认关闭。普通服务器、未配置的桌面安装和只有 `/dev/null` 占位的容器都不会读写登录态，
+账号页也不显示切换按钮或警告。已有桌面路径或挂载会继续生效。此前依靠自动探测的用户需要
+明确启用一次。只在信任的管理端启用，切换需要读写桌面端登录凭据。
+
+在桌面端所在主机的项目目录运行 `bash deploy/enable-desktop-switch.sh`。脚本检测已有目录，
+把配置写入项目的 `.env`。自定义部署可用 `ENV_FILE=/path/to/.env` 指定服务实际读取的文件。
+如需选择另一用户的目录，加上 `--path /path/to/auth` 跳过自动探测。只给某一版本挂载了
+现代登录目录时，账号页只在对应版本的账号上显示操作。只指定旧版登录目录时，
+管理端不会额外读写服务用户主目录下的登录态。
+关闭时运行 `bash deploy/enable-desktop-switch.sh --disable`。如另在服务环境中设置了桌面路径，
+也要移除这些变量。启用与关闭都需要让管理端重新加载配置。
+
+- **Docker Compose** 请用原来的 Compose 文件执行 `up -d` 重建管理端容器。手动设置时，
+  在 `.env` 中只填写宿主机已有且容器有权读写的 `auth` 目录，具体见下方示例。
+- **原生服务（含 OpenRC、systemd）** 请确认服务用户可访问目标目录并在修改后重启管理端。
+  手动配置时，5.13.1+ 用 `WB_DESKTOP_CONFIG_DIR` 指向桌面用户主目录，旧版用
+  `WB_DESKTOP_AUTH_DIR` 指向 `CodeBuddyExtension/Data/Public/auth`。脚本只改配置，
+  如服务启用了目录隔离，还需单独允许访问相应的登录目录。旧版 systemd 安装也可使用
+  `sudo bash deploy/install.sh --enable-desktop-switch`。
+- **Windows 原生部署** 可使用图形安装器的勾选项或下文的 Windows 配置示例。
 
 ```dotenv
-# Windows: ~/AppData/Local/CodeBuddyExtension/Data/Public/auth
-# macOS:   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth
+# Compose 示例。5.13.1+ 根据安装的版本分别填写
+WB_DESKTOP_NEW_AUTH_HOST=/Users/you/.workbuddy/auth
+WB_DESKTOP_NEW_AUTH_GLOBAL_HOST=/Users/you/.workbuddy-ai/auth
+# 旧版（macOS 示例）
 WB_DESKTOP_AUTH_HOST=/Users/you/Library/Application Support/CodeBuddyExtension/Data/Public/auth
 ```
 
@@ -976,15 +997,17 @@ WB2API_STOP_SCRIPT=C:/path/to/workbuddy2api/stop-workbuddy2api.cmd
 WB2API_LOG_FILE=C:/path/to/workbuddy2api/data/server.err.log
 ```
 
-**可选：桌面端账号切换**（默认关闭）。要用账号页的切换按钮，在 `.env` 里加一行
-（Windows 图形安装器的「启用 WorkBuddy 桌面端账号切换」勾选会自动写它）：
+**桌面端账号切换默认关闭。** 图形安装器仅在勾选「启用 WorkBuddy 桌面端账号切换」后
+检查目录，覆盖安装保留原有配置。手动启用时按版本在 `.env` 中设置相应路径。
 
 ```dotenv
+# 5.13.1+，指向包含 .workbuddy 或 .workbuddy-ai 的用户目录
+WB_DESKTOP_CONFIG_DIR=C:/Users/<you>
+# 旧版
 WB_DESKTOP_AUTH_DIR=C:/Users/<you>/AppData/Local/CodeBuddyExtension/Data/Public/auth
 ```
 
-不设置时 service 也会自动探测该标准路径；显式写入便于覆盖/排查。本机没装桌面端时
-按钮置灰并给引导，不影响其它功能。
+关闭时移除对应配置。变更后请重启管理端。未配置时，即使本机安装了桌面端也不会访问登录态。
 
 > **两路日志别配混**：上游把日志分成两路，面板也分别读取，所以「某个页面没数据」
 > 先看是不是指错了变量：
