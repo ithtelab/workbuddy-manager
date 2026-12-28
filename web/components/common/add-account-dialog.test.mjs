@@ -62,8 +62,8 @@ async function mount(t) {
     '@/components/ui/button': {Button: 'button'},
     '@/components/ui/copy-button': {CopyButton: empty, ShareButton: empty},
     '@/components/ui/select': {
-      Select: ({value, onValueChange, children}) => React.createElement('select', {
-        value, onChange: event => onValueChange(event.target.value),
+      Select: ({value, disabled, onValueChange, children}) => React.createElement('select', {
+        value, disabled, onChange: event => onValueChange(event.target.value),
       }, children),
       SelectContent: box, SelectItem: 'option', SelectTrigger: empty,
     },
@@ -189,9 +189,11 @@ test('region, proxy and uid identify a request, nickname and callback changes do
   await choose(1, 'HK');
   await choose(0, 'route:proxy-A');
   assert.deepEqual(starts[2].args, ['global', undefined, 'HK', 'proxy-A', undefined]);
-  const target = {realm: 'cn', uid: 'alice', nickname: 'Alice'};
+  const target = {realm: 'cn', uid: 'alice', nickname: 'Alice', proxy: 'account-route'};
   await render({version: 'global', target});
-  assert.deepEqual(starts[3].args, ['cn', undefined, undefined, 'proxy-A', 'alice']);
+  assert.deepEqual(starts[3].args, ['cn', undefined, undefined, 'account-route', 'alice']);
+  assert.equal(document.querySelector('select'), null, 'the original route is read-only');
+  assert.match(document.body.textContent, /account-route/);
   await issue(3, 'cn');
   await issue(1, 'stale-region');
   await issue(2, 'stale-proxy');
@@ -222,7 +224,8 @@ test('a previous route lookup and failed poll cannot affect the next attempt', a
   await render({open: false});
   await render();
   await act(async () => routes.at(-1).reject(new Error('offline')));
-  assert.deepEqual(starts[1].args, ['cn', undefined, undefined, '', undefined]);
+  assert.deepEqual(starts[1].args, ['cn', undefined, undefined, undefined, undefined],
+    'omit the route on lookup failure to preserve the configured server default');
   assert.equal(document.querySelector('select'), null);
   await issue(1, 'second');
   await act(async () => polls[0].reject(new Error('old failure')));
@@ -238,11 +241,11 @@ test('a previous route lookup and failed poll cannot affect the next attempt', a
 });
 
 test('refreshing a successful relogin queue does not silently authorize the next account', async t => {
-  const {render, ready, issue, wake, starts, polls, timers} = await mount(t);
+  const {render, routes, issue, wake, starts, polls, timers} = await mount(t);
   const first = {uid: 'alice', realm: 'global', nickname: 'Alice'};
   const next = {uid: 'bob', realm: 'cn', nickname: 'Bob'};
   await render({target: first, upstreamId: 1});
-  await ready();
+  assert.equal(routes.length, 0);
   await issue(0, 'first');
   await wake();
   await act(async () => polls[0].resolve({status: 'success', updated: true}));
@@ -262,6 +265,154 @@ test('refreshing a successful relogin queue does not silently authorize the next
   assert.equal(starts.length, 2);
   await render({open: false, upstreamId: 2});
   await render({target: first, upstreamId: 2});
-  await ready();
+  assert.equal(routes.length, 0);
   assert.deepEqual(starts[2].args, ['global', 2, undefined, '', 'alice']);
+});
+
+const clickButton = label => act(async () => {
+  const button = [...document.querySelectorAll('button')].find(el => el.textContent === label);
+  assert.ok(button, 'missing button ' + label);
+  button.click();
+  button.click();
+});
+const failed = (status, message, headers) => Object.assign(new Error(message), {response: {status, headers}});
+
+test('a login throttle stops all automatic reads and unlocks only the original authorization', async t => {
+  const {render, ready, starts, issue, wake, polls, intervals, timers} = await mount(t);
+  await render();
+  await ready();
+  await issue(0, 'kept');
+  await wake();
+  await act(async () => polls[0].reject(failed(429, 'wait', {'retry-after': '47'})));
+  assert.equal(intervals.size, 0);
+  assert.match(document.body.textContent, /risk.retryAt/);
+  await wake();
+  await clickButton('addAccount.retryPoll');
+  assert.equal(polls.length, 1);
+  const resume = [...timers.values()].find(item => item.ms === 47000);
+  assert.ok(resume);
+  await act(async () => resume.fn());
+  await wake();
+  assert.equal(polls.length, 1, 'the end of a wait must not send a request');
+  await clickButton('addAccount.retryPoll');
+  assert.equal(polls.length, 2);
+  assert.deepEqual(polls[1].args, polls[0].args);
+  assert.equal(starts.length, 1);
+  await act(async () => polls[1].reject(failed(409, 'denied')));
+  assert.doesNotMatch(document.body.textContent, /retryPoll|risk.retryAt/);
+  assert.match(document.body.textContent, /denied/);
+  await wake();
+  assert.equal(polls.length, 2);
+});
+
+test('a throttled start disables issuing a new code and cancels its timer on close', async t => {
+  const {render, ready, starts, timers} = await mount(t);
+  await render();
+  await ready();
+  await act(async () => starts[0].reject(failed(429, 'later', {get: k => k === 'Retry-After' ? '11' : null})));
+  await clickButton('addAccount.retry');
+  assert.equal(starts.length, 1);
+  assert.deepEqual([...timers.values()].map(t => t.ms), [11000]);
+  await render({open: false});
+  assert.equal(timers.size, 0);
+});
+
+test('a save failure keeps the original authorization and route, with one manual retry per click', async t => {
+  const {render, routes, starts, issue, wake, polls, intervals, events} = await mount(t);
+  const target = {realm: 'global', uid: 'alice', proxy: 'bound-route', file: 'first.json'};
+  await render({target, upstreamId: 3});
+  assert.deepEqual(starts.map(s => s.args), [['global', 3, undefined, 'bound-route', 'alice']]);
+  assert.equal(routes.length, 0);
+  await act(async () => {
+    const region = document.querySelector('select');
+    region.value = 'HK';
+    region.dispatchEvent(new Event('change', {bubbles: true}));
+  });
+  await issue(1, 'approved');
+  await wake();
+  await act(async () => polls[0].reject(failed(500, 'write failed', {'x-workbuddy-login': 'save-pending'})));
+  assert.equal(intervals.size, 0);
+  assert.equal(document.querySelector('a'), null);
+  assert.equal(document.querySelector('select').disabled, true);
+  assert.match(document.querySelector('[role="alert"]').textContent, /write failed/);
+  await wake();
+  assert.equal(polls.length, 1);
+  await render({target: {...target, nickname: 'Renamed'}, upstreamId: 3, mark: 'updated'});
+  await clickButton('addAccount.retrySave');
+  await wake();
+  assert.equal(polls.length, 2);
+  assert.deepEqual(polls[1].args, ['approved', 'global', 'HK', 3]);
+  assert.equal(starts.length, 2);
+  assert.deepEqual(events, []);
+  await act(async () => polls[1].reject(failed(503, 'unavailable')));
+  assert.equal(intervals.size, 0);
+  await clickButton('addAccount.retrySave');
+  await act(async () => polls[2].resolve({status: 'success', updated: true}));
+  assert.deepEqual(polls[2].args, polls[1].args);
+  assert.deepEqual(events, ['toast', 'changed', 'updated']);
+  assert.equal(starts.length, 2);
+  assert.equal(document.querySelector('a'), null);
+});
+
+test('after a network interruption check the original code and resume polling only if still waiting', async t => {
+  const {render, ready, starts, issue, wake, polls, intervals} = await mount(t);
+  await render();
+  await ready();
+  await issue(0, 'original');
+  for (let n = 0; n < 3; n++) {
+    await wake();
+    await act(async () => polls[n].reject(new Error('offline')));
+  }
+  assert.equal(intervals.size, 0);
+  await clickButton('addAccount.retryPoll');
+  assert.deepEqual(polls[3].args, polls[0].args);
+  await act(async () => polls[3].resolve({status: 'waiting'}));
+  assert.equal(intervals.size, 1);
+  assert.equal(document.querySelector('a').href, 'https://example.test/original');
+  await wake();
+  assert.equal(polls.length, 5);
+  assert.equal(starts.length, 1);
+  await act(async () => polls[4].resolve({status: 'expired'}));
+  assert.equal(document.querySelector('a'), null);
+  await clickButton('addAccount.retry');
+  assert.equal(starts.length, 2);
+});
+
+test('a save conflict or expired state requires fresh authorization and discards the old code', async t => {
+  const {render, starts, issue, wake, polls, intervals} = await mount(t);
+  await render({target: {uid: 'a', realm: 'cn'}});
+  for (const [index, outcome] of ['invalid', 'expired', 'conflict'].entries()) {
+    await issue(index, 'state-' + index);
+    await wake();
+    await act(async () => polls.at(-1).reject(failed(500, 'save', {'X-WorkBuddy-Login': 'save-pending'})));
+    await clickButton('addAccount.retrySave');
+    await act(async () => outcome === 'conflict'
+      ? polls.at(-1).reject(failed(409, 'changed')) : polls.at(-1).resolve({status: outcome}));
+    assert.equal(document.querySelector('a'), null);
+    assert.equal(intervals.size, 0);
+    assert.doesNotMatch(document.body.textContent, /retrySave|retryPoll/);
+    await clickButton('addAccount.retry');
+    assert.equal(starts.length, index + 2);
+  }
+});
+
+test('changing pools while retrying a save cannot reuse the old authorization, account route or region', async t => {
+  const {render, issue, wake, polls, starts, events} = await mount(t);
+  const target = {uid: 'same', realm: 'global', proxy: 'first'};
+  await render({upstreamId: 1, target});
+  await act(async () => {
+    const region = document.querySelector('select');
+    region.value = 'HK';
+    region.dispatchEvent(new Event('change', {bubbles: true}));
+  });
+  await issue(1, 'first');
+  await wake();
+  await act(async () => polls[0].reject(failed(500, 'save', {'x-workbuddy-login': 'save-pending'})));
+  await clickButton('addAccount.retrySave');
+  await render({upstreamId: 2, target: {...target, proxy: ''}});
+  assert.deepEqual(starts[2].args, ['global', 2, undefined, '', 'same']);
+  await issue(2, 'second');
+  await act(async () => polls[1].resolve({status: 'success'}));
+  assert.deepEqual(events, []);
+  assert.equal(document.querySelector('a').href, 'https://example.test/second');
 });

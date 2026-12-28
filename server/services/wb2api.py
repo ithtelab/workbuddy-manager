@@ -405,7 +405,9 @@ def _session_dead_cached(auth_dir: str | Path | None = None) -> set[str]:
             dead = session_dead_uids(auth_dir)
         except Exception:  # noqa: BLE001
             dead = set()
-        _SESSION_DEAD_CACHE.update(at=now, scope=scope, set=dead)
+        # 空集仍可缓存。另一进程完成续期时不会触发本进程的失效通知，
+        # 有告警时下次合并须重新核验对应账号的当前凭证。
+        _SESSION_DEAD_CACHE.update(at=0.0 if dead else now, scope=scope, set=dead)
         return dead
     return _SESSION_DEAD_CACHE['set']  # type: ignore[return-value]
 
@@ -417,6 +419,18 @@ def invalidate_session_dead_cache() -> None:
     刷新 Token 成功却还看到「需重登」（issue #546）。
     """
     _SESSION_DEAD_CACHE.update({'at': 0.0, 'set': set()})
+
+
+def account_revision(path: Path) -> str:
+    """只比较本次文件的元数据，避免将凭证摘要或实际文件位置交给浏览器。"""
+    try:
+        stat = path.lstat()
+    except OSError:
+        return ''
+    if not S_ISREG(stat.st_mode):
+        return ''
+    identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    return hashlib.blake2s(str(identity).encode('ascii'), digest_size=12).hexdigest()
 
 
 def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
@@ -440,6 +454,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     files += sorted(base.glob('workbuddy*.json.disabled'))
     for path in files:
         try:
+            revision = account_revision(path)
             raw = _read_account_json(path)
         except Exception:
             continue
@@ -488,6 +503,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
         out.append(
             {
                 'file': path.name,
+                'account_revision': revision,
                 'proxy': str(raw.get('proxy') or ''),
                 # 会话名：旧版线路地址里的 `{account}` 靠它认出口 IP（界面不展示）。
                 # 旧的 proxy_pool（一个账号挂多条线路）已废弃，不再透传。
@@ -564,19 +580,48 @@ def merge_pool_status(accounts: list[dict], status: dict,
     `invalid_reason` 用于我们已经能确定「上游不会加载它」的情形，把原因写出来，
     而不是让用户自己去猜文件哪里不对。
     """
-    pool: dict[str, dict] = {}
+    pool: dict[str, dict[str, dict]] = {}
+    ambiguous = (status or {}).get('ambiguous_uids')
+    conflicts = {uid for uid in ambiguous if isinstance(uid, str)} if isinstance(ambiguous, list) else set()
     for item in (status or {}).get('accounts') or []:
         if isinstance(item, dict) and item.get('uid'):
-            pool[str(item['uid'])] = item
+            uid = str(item['uid'])
+            realm = str(item.get('realm') or '').strip()
+            versions = pool.setdefault(uid, {})
+            if realm in versions:
+                conflicts.add(uid)
+            versions[realm] = item
+
+    # 有些旧网关只给 UID。目录里有多个版本或企业时，不应把这条状态分给所有人。
+    owners: dict[str, set[tuple[str, str]]] = {}
+    for row in accounts:
+        owners.setdefault(row['uid'], set()).add((
+            row.get('realm') or 'cn', str(row.get('enterprise_id') or '')))
 
     from .credits import billing_restricted, session_scope
     dead = _session_dead_cached(auth_dir)
     owner = session_scope(auth_dir)
     inactive_auth = (status or {}).get('inactive_auth')
-    ambiguous = (status or {}).get('ambiguous_uids')
-    conflicts = {uid for uid in ambiguous if isinstance(uid, str)} if isinstance(ambiguous, list) else set()
     for a in accounts:
-        p = pool.get(a['uid'])
+        uid = a['uid']
+        versions = pool.get(uid, {})
+        p = versions.get(a.get('realm') or 'cn')
+        if not p and len(versions) == 1 and len(owners[uid]) == 1:
+            p = versions.get('')
+        if (uid in conflicts or (versions and not p)
+                or (p and 'enterprise_id' in p
+                    and str(p.get('enterprise_id') or '') != str(a.get('enterprise_id') or ''))):
+            a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
+                     invalid_reason_code='ambiguous_identity',
+                     invalid_reason='同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件')
+            for field in ('auth_status', 'manual_disabled', 'disabled', 'disabled_reason', 'cooling',
+                          'cool_reason', 'cool_remaining_sec', 'refresh_risk', 'active_credit_reserve'):
+                a.pop(field, None)
+            continue
+        if (p and 'refresh_succeeded_at' in p and 'refresh_succeeded_at' in a
+                and p['refresh_succeeded_at'] != a['refresh_succeeded_at']):
+            # 网关仍在热加载，暂时不能把上一次登录的拒绝或余额归给新凭证。
+            p = None
         a['in_pool'] = p is not None
         # 面板先读本地文件，上游重启后可能才读到新的开关。任一端尚未放行时都不能
         # 使用该凭证。这里不改停用、冷却或登录失败记录，恢复时重新合并。
@@ -604,7 +649,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
         if a.get('needs_relogin') and a.get('invalid_reason') == _RELOGIN_REASON:
             a['invalid_reason'] = ''
         a.pop('auth_status', None)
-        inactive = (inactive_auth.get(a['uid']) if not p and a.get('disabled_by_panel')
+        inactive = (inactive_auth.get(a['uid']) if not versions and a.get('disabled_by_panel')
                     and isinstance(inactive_auth, dict) else None)
         if isinstance(inactive, str) and inactive in AUTH_REASONS:
             a['auth_status'] = inactive
@@ -622,7 +667,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
             kind = _AUTH_BY_REASON.get(str(p.get(field) or '').strip().lower())
             if kind:
                 a['auth_status'] = kind
-        a['needs_relogin'] = not unavailable and not restricted and a['uid'] in dead
+        a['needs_relogin'] = not unavailable and not restricted and len(owners[uid]) == 1 and uid in dead
         if unavailable:
             a['checkin_supported'] = False
             a['credits'] = None
@@ -634,11 +679,6 @@ def merge_pool_status(accounts: list[dict], status: dict,
             if not a.get('invalid_reason'):
                 a['invalid_reason'] = _RELOGIN_REASON
         if not p:
-            if a['uid'] in conflicts:
-                a['credits'] = None
-                a['invalid_reason_code'] = 'ambiguous_identity'
-                a['invalid_reason'] = '同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件'
-                continue
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
             a.setdefault('credits', None)

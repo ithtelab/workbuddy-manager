@@ -1980,7 +1980,8 @@ def reserve_video_task(*, reservation_id: str, key_id: int, max_pending: int,
 
 def attach_video_task(*, reservation_id: str, key_id: int, task_id: str,
                       task_status: str, ts: int, status: int, latency: int,
-                      error: str | None = None, account: str | None = None) -> str:
+                      error: str | None = None, account: str | None = None,
+                      account_expected: bool = True) -> str:
     """把占槽绑定到上游 task_id，返回 attached / duplicate / expired。
 
     这里只创建 pending 逻辑记录；终态与用量仍由 settle_video_request_log 唯一
@@ -2021,7 +2022,7 @@ def attach_video_task(*, reservation_id: str, key_id: int, task_id: str,
                 'realm': realm_of_model(slot['mapped_model'] or slot['model']),
                 'status': int(status), 'latency_ms': int(latency),
                 'ua': slot['ua'], 'error': error, 'account': account,
-                'account_expected': 1, 'protocol': 'video', 'task_id': tid,
+                'account_expected': int(account_expected), 'protocol': 'video', 'task_id': tid,
                 'task_status': task_status, 'settled': 0,
                 'reservation_id': rid, 'video_upstream_id': slot['upstream_id'],
             })

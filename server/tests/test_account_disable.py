@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server import config  # noqa: E402
 from server.services import tencent  # noqa: E402
 from server.services import wb2api  # noqa: E402
+from server.services.filelock import refresh_lock_path  # noqa: E402
 
 UID = '99a07e71deadbeef'
 
@@ -313,9 +314,8 @@ class AtomicAuthWriteTest(unittest.TestCase):
     def test_write_leaves_no_temp_file(self) -> None:
         """写完不能留下临时文件（它在 auths 目录里会让人以为是垃圾或半个账号）。"""
         tencent.write_auth_file(self._acct())
-        leftovers = [p.name for p in config.AUTH_DIR.iterdir()
-                     if p.name != 'workbuddy-u1.json']
-        self.assertEqual(leftovers, [], f'留下了多余文件：{leftovers}')
+        target = config.AUTH_DIR / 'workbuddy-u1.json'
+        self.assertEqual(set(config.AUTH_DIR.iterdir()), {target, refresh_lock_path(target)})
 
     def test_temp_file_is_not_matched_by_upstream_glob(self) -> None:
         """临时文件名既不能匹配上游的 `workbuddy*.json`，也不能进目录指纹。
@@ -379,9 +379,7 @@ class AtomicAuthWriteTest(unittest.TestCase):
 
         self.assertEqual(json.loads(target.read_text(encoding='utf-8'))['auth']['accessToken'],
                          'GOOD', '写失败把原凭证弄坏了')
-        leftovers = [p.name for p in config.AUTH_DIR.iterdir()
-                     if p.name != 'workbuddy-u1.json']
-        self.assertEqual(leftovers, [], f'失败后留下临时文件：{leftovers}')
+        self.assertEqual(set(config.AUTH_DIR.iterdir()), {target, refresh_lock_path(target)})
 
 
 if __name__ == '__main__':

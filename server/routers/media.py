@@ -448,10 +448,10 @@ def _public_error(status: int, payload: object, raw: bytes) -> object:
     return payload
 
 
-def _media_account_fields(resp: object, payload: object) -> dict:
+def _media_account_fields(resp: object, payload: object, *, backfill: bool = True) -> dict:
     if gateway._is_credit_reserve(resp.status_code, payload):
         return {'account': None, 'account_expected': False}
-    return {'account': gateway._response_account(resp)}
+    return gateway._account_fields(resp, backfill=backfill)
 
 
 def _passthrough_headers(resp: object) -> dict[str, str]:
@@ -686,6 +686,7 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
     upstream, upstream_err = _generation_upstream(request, key, ip, requested_model, mapped, 'image')
     if upstream_err:
         return upstream_err
+    backfill = gateway._uses_default_account_log(upstream)
     url = f'{upstream["base_url"]}{path}'
     headers = gateway._upstream_headers(upstream)
     if multipart:
@@ -705,7 +706,7 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
             key, ip, requested_model or '', mapped or '', int(resp.status_code), pt, ct,
             latency, request.headers.get('user-agent'), error, False, usage=usage,
             protocol='image', count_usage=int(resp.status_code) < 400,
-            **_media_account_fields(resp, payload),
+            **_media_account_fields(resp, payload, backfill=backfill),
         )
         if int(resp.status_code) >= 400:
             return _error_response(resp, payload, response_raw)
@@ -722,14 +723,14 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
                         latency, request.headers.get('user-agent'), str(exc), False,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='image')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='image')
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
                         latency, request.headers.get('user-agent'), diagnostic, False,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='image')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='image')
         return gateway._unavailable_response()
 
 
@@ -777,6 +778,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
     upstream, upstream_err = _generation_upstream(request, key, ip, requested_model, mapped, 'video')
     if upstream_err:
         return upstream_err
+    backfill = gateway._uses_default_account_log(upstream)
     reservation_id = uuid.uuid4().hex
     read_timeout = _video_read_timeout(body)
     submitted_at = int(time.time())
@@ -823,14 +825,14 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
             gateway._record(
                 key, ip, requested_model or '', mapped or '', int(resp.status_code), 0, 0,
                 latency, request.headers.get('user-agent'), error or task_error, False,
-                protocol='video', settled=True, **_media_account_fields(resp, payload),
+                protocol='video', settled=True, **_media_account_fields(resp, payload, backfill=backfill),
             )
         else:
             attached = db.attach_video_task(
                 reservation_id=reservation_id, key_id=key['id'], task_id=task_id,
                 task_status=task_status, ts=int(time.time()), status=int(resp.status_code),
                 latency=latency, error=error or task_error,
-                account=gateway._response_account(resp))
+                **_media_account_fields(resp, payload, backfill=backfill))
             if attached == 'attached':
                 if int(resp.status_code) >= 400:
                     task_status = 'failed'
@@ -851,7 +853,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
                         latency, request.headers.get('user-agent'), str(exc), False,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='video')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='video')
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
@@ -859,7 +861,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
                         latency, request.headers.get('user-agent'), diagnostic, False,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='video')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='video')
         return gateway._unavailable_response()
 
 

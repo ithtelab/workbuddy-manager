@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .. import config, db, iputil, keysvc, logsafe, upstreamsvc
 from ..services import upstreamerrors
 from ..services.streamdecode import decoder as _sse_decoder
-from ..services import grouppool, imagebudget, modelcatalog, modelmap, spendguard, tap as tap_svc, tencent, upstreamtimeout
+from ..services import grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, spendguard, tap as tap_svc, tencent, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -721,6 +721,18 @@ def normalize_chat_images(body: object) -> int:
     return changed
 
 
+def _uses_default_account_log(upstream: dict | None) -> bool:
+    """只有实际转给默认实例的请求，才可能在默认运行日志里找到账号。
+
+    用本次已解析的路由判定。流结束时再按密钥查一次，期间的改绑会导致串填。
+    同址且共用账号目录的分组仍转给默认上游；独立目录分组由面板本地选号。
+    """
+    if not upstream or upstream.get('is_default', upstream.get('id') is None):
+        return True
+    return (upstreamsvc._same_base(upstream.get('base_url'), config.WB2API_BASE)
+            and not upstreamsvc.uses_local_group_pool(upstream))
+
+
 def _account_expected_after_error(exc: Exception) -> bool:
     """只排除明确未发送到上游的错误；读/写超时或协议错误可能已选账号。
 
@@ -731,23 +743,17 @@ def _account_expected_after_error(exc: Exception) -> bool:
 
 
 def _response_account(resp: object) -> str | None:
-    """提取本端分组账号池实际选中的账号标签（远端转发响应无此属性，返回 None）。"""
+    """本地分组池已将标签保存在对象属性里。外部 HTTP 响应头不能证明账号归属。"""
     direct = getattr(resp, 'wb_group_account', None)
-    if isinstance(direct, str) and direct.strip():
-        return direct.strip()
-    hdrs = getattr(resp, 'headers', None)
-    if hdrs is None or not hasattr(hdrs, 'get'):
-        return None
-    val = hdrs.get(grouppool.GROUP_ACCOUNT_HEADER)
-    return str(val).strip() if val else None
+    return direct.strip() if isinstance(direct, str) and direct.strip() else None
 
 
-def _account_fields(resp: object, failure: _UpstreamFailure | None = None) -> dict:
+def _account_fields(resp: object, failure: _UpstreamFailure | None = None, *, backfill: bool = True) -> dict:
     """同址分组直接返回账号，不产生默认上游日志；空组或命中模型台账时也不等回填。"""
     if failure and failure.credit_reserved:
         return {'account': None, 'account_expected': False}
     return {'account': _response_account(resp),
-            'account_expected': getattr(resp, 'wb_group_account', None) is None}
+            'account_expected': backfill and getattr(resp, 'wb_group_account', None) is None}
 
 
 @db.recording_usage()
@@ -1320,12 +1326,12 @@ async def list_models(request: Request):
             return failure.openai_response()
         if not 200 <= resp.status_code < 300:
             raise ValueError('模型目录返回非预期的重定向')
-        payload = _scope_models(data, key)
+        payload = _scope_models(data, key, local_catalog=local_pool)
         # 目录收缩（issue #239）：上游模型表可能仍列着腾讯已经下架的 id，
         # 客户端选中后才 503。模型中心直连腾讯的目录是当前可用的权威清单，
         # 取得到且来源是腾讯时按它裁一次；取不到就原样透传。
-        # 同址账号分组已由本组账号直连腾讯拉取实时目录，不再读取默认分组目录。
-        if not local_pool:
+        # 只有默认分组能用默认账号目录裁剪。同址分组和独立上游各自维护可用模型。
+        if upstream.get('is_default') and not local_pool:
             payload = await _drop_models_outside_catalog(payload, key)
         # 国内版 id 去掉 `cn:` 前缀，与模型中心显示的名字一致（裸名 = 国内版）。
         # Anthropic 先读原始能力。旧目录为兼容 #211 补的 text 不能证明模型不支持图片。
@@ -1349,6 +1355,8 @@ def _anthropic_model_metadata(m: dict) -> dict:
     """从已过滤的模型清单映射能力，同时保留兼容客户端读取的上游字段。"""
     meta = {k: m[k] for k in ('image_generation', 'video_generation', 'supports_images')
             if isinstance(m.get(k), bool)}
+    meta.update(modelpromotions.public_fields(m))
+    meta.update(modelpromotions.alias_target(m.get('alias_of')))
     modalities = m.get('modalities')
     modes = {}
     if isinstance(modalities, dict):
@@ -1464,7 +1472,7 @@ def _as_anthropic_models(payload: object) -> object:
 
 def _model_realm_of(m: object) -> str:
     """清单条目的版本：`global:` 前缀 = 国际版，其余 = 国内版。"""
-    return 'global' if str((m or {}).get('id') or '').lower().startswith('global:') else 'cn'
+    return 'global' if modelcatalog.catalog_key((m or {}).get('id')).startswith('global:') else 'cn'
 
 
 def _alias_entries(items: list, allow: list[str]) -> list[dict]:
@@ -1500,24 +1508,13 @@ def _alias_entries(items: list, allow: list[str]) -> list[dict]:
         src = by_bare.get(keysvc._bare_model(target)) if target else None
         if not src:
             continue          # 别名指向的模型不在本版本清单里 → 调不通，不给
-        out.append({**src, 'id': name})
+        out.append({**src, 'id': name, **modelpromotions.alias_target(keysvc._bare_model(src.get('id')))})
         seen.add(name)
     return out
 
 
-def _catalog_model_key(model: object) -> str:
-    """模型名的跨源比对键：去掉 `cn:` / `global:` 前缀。
-
-    两个来源的前缀口径不同：上游清单国际版带 `global:`，模型中心直连腾讯
-    给的是裸名。同一把密钥只看一个版本，所以去掉前缀比对不会把两版同名
-    模型混在一起（版本维度由 `_model_realm_of` 先筛过）。
-    """
-    raw = keysvc._bare_model(model)
-    return raw[7:] if raw.lower().startswith('global:') else raw
-
-
 def _filter_catalog_models(payload: object, key: dict | None,
-                           realm: str, catalog_ids: set[str]) -> object:
+                           realm: str, catalog_ids: set[str] | dict[str, dict]) -> object:
     """按模型中心的实时目录裁掉已下架的 id（issue #239）。
 
     上游 `/v1/models` 的表里仍留着腾讯已经收缩掉的旧模型；下游把它当选择器，
@@ -1531,23 +1528,24 @@ def _filter_catalog_models(payload: object, key: dict | None,
         return payload
     key = key or {}
     mapping = db.get_setting('model_map', {}) or {}
-    aliases: set[str] = set()
+    known = {modelcatalog.catalog_key(mid, realm): catalog_ids[mid] if isinstance(catalog_ids, dict) else {}
+             for mid in catalog_ids}
+    aliases: dict[str, str] = {}
     for raw in key.get('models') or []:
         name = keysvc._bare_model(raw)
         target = modelmap.target_for(mapping, name)
-        if target and _catalog_model_key(target) in catalog_ids:
-            aliases.add(_catalog_model_key(name))
+        if target and target != name:
+            aliases[modelcatalog.catalog_key(name)] = modelcatalog.catalog_key(target)
     kept: list = []
     for m in items:
         if not isinstance(m, dict) or not m.get('id'):
             kept.append(m)
             continue
-        if realm and _model_realm_of(m) != realm:
-            kept.append(m)
-            continue
-        mid = _catalog_model_key(m.get('id'))
-        if mid in catalog_ids or mid in aliases:
-            kept.append(m)
+        mid = modelcatalog.catalog_key(m.get('id'))
+        # 别名可能不带版本，判断它实际指向的模型；同名的另一版本不能证明它可用。
+        target = aliases.get(mid, mid)
+        if target in known:
+            kept.append({**m, **modelpromotions.public_fields(known[target])})
     return {**payload, 'data': kept}
 
 
@@ -1558,30 +1556,16 @@ async def _drop_models_outside_catalog(payload: object, key: dict | None) -> obj
     是上游回退）。**只有来源是腾讯时才裁**：上游回退本身就是同一份旧表，
     拿它裁等于没裁。超时/异常一律放弃裁剪，不能因为目录取不到就把列表清空。
     """
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or not isinstance(payload.get('data'), list) or not payload['data']:
         return payload
     realm = keysvc._norm_realm((key or {}).get('realm'))
-    # 未限定版本的密钥同样要裁（issue #407）：它看到的是上游全部条目，下架模型
-    # 混在里面，客户端选中才失败。两个版本的目录都取到「腾讯直连」这一权威来源时
-    # 取并集比对；任一版本取不到就不裁，避免把另一版的模型误删。
-    realms = [realm] if realm in ('cn', 'global') else ['cn', 'global']
-    ids: set[str] = set()
-    for r in realms:
-        try:
-            cat = await asyncio.wait_for(modelcatalog.catalog(r), timeout=5)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug('模型目录裁剪跳过：%s', exc)
-            return payload
-        if cat.get('source') != 'tencent':
-            return payload
-        ids |= {_catalog_model_key(m.get('id')) for m in (cat.get('models') or [])
-                if isinstance(m, dict) and m.get('id')}
+    ids = await modelcatalog.authoritative_models(realm)
     if not ids:
         return payload
     return _filter_catalog_models(payload, key, realm, ids)
 
 
-def _scope_models(payload: object, key: dict | None) -> object:
+def _scope_models(payload: object, key: dict | None, *, local_catalog: bool = False) -> object:
     """按密钥的**版本**与**模型白名单**裁剪模型列表。
 
     这个接口要回答的是「**你能用**什么模型」——客户端普遍拿它当模型选择器
@@ -1598,13 +1582,16 @@ def _scope_models(payload: object, key: dict | None) -> object:
     key = key or {}
     want = keysvc._norm_realm(key.get('realm'))
     allow = [str(x) for x in (key.get('models') or []) if str(x).strip()]
-    if not want and not allow:
-        return payload
     if not isinstance(payload, dict):
         return payload
     items = payload.get('data')
     if not isinstance(items, list):
         return payload
+    # 双重前缀不能在裁剪后去掉 cn: 再悄悄改变所属版本。
+    items = [modelpromotions.clean_listing(m, local_catalog=local_catalog) if isinstance(m, dict) else m
+             for m in items if not isinstance(m, dict) or not m.get('id') or modelcatalog.catalog_key(m['id'])]
+    if not want and not allow:
+        return {**payload, 'data': items}
 
     in_realm = [m for m in items
                 if isinstance(m, dict) and (not want or _model_realm_of(m) == want)]
@@ -1756,6 +1743,7 @@ async def _chat(request: Request, upstream_path: str):
     if upstream_err:
         return upstream_err
     url = f'{upstream["base_url"]}{upstream_path}'
+    backfill = _uses_default_account_log(upstream)
     # 转发头只构造一次：既给 httpx，也给抓包（「网关发了什么请求头」是双视角的
     # 一半，另一处再造一份就可能与真正发出去的不一致）。
     up_headers = _upstream_headers(upstream)
@@ -1790,7 +1778,7 @@ async def _chat(request: Request, upstream_path: str):
             _record(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error, False, usage=usage, effort=effort,
-                **_account_fields(resp, failure),
+                **_account_fields(resp, failure, backfill=backfill),
             )
             # 抓包（Trace Tap）：在记账之后、响应返回之前落库。放在这里而不是
             # 转发之前，是因为非流式要拿到完整响应体才算「这一轮到底回了什么」。
@@ -1811,7 +1799,7 @@ async def _chat(request: Request, upstream_path: str):
             diagnostic = _upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
             _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
-                    account_expected=_account_expected_after_error(exc))
+                    account_expected=backfill and _account_expected_after_error(exc))
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path=upstream_path, protocol='chat', status=502, latency_ms=latency,
@@ -1830,7 +1818,7 @@ async def _chat(request: Request, upstream_path: str):
         await client.aclose()
         latency = int((time.time() - started) * 1000)
         _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, effort=effort,
-                account_expected=_account_expected_after_error(exc))
+                account_expected=backfill and _account_expected_after_error(exc))
         return _unavailable_response()
 
     status_code = resp.status_code
@@ -1839,10 +1827,10 @@ async def _chat(request: Request, upstream_path: str):
         failure = await _read_http_failure(resp, client)
         latency = int((time.time() - started) * 1000)
         _record(key, ip, requested_model or '', mapped or '', failure.status, 0, 0,
-                latency, ua, failure.text[:500], True, effort=effort, **_account_fields(resp, failure))
+                latency, ua, failure.text[:500], True, effort=effort, **_account_fields(resp, failure, backfill=backfill))
         return failure.openai_response()
 
-    account_fields = _account_fields(resp)
+    account_fields = _account_fields(resp, backfill=backfill)
     # 抓包用的原始流缓冲。与 `pending` 分开：`pending` 会被 _scan_sse 消费掉
     # （它只保留残缺的最后一行），照它入库会丢掉前面所有数据帧。
     raw_stream = tap_svc.RawStream()
@@ -2071,6 +2059,14 @@ def _search_headers(upstream: dict) -> dict:
     return headers
 
 
+def _search_response_account(resp: object, upstream: dict) -> str | None:
+    """仅搜索显式向默认实例索取短 UID，格式与上游 setSearchAccount 保持一致。"""
+    if getattr(resp, 'wb_group_account', None) is not None or not _uses_default_account_log(upstream):
+        return _response_account(resp)
+    value = getattr(resp, 'headers', {}).get(grouppool.GROUP_ACCOUNT_HEADER)
+    return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9._-]{1,8}', value) else None
+
+
 def _search_retry_after(resp: object) -> int | None:
     return upstreamerrors.retry_seconds(getattr(resp, 'headers', None), getattr(resp, 'text', ''))
 
@@ -2142,7 +2138,7 @@ async def tools_search(request: Request):
     data = output = account = error = None
     try:
         resp = await _post_search(upstream, search_path, payload, up_headers)
-        account = _response_account(resp)
+        account = _search_response_account(resp, upstream)
         try:
             data = resp.json()
         except Exception:  # noqa: BLE001

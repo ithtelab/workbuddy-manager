@@ -11,6 +11,9 @@ export interface RefreshRisk {
 }
 
 export interface Account {
+  /** 文件元数据变更标识，只供页面淘汰旧结果，不含令牌信息。 */
+  account_revision?: string;
+  refresh_succeeded_at?: number | null;
   /** 本面板记录的添加时间（Unix 秒）；旧账号/直接拷贝的文件可能未知。 */
   added_at?: number | null;
   refresh_risk?: RefreshRisk | null;
@@ -120,7 +123,7 @@ export interface Account {
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
   /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
-  invalid_reason_code?: 'panel_disabled' | 'realm_unavailable';
+  invalid_reason_code?: 'panel_disabled' | 'realm_unavailable' | 'ambiguous_identity';
   /** 账号所属版本在上游关闭或不可路由，独立于手动停用和认证状态。 */
   realm_unavailable?: boolean;
   /**
@@ -297,6 +300,7 @@ export interface SingleAccountSlot {
 }
 
 export interface UpstreamStatus {
+  ambiguous_uids?: string[];
   connected: boolean;
   /** 仅配套上游提供。加载失败时本轮保留上一份规则。 */
   prompt_reload?: boolean;
@@ -410,6 +414,11 @@ export interface ProxySettings {
 
 export interface ModelInfo {
   id: string;
+  alias_of?: string;
+  promotion_label?: string;
+  promotion_hint?: string;
+  promotion_numeric?: boolean;
+  promotion_ends_at?: number;
   owned_by?: string;
   /** 上下文窗口（上游动态拉取给出；静态回退表为固定值） */
   context_length?: number;
@@ -435,6 +444,12 @@ export interface ModelListResponse {
 /** 模型目录里的一条：比 /v1/models 多显示名与推理档位 */
 export interface CatalogModel {
   id: string;
+  /** 只显示上游已确认的归属和活动，截止时间为 Unix 秒。 */
+  alias_of?: string;
+  promotion_label?: string;
+  promotion_hint?: string;
+  promotion_numeric?: boolean;
+  promotion_ends_at?: number;
   /** 生成类型：空串=聊天，image=生图，video=视频生成 */
   generation_kind?: '' | 'image' | 'video';
   image_generation?: boolean;
@@ -654,13 +669,12 @@ export interface ApiKey {
 /**
  * 密钥导出结果（`POST /api/keys/export`）。
  *
- * 两个客户端的载荷载体不同，故用可选字段而不是联合类型：调用方按 `client`
- * 取值即可，避免为两个分支各写一份收窄逻辑。
- *   · ccswitch → `app_type` + `settings_config`
- *   · zcode    → `provider`（片段，含 providerRule 与 providerModelRules）
+ * 各客户端按 client 取对应片段。OpenCode 和 Claude Code 只导出配置，
+ * 不参与本机应用探测和一键写入。
  */
 export interface KeyExportResult {
-  client: 'ccswitch' | 'zcode';
+  client: 'ccswitch' | 'zcode' | 'opencode' | 'claude-code';
+  filename?: string;
   /** 面板对外地址 + /v1，客户端实际要填的 base URL */
   base_url: string;
   realm: 'cn' | 'global';
@@ -1259,6 +1273,7 @@ export interface CreditExpiry {
 
 /** 积分查询来源：实时查询 or 命中 60 秒缓存 */
 export interface CreditsMeta {
+  account_revision?: string;
   auth_status?: 'account_restricted' | null;
   cached: boolean;
   cache_age: number | null;
@@ -1552,6 +1567,9 @@ export interface Versions {
  * 这一列空的时候有四种完全不同的原因，后端把事实与判断依据一起返回。
  */
 export interface AccountBackfillInfo {
+  reason?: string;
+  consecutive_failures?: number;
+  last_filled_at?: number;
   /** native = 日志文件；docker = docker logs；systemd = journal */
   mode: 'native' | 'docker' | 'systemd';
   /** native 是文件路径，docker 是容器名，systemd 是 unit 名 */
@@ -1564,7 +1582,7 @@ export interface AccountBackfillInfo {
   parsed: number;
   /** 成功回填到本地请求记录的行数 */
   filled: number;
-  /** 采集抛出的异常原文（空 = 没有异常） */
+  /** 采集异常类型，空串表示没有异常。 */
   error: string;
   /** native: 日志文件是否存在；docker: 能否操作 docker */
   exists: boolean;

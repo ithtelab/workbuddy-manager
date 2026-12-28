@@ -286,6 +286,48 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(r.url.path == '/billing/meter/get-user-resource-summary' for r in self.calls), 2)
         self.assertFalse(any('/console/chat' in r.url.path for r in self.calls))
 
+    async def test_explicit_preflight_refusal_never_spends_or_tries_another_account(self):
+        self._write('b')
+        for source in ('balance', 'catalog'):
+            for status, code, expected in ((401, 12153, 'session_dead'), (429, 6004, 'rate_limit_exceeded'),
+                                           (200, '401', 'auth_rejected'), (403, 11158, '11158'),
+                                           (502, 502, 'no_healthy_account')):
+                for call in (self._chat, self._search):
+                    if source == 'catalog' and call == self._search:
+                        continue
+                    with self.subTest(source=source, status=status, code=code, operation=call.__name__):
+                        grouppool.reset_state()
+                        self.calls.clear()
+
+                        async def reject(request):
+                            self.calls.append(request)
+                            if source == 'catalog' and request.url.path != '/v3/config':
+                                return _ok(_packages(_package(remain=90)))
+                            return httpx.Response(status, headers={'Retry-After': '180'},
+                                                  json={'code': code, 'msg': 'private-marker'})
+
+                        with mock.patch.object(self, '_handle', side_effect=reject):
+                            response = await call()
+                        self.assertEqual(response.json()['error']['code'], expected, response.text)
+                        self.assertIn(int(response.headers['retry-after']), (179, 180))
+                        self.assertNotIn('private-marker', response.text)
+                        self.assertEqual(len(self.calls), 1 if source == 'balance' else 2)
+                        self.assertEqual(self.calls[0].headers['X-User-Id'], 'a')
+                        if source == 'catalog':
+                            self.assertEqual(self.calls[-1].url.path, '/v3/config')
+
+    async def test_probe_reports_preflight_throttle_without_spending(self):
+        async def reject(request):
+            self.calls.append(request)
+            return httpx.Response(429, headers={'Retry-After': '70'}, json={'msg': 'private-marker'})
+
+        with mock.patch.object(self, '_handle', side_effect=reject):
+            report = await tencent.probe_model(self.auth, 'chat')
+        self.assertEqual((report['status'], report['code']), ('rate', '429'))
+        self.assertIn('70', report['message'])
+        self.assertNotIn('private-marker', report['message'])
+        self.assertEqual(len(self.calls), 1)
+
     async def test_timeout_is_not_a_health_failure_and_does_not_leak_a_slot(self):
         async def blocked_query(auth):
             await asyncio.Event().wait()

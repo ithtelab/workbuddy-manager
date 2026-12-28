@@ -905,7 +905,7 @@
     "exportCcCodex": "cc-switch (Codex)",
     "exportZcode": "ZCode",
     "exportBtn": "Export",
-    "exportHint": "Generates a snippet you can paste into the client's config. Available only once — after closing, the key is stored as a hash and cannot be exported again.",
+    "exportHint": "Generate a snippet to paste into your client settings. It contains the full key. Keep it private.",
     "exported": "Config snippet generated",
     "importTitle": "Import to this machine",
     "importBtn": "Import",
@@ -938,7 +938,17 @@
     "upstreamsFailed": "Could not load the upstream list — new keys will only offer the default upstream. Retry before creating one.",
     "customTokenLabel": "Custom key (optional)",
     "customTokenPlaceholder": "Leave blank to auto-generate a random wbk_ key",
-    "customTokenHint": "When migrating from another gateway, reuse your existing key (e.g. sk-xxx) so clients need no reconfiguration. At least 16 characters; only letters, digits, underscore, dot and hyphen are allowed. Easily guessed keys are rejected. Requires WB_KEY_CUSTOM_ENABLED=1 in the deployment environment."
+    "customTokenHint": "When migrating from another gateway, reuse your existing key (e.g. sk-xxx) so clients need no reconfiguration. At least 16 characters; only letters, digits, underscore, dot and hyphen are allowed. Easily guessed keys are rejected. Requires WB_KEY_CUSTOM_ENABLED=1 in the deployment environment.",
+    "hideKey": "Hide key",
+    "exportGenerate": "Generate JSON",
+    "exportDownload": "Download",
+    "exportNativeHint": "Merge the fields you need into {filename} to keep your other settings. The panel won’t edit files or launch the client.",
+    "exportSecretHint": "The JSON contains the full key. Keep it private.",
+    "exportUnavailable": "Can’t export yet. Check the key status, the models available for this edition, and the model allowlist.",
+    "exportInvalid": "The configuration doesn’t match this client or edition. Update the panel and gateway together and try again.",
+    "exportFailed": "Couldn’t generate the configuration. Try again later.",
+    "exportCopyFallback": "Download the JSON file and copy from it.",
+    "exportDownloadFailed": "Download failed. Try copying instead."
   },
   "upstreams": {
     "title": "Multiple upstreams (account pool groups)",
@@ -1013,7 +1023,7 @@
     "colAccount": "Account",
     "rowAccount": "Account",
     "accountPending": "not captured yet (backfills automatically)",
-    "accountBackfillHint": "Account backfill ({mode} · {source}): ",
+    "accountBackfillHint": "{mode} · {source}",
     "accountBackfillRecheck": "Check again",
     "colLatency": "Latency",
     "streamShort": "stream",
@@ -1063,7 +1073,27 @@
     "copyField": "Copy {field}",
     "colCost": "Cost",
     "rowCost": "Estimated cost (list price)",
-    "costUnavailable": "No price (model not listed)"
+    "costUnavailable": "No price (model not listed)",
+    "backfill": {
+      "title": "Account matching in request logs",
+      "failures": {
+        "one": "{count} failed check",
+        "other": "{count} consecutive failed checks"
+      },
+      "lastFilled": "Last match at {time}",
+      "starting": "Waiting for the first check. This usually takes 15 seconds.",
+      "collector_error": "Could not collect logs. Check read permissions and database availability.",
+      "collector_stalled": "Collection has stalled for over 60 seconds with requests waiting. Check log access and database availability.",
+      "native_empty": "Requests have waited over 60 seconds. Check the chat log path, read permissions and standard output.",
+      "native_missing": "The chat log is missing. Check WB2API_CHAT_LOG_FILE and the gateway’s standard output path.",
+      "native_unreadable": "Could not read the chat log. Check file permissions.",
+      "native_unwritten": "No requests in the chat log yet. Check that the gateway is receiving traffic and writing standard output to the log.",
+      "docker_empty": "Requests have waited over 60 seconds. Check the gateway container name, logging driver and read permissions.",
+      "docker_unavailable": "The panel cannot read Docker logs. Check the container status and log permissions.",
+      "journal_empty": "No service logs found. Check the systemd unit name and journal permissions.",
+      "format_missing": "No request records were recognized. Check the log source and gateway version.",
+      "unmatched": "Requests have waited over 60 seconds. Check model names, request end times and system clocks. Timestamps must match within 3 seconds."
+    }
   },
   "security": {
     "title": "Security & IP control",
@@ -1211,7 +1241,12 @@
     "seriesOther": "Other",
     "sourceTencent": "Tencent model API (includes display names and reasoning tiers)",
     "sourceUpstream": "Upstream /v1/models (no display names; reasoning tiers come from upstream)",
-    "sourceNone": "No model data source available"
+    "sourceNone": "No model data source available",
+    "aliasOf": "Alias of",
+    "creditOffer": "Credit offer",
+    "offerDetails": "Offer details",
+    "offerEnds": "Ends {time}",
+    "offerBilling": "Check the official credit history for actual charges."
   },
   "playground": {
     "title": "Playground",
@@ -1532,7 +1567,7 @@
   },
   "addAccount": {
     "title": "Add Tencent account · {realm}",
-    "descCn": "Open the link below (or scan it with WeChat / QQ) to authorise in a browser; phone-number sign-in works there too. The account is checked in and added automatically",
+    "descCn": "Open the link or scan with WeChat or QQ to authorize this account. You can also sign in by phone on the authorization page.",
     "descGlobal": "Open the link below (or scan it) to authorise in a browser; third-party sign-in such as Google works there. New accounts must pick a region first, otherwise chat returns 14017",
     "regionLabel": "Region (for Global-edition registration)",
     "regionPlaceholder": "Pick a region (no default is applied, to avoid a wrong region of record)",
@@ -1542,13 +1577,13 @@
     "waiting": "Waiting for authorisation (open the link and sign in with a browser, or scan the code; phone-number sign-in also works)…",
     "success": "Account “{name}” authorized",
     "successUpdated": "Account “{name}” authorized (updated)",
-    "successGlobal": "The Global-edition account joined the pool (daily check-in is supported; credits also come from activity reporting and the one-off trial)",
+    "successGlobal": "Global sign-in saved. Check registration and check-in status on the Accounts page.",
     "successToken": "The account's login token was updated and is being applied",
-    "successCheckin": "Check-in completed automatically; adding the account to the pool",
+    "successCheckin": "Sign-in saved. View check-in results on the Accounts page.",
     "qrExpired": "Authorization expired (timed out waiting); close and try again",
     "copyLink": "Copy link",
     "shareTitle": "Add Tencent account",
-    "shareText": "Open this link to authorise (sign in with a browser, or scan the code). The account is then checked in and added automatically",
+    "shareText": "Open the link or scan the code to authorize this account. The panel will save the confirmed sign-in.",
     "retry": "Get a new code",
     "stateLost": "This sign-in request is no longer valid for your session. Request a new QR code.",
     "reloginTitle": "Sign in again: {name}",
@@ -1559,7 +1594,13 @@
     "revivePending": "Credentials updated. The upstream has not confirmed the account is back in the pool yet; clearing the disabled flag continues in the background and the list refreshes shortly.",
     "realmMismatch": "This QR code belongs to the other edition (CN / Global). Please request a new one",
     "sessionReuseHint": "The authorization page reuses the session your browser already has: to authorize a different provider (X / GitHub / Google / WeChat / QQ) or another account, open this link in a private window or clear the auth site data first. Do not click \"Switch account\" on a page that already says authorized — that usually ends in a login timeout",
-    "sessionReuseNotice": "The account that just came back is one you already have — the authorization page reused the previous login session in your browser. To authorize a different account, click “Get a new code” for a fresh link and open it in a private (InPrivate) window"
+    "sessionReuseNotice": "The account that just came back is one you already have — the authorization page reused the previous login session in your browser. To authorize a different account, click “Get a new code” for a fresh link and open it in a private (InPrivate) window",
+    "retrySave": "Retry save",
+    "retryPoll": "Check again",
+    "saving": "Saving the authorized account…",
+    "checking": "Checking the existing authorization…",
+    "savePending": "Authorization complete. Keep this window open and retry saving without scanning again.",
+    "pollPending": "The result is still unknown. Check the same authorization again without requesting a new code."
   },
   "region": {
     "HK": "Hong Kong SAR China",
@@ -1959,14 +2000,14 @@
     "loadFailed": "Failed to load monitoring settings"
   },
   "officialUsage": {
-    "query": "View today’s official usage",
-    "title": "Today’s official usage",
+    "query": "View official usage",
+    "title": "Official usage",
     "requests": "Total requests",
     "credits": "Credits used",
     "subtotal": "Credit subtotal",
     "partial": {
-      "one": "This subtotal covers only the first {count} request returned by the service. The daily total is unconfirmed.",
-      "other": "This subtotal covers only the first {count} requests returned by the service. The daily total is unconfirmed."
+      "one": "This subtotal covers the first {count} request returned by the service. Total credits for this period are unconfirmed.",
+      "other": "This subtotal covers the first {count} requests returned by the service. Total credits for this period are unconfirmed."
     },
     "serverDay": "Server date",
     "unsupported": "Usage reporting is unavailable for this version.",
@@ -1974,7 +2015,12 @@
     "auth": "Check whether the account is signed in.",
     "restricted": "Access to official usage is restricted. Check the account permissions.",
     "throttled": "Too many requests. Try again later.",
-    "failed": "Unable to verify usage. Try again later."
+    "failed": "Unable to verify usage. Try again later.",
+    "period": "Usage period",
+    "today": "Today",
+    "last7": "Last 7 days",
+    "month": "This month",
+    "periodUnsupported": "This panel can only confirm today’s usage. Select Today to view it."
   },
   "checkinStatus": {
     "query": "View check-in status",
@@ -2533,7 +2579,9 @@
     "Cookie 写请求必须携带同源 Origin": "Cookie-authenticated write requests must carry a same-origin Origin header",
     "请求 Origin 无效": "Invalid Origin header",
     "禁止跨站或同站子域的 Cookie 写请求": "Cross-site or same-site subdomain Cookie write requests are not allowed",
-    "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "The request Origin does not match the panel origin (have the reverse proxy pass through Host and X-Forwarded-Proto, or put the panel's public origin into WB_CORS_ORIGINS)"
+    "请求 Origin 与面板来源不一致（反向代理请透传 Host 与 X-Forwarded-Proto，或把面板的公网来源填进 WB_CORS_ORIGINS）": "The request Origin does not match the panel origin (have the reverse proxy pass through Host and X-Forwarded-Proto, or put the panel's public origin into WB_CORS_ORIGINS)",
+    "密钥已停用或过期，无法导出配置": "This key is disabled or expired. You can’t export its configuration.",
+    "找不到可导出的面板密钥": "No panel key is available for export."
   },
   "redPacket": {
     "title": "Red packets",

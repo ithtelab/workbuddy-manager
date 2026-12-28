@@ -187,6 +187,37 @@ class NotInPoolTest(unittest.TestCase):
     def test_account_present_in_pool_is_marked(self) -> None:
         self.assertIs(self._merge_pool([{'uid': 'u1', 'credits': 5}])['in_pool'], True)
 
+    def test_workspaces_and_realms_never_share_an_unqualified_refusal(self):
+        refusal = {'uid': 'u1', 'realm': 'global', 'disabled': True, 'disabled_reason': 'token_revoked'}
+        cn = {'uid': 'u1', 'realm': 'cn', 'credits': 42}
+        row = self._merge_pool([cn, refusal])
+        self.assertTrue(row['in_pool'])
+        self.assertEqual(row['credits'], 42)
+        self.assertFalse(row['disabled'])
+        for items in ([refusal], [cn, cn], [{**cn, 'enterprise_id': 'different'}]):
+            with self.subTest(items=items):
+                row = self._merge_pool(items)
+                self.assertEqual(row['invalid_reason_code'], 'ambiguous_identity')
+                self.assertFalse(row['in_pool'])
+                self.assertFalse(row['needs_relogin'])
+                self.assertIsNone(row['credits'])
+        rows = [{'uid': 'u1', 'realm': realm} for realm in ('cn', 'global')]
+        wb2api.merge_pool_status(rows, {'accounts': [{'uid': 'u1', 'credits': 42}]})
+        self.assertTrue(all(r['invalid_reason_code'] == 'ambiguous_identity' for r in rows))
+
+    def test_status_between_save_and_gateway_reload_does_not_revoke_a_fresh_login(self):
+        account = {'uid': 'u1', 'refresh_succeeded_at': 100}
+        old = {'uid': 'u1', 'refresh_succeeded_at': 0, 'disabled': True,
+               'disabled_reason': 'token_revoked', 'credits': 42}
+        wb2api.merge_pool_status([account], {'accounts': [old]})
+        self.assertFalse(account['in_pool'])
+        self.assertIsNone(account['credits'])
+        self.assertFalse(account.get('auth_status'))
+        self.assertFalse(account.get('disabled'))
+        wb2api.merge_pool_status([account], {'accounts': [{**old, 'refresh_succeeded_at': 100}]})
+        self.assertTrue(account['in_pool'])
+        self.assertTrue(account['disabled'])
+
     def _read_auths(self, payload: dict) -> list[dict]:
         import json
         import tempfile

@@ -30,7 +30,6 @@ CN 版与国际版：
 from __future__ import annotations
 
 import base64
-import datetime as dt
 import json
 import logging
 import os
@@ -45,10 +44,15 @@ import threading
 import time
 import urllib.request
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from .. import config
+from . import wb2api
+from .filelock import RefreshLockBusy, account_mutation_lock
+from .realm import stored_realm
 
 logger = logging.getLogger('workbuddy.desktopswitch')
 
@@ -238,16 +242,30 @@ def _jwt_exp(token: Any) -> int | None:
 
 
 def choose_product(account: dict) -> str:
-    """按 realm / domain 推断 CN 版还是国际版。"""
-    auth = account.get('auth') or account
-    realm = str(account.get('realm') or auth.get('realm') or '').strip().lower()
-    if realm in PRODUCTS:
-        return realm
-    domain = str(auth.get('domain') or '').strip().lower()
-    if realm in ('overseas', 'ai') or domain in ('workbuddy.ai', 'codebuddy.ai') or domain.endswith(
-            ('.workbuddy.ai', '.codebuddy.ai')):
-        return 'global'
-    return 'cn'
+    """桌面端与账号文件使用同一版本，手动指定产品也不能改变凭证归属。"""
+    try:
+        product = stored_realm(account)
+    except ValueError as exc:
+        raise DesktopSwitchError('账号版本信息不一致，未切换桌面端。') from exc
+    auth = account.get('auth') or {}
+    declared = str(account.get('realm') or auth.get('realm') or '').strip()
+    versions = {product} if declared else set()
+    for source in (account, auth):
+        domain = source.get('domain')
+        if domain in ('', None):
+            continue
+        if (not isinstance(domain, str) or len(domain) > 253
+                or not re.fullmatch(r'[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*', domain)):
+            raise DesktopSwitchError('账号域名格式错误，未切换桌面端。')
+        host = '.' + domain.lower()
+        if host.endswith(('.workbuddy.ai', '.codebuddy.ai')):
+            versions.add('global')
+        elif host.endswith(('.codebuddy.cn', '.workbuddy.cn', '.copilot.tencent.com')):
+            versions.add('cn')
+    if len(versions) > 1:
+        raise DesktopSwitchError('账号域名与版本不一致，未切换桌面端。')
+    # 兼容旧桌面端无 realm 的 codebuddy.ai 记录。
+    return next(iter(versions), product)
 
 
 def account_uid(raw: dict) -> str:
@@ -281,7 +299,12 @@ def _normalize_account(raw: dict) -> dict:
         'accessToken': pick(src_auth, 'accessToken', 'access_token'),
         'refreshToken': pick(src_auth, 'refreshToken', 'refresh_token'),
         'expiresAt': pick(src_auth, 'expiresAt', 'expires_at'),
-        'domain': pick(src_auth, 'domain') or ('www.workbuddy.ai' if product == 'global' else 'www.codebuddy.cn'),
+        'refreshExpiresAt': pick(src_auth, 'refreshExpiresAt', 'refresh_expires_at'),
+        'lastRefreshTime': (pick(raw, 'refresh_succeeded_at')
+                            or pick(src_auth, 'lastRefreshTime', 'refreshedAt')
+                            or pick(raw, 'lastRefreshTime', 'refreshedAt')),
+        'domain': (pick(src_auth, 'domain') or pick(raw, 'domain')
+                   or ('www.workbuddy.ai' if product == 'global' else 'www.codebuddy.cn')),
         'realm': product,
     }
     if not a['uid'] or any(not isinstance(auth[k], str) or not auth[k].strip()
@@ -290,28 +313,44 @@ def _normalize_account(raw: dict) -> dict:
     return {'account': a, 'auth': auth}
 
 
+def _timestamp_ms(value: object) -> int:
+    """接受 Unix 秒或毫秒，有毫秒精度的记录不截断，零表示时间未知。"""
+    if value in (None, ''):
+        return 0
+    if type(value) is int:
+        stamp = value
+    elif isinstance(value, str) and re.fullmatch(r'[0-9]{1,15}', value):
+        stamp = int(value)
+    else:
+        raise DesktopSwitchError('账号文件的时间格式错误。')
+    if stamp < 10**12:
+        stamp *= 1000
+    if not 0 <= stamp <= 253402300799999:
+        raise DesktopSwitchError('账号文件的时间超出有效范围。')
+    return stamp
+
+
 def build_session(account: dict, prev: dict | None = None) -> dict:
     """账号文件 -> 官方桌面端 .info 会话。"""
     src_a, src_auth = account['account'], account['auth']
     now_ms = int(time.time() * 1000)
-    now_s = now_ms // 1000
-    try:
-        exp_s = int(src_auth.get('expiresAt') or _jwt_exp(src_auth['accessToken']) or (now_s + 2592000))
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise DesktopSwitchError('账号文件的 expiresAt 格式错误。') from exc
-    refresh_exp_s = _jwt_exp(src_auth['refreshToken']) or (exp_s + 2591999)
     auth = {
         'accessToken': src_auth['accessToken'],
         'refreshToken': src_auth['refreshToken'],
         'tokenType': 'Bearer',
         'scope': 'openid profile offline_access',
         'domain': src_auth.get('domain') or 'www.codebuddy.cn',
-        'lastRefreshTime': now_ms,
-        'expiresAt': exp_s * 1000,                 # 秒 -> 毫秒，关键
-        'refreshExpiresAt': refresh_exp_s * 1000,
-        'expiresIn': max(0, exp_s - now_s),
-        'refreshExpiresIn': max(0, refresh_exp_s - now_s),
     }
+    # 切换没有向服务端换发凭证。两种令牌的到期时间各自独立，未知时不补造时长。
+    for token, absolute, relative in (('accessToken', 'expiresAt', 'expiresIn'),
+                                      ('refreshToken', 'refreshExpiresAt', 'refreshExpiresIn')):
+        expiry = _timestamp_ms(src_auth.get(absolute)) or _timestamp_ms(_jwt_exp(src_auth[token]))
+        if expiry:
+            auth[absolute] = expiry
+            auth[relative] = max(0, (expiry - now_ms) // 1000)
+    refreshed = _timestamp_ms(account.get('refresh_succeeded_at') or src_auth.get('lastRefreshTime'))
+    if 0 < refreshed <= now_ms and ('expiresAt' not in auth or refreshed < auth['expiresAt']):
+        auth['lastRefreshTime'] = refreshed
     base_acct: dict = {}
     if (prev and isinstance(prev.get('account'), dict)
             and prev['account'].get('uid') == src_a['uid']):
@@ -691,8 +730,30 @@ def _write_sessions(targets: dict[Path, dict], current: dict[Path, dict]) -> Non
         raise DesktopSwitchError(message) from exc
 
 
+@contextmanager
+def _stable_source(path: Path | None, expected: dict) -> Iterator[None]:
+    """只在已配置的账号目录内核对来源，避免写入续期前读到的旧会话。"""
+    if path is None:
+        yield
+        return
+    try:
+        active, disabled = wb2api._account_paths(path.name, path.parent)
+        if not (wb2api._account_exists(active) or wb2api._account_exists(disabled)):
+            raise DesktopSwitchError('账号文件已变化，请刷新账号页后重试。')
+        with account_mutation_lock(active, disabled):
+            if wb2api._account_exists(active) and wb2api._account_exists(disabled):
+                raise DesktopSwitchError('同一账号同时存在启用和停用文件，未切换桌面端。')
+            if wb2api.read_account_file_any(path.name, path.parent) != expected:
+                raise DesktopSwitchError('账号凭证已变化，请刷新账号页后重试。')
+            yield
+    except RefreshLockBusy as exc:
+        raise DesktopSwitchError('该账号正在续期或更新，请稍后再切换桌面端。') from exc
+    except (OSError, ValueError) as exc:
+        raise DesktopSwitchError('无法核对账号文件，请检查账号目录后重试。') from exc
+
+
 def switch_account(raw_account: dict, *, product: str | None = None,
-                   do_reload: bool = True) -> dict:
+                   do_reload: bool = True, source_path: Path | None = None) -> dict:
     """把账号切到 WorkBuddy 桌面端。
 
     raw_account: 账号池里的账号文件（dict，来自 json.loads）。
@@ -701,11 +762,11 @@ def switch_account(raw_account: dict, *, product: str | None = None,
     """
     require_configured()
     account = _normalize_account(raw_account)
-    chosen = product or choose_product(account)
-    if chosen not in PRODUCTS:
-        raise DesktopSwitchError(f'不支持的产品：{chosen}')
+    chosen = account['auth']['realm']
+    if product is not None and product != chosen:
+        raise DesktopSwitchError('账号和桌面端版本不一致，未执行切换。')
 
-    with _SESSION_LOCK:
+    with _SESSION_LOCK, _stable_source(source_path, raw_account):
         paths = _action_paths(chosen)
         current, backups = _read_files(paths)
         uid = account['account']['uid']

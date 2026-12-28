@@ -66,7 +66,7 @@ export function ReloginQueueDialog({
     setLogin({
       upstreamId,
       target: {
-        uid: account.uid, nickname: account.nickname, file: account.file,
+        uid: account.uid, nickname: account.nickname, file: account.file, proxy: account.proxy ?? '',
         realm: account.realm ?? 'cn', panel_disabled: account.disabled_by_panel === true,
       },
     });

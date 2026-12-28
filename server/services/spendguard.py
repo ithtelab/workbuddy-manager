@@ -65,6 +65,13 @@ class SpendGuard:
     def __init__(self) -> None:
         self._key: tuple[str, str] | None = None
         self._protected = False
+        # 预检中的远端拒绝与本地余额不足分开处理，不保存上游原文和身份头。
+        self.refusal: tuple[int, str, str, int | None] | None = None
+
+    def observe(self, response) -> None:
+        from . import tencent
+
+        self.refusal = tencent._dispatch_rejection(response)
 
     def _acquire(self, key: tuple[str, str], *, protected: bool) -> bool:
         # 未开启时并行度保持不变，但记住尚未结束的请求。管理员在流输出中
@@ -89,7 +96,7 @@ class SpendGuard:
 
     @property
     def request_options(self) -> dict:
-        return {'follow_redirects': False} if self._protected else {}
+        return {'follow_redirects': False}
 
     async def allows(self, auth: dict, *, chat_model: str = '', chat_base: str = '') -> bool:
         from . import tencent
@@ -121,22 +128,22 @@ class SpendGuard:
             snapshot = dict(auth)
             with anyio.fail_after(_CHECK_TIMEOUT):
                 ok, balance, _, _ = await tencent.fetch_credits({
-                    **snapshot, '_strict_credits': True, '_spend_check': True,
+                    **snapshot, '_strict_credits': True, '_spend_check': self,
                 })
-                if (not ok or type(balance) not in (int, float)
+                if (self.refusal or not ok or type(balance) not in (int, float)
                         or not math.isfinite(balance) or balance < 0):
                     return False
                 if balance <= reserve:
                     if not isinstance(chat_model, str) or not chat_model or chat_model.strip() != chat_model:
                         return False
-                    if not await _confirmed_free(snapshot, version, chat_model):
+                    if not await _confirmed_free(snapshot, version, chat_model, self):
                         return False
                 return snapshot == auth and realm.realm_of(auth) == version and _current_source(auth)
         except Exception:  # noqa: BLE001 - 查询失败或配置异常都不能放行，也不向外泄露凭据
             return False
 
 
-async def _confirmed_free(auth: dict, version: realm.Realm, model: str) -> bool:
+async def _confirmed_free(auth: dict, version: realm.Realm, model: str, guard: SpendGuard) -> bool:
     """只认本账号当前版本 /v3/config 中唯一、可用且明确零倍率的对话模型。"""
     from . import tencent
 
@@ -151,6 +158,9 @@ async def _confirmed_free(auth: dict, version: realm.Realm, model: str) -> bool:
     async with tencent._account_http_client(auth) as client:
         response = await client.get(f'{base}{tencent.V3_CONFIG_PATH}', headers=headers,
                                     follow_redirects=False)
+    guard.observe(response)
+    if guard.refusal:
+        return False
     data = spendbalance.verified_data(response)
     if not isinstance(data.get('models'), list):
         return False

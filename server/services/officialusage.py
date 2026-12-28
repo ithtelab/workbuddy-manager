@@ -1,14 +1,15 @@
-"""点按查询单账号今日用量。只保留汇总数字，不持久化原始请求或响应。"""
+"""点按查询单账号、单周期的官方用量。只保留汇总数字，不持久化明细。"""
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException
 import hashlib
 import json
 import re
 import time
+from typing import Literal
 from weakref import WeakValueDictionary
 
 import httpx
@@ -21,6 +22,25 @@ _PAGE_SIZE = 100
 _MAX_BYTES = 1 << 20
 _cache: dict[bytes, tuple[float, dict]] = {}
 _locks: WeakValueDictionary = WeakValueDictionary()
+Period = Literal['today', '7d', 'month']
+
+
+def _start(day: date, period: Period) -> date:
+    if period == 'today':
+        return day
+    if period == '7d':
+        return day - timedelta(days=6)
+    if period == 'month':
+        return day.replace(day=1)
+    raise ValueError
+
+
+def _for_period(result: dict, period: Period) -> dict:
+    # 保留既有今日响应的字段集合。所选周期回显便于前端识别忽略查询参数的旧版面板。
+    if period == 'today':
+        return result
+    start = _start(date.fromisoformat(result['day']), period)
+    return {**result, 'period': period, 'start_day': start.isoformat()}
 
 
 def _result(code: int, *, total: int | None = None, sampled: int = 0,
@@ -30,8 +50,8 @@ def _result(code: int, *, total: int | None = None, sampled: int = 0,
             'cached': False}
 
 
-def unavailable() -> dict:
-    return _result(-2)
+def unavailable(period: Period = 'today') -> dict:
+    return _for_period(_result(-2), period)
 
 
 def eligible(raw: dict, auth: dict) -> bool:
@@ -86,7 +106,7 @@ def _validate(item: dict, uid: str) -> None:
         raise ValueError
 
 
-def _summary(payload: dict, uid: str, today: date) -> dict:
+def _summary(payload: dict, uid: str, start: date, end: date) -> dict:
     _validate(payload, uid)
     page = payload.get('data')
     _validate(page, uid)
@@ -120,7 +140,7 @@ def _summary(payload: dict, uid: str, today: date) -> dict:
                for a, b in (('requesttime', 'request_time'), ('requestid', 'request_id'))):
             raise ValueError
         when = row.get('requesttime', row.get('request_time'))
-        if _day(when) != today:
+        if not start <= _day(when) <= end:
             raise ValueError
         request_id = row.get('requestid', row.get('request_id'))
         if request_id is not None:
@@ -150,16 +170,18 @@ async def _read(response: httpx.Response) -> bytes:
     return bytes(body)
 
 
-async def _query(auth: dict, edition: str, today: date, current: Callable[[], bool]) -> tuple[dict, int]:
+async def _query(auth: dict, edition: str, start: date, end: date,
+                 current: Callable[[], bool]) -> tuple[dict, int, bool]:
+    """只取第一页。第三个返回值标识应跨登录代次保留的限流或服务等待。"""
     origin = _ORIGINS[edition]
     headers = tencent._billing_hdr(edition, auth)
     headers.update({'Cache-Control': 'no-store', 'Accept-Encoding': 'identity', 'Origin': origin,
                     'Referer': origin + '/profile/plans-usage'})
-    body = {'startTime': f'{today} 00:00:00', 'endTime': f'{today} 23:59:59',
+    body = {'startTime': f'{start} 00:00:00', 'endTime': f'{end} 23:59:59',
             'pageNum': 1, 'pageSize': _PAGE_SIZE}
     async with tencent._account_http_client(auth, lane='official-usage') as client:
-        if not current():
-            return unavailable(), 0
+        if not current() or date.today() != end:
+            return unavailable(), 0, False
         request = client.build_request('POST', origin + _PATH, json=body, headers=headers)
         # 连接池可能被其他账号使用，不能带上其 Cookie。
         request.headers.pop('cookie', None)
@@ -168,71 +190,86 @@ async def _query(auth: dict, edition: str, today: date, current: Callable[[], bo
             status = response.status_code
             wait = upstreamerrors.retry_seconds(response.headers)
             if status != 200:
-                if status in (429, 503) and not wait:
+                code = status if status in (401, 403, 404, 405, 429) else -1
+                if status in (401, 403):
+                    # 代理返回的登录页不代表账号失效。无法核验时也不提示重新登录。
+                    try:
+                        signal = upstreamerrors.auth_signal(status, await _read(response), response.headers)
+                    except (ValueError, httpx.HTTPError):
+                        signal = 'auth_gateway_unavailable'
+                    if signal == 'auth_gateway_unavailable':
+                        code = -1
+                elif status in (429, 503) and not wait:
                     try:
                         wait = upstreamerrors.retry_seconds({}, (await _read(response)).decode('utf-8'))
                     except (ValueError, httpx.HTTPError):
                         pass
-                code = status if status in (401, 403, 404, 405, 429) else -1
-                return _result(code), wait or (300 if status == 429 else 60)
+                return _result(code), wait or (300 if status == 429 else 60), status in (429, 503)
             if response.headers.get('age') not in (None, '0'):
-                return _result(-1), wait or 60
+                return _result(-1), wait or 60, False
             raw = await _read(response)
         finally:
             await response.aclose()
     try:
         result = json.loads(raw.decode('utf-8-sig'), parse_float=Decimal, object_pairs_hook=tencent._login_object)
     except (ValueError, DecimalException, RecursionError):
-        return _result(-1), wait or 60
+        return _result(-1), wait or 60, False
     if not isinstance(result, dict):
         raise ValueError
     code = str(result.get('code'))
-    if code in ('429', '6020', '14018'):
-        return _result(429), wait or upstreamerrors.retry_seconds({}, raw.decode('utf-8-sig')) or 300
+    codes = {str(obj.get(k)) for obj in (result, result.get('error'), result.get('data'))
+             if isinstance(obj, dict) for k in ('code', 'errcode', 'error_code')}
+    if codes & {'429', '6020', '14018'}:
+        return _result(429), wait or upstreamerrors.retry_seconds({}, raw.decode('utf-8-sig')) or 300, True
+    if '503' in codes:
+        return _result(-1), wait or upstreamerrors.retry_seconds({}, raw.decode('utf-8-sig')) or 60, True
     signal = upstreamerrors.auth_signal(200, raw)
-    if code in ('403', '11140') or signal == 'account_restricted':
-        return _result(403), wait or 60
-    if code == '401' or signal:
-        return _result(401), wait or 60
+    if codes & {'403', '11140'} or signal == 'account_restricted':
+        return _result(403), wait or 60, False
+    if codes & {'401', '12153'} or signal:
+        return _result(401), wait or 60, False
     if code not in ('0', '200'):
-        return _result(int(code) if code in ('404', '405') else -1), wait or 60
+        return _result(int(code) if code in ('404', '405') else -1), wait or 60, False
     try:
-        return _summary(result, auth['uid'], today), max(60, wait or 0)
+        return _summary(result, auth['uid'], start, end), max(60, wait or 0), False
     except (ValueError, DecimalException, OverflowError, OSError):
-        return _result(-1), wait or 60
+        return _result(-1), wait or 60, False
 
 
-async def today(auth: dict, group: dict, filename: str, current: Callable[[], bool], raw: dict) -> dict:
-    """按分组、版本和当前登录凭证合并并发请求。换日后不复用昨天的数字。"""
+async def summary(auth: dict, group: dict, filename: str, current: Callable[[], bool], raw: dict,
+                  *, period: Period, revision: str) -> dict:
+    """按账号串行。换日后不复用昨天的汇总，切换时间范围也不能跳过等待。"""
     edition = realm.realm_of(auth)
     scope = (group.get('id'), group.get('base_url'), edition, auth['_risk_auth_dir'], auth['uid'])
     # 同组同一账号的服务端限流不能通过重登、重命名或调整线路消除。汇总则严格隔离。
     throttle = hashlib.sha256(json.dumps(scope).encode()).digest()
     token = raw.get('auth') or raw
-    fields = (*scope, filename, auth['domain'], auth['access_token'], auth['device_token'],
+    fields = (*scope, filename, revision, auth['domain'], auth['access_token'], auth['device_token'],
               token.get('refreshToken') or token.get('refresh_token'), auth['proxy'], auth['proxy_session'])
-    key = hashlib.sha256(json.dumps(fields).encode()).digest()
+    session = hashlib.sha256(json.dumps(fields).encode()).digest()
+    key = hashlib.sha256(session + period.encode('ascii')).digest()
     lock = _locks.setdefault((asyncio.get_running_loop(), throttle), asyncio.Lock())
     async with lock:
         day = date.today()
         if not current():
-            return unavailable()
-        for lookup in (throttle, key):
+            return unavailable(period)
+        for lookup in (throttle, session, key):
             entry = _cache.get(lookup)
             if entry and entry[0] > time.monotonic():
                 result = entry[1]
                 if result['day'] == str(day) or not result['ok']:
-                    return {**result, 'day': str(day), 'cached': True}
+                    return _for_period({**result, 'day': str(day), 'cached': True}, period)
             _cache.pop(lookup, None)
         try:
-            result, ttl = await asyncio.wait_for(_query(auth, edition, day, current), 20)
+            result, ttl, account_wait = await asyncio.wait_for(
+                _query(auth, edition, _start(day, period), day, current), 20)
         except (RuntimeError, ValueError, TypeError, ArithmeticError, OSError, asyncio.TimeoutError, httpx.HTTPError):
             # 不记录响应、线路、凭据或异常原文。身份拒绝也不会触发凭证刷新。
-            result, ttl = _result(-1), 60
+            result, ttl, account_wait = _result(-1), 60, False
         valid = current() and (not result['ok'] or date.today() == day)
-        if ttl and (valid or result['code'] == 429):
-            storage = throttle if result['code'] == 429 else key
+        if ttl and (valid or account_wait):
+            storage = throttle if account_wait else key if result['ok'] else session
             if storage not in _cache and len(_cache) >= 1024:
                 _cache.pop(next(iter(_cache)), None)
             _cache[storage] = time.monotonic() + ttl, dict(result)
-        return result if valid else unavailable()
+        return _for_period(result, period) if valid else unavailable(period)

@@ -83,10 +83,12 @@ upstream repo is gone, and its source is now maintained here.
 
 ### Accounts
 
-- **QR onboarding** — WeChat / QQ scan-to-authorize, then daily check-in, auth file write and upstream reload
+- **QR onboarding** — Authorize with WeChat or QQ. Signing in again keeps the account’s assigned route. Retry a failed local save in the dialog while the authorization remains valid.
+- **Session recovery** — The gateway and panel coordinate renewals and share retry delays. Late failures from a previous login do not count against a new one. Revoked sessions still require authorization.
 - **Token monitoring** — expiry bars with warnings, one-click renewal, connectivity probe, manual check-in
 - **Account groups** — several pools side by side; lists, check-in and keys stay per-group
 - **Credits & expiry** — live balance, graded colouring, countdown for soon-to-expire credits
+- **Official usage** — Check today, the last seven days or the current month on demand. The panel labels partial results from the first 100 records as a subtotal.
 - **Credit reserve** — optionally reserve a balance per account. At or below that amount, only chat models with a verified zero multiplier can run. The final charge may exceed the reserve.
 - **Single-account mode** — optionally use one account per region across models and sessions. Groups that share an endpoint but use separate account directories can enable it independently. The console shows the active account, cooldown and sign-in status. [Scope and handoff conditions](docs/features.md#账号管理)
 - **Task history** — check-in / travel / activity / keep-alive results and credit flow, paged
@@ -98,6 +100,7 @@ upstream repo is gone, and its source is now maintained here.
 
 - **OpenAI compatible** — standard SDKs connect directly; streaming and non-streaming
 - **Key distribution** — per-key realm, expiry, IP count, IP / model allowlists and quota
+- **Client settings** — Administrators can export OpenCode and Claude Code JSON for each edition. Keep the output private because it includes the full key.
 - **Model aliases** — map the names your downstream uses onto the real models
 - **Model centre** — every usable model on one page: context, max output, thinking tiers
 - **Image / video studio** — two studios inside the model centre: pick a model, write a prompt (optionally let a chat model optimise it first), then generate images or submit video tasks and poll their progress; spends real credits, admin only
@@ -254,7 +257,7 @@ Admin API details are available at `/docs` (Swagger UI) when enabled.
 
 ## Security
 
-- Keys are shown once and stored as hashes; account credentials never reach the browser
+- Keys are checked by hash and hidden by default. The panel logs key creation, revealing a key from the list and generating client settings. Account lists omit sign-in credentials.
 - Inbound IP allow / deny lists (CIDR) plus per-key IP and model allowlists
 - Every sensitive action is audited (who, when, what)
 - One-click updates verify the published SHA-256 and file size before installing

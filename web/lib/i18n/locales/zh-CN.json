@@ -875,7 +875,7 @@
     "exportCcCodex": "cc-switch（Codex）",
     "exportZcode": "ZCode",
     "exportBtn": "导出",
-    "exportHint": "生成可直接粘贴到客户端配置里的片段。仅此一次可用——关闭后密钥只剩哈希，无法再次导出。",
+    "exportHint": "生成可粘贴到客户端配置里的片段。内容包含完整密钥，请妥善保存。",
     "exported": "配置片段已生成",
     "importTitle": "一键导入到本机",
     "importBtn": "导入",
@@ -908,7 +908,17 @@
     "upstreamsFailed": "上游列表没取到 —— 新建密钥的「绑定上游」只会显示默认项，先重试再建。",
     "customTokenLabel": "自定义密钥（可选）",
     "customTokenPlaceholder": "留空 = 自动生成 wbk_ 开头的随机密钥",
-    "customTokenHint": "从其他网关迁移时，可直接沿用原来的密钥（如 sk-xxx），客户端无需改配置。至少 16 个字符，只能用字母、数字、下划线、点与连字符；太容易猜的会被拒绝。需在部署环境变量中设置 WB_KEY_CUSTOM_ENABLED=1 才可用。"
+    "customTokenHint": "从其他网关迁移时，可直接沿用原来的密钥（如 sk-xxx），客户端无需改配置。至少 16 个字符，只能用字母、数字、下划线、点与连字符；太容易猜的会被拒绝。需在部署环境变量中设置 WB_KEY_CUSTOM_ENABLED=1 才可用。",
+    "hideKey": "隐藏密钥",
+    "exportGenerate": "生成 JSON",
+    "exportDownload": "下载",
+    "exportNativeHint": "生成后请将所需字段合并到 {filename}，保留已有设置。面板不会写入或启动客户端。",
+    "exportSecretHint": "配置包含完整密钥，请勿分享。",
+    "exportUnavailable": "暂时无法导出。请检查密钥状态、所选版本的可用模型和模型白名单。",
+    "exportInvalid": "返回的配置与所选客户端或版本不符，请同步更新面板和上游后重试。",
+    "exportFailed": "配置生成失败，请稍后重试。",
+    "exportCopyFallback": "请下载 JSON 文件并从中复制。",
+    "exportDownloadFailed": "下载失败，请改用复制。"
   },
   "upstreams": {
     "title": "多上游（账号池分组）",
@@ -983,7 +993,7 @@
     "colAccount": "账号",
     "rowAccount": "账号",
     "accountPending": "未采集（稍后自动回填）",
-    "accountBackfillHint": "账号回填（{mode} · {source}）：",
+    "accountBackfillHint": "{mode} · {source}",
     "accountBackfillRecheck": "重新检查",
     "colLatency": "总耗时",
     "streamShort": "流",
@@ -1033,7 +1043,24 @@
     "copyField": "复制{field}",
     "colCost": "费用",
     "rowCost": "估算费用（官方价）",
-    "costUnavailable": "无价目（模型未收录）"
+    "costUnavailable": "无价目（模型未收录）",
+    "backfill": {
+      "title": "请求日志的账号回填",
+      "failures": "已连续 {count} 次未能回填",
+      "lastFilled": "上次成功回填于 {time}",
+      "starting": "正在等待首次采集，通常需要 15 秒。",
+      "collector_error": "采集失败，请检查日志的读取权限和数据库状态。",
+      "collector_stalled": "采集已超过 60 秒未完成，仍有请求在等待。请检查日志读取和数据库状态。",
+      "native_empty": "有请求已等待超过 60 秒。请检查对话日志路径、权限和标准输出。",
+      "native_missing": "找不到对话日志。请核对 WB2API_CHAT_LOG_FILE 和上游标准输出路径。",
+      "native_unreadable": "无法读取对话日志，请检查文件权限。",
+      "native_unwritten": "尚未读到请求记录。请确认网关已收到请求，并把标准输出写到对话日志。",
+      "docker_empty": "有请求已等待超过 60 秒。请检查上游容器名、日志驱动和读取权限。",
+      "docker_unavailable": "面板无法读取 Docker 日志。请检查容器运行状态和日志访问权限。",
+      "journal_empty": "没有读到服务日志。请核对 systemd 服务名与 journal 读取权限。",
+      "format_missing": "日志中没有可识别的请求记录。请检查日志来源和上游版本。",
+      "unmatched": "有请求已等待超过 60 秒。请核对双方模型名、请求结束时间和系统时钟，允许的时间偏差为 3 秒。"
+    }
   },
   "security": {
     "title": "安全与 IP 管控",
@@ -1181,7 +1208,12 @@
     "seriesOther": "其他",
     "sourceTencent": "腾讯模型接口（含显示名与推理档位）",
     "sourceUpstream": "上游 /v1/models（无显示名；推理档位取上游透出值）",
-    "sourceNone": "暂无可用的模型数据来源"
+    "sourceNone": "暂无可用的模型数据来源",
+    "aliasOf": "指向模型",
+    "creditOffer": "积分优惠",
+    "offerDetails": "活动说明",
+    "offerEnds": "活动截至 {time}",
+    "offerBilling": "实际扣费以官方积分明细为准。"
   },
   "playground": {
     "title": "聊天测试台",
@@ -1502,7 +1534,7 @@
   },
   "addAccount": {
     "title": "添加腾讯账号 · {realm}",
-    "descCn": "点开下方链接（或用微信 / QQ 扫码）在浏览器里完成授权，页面支持手机号登录；成功后会自动签到并纳管",
+    "descCn": "打开链接在浏览器授权，或用微信、QQ 扫码。也可以在授权页用手机号登录。",
     "descGlobal": "点开下方链接（或扫码）在浏览器里完成授权，可用 Google 等第三方账号登录。新号需先选地区完成注册，否则聊天会报 14017",
     "regionLabel": "地区（用于国际版注册）",
     "regionPlaceholder": "请选择地区（不替你默认，避免归属填错）",
@@ -1512,13 +1544,13 @@
     "waiting": "等待授权完成（打开链接在浏览器里登录，或扫码；手机号登录也可以）…",
     "success": "账号「{name}」授权成功",
     "successUpdated": "账号「{name}」授权成功（已更新）",
-    "successGlobal": "国际版账号已加入账号池（支持每日签到，积分还来自活跃上报与一次性 trial）",
+    "successGlobal": "国际版登录已保存。可在账号页查看注册和签到状态。",
     "successToken": "已更新该账号的登录令牌，正在自动应用",
-    "successCheckin": "已自动完成签到，正在加入账号池",
+    "successCheckin": "登录已保存。可在账号页查看签到结果。",
     "qrExpired": "授权已失效（等待超时），请关闭后重试",
     "copyLink": "复制链接",
     "shareTitle": "添加腾讯账号",
-    "shareText": "打开这个链接完成授权（浏览器里登录即可，也可扫码），之后会自动签到并纳入账号池",
+    "shareText": "打开链接或扫码完成授权，确认后面板将保存本次登录。",
     "retry": "重新获取",
     "stateLost": "此授权请求已失效或不属于当前会话。请重新获取二维码。",
     "reloginTitle": "重登账号「{name}」",
@@ -1529,7 +1561,13 @@
     "revivePending": "凭证已更新；上游还没确认该账号入池，已在后台继续解除停用，稍后会自动刷新。",
     "realmMismatch": "这个二维码是另一个版本（国内 / 国际）的，请重新获取",
     "sessionReuseHint": "授权页会沿用浏览器里已登录的会话：换渠道（X / GitHub / Google / 微信 / QQ）或换账号授权时，请用无痕窗口打开本链接，或先清除授权站点的站点数据；也不要在这张「已授权」页里点「切换账号」，那样多半会提示登录超时",
-    "sessionReuseNotice": "授权回来的是账号池里已有的账号 —— 授权页沿用了浏览器里上一次的登录会话。要给别的账号授权：点「重新获取」拿一张新链接，再用无痕（InPrivate）窗口打开它"
+    "sessionReuseNotice": "授权回来的是账号池里已有的账号 —— 授权页沿用了浏览器里上一次的登录会话。要给别的账号授权：点「重新获取」拿一张新链接，再用无痕（InPrivate）窗口打开它",
+    "retrySave": "重试保存",
+    "retryPoll": "重新查询",
+    "saving": "正在保存已授权的账号…",
+    "checking": "正在查询原授权结果…",
+    "savePending": "已完成授权。请保留此窗口，稍后重试保存，无需再次扫码。",
+    "pollPending": "暂时无法确认授权结果。可再次查询原来的授权，无需申请新二维码。"
   },
   "region": {
     "HK": "中国香港",
@@ -1929,19 +1967,24 @@
     "loadFailed": "读取监控配置失败"
   },
   "officialUsage": {
-    "query": "查看今日官方用量",
-    "title": "今日官方用量",
+    "query": "查看官方用量",
+    "title": "官方用量",
     "requests": "请求总数",
     "credits": "已用积分",
     "subtotal": "积分小计",
-    "partial": "仅统计官方返回的前 {count} 条请求，全天用量尚未核实。",
+    "partial": "仅统计官方返回的前 {count} 条请求，所选时段的积分总量尚未核实。",
     "serverDay": "服务器日期",
     "unsupported": "当前版本不支持查询用量。",
     "unavailable": "请刷新账号列表，检查账号及分组是否可用。",
     "auth": "请检查账号的登录状态。",
     "restricted": "官方用量查询受限，请检查账号权限。",
     "throttled": "查询次数过多，请稍后再试。",
-    "failed": "暂时无法确认用量，请稍后再试。"
+    "failed": "暂时无法确认用量，请稍后再试。",
+    "period": "统计周期",
+    "today": "今天",
+    "last7": "近 7 天",
+    "month": "本月",
+    "periodUnsupported": "当前面板只能核实今天的用量。请切换到今天。"
   },
   "checkinStatus": {
     "query": "查询签到状态",

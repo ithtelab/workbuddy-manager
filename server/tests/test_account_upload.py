@@ -117,6 +117,63 @@ class AccountUploadTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([item['uid'] for item in response.json()['uploaded']], ['array-1', 'array-2'])
 
+    def test_preserves_login_clock_and_rejects_conflicting_or_malformed_import(self) -> None:
+        import time
+        now = int(time.time())
+        valid = {'account': {'uid': 'exported'}, 'auth': {
+            'accessToken': 'saved', 'refreshToken': 'rotated', 'expiresAt': (now + 900) * 1000},
+            'refresh_succeeded_at': now * 1000}
+        bad = [
+            {'uid': 'bad1', 'accessToken': {'private': 'value'}},
+            {'uid': 'bad2', 'accessToken': 'one', 'access_token': 'two'},
+            {'uid': 'bad3', 'account': {'uid': 'another'}, 'accessToken': 'three'},
+            {'uid': 'bad4', 'accessToken': 'x', 'refresh_token': ['private']},
+            {'uid': 'bad5', 'accessToken': 'x', 'expiresAt': True},
+            {'uid': 'bad6', 'accessToken': 'x', 'refresh_succeeded_at': now + 86400},
+        ]
+        response = self.client.post('/api/accounts/upload', files=[
+            ('files', ('set.json', json.dumps([valid, *bad]), 'application/json'))])
+        self.assertEqual(len(response.json()['added']), 1, response.text)
+        self.assertEqual(len(response.json()['rejected']), len(bad))
+        self.assertNotIn('private', response.text)
+        path = self.auth_dir / 'workbuddy-exported.json'
+        saved = json.loads(path.read_bytes())
+        self.assertEqual(saved['refresh_succeeded_at'], now)
+        self.assertEqual(saved['auth']['expiresAt'], now + 900)
+        valid['refresh_succeeded_at'] = now - 90
+        valid['auth'].update(accessToken='old-access', refreshToken='old-refresh')
+        retry = self.client.post('/api/accounts/upload?overwrite=true', files=[
+            ('files', ('old.json', json.dumps(valid), 'application/json'))])
+        self.assertFalse(retry.json()['uploaded'])
+        self.assertEqual(json.loads(path.read_bytes()), saved)
+
+    def test_ambiguous_auth_keys_reject_only_affected_entries(self) -> None:
+        # Do not use json.dumps here. A dict would already have lost repeated keys.
+        content = '''{"accounts":[
+            {"uid":"keep","access_token":"saved","extra":{"uid":"x","uid":"y"}},
+            {"uid":"other","uid":"bad1","accessToken":"private"},
+            {"account":{"uid":"bad2","UID":"other"},"auth":{"accessToken":"private"}},
+            {"uid":"bad3","auth":{"accessToken":"private","accessToken":"another"}},
+            {"uid":"bad4","auth":{"accessToken":"private","RefreshToken":"secret"}},
+            {"uid":"bad5","auth":{},"auth":{"accessToken":"private"}},
+            {"uid":"bad6","accessToken":"private","expires_in":100,"expires_in":200}
+        ]}'''
+        response = self.client.post('/api/accounts/upload', files=[
+            ('files', ('set.json', content, 'application/json'))])
+        self.assertEqual([row['uid'] for row in response.json()['added']], ['keep'])
+        self.assertEqual(len(response.json()['rejected']), 6, response.text)
+        self.assertNotIn('private', response.text)
+        self.assertNotIn('secret', response.text)
+        self.assertEqual(list(self.auth_dir.glob('*.json')), [self.auth_dir / 'workbuddy-keep.json'])
+
+    def test_repeated_accounts_wrapper_does_not_silently_drop_first_list(self) -> None:
+        content = '{"accounts":[],"accounts":[{"uid":"bad","accessToken":"private"}]}'
+        response = self.client.post('/api/accounts/upload', files=[
+            ('files', ('set.json', content, 'application/json'))])
+        self.assertFalse(response.json()['uploaded'])
+        self.assertNotIn('private', response.text)
+        self.assertFalse(list(self.auth_dir.glob('*.json')))
+
     def test_imports_flat_export_without_expiry(self) -> None:
         response = self.client.post('/api/accounts/upload', files=[
             ('files', ('flat-no-expiry.json', json.dumps({

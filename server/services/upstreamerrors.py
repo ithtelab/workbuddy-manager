@@ -97,7 +97,23 @@ def _bearer_signal(headers) -> str:
                for fields in challenges if fields.get('error') == 'invalid_token'}
     if 'token_revoked' in signals:
         return 'token_revoked'
-    return 'token_expired' if 'token_expired' in signals else ''
+    if 'token_expired' in signals:
+        return 'token_expired'
+    return 'auth_rejected' if signals else ''
+
+
+_HTML_DOCUMENT = re.compile(r'<(?:html|!doctype\s+html)(?:\s+[^<>]*)?>', re.ASCII | re.I)
+
+
+def _html_document(text: str) -> bool:
+    """只认文档开头，忽略代理插在页面前面的注释，不在普通文本或 JSON 中搜标签。"""
+    prefix = text[:4096]
+    while prefix.startswith('<!--'):
+        end = prefix.find('-->', 4)
+        if end < 0:
+            return False
+        prefix = prefix[end + 3:].lstrip()
+    return _HTML_DOCUMENT.match(prefix) is not None
 
 
 def _auth_fields(obj: dict, codes: set[str], messages: list[str]) -> None:
@@ -119,6 +135,9 @@ def auth_signal(status: int, text: str | bytes, headers=None) -> str:
     if isinstance(text, bytes):
         text = text.decode('utf-8', errors='replace')
     text = (text or '').lstrip('\ufeff \t\r\n')
+    # 代理错误页和登录跳转页可回显任意业务码、异常文案，只有明确的凭据挑战头可信。
+    if status in (401, 403) and text.startswith('<') and _html_document(text):
+        return _bearer_signal(headers) or 'auth_gateway_unavailable'
     try:
         obj = json.loads(text)
     except (TypeError, ValueError, RecursionError):
@@ -146,13 +165,8 @@ def auth_signal(status: int, text: str | bytes, headers=None) -> str:
                     codes.add('token_revoked')
     elif status == 200:
         return ''
-    elif not text.startswith(('{', '[')):
-        plain = text[:65536].casefold()
-        if (status == 401 and plain.startswith(('<html', '<!doctype html')) and '<html' in plain
-                and any(marker in plain for marker in ('openresty', 'apisix', 'authorization required'))):
-            # 错误页可包含回显文本，仅信任头中明确的凭据拒绝。
-            return _bearer_signal(headers) or 'auth_gateway_unavailable'
-        messages.append(plain[:2048])
+    elif not text.startswith(('{', '[', '"')):
+        messages.append(text[:2048].casefold())
     message = '\n'.join(messages)
     if ('account_restricted' in codes
             or ('11140' in codes and any(marker in message for marker in (

@@ -124,6 +124,26 @@ class LoginPollTestCase(unittest.TestCase):
 
 
 class BackgroundPollerTest(LoginPollTestCase):
+    def test_wait_and_terminal_refusal_reach_the_browser_without_repolling(self) -> None:
+        for state, refusal, status in (
+            ('limited', tencent.LoginWait(60), 429),
+            ('refused', tencent.LoginRejected('拒绝登录'), 409),
+        ):
+            with self.subTest(state=state), mock.patch.object(tencent, 'poll_login', side_effect=refusal) as poll:
+                tencent._state_cache[state] = (time.time(), 'cn')
+                self._run_poller(state)
+                client = self._client()
+                response = client.get('/api/auth/poll', params={'state': state})
+                self.assertEqual(response.status_code, status, response.text)
+                self.assertEqual(response.json()['detail'], str(refusal))
+                self.assertNotIn('X-WorkBuddy-Session', response.headers)
+                if status == 429:
+                    self.assertTrue(0 < int(response.headers['Retry-After']) <= 60)
+                    self.assertTrue(tencent.is_pending(state))
+                else:
+                    self.assertFalse(tencent.is_pending(state))
+                poll.assert_awaited_once()
+
     def test_reaches_terminal_state_without_any_frontend_poll(self) -> None:
         """后端自己盯到终点 —— 前端一次都不轮询也要能检测出来。
 
@@ -439,8 +459,8 @@ class LoginBindingTest(LoginPollTestCase):
             self.assertNotIn(state, table)
 
     def test_new_login_retires_prior_failed_retry_in_its_own_directory_only(self) -> None:
-        self._bind('new')
         self._bind('prior')
+        self._bind('new')
         other = {**self.accounts._group(None), 'id': 5, 'auth_dir': str(config.AUTH_DIR / 'other')}
         self.accounts._login_owner['separate'] = self.accounts._login_binding(_USER, other, 'cn')
         for state in ('prior', 'separate'):
@@ -458,6 +478,37 @@ class LoginBindingTest(LoginPollTestCase):
         self.assertEqual(list(self.accounts._login_ready), ['separate'])
         raw = json.loads((config.AUTH_DIR / saved['file']).read_text(encoding='utf-8'))
         self.assertEqual(raw['auth']['accessToken'], _READY['access_token'])
+
+    def test_resuming_old_add_dialog_cannot_replace_more_recent_login(self) -> None:
+        from fastapi import HTTPException
+
+        async def scenario():
+            self._bind('old')
+            self._bind('different')
+            self._bind('new')
+            responses = [
+                {'status': 'waiting'},
+                {**_READY, 'access_token': 'saved-by-new'},
+                {**_READY, 'access_token': 'stale-from-old'},
+                {**_READY, 'uid': 'different-uid'},
+            ]
+            with mock.patch.object(tencent, 'poll_login', side_effect=responses), \
+                    mock.patch.object(tencent, 'checkin', return_value=(0, 'ok')) as checkin, \
+                    mock.patch.object(self.accounts, '_schedule_revive_after_login'), \
+                    mock.patch.object(self.accounts.reload, 'request_reload_or_restart'):
+                self.assertEqual((await self.accounts.auth_poll('old', user=_USER))['status'], 'waiting')
+                saved = await self.accounts.auth_poll('new', user=_USER)
+                self.assertEqual(saved['status'], 'success')
+                with self.assertRaises(HTTPException) as refused:
+                    await self.accounts.auth_poll('old', user=_USER)
+                self.assertEqual(refused.exception.status_code, 409)
+                self.assertNotIn('old', self.accounts._login_owner)
+                self.assertEqual((await self.accounts.auth_poll('different', user=_USER))['status'], 'success')
+                self.assertEqual(checkin.await_count, 2)
+                raw = json.loads((config.AUTH_DIR / saved['file']).read_bytes())
+                self.assertEqual(raw['auth']['accessToken'], 'saved-by-new')
+
+        asyncio.run(scenario())
 
     def test_delayed_older_authorization_never_overwrites_newer_credentials(self) -> None:
         from fastapi import HTTPException

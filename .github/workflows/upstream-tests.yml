@@ -10,7 +10,13 @@ on:
       - 'dev/pack_fixed_upstream_src.py'
       - 'dev/verify_paired_upstream.py'
       - 'dev/verify_refresh_lock.py'
+      - 'dev/verify_refresh_interop.py'
       - 'server/services/filelock.py'
+      - 'server/services/refreshwait.py'
+      - 'server/services/renew.py'
+      - 'server/services/tencent.py'
+      - 'server/services/wb2api.py'
+      - 'server/requirements.txt'
       - 'dev/test_verify_paired_upstream.py'
       - '.gitattributes'
       - '.github/workflows/upstream-tests.yml'
@@ -43,10 +49,14 @@ jobs:
       - name: 验证基线检查和补丁回归用例
         run: python -B -m unittest dev.test_verify_paired_upstream -v
 
+      - name: 安装面板与网关联调所需的依赖
+        run: python -m pip install --quiet -r server/requirements.txt
+
       - name: 用已发布的稳定版重放补丁并验证新打包的上游
         env:
           GOPROXY: https://proxy.golang.org
           WB_TEST_REFRESH_OWNER: '1'
+          WB_TEST_REFRESH_INTEROP: '1'
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/workbuddy-manager-v2.13.2.tar.gz"

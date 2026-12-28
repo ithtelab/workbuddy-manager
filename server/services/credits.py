@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from .. import config, db
+from .. import config, db, upstreamsvc
 from . import accountcache, realm, tencent, upstreamerrors
 
 # 同一 UID 可在不同分组使用个人和企业账单。凭证变化仅清除本目录的余额。
@@ -65,6 +65,7 @@ class _Restriction(NamedTuple):
     at: float
     identity: bytes
     filename: str
+    session: str
 
 
 # 余额查询明确返回政策限制时，/status 可能尚未同步。只短暂提示，不改上游停用位，
@@ -369,6 +370,9 @@ def _session_dead_raw() -> dict:
                             'at': float(v.get('at') or 0)}
             except (TypeError, ValueError, OverflowError):
                 continue
+            session = v.get('session')
+            if isinstance(session, str) and re.fullmatch(r'[0-9a-f]{64}:[0-9a-f]{64}', session):
+                out[key]['session'] = session
         else:
             # 兼容旧形态（uid -> 时间戳）：当作已置位 1 次。
             try:
@@ -378,20 +382,70 @@ def _session_dead_raw() -> dict:
     return out
 
 
+def _file_key(filename: str) -> str:
+    # 启停只是原地改名。设置表也不能留下可能包含账号信息的文件名。
+    return hashlib.sha256(os.fsencode(os.path.normcase(filename.removesuffix('.disabled')))).hexdigest()
+
+
+def session_fingerprint(filename: str, auth: dict) -> str:
+    """同一 UID 的续期、重登或新账单不能继承另一次登录的失败次数。
+
+    auth 是由 renew._account_payload 从磁盘快照解析的扁平凭证。只保存单向摘要，
+    单独续长有效期、只换发刷新令牌或同秒换证也能区分。备注、权重等编辑不影响。
+    """
+    values = (_credit_identity(auth).hex(), str(auth.get('refresh_token') or ''),
+              auth.get('refresh_succeeded_at') or 0)
+    return _file_key(filename) + ':' + hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def _current_sessions(records: dict, auth_dir: str | Path | None, all_scopes: bool) -> set[tuple[str, str]]:
+    """只复核有告警的文件。不能让设置表里的数据指定要打开的目录或文件。"""
+    wanted: dict[str, set[str]] = {}
+    for key, rec in records.items():
+        if rec.get('session'):
+            wanted.setdefault(key.split(':', 1)[0], set()).add(rec['session'].split(':', 1)[0])
+    if not wanted:
+        return set()
+    directories = [Path(auth_dir or config.AUTH_DIR)]
+    if all_scopes:
+        directories.extend(Path(g['auth_dir']) for g in upstreamsvc.list_upstreams() if g.get('auth_dir'))
+    matched = set()
+    for directory in directories:
+        owner = session_scope(directory)
+        names = wanted.pop(owner, None)
+        if not names:
+            continue
+        try:
+            for path in directory.glob('workbuddy*.json*'):
+                if _file_key(path.name) not in names:
+                    continue
+                state = _file_state(path.name, directory)
+                if state is not None:
+                    matched.add((owner, state[1]))
+        except OSError:
+            # 临时不可读时不发送未经核实的重登提醒，也不删除已有证据。
+            continue
+    return matched
+
+
 def session_dead_since(auth_dir: str | Path | None = None, *, all_scopes: bool = False) -> dict[str, float]:
     """本目录确认失效的 UID 与首次确认时间。跨组提醒保留分组前缀以独立去重。"""
     now = time.time()
     prefix = session_scope(auth_dir) + ':'
     # 企业微信跨组发送重登提醒。明确受限期间暂缓旧告警，原来的确认记录仍保留。
-    muted: set[str] = set()
+    muted: dict[str, str] = {}
     if all_scopes:
         with db._lock:
-            muted = {f'{owner}:{uid}' for (owner, uid), record in _restrictions.items()
+            muted = {f'{owner}:{uid}': record.session for (owner, uid), record in _restrictions.items()
                      if 0 <= now - record.at <= TTL_SECONDS}
-    return {key.removeprefix(prefix): rec['at'] for key, rec in _session_dead_raw().items()
-            if key not in muted and (all_scopes or key.startswith(prefix))
-            and rec['n'] >= _SESSION_DEAD_MIN_FAILS and rec['at'] > 0
-            and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL}
+    records = {key: rec for key, rec in _session_dead_raw().items()
+               if (all_scopes or key.startswith(prefix))
+               and (key not in muted or (muted[key] and rec.get('session') and muted[key] != rec['session']))
+               and rec['n'] >= _SESSION_DEAD_MIN_FAILS and rec['at'] > 0
+               and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL}
+    current = _current_sessions(records, auth_dir, all_scopes)
+    return {key.removeprefix(prefix): rec['at'] for key, rec in records.items()
+            if not rec.get('session') or (key.split(':', 1)[0], rec['session']) in current}
 
 
 def session_dead_uids(auth_dir: str | Path | None = None) -> set[str]:
@@ -407,10 +461,8 @@ def _locally_expired(auth: dict) -> bool:
     作废」并让用户重新扫码 —— 列表本来就会把这种账号标成「已过期」。
     字段缺失或解不出时返回 False（保守：仍按原口径计数）。
     """
-    try:
-        exp = int(auth.get('expires_at') or 0)
-    except (TypeError, ValueError):
-        return False
+    from .wb2api import account_expiry
+    exp = account_expiry(auth.get('expires_at'))
     return exp > 0 and time.time() >= exp
 
 
@@ -432,7 +484,7 @@ def _save_session_dead(marks: dict) -> None:
         pass
 
 
-def note_session_failure(uid: str, auth_dir: str | Path | None = None) -> None:
+def note_session_failure(uid: str, auth_dir: str | Path | None = None, *, session: str = '') -> None:
     """过期后重新累计。已确认的告警保持首次置位时间，不因轮询而无限续期。"""
     if not uid:
         return
@@ -442,11 +494,15 @@ def note_session_failure(uid: str, auth_dir: str | Path | None = None) -> None:
         rec = marks.get(key)
         now = time.time()
         n = 0
-        if rec and rec['at'] > 0 and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL:
+        if (rec and rec['at'] > 0 and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL
+                and (not session or not rec.get('session') or session == rec['session'])):
             n = max(0, rec['n'])
+            session = session or rec.get('session', '')
         if n >= _SESSION_DEAD_MIN_FAILS:
             return
         marks[key] = {'n': n + 1, 'at': now}
+        if session:
+            marks[key]['session'] = session
         _save_session_dead(marks)
 
 
@@ -511,31 +567,38 @@ def move_session(uid: str, source: Path, destination: Path, auth: dict) -> None:
 
 
 def _credit_identity(auth: dict) -> bytes:
-    fields = ('uid', 'access_token', 'enterprise_id', 'domain', 'realm')
-    return hashlib.sha256(json.dumps([str(auth.get(k) or '') for k in fields]).encode()).digest()
+    from .wb2api import account_expiry
+    fields = ('uid', 'access_token', 'enterprise_id', 'domain', 'device_token')
+    values = [str(auth.get(k) or '') for k in fields]
+    values.extend((realm.stored_realm(auth), str(account_expiry(auth.get('expires_at')))))
+    return hashlib.sha256(json.dumps(values).encode()).digest()
 
 
-def _file_identity(filename: str, directory: str | Path | None) -> bytes | None:
-    from . import wb2api
+def _file_state(filename: str, directory: str | Path | None) -> tuple[bytes, str] | None:
+    from . import renew, wb2api
     try:
-        raw = wb2api.read_account_file_any(filename, Path(directory or config.AUTH_DIR))
+        base = Path(directory or config.AUTH_DIR)
+        raw = wb2api.read_account_file_any(filename, base)
+        if _billing_realm(raw) is None:
+            return None
+        # 与续期共用新旧文件格式、版本和秒/毫秒的解析规则。
+        auth = renew._account_payload(raw, base)
+        return _credit_identity(auth), session_fingerprint(filename, auth)
     except (ValueError, OSError, RecursionError):
         return None
-    if _billing_realm(raw) is None:
-        return None
-    account = raw.get('account', raw) or {}
-    token = raw.get('auth', raw) or {}
-    return _credit_identity({
-        'uid': account.get('uid'), 'access_token': token.get('accessToken'),
-        'enterprise_id': account.get('enterpriseId'), 'domain': token.get('domain'),
-        'realm': raw.get('realm') or token.get('realm'),
-    })
+
+
+def _credit_session(auth: dict) -> str | None:
+    filename = auth.get('_credit_file')
+    if not filename:
+        return ''  # 兼容不关联账号文件的内部调用
+    state = _file_state(filename, auth.get('_risk_auth_dir'))
+    return state[1] if state is not None and state[0] == _credit_identity(auth) else None
 
 
 def credit_file_current(auth: dict) -> bool:
     """上游也会轮换凭证，不能仅靠本进程重登时取消在途查询。"""
-    filename = auth.get('_credit_file')
-    return not filename or _file_identity(filename, auth.get('_risk_auth_dir')) == _credit_identity(auth)
+    return _credit_session(auth) is not None
 
 
 def billing_restricted(account: dict, auth_dir: str | Path | None, *, owner: str = '') -> bool:
@@ -552,7 +615,8 @@ def billing_restricted(account: dict, auth_dir: str | Path | None, *, owner: str
             return False
     filename = account.get('file') or record.filename
     if filename:
-        return _file_identity(filename, auth_dir) == record.identity
+        state = _file_state(filename, auth_dir)
+        return bool(state and state[0] == record.identity and (not record.session or state[1] == record.session))
     return 'access_token' not in account or _credit_identity(account) == record.identity
 
 
@@ -584,7 +648,12 @@ async def get_credits(
     owner = session_scope(directory)
     key = (owner, uid)
     scope = _billing_scope(auth)
-    credential = hashlib.sha256(str(auth.get('access_token') or '').encode(errors='surrogatepass')).digest()
+    # 开始前也要核对，避免旧队列取得旧缓存或向上游再次发送已轮换的令牌。
+    changed = (False, None, '账号凭证或账单已更新，请刷新列表后重试', False, None, [])
+    session = _credit_session(auth)
+    if session is None:
+        return changed
+    credential = session.encode() if session else _credit_identity(auth)
     with db._lock:
         if not force:
             hit = cached_credits(uid, scope=scope, credential=credential)
@@ -601,9 +670,9 @@ async def get_credits(
         ok, credits, message, expiries = await tencent.fetch_credits(auth)
         if _billing_realm(auth) != version:
             return unavailable
-        if (not credit_file_current(auth) or session_scope(directory) != owner
+        if (_credit_session(auth) != session or session_scope(directory) != owner
                 or _billing_scope(auth) != scope):
-            return False, None, '账号凭证或账单已更新，请刷新列表后重试', False, None, []
+            return changed
         with db._lock:
             if _pending_checks.get(key) is not checks:
                 return False, None, '账号或余额已变更，请刷新列表后重试', False, None, []
@@ -624,10 +693,10 @@ async def get_credits(
                     for old, record in list(_restrictions.items()):
                         if not 0 <= now - record.at <= TTL_SECONDS:
                             _restrictions.pop(old, None)
-                    _restrictions[key] = _Restriction(now, _credit_identity(auth), auth.get('_credit_file') or '')
+                    _restrictions[key] = _Restriction(now, _credit_identity(auth), auth.get('_credit_file') or '', session)
                     accountcache.clear()
                 elif _is_upstream_401(message) and not _locally_expired(auth):
-                    note_session_failure(uid, directory)
+                    note_session_failure(uid, directory, session=session)
                 invalidate(uid, auth_dir=directory)
             else:
                 _clear_restriction(key)

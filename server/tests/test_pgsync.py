@@ -744,33 +744,35 @@ class AutoExportBackoffTest(unittest.TestCase):
     def test_hard_kill_still_stamps_attempt(self) -> None:
         """端到端：子进程调 start_job 后被 SIGKILL，尝试时刻仍在库里。"""
         import subprocess
-        import sys as _sys
-        import tempfile as _tmp
-        workdir = _tmp.mkdtemp()
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
         env = dict(os.environ)
         env['WB_DATA_DIR'] = workdir
         # 子进程只能使用这次测试的临时目录，不能继承宿主机另行设置的库路径。
         env.pop('WB_DB', None)
         env['PYTHONPATH'] = os.environ.get('PYTHONPATH', '')
         code = '\n'.join([
+            'import os',
             'from server import db',
             'db.connect()',
             'from server.services import pgsync',
             "db.set_setting('pg_sync_config', {'host':'127.0.0.1','port':1,"
             "'dbname':'x','user':'u','password':'p','enabled':False,"
             "'interval_minutes':0})",
-            "print(pgsync.start_job('export'), flush=True)",
+            "print(os.getpid(), pgsync.start_job('export'), flush=True)",
             'import time; time.sleep(30)',
         ])
-        proc = subprocess.Popen([_sys.executable, '-S', '-c', code], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True)
-        try:
-            first = proc.stdout.readline()
-            self.assertIn('True', first, f'子进程没能启动任务：{first!r}')
-        finally:
-            proc.kill()          # 等价 SIGKILL：finally 不执行
-            proc.wait()
+        # Windows venv 的 python.exe 会转发到另一个进程，杀掉启动器时数据库可能仍在写。
+        # 子进程以 -S 运行，直接使用对应的解释器，核对写库进程的 PID 后再强制终止。
+        exe = (getattr(sys, '_base_executable', None) if os.name == 'nt' else None) or sys.executable
+        with subprocess.Popen([exe, '-S', '-c', code], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+            try:
+                first = proc.stdout.readline()
+                self.assertIn('True', first, f'子进程没能启动任务：{first!r}')
+                self.assertEqual(first.split()[0], str(proc.pid))
+            finally:
+                proc.kill()
+                proc.wait()
         conn = sqlite3.connect(str(pathlib.Path(workdir) / 'manager.db'))
         try:
             row = conn.execute('SELECT value FROM settings WHERE key = ?',

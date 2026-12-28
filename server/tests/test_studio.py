@@ -244,6 +244,18 @@ class StudioTest(unittest.TestCase):
         self.assertEqual(response.status_code, 400, response.text)
         self.assertIn('model not found', response.text)
 
+    def test_gateway_401_does_not_expire_the_panel_session(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, headers={'X-WorkBuddy-Session': 'invalid'},
+                                  json={'error': {'message': 'session_dead'}})
+
+        with self._upstream(handler):
+            response = self.client.post('/api/studio/optimize-prompt', json={
+                'prompt': 'x', 'kind': 'image', 'model': 'mock-model',
+            })
+        self.assertEqual(response.status_code, 401, response.text)
+        self.assertNotIn('X-WorkBuddy-Session', response.headers)
+
     # ── 视频任务 ────────────────────────────────────────────────────────
 
     def test_video_task_settles_once(self) -> None:

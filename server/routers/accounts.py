@@ -13,6 +13,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import count
+from math import ceil
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
@@ -23,7 +24,7 @@ from ..iputil import client_ip
 from ..logsafe import redact_log_text
 from ..services import (
     accountcache, accountorder, accountrisk, checkinstatus, creditqueue, credits as creditsvc, dailyplan, desktopswitch,
-    globalinit, grouppool, modelcatalog, officialusage, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
+    globalinit, grouppool, modelcatalog, modelpromotions, officialusage, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.creditreserve import (
     CreditReserveConflict, load_account_json, validate_account_keys, validate_credit_reserve,
@@ -57,10 +58,13 @@ def _uploaded_account(raw: object, filename: str) -> dict:
     if not isinstance(raw, dict):
         raise ValueError('账号条目必须是对象')
     validate_account_keys(raw)
-    stored_realm(raw)
+    realm = stored_realm(raw)
 
-    account = raw.get('account') if isinstance(raw.get('account'), dict) else raw
-    auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else raw
+    if any(key in raw and not isinstance(raw[key], dict) for key in ('auth', 'account')):
+        raise ValueError('账号身份和凭证必须为对象')
+    account = raw.get('account', raw)
+    auth = raw.get('auth', raw)
+    sources = [raw] + [raw[key] for key in ('account', 'auth') if key in raw]
 
     def value(*keys: str) -> object:
         for source in (auth, account, raw):
@@ -69,43 +73,74 @@ def _uploaded_account(raw: object, filename: str) -> dict:
                     return source[key]
         return ''
 
-    uid = str(value('uid', 'user_id')).strip()
-    access_token = str(value('accessToken', 'access_token')).strip()
+    def field_text(*keys: str, numeric: bool = False) -> str:
+        normalized = set()
+        for source in sources:
+            for key in keys:
+                item = source.get(key)
+                if item in (None, ''):
+                    continue
+                if numeric and type(item) is int:
+                    item = str(item)
+                if not isinstance(item, str):
+                    raise ValueError('账号字段类型异常')
+                normalized.add(item)
+        if len(normalized) > 1:
+            raise ValueError('账号字段存在冲突')
+        return normalized.pop() if normalized else ''
+
+    uid = field_text('uid', 'user_id', numeric=True).strip()
+    access_token = field_text('accessToken', 'access_token')
+    refresh_token = field_text('refreshToken', 'refresh_token')
     if not uid:
         raise ValueError('缺少 uid')
-    if not access_token:
-        raise ValueError('缺少 accessToken')
+    if not tencent._valid_refresh_token(access_token) or (
+            refresh_token and not tencent._valid_refresh_token(refresh_token)):
+        raise ValueError('凭证格式异常')
 
-    absolute_expiry = value('expiresAt', 'expires_at')
-    duration_expiry = value('expiresIn', 'expires_in')
-    try:
-        if absolute_expiry not in (None, ''):
-            expires_at = int(absolute_expiry)
-        elif duration_expiry in (None, ''):
-            # Some exports only preserve opaque tokens. Zero means unknown; fabricating
-            # an expiry would make scheduling and the account page report false data.
-            expires_at = 0
-        else:
-            # Tencent's expiresIn is a duration, unlike expiresAt which is an epoch.
-            expires_at = int(time.time()) + int(duration_expiry)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError('expiresAt 必须是数字') from exc
-    if expires_at < 0:
-        raise ValueError('expiresAt 必须是非负数字')
-    if absolute_expiry not in (None, ''):
-        expires_at = wb2api.account_expiry(expires_at)
+    def timestamp(*keys: str, duration: bool = False) -> int:
+        values = set()
+        for source in sources:
+            for key in keys:
+                item = source.get(key)
+                if item in (None, ''):
+                    continue
+                if isinstance(item, str) and item.isascii() and item.isdecimal() and len(item) <= 19:
+                    item = int(item)
+                if type(item) is not int or item < 0 or (duration and item > 10 * 365 * 86400):
+                    raise ValueError('无效的账号时间字段')
+                normalized = item if duration else wb2api.account_expiry(item)
+                if item and not normalized:
+                    raise ValueError('账号时间超出范围')
+                values.add(normalized)
+        if len(values) > 1:
+            raise ValueError('账号时间不一致')
+        return values.pop() if values else 0
+
+    now = int(time.time())
+    issued = timestamp('refresh_succeeded_at', 'refreshSucceededAt')
+    if issued > now:
+        raise ValueError('登录时间晚于当前时间')
+    expires_at = timestamp('expiresAt', 'expires_at')
+    seconds = timestamp('expiresIn', 'expires_in', duration=True)
+    if seconds:
+        relative = (issued or now) + seconds
+        if expires_at and issued and abs(expires_at - relative) > 30:
+            raise ValueError('有效期不一致')
+        expires_at = min(expires_at, relative) if expires_at else relative
 
     result = {
         'uid': uid,
         'access_token': access_token,
-        'refresh_token': str(value('refreshToken', 'refresh_token') or ''),
+        'refresh_token': refresh_token,
+        'refresh_succeeded_at': issued,
         'expires_at': expires_at,
-        'domain': str(value('domain') or ''),
-        'realm': str(value('realm') or ''),
-        'enterprise_id': str(value('enterpriseId', 'enterprise_id') or ''),
+        'domain': field_text('domain'),
+        'realm': realm,
+        'enterprise_id': field_text('enterpriseId', 'enterprise_id', numeric=True),
         'nickname': str(value('nickname', 'name') or ''),
-        'device_token': str(raw.get('device_token') or ''),
-        'proxy': str(value('proxy') or ''),
+        'device_token': field_text('device_token'),
+        'proxy': field_text('proxy'),
         '_filename': filename,
     }
     # 账号级「不参与定时任务」（issue #437）：导出包里有这个键才透传；缺省
@@ -237,6 +272,7 @@ async def upload_accounts(
                     filename, existed = tencent.write_auth_file(
                         account, auth_dir, allow_overwrite=overwrite,
                         imported_device_token=account['device_token'])
+                    renew.note_saved_expiry(account)
                     creditsvc.credentials_changed(account['uid'], auth_dir)
                     # 账号元数据已随凭据在同一把锁内一次写完，不再用旧快照二次覆盖。
                     saved = wb2api._read_account_json(auth_dir / filename)
@@ -269,6 +305,10 @@ async def upload_accounts(
                     (overwritten if existed else added).append(item)
                 except tencent.AccountExistsError as exc:
                     rejected.append({'file': name, 'uid': exc.uid, 'message': '账号已存在，未覆盖'})
+                except tencent.AuthFileChangedError:
+                    rejected.append({'file': name, 'message': '账号身份不一致或存在较新的登录，未覆盖'})
+                except RefreshLockBusy:
+                    rejected.append({'file': name, 'message': '账号正在更新，请稍后重试导入'})
                 except _InvalidUploadProxy:
                     logger.info('导入账号线路校验失败')
                     rejected.append({'file': name, 'message': '账号线路无效'})
@@ -348,6 +388,9 @@ _login_ready: dict[str, tuple[dict, str, str, float]] = {}
 _login_targets: dict[str, str] = {}      # state → 目标 uid
 
 
+_login_attempts = count(1)
+
+
 @dataclass
 class _LoginBinding:
     # 管理员、管理令牌 ID（令牌名不唯一）、分组和实际目录全部在发码时确定。
@@ -357,13 +400,20 @@ class _LoginBinding:
     realm: str
     created: float = field(default_factory=time.time)
     pending: asyncio.Task[dict] | None = None
+    wait_until: float = 0
     timer: asyncio.TimerHandle | None = None
     uid: str = ''
-    attempt: int = 0
+    # 标签页恢复轮询时仍是原来的发码顺序，不能变成一次较新的授权。
+    attempt: int = field(default_factory=lambda: next(_login_attempts), init=False)
+    target_file: str = ''
+    target_revision: str = ''
+    target_enterprise: str = ''
+    skip_tasks: bool = False
+    proxy_name: str = ''
+    route_version: bytes = field(default=b'', repr=False)
 
 
 _login_owner: dict[str, _LoginBinding] = {}
-_login_attempts = count(1)
 
 
 async def _login_user(request: Request, user: dict = Depends(security.require_admin)) -> dict:
@@ -385,6 +435,18 @@ def _login_binding(user: dict, group: dict, realm: str) -> _LoginBinding:
     return _LoginBinding(_owner_key(user), group['id'] or 0, _login_directory(group), realm)
 
 
+def _login_route(target: dict) -> dict:
+    return {key: target.get(key, '') for key in ('uid', 'nickname', 'proxy', 'proxy_session')}
+
+
+def _route_version(route: dict) -> bytes:
+    # 线路可能保持同名而更换地址。只在本次授权内比较，避免缓存代理密码。
+    if not route.get('proxy'):
+        return b''
+    address = config.account_proxy(route)
+    return hashlib.sha256(str(address or '').encode()).digest()
+
+
 def _login_group(state: str, binding: _LoginBinding, *, check_target: bool = False) -> dict:
     # 等待授权、签到或重试期间，分组可能已被删除、改目录，目标账号也可能已迁走。
     if _login_owner.get(state) is not binding or _login_expiry(state, binding) <= time.time():
@@ -395,10 +457,32 @@ def _login_group(state: str, binding: _LoginBinding, *, check_target: bool = Fal
         raise HTTPException(status_code=409, detail='分组的账号目录已变更，请重新扫码')
     group['auth_dir'] = str(binding.directory)
     if check_target and (uid := _login_targets.get(state)):
-        target = _relogin_target(uid, group)
-        if not target or target['realm'] != binding.realm:
+        try:
+            target = _relogin_target(uid, group)
+        except HTTPException:
             _forget_login(state)
-            raise HTTPException(status_code=409, detail='重登账号已变更，请刷新账号列表后重试')
+            raise
+        changed = (not target or target['realm'] != binding.realm or target.get('realm_unavailable')
+                   or (binding.target_file and (
+                       target['file'] != binding.target_file
+                       or target['revision'] != binding.target_revision
+                       or target['enterprise_id'] != binding.target_enterprise)))
+        if not changed and binding.route_version:
+            try:
+                changed = _route_version(_login_route(target)) != binding.route_version
+            except ValueError:
+                changed = True
+        if changed:
+            _forget_login(state)
+            raise HTTPException(status_code=409, detail='重登账号或绑定线路已变更，请刷新账号列表后重试')
+    elif check_target and binding.route_version:
+        try:
+            valid = _route_version({'proxy': binding.proxy_name}) == binding.route_version
+        except ValueError:
+            valid = False
+        if not valid:
+            _forget_login(state)
+            raise HTTPException(status_code=409, detail='授权期间线路已变更，请重新扫码')
     return group
 
 
@@ -416,25 +500,34 @@ def _relogin_target(uid: str, group: dict) -> dict | None:
     if not uid:
         return None
     base = _require_dir(group)
+    found = None
     for path in (sorted(base.glob('workbuddy*.json'))
                  + sorted(base.glob('workbuddy*.json.disabled'))):
         try:
+            revision = wb2api.account_revision(path)
             raw = wb2api._read_account_json(path)
         except Exception:  # noqa: BLE001 —— 坏文件不参与匹配
             continue
         acct = raw.get('account', raw) or {}
         if not isinstance(acct, dict) or str(acct.get('uid') or '') != uid:
             continue
-        return {
+        if found or not revision or revision != wb2api.account_revision(path):
+            raise HTTPException(status_code=409, detail='同一账号存在冲突或正在更新，请核对账号目录后重试')
+        found = {
             'uid': uid,
             'file': path.name,
+            'revision': revision,
+            'enterprise_id': str(acct.get('enterpriseId') or acct.get('enterprise_id') or raw.get('enterprise_id') or ''),
+            'proxy': str(raw.get('proxy') or '').strip(),
+            'proxy_session': str(raw.get('proxy_session') or ''),
             'nickname': str(acct.get('nickname') or ''),
             # 重登会写回账号版本。临时关闭国际版转发不能把已存国际版改成国内版。
             'realm': stored_realm(raw),
             **({'realm_unavailable': True} if routable_realm(raw) is None else {}),
             'panel_disabled': path.name.endswith('.disabled'),
+            'skip_tasks': raw.get('skip_tasks') is True,
         }
-    return None
+    return found
 
 
 def _cancel_other_login_polls(state: str, current: _LoginBinding) -> None:
@@ -448,7 +541,7 @@ def _cancel_other_login_polls(state: str, current: _LoginBinding) -> None:
     """
     for st, task in list(_login_tasks.items()):
         binding = _login_owner.get(st)
-        if (st == state or not binding or binding.owner != current.owner
+        if (st == state or not binding or binding.attempt >= current.attempt or binding.owner != current.owner
                 or binding.group_id != current.group_id):
             continue
         if task is None or task.done():
@@ -490,7 +583,7 @@ def _login_expiry(state: str, binding: _LoginBinding) -> float:
         return float(cached.get('_at') or 0) + _LOGIN_RESULT_TTL
     expires = binding.created + tencent.STATE_TTL
     if ready := _login_ready.get(state):
-        return min(expires, ready[3] + _LOGIN_RESULT_TTL, ready[0]['expires_at'])
+        return min(expires, ready[3] + _LOGIN_RESULT_TTL, ready[0].get('expires_at') or expires)
     return expires
 
 
@@ -778,6 +871,7 @@ async def account_switch_desktop(
     try:
         result = desktopswitch.switch_account(
             raw, product=product, do_reload=body.get('reload', True) is not False,
+            source_path=auth_dir / filename,
         )
     except desktopswitch.DesktopSwitchError as exc:
         # 桌面端目录不存在 / 不可写（Docker、沙箱、非 macOS）都在这里给出明确提示。
@@ -816,6 +910,8 @@ async def account_switch_desktop_restore(
     if not expected_uid or (current_uid is not None and str(current_uid) != expected_uid):
         raise HTTPException(status_code=409, detail='账号文件已变化，未执行切回。请刷新账号页后重试。')
     try:
+        if desktopswitch.choose_product(raw) != product:
+            raise desktopswitch.DesktopSwitchError('账号和桌面端版本不一致，未执行切回。')
         result = desktopswitch.restore_account(
             product, expected_uid=expected_uid, do_reload=body.get('reload', True) is not False,
         )
@@ -1022,11 +1118,17 @@ async def list_accounts(upstream_id: int | None = Query(None),
     cache_key = _account_cache_key(group, base_dir)
     cached = accountcache.get(cache_key)
     # 上游可自行更换令牌。只有临时标注为受限的文件需要复核，避免缓存误伤新凭据。
-    if cached is not None and all(
-        a.get('auth_status') != 'account_restricted' or wb2api.is_account_banned(a)
-        or creditsvc.billing_restricted(a, base_dir) for a in cached.get('accounts', [])
-    ):
-        return cached
+    if cached is not None:
+        items = cached.get('accounts', [])
+        dead = creditsvc.session_dead_uids(base_dir) if any(a.get('needs_relogin') for a in items) else set()
+        if all((not a.get('needs_relogin') or a['uid'] in dead)
+               and (a.get('auth_status') != 'account_restricted' or wb2api.is_account_banned(a)
+                    or creditsvc.billing_restricted(a, base_dir))
+               and (not base_dir or not a.get('account_revision') or
+                    not (a.get('needs_relogin') or a.get('auth_status') or a.get('is_expired'))
+                    or wb2api.account_revision(base_dir / a['file']) == a['account_revision'])
+               for a in items):
+            return cached
     # 没有本地目录的分组**不能**去读默认目录：那会把默认池的账号显示成这个
     # 分组的账号——与「移动时落错目录」是同一类串组错误。列表给空，由
     # manageable 标记让界面说明「该分组未配置本地账号目录」。
@@ -1117,16 +1219,6 @@ async def upstream_status(upstream_id: int | None = Query(None),
                                    api_key=upstreamsvc.forward_api_key(group))
 
 
-def _bare_model_id(raw: object) -> str:
-    """模型 id 的跨源比对键：去掉 `cn:` / `global:` 前缀（只用于比对，不改返回值）。"""
-    name = str(raw or '')
-    low = name.lower()
-    for pref in ('cn:', 'global:'):
-        if low.startswith(pref):
-            return name[len(pref):]
-    return name
-
-
 def _strip_cn_prefix(m: dict) -> dict:
     """去掉模型 id 的 `cn:` 前缀，**保留 `global:`**（见调用处注释）。"""
     mid = str(m.get('id') or '')
@@ -1158,7 +1250,8 @@ async def models(
         items = data['data']
     else:
         items = []
-    source_items = items
+    source_items = items = [m for m in items if isinstance(m, dict) and modelcatalog.catalog_key(m.get('id'))]
+    r = ''
     if realm:
         r = 'global' if str(realm).strip().lower() == 'global' else 'cn'
         items = [m for m in items if modelcatalog._belongs(m, r)]
@@ -1172,26 +1265,14 @@ async def models(
     # `global:` 前缀就会被路由到国内账号池**（模型名对不上，必然报错）。
     # 曾用过 modelcatalog._strip_realm_prefix()，它把两种前缀都去掉了——那会让
     # 界面上的国际版模型名变成「不可用」，实测发现后改为只去 cn:。
-    items = [_strip_cn_prefix(m) for m in items]
+    items = [_strip_cn_prefix(modelpromotions.clean_listing(m)) for m in items]
     # 按模型中心目录裁掉已下架模型（issue #407）：上游 /v1/models 的静态表里
     # 还留着 lkeap / v3-0324 这类早就不能用的名字，界面和客户端都会当成可选。
     # 两个版本都取到腾讯直连目录时才裁；任一版本取不到就原样返回，不清空列表。
-    catalog_realms = ['global' if str(realm).strip().lower() == 'global' else 'cn'] if realm else ['cn', 'global']
-    known: set[str] | None = set()
-    for r in catalog_realms:
-        try:
-            cat = await modelcatalog.catalog(r)
-        except Exception:  # noqa: BLE001
-            known = None
-            break
-        if cat.get('source') != 'tencent':
-            known = None
-            break
-        known |= {_bare_model_id(m.get('id'))
-                  for m in (cat.get('models') or [])
-                  if isinstance(m, dict) and m.get('id')}
+    known = await modelcatalog.authoritative_models(r) if items else None
     if known:
-        items = [m for m in items if _bare_model_id(m.get('id')) in known]
+        items = [{**m, **modelpromotions.public_fields(known[mid])} for m in items
+                 if (mid := modelcatalog.catalog_key(m.get('id'))) in known]
     return {
         'models': items,
         'source': wb2api.models_source(source_items),
@@ -1286,12 +1367,25 @@ async def auth_start(
             if not isinstance(body['proxy'], str):
                 raise HTTPException(status_code=400, detail='proxy 必须是线路名或空字符串')
             proxy_name = body['proxy'].strip()
+        route = None
+        if target is not None:
+            # 重登不能受添加账号时的默认值或旧页面传入的线路覆盖。
+            proxy_name = target['proxy']
+            route = _login_route(target)
+            binding.target_file = target['file']
+            binding.target_revision = target['revision']
+            binding.target_enterprise = target['enterprise_id']
+            binding.skip_tasks = target['skip_tasks'] or target['panel_disabled']
+        binding.proxy_name = proxy_name
         try:
-            config.account_proxy({'proxy': proxy_name})
+            binding.route_version = _route_version(route or {'proxy': proxy_name})
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         _prune_login_polls()
-        out = await tencent.start_login(r, proxy_name) if proxy_name else await tencent.start_login(r)
+        if route and (proxy_name or config.proxy_pool_config().get('enabled')):
+            out = await tencent.start_login(r, proxy_name, route=route)
+        else:
+            out = await tencent.start_login(r, proxy_name) if proxy_name else await tencent.start_login(r)
         # 起后台轮询：前端是否被节流都不影响检测节奏（见文件上方说明）
         st = str(out.get('state') or '')
         if st:
@@ -1319,10 +1413,20 @@ async def auth_start(
                     _poll_login_background(st, r, reg, group['id'], user))
         if target is not None:
             # 前端据此显示「正在重登：谁 / 哪个版本」，并在扫错号时给出可执行的提示
-            out['target'] = target
+            out['target'] = {k: v for k, v in target.items()
+                             if k not in ('proxy_session', 'enterprise_id', 'revision', 'skip_tasks')}
         return out
+    except tencent.LoginWait as exc:
+        raise _login_wait(exc.seconds) from exc
+    except tencent.LoginRejected as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+def _login_wait(seconds: int) -> HTTPException:
+    return HTTPException(status_code=429, detail=tencent.LoginWait.message,
+                         headers={'Retry-After': str(seconds)})
 
 
 @router.get('/auth/poll')
@@ -1354,6 +1458,13 @@ async def auth_poll(
 
     # 仅发码人可以补充地区、等待同一个请求或读终态。前台中断也不能取消后台的落盘。
     cached = _login_polls.get(state)
+    if cached and cached.get('status') == 'rejected':
+        raise HTTPException(status_code=409, detail=cached['_detail'])
+    if binding.wait_until:
+        remaining = ceil(binding.wait_until - time.monotonic())
+        if remaining > 0:
+            raise _login_wait(remaining)
+        binding.wait_until = 0
     if region and not cached:
         _login_regions[state] = region
     if binding.pending is not None and not binding.pending.done():
@@ -1400,13 +1511,20 @@ async def _poll_login_once(state: str, binding: _LoginBinding) -> dict:
         return await _finish_and_revive(memo_result, memo_realm, memo_msg, state,
                                         _login_group(state, binding, check_target=True))
 
-    # 按取授权结果的请求顺序比较，不受响应先后、系统时钟回拨或扫码先后影响。
-    # 落盘失败的重试沿用同一序号，不能借重试覆盖另一个窗口的新凭证。
     if routable_realm({'realm': binding.realm}) is None:
         return {'status': 'invalid', 'message': '该账号版本不可用，请检查上游版本设置'}
-    binding.attempt = next(_login_attempts)
+    _login_group(state, binding, check_target=True)
     try:
         result = await tencent.poll_login(state, binding.realm)
+    except tencent.LoginWait as exc:
+        binding.wait_until = time.monotonic() + exc.seconds
+        raise _login_wait(exc.seconds) from exc
+    except tencent.LoginRejected as exc:
+        if _login_owner.get(state) is binding:
+            # 后台先收到拒绝时，前台仍能读取原因，不能再次访问授权接口。
+            tencent.drop_state(state)
+            _login_polls[state] = {'status': 'rejected', '_detail': str(exc), '_at': time.time()}
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         # 线路/网络层失败：转 502 + 中文原因（与 /auth/start 同一口径）。
         # 不转的话界面上只有一句英文 500，用户看不出「是线路的问题、该换线路」。
@@ -1431,6 +1549,23 @@ async def _poll_login_once(state: str, binding: _LoginBinding) -> dict:
         _login_polls[state] = {**mismatch, '_at': time.time()}
         return mismatch
 
+    if binding.target_file:
+        if str(result.get('enterprise_id') or '') != binding.target_enterprise:
+            _forget_login(state)
+            raise HTTPException(status_code=409, detail='扫码返回的企业身份与原账号不一致，已放弃覆盖')
+        result['_login_target'] = (binding.target_file, binding.target_revision)
+    else:
+        # 「添加账号」也可能扫到已存在的账号。只允许保存本次读到的那一代文件。
+        current = _relogin_target(result['uid'], group)
+        if current and (current['realm'] != realm_of_result or current.get('realm_unavailable')
+                        or current['enterprise_id'] != str(result.get('enterprise_id') or '')):
+            _forget_login(state)
+            raise HTTPException(status_code=409, detail='已有同名账号的版本或企业身份不符，未覆盖原凭证')
+        result['_login_target'] = ((current['file'], current['revision']) if current
+                                   else (f"workbuddy-{result['uid']}.json", ''))
+        if current:
+            binding.skip_tasks = current['skip_tasks'] or current['panel_disabled']
+
     binding.uid = str(result['uid'])
     # 另一窗口可能在本次取令牌尚未返回、还不知道实际 UID 时就已经完成登录。
     if any(other.directory == binding.directory and other.uid == binding.uid
@@ -1452,33 +1587,48 @@ async def _poll_login_once(state: str, binding: _LoginBinding) -> dict:
         'realm': realm_of_result,
         'domain': result.get('domain', ''),
         'proxy': result.get('proxy', ''),
+        'proxy_session': result.get('proxy_session', ''),
     }
 
     # 国际版：地区检测/提交 → overseas/user/register 激活 → 领取一次性 trial。
     # 此前提交地区后漏掉了二次 overseas/user/register 激活，且未选地区时不尝试自动检测，
     # 导致新号仍报 14017；这里统一走 init_global_account，失败不阻断落盘。
     region_msg = ''
-    if realm_of_result == 'global':
-        init_res = await tencent.init_global_account(
-            auth_probe,
-            region=_login_regions.get(state),
-            auto_detect=config.GLOBAL_AUTO_INIT,
-        )
-        region_msg = _login_note(init_res.get('message'), state, result)
-        _login_group(state, binding)
+    run_tasks = group.get('enabled', True) and not binding.skip_tasks
+    # 已有账号无需随每次重登重复注册。只有明确选择地区时才补办国际版注册。
+    if run_tasks and realm_of_result == 'global' and (not binding.target_file or _login_regions.get(state)):
+        try:
+            init_res = await tencent.init_global_account(
+                auth_probe,
+                region=_login_regions.get(state),
+                auto_detect=config.GLOBAL_AUTO_INIT,
+            )
+            region_msg = _login_note(init_res.get('message'), state, result)
+            run_tasks = init_res.get('ok', True) is True
+        except Exception as exc:
+            logger.warning('已取得登录凭证，国际版初始化未完成（%s）', type(exc).__name__)
+            region_msg = '国际版初始化未完成，请稍后在账号页检查'
+            run_tasks = False
+        _login_group(state, binding, check_target=True)
 
     # 状态查询期间可能撤销登录或更改分组；仅在原绑定仍有效时继续。
     def login_current() -> bool:
         current = _login_group(state, binding, check_target=True)
         return bool(current.get('enabled', True) and current.get('base_url') == group.get('base_url'))
 
-    if group.get('enabled', True) and not str(auth_probe['enterprise_id'] or '').strip():
-        code, message = await tencent.checkin({
-            **auth_probe, '_risk_auth_dir': str(binding.directory), '_checkin_group': group.get('id'),
-            '_checkin_current': login_current, '_risk_cached': upstreamsvc.uses_local_group_pool(group),
-        }, realm_of_result)
+    if run_tasks and not str(auth_probe['enterprise_id'] or '').strip():
+        try:
+            code, message = await tencent.checkin({
+                **auth_probe, '_risk_auth_dir': str(binding.directory), '_checkin_group': group.get('id'),
+                '_checkin_current': login_current, '_risk_cached': upstreamsvc.uses_local_group_pool(group),
+            }, realm_of_result)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning('已取得登录凭证，登录后签到未完成（%s）', type(exc).__name__)
+            code, message = -1, '签到暂时不可用，已保留本次授权'
     else:
-        code, message = -2, '分组已停用或账号不支持签到，已跳过'
+        code, message = -2, '本次登录未运行签到任务'
     group = _login_group(state, binding, check_target=True)
     try:
         db.add_checkin_log(
@@ -1707,7 +1857,8 @@ async def _finish_and_revive(result: dict, realm_of_result: str, region_msg: str
     禁用状态」—— 而它们恰恰是用户点「重试」时走的那两条，最容易撞上。
     """
     binding = _login_owner.get(state)
-    if binding and (time.time() >= result['expires_at'] or _login_expiry(state, binding) <= time.time()):
+    if binding and ((result.get('expires_at') and time.time() >= result['expires_at'])
+                    or _login_expiry(state, binding) <= time.time()):
         _forget_login(state)
         return {'status': 'expired'}
     target_uid = _login_targets.get(state) or ''
@@ -1817,6 +1968,12 @@ def _save_and_finish(result: dict, realm_of_result: str, region_msg: str,
     auth_dir = _require_dir(group)
     try:
         filename, existed = tencent.write_auth_file(result, auth_dir)
+    except tencent.AuthFileChangedError as exc:
+        _forget_login(state)
+        raise HTTPException(status_code=409, detail='账号已变更，未覆盖原凭证，请重新核对账号') from exc
+    except RefreshLockBusy as exc:
+        raise HTTPException(status_code=503, headers={'X-WorkBuddy-Login': 'save-pending'},
+                            detail='账号正在更新，已保留扫码结果，请稍后重试保存') from exc
     except ValueError as exc:
         # uid 形态异常（`write_auth_file` 会校验后才拼文件名）。这不是权限问题，
         # 给「去 chown」的提示会把用户引到错方向 —— 如实说明是上游返回的数据异常。
@@ -1834,11 +1991,12 @@ def _save_and_finish(result: dict, realm_of_result: str, region_msg: str,
         raise HTTPException(
             status_code=500,
             detail=(
-                f'账号已授权成功，但写入账号文件失败：{exc}。'
+                f'账号已授权成功，但写入账号文件失败（{type(exc).__name__}）。'
                 f'请检查 {auth_dir or config.AUTH_DIR} 的目录权限（容器部署见 compose 里 '
                 f'chown 10001:10001 的说明），修好后**直接重试本弹窗**即可，'
                 f'不需要重新扫码。'
             ),
+            headers={'X-WorkBuddy-Login': 'save-pending'},
         ) from exc
 
     # 原子写成功就是消费授权的时刻。先移除含令牌的备忘，收尾失败也不能重写一遍。
@@ -1848,6 +2006,7 @@ def _save_and_finish(result: dict, realm_of_result: str, region_msg: str,
     _login_ready.pop(state, None)
     _provisioned_states.pop(state, None)
     _discard_older_logins(state)
+    renew.note_saved_expiry(result)
     if not existed:
         try:
             db.record_account_added(str(result['uid']), auth_dir)
@@ -2038,26 +2197,33 @@ def _checkin_balance_auth(filename: str, directory: Path, sent: dict) -> dict | 
 
 @router.get('/accounts/{filename}/official-usage')
 async def account_official_usage(filename: str, upstream_id: int | None = Query(None),
-                                 user: dict = Depends(security.require_admin)) -> dict:
-    """管理员点按后只查询该账号当天的官方用量，不重登、不翻页、不写明细。"""
+                                 user: dict = Depends(security.require_admin),
+                                 period: officialusage.Period = 'today',
+                                 account_revision: str | None = None) -> dict:
+    """管理员点按后只查询该账号所选周期的官方用量，不重登、不翻页、不写明细。"""
     try:
         group = _group(upstream_id)
         if not group.get('enabled', True) or filename.endswith(wb2api.DISABLED_SUFFIX):
-            return officialusage.unavailable()
+            return officialusage.unavailable(period)
         directory = _require_dir(group)
         owner = directory.resolve()
+        path = wb2api._safe_file(filename, directory)
+        revision = wb2api.account_revision(path)
+        if not revision or (account_revision is not None and account_revision != revision):
+            return officialusage.unavailable(period)
         raw = wb2api.read_account_file(filename, directory)
         selected = _auth_dict(raw, directory)
-        if not officialusage.eligible(raw, selected):
-            return officialusage.unavailable()
+        if wb2api.account_revision(path) != revision or not officialusage.eligible(raw, selected):
+            return officialusage.unavailable(period)
         uid = str(selected['uid'])
         selected['uid'] = uid
         # 只接受明确在池且可用的账号。签到允许手动触发的停用账号在此不例外。
-        meta = {'uid': uid, 'file': filename, 'realm': stored_realm(selected)}
+        meta = {'uid': uid, 'file': filename, 'realm': stored_realm(selected), 'account_revision': revision}
         await _merge_checkin_status(group, [meta])
         if (meta.get('in_pool') is not True or meta.get('healthy') is False or meta.get('cooling')
+                or meta.get('invalid_reason_code') == 'ambiguous_identity'
                 or (meta.get('refresh_risk') or {}).get('paused') or _checkin_block_reason(meta)):
-            return officialusage.unavailable()
+            return officialusage.unavailable(period)
         selected['_risk_cached'] = True  # 上面刚合并本组状态，不重复拉取或跨组查询。
 
         def current() -> bool:
@@ -2066,14 +2232,15 @@ async def account_official_usage(filename: str, upstream_id: int | None = Query(
                         and directory.resolve() == owner
                         and not (directory / (filename + wb2api.DISABLED_SUFFIX)).exists()
                         and wb2api.read_account_file(filename, directory) == raw
+                        and wb2api.account_revision(path) == revision
                         and officialusage.eligible(raw, selected)
                         and not accountrisk.paused_cached(uid, directory))
             except (OSError, ValueError, TypeError, RuntimeError):
                 return False
 
-        return await officialusage.today(selected, group, filename, current, raw)
+        return await officialusage.summary(selected, group, filename, current, raw, period=period, revision=revision)
     except (HTTPException, ValueError, OSError, TypeError, AttributeError, RuntimeError):
-        return officialusage.unavailable()
+        return officialusage.unavailable(period)
 
 
 @router.get('/accounts/{filename}/checkin-status')
@@ -2340,34 +2507,41 @@ async def refresh_all_credits(
 
     async def one(
         acc: dict,
-    ) -> tuple[str, bool, int | float | None, str, bool, int | None, list[dict]]:
+    ) -> tuple[str, bool, int | float | None, str, bool, int | None, list[dict], str]:
         # 信号量包住**整次取数**而不是只包网络那一段：缓存命中时它几乎瞬时，
         # 等到有空位才读凭证，避免排队期间账号已经重登或续期。
         async with sem:
             try:
+                revision = wb2api.account_revision(base_dir / acc['file'])
                 raw = wb2api.read_account_file(acc['file'], base_dir)
             except Exception:  # 一个文件损坏不应打断整批，也不回传宿主机目录
-                return acc['uid'], False, None, '读取账号文件失败，请检查文件或刷新列表', False, None, []
+                return acc['uid'], False, None, '读取账号文件失败，请检查文件或刷新列表', False, None, [], ''
             auth = _auth_dict(raw, base_dir)
             auth['_credit_file'] = acc['file']
             if routable_realm(auth) is None or (acc.get('realm') and stored_realm(auth) != acc['realm']):
-                return acc['uid'], False, None, '账号版本不可用或已变更，已跳过', False, None, []
+                return acc['uid'], False, None, '账号版本不可用或已变更，已跳过', False, None, [], ''
             if not auth['uid'] or str(auth['uid']) != acc['uid']:
                 # 排队期间文件可能已替换，不能把新账号的余额返回给旧的列表项。
-                return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, []
+                return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, [], ''
             ok, value, message, cached, age, expiries = await creditsvc.get_credits(
                 auth, force=force, nickname=str(acc.get('nickname') or ''),
             )
-        return acc['uid'], ok, value if ok else None, message, cached, age, expiries
+        return acc['uid'], ok, value if ok else None, message, cached, age, expiries, revision
 
     results = await asyncio.gather(*(one(a) for a in accounts)) if accounts else []
 
     credits_map: dict[str, int | float | None] = {}
     meta: dict[str, dict] = {}
     failed: list[str] = []
-    for uid, ok, credits, message, cached, age, expiries in results:
+    for acc, result in zip(accounts, results):
+        uid, ok, credits, message, cached, age, expiries, revision = result
+        # 先完成的查询还要等整批结束。期间重登或换证后，旧余额及旧受限提示都不能复用。
+        if revision and wb2api.account_revision(base_dir / acc['file']) != revision:
+            ok, credits, message = False, None, '账号信息已变更，请刷新列表'
+            cached, age, expiries, revision = False, None, [], ''
         credits_map[uid] = credits
         meta[uid] = {
+            'account_revision': revision,
             'cached': cached,
             'cache_age': age,
             'message': message,

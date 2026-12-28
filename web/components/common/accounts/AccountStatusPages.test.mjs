@@ -95,7 +95,7 @@ async function mount(t, page, services) {
     },
     '@/components/common/accounts/AddAccountDialog': {
       AddAccountDialog: ({open, target, onSuccess}) => open
-        ? h('button', {id: 'login', onClick: () => onSuccess(target.uid)}, target?.uid) : null,
+        ? h('button', {id: 'login', 'data-route': target?.proxy, onClick: () => onSuccess(target.uid)}, target?.uid) : null,
     },
     '@/components/common/layout/PageHeader': {PageHeader: ({actions}) => services.showActions ? actions : null},
     '@/components/animate-ui/radix/dialog': {
@@ -137,6 +137,9 @@ const recheck = () => act(async () => [...document.querySelectorAll('aside butto
 const usageButton = () => document.querySelector('tbody [title="officialUsage.query"]');
 const openUsage = () => act(async () => usageButton().click());
 const closeUsage = () => act(async () => document.querySelector('aside [aria-label="common.close"]').click());
+const usagePeriod = key => [...document.querySelectorAll('aside [aria-label="officialUsage.period"] button')]
+  .find(button => button.textContent === 'officialUsage.' + key);
+const selectUsagePeriod = key => act(async () => usagePeriod(key).click());
 const usage = {
   ok: true, code: 0, day: '2026-12-28', total: 17, sampled: 17, credits: 0.00000001, complete: true, cached: false,
 };
@@ -152,10 +155,90 @@ test('official usage sends only a cancellable, encoded GET to the selected accou
   const {signal} = new AbortController();
   assert.deepEqual(await api.accountApi.officialUsage('a #?.json', null, signal), usage);
   await api.accountApi.officialUsage('a.json', 7, signal);
+  const revision = '1234567890abcdef12345678';
+  await api.accountApi.officialUsage('b.json', 7, signal, '7d', revision);
+  await api.accountApi.officialUsage('b.json', null, signal, 'month');
+  await api.accountApi.officialUsage('b.json', null, signal, 'today', revision);
   assert.deepEqual(calls, [
     ['/api/accounts/a%20%23%3F.json/official-usage', signal],
     ['/api/accounts/a.json/official-usage?upstream_id=7', signal],
+    ['/api/accounts/b.json/official-usage?upstream_id=7&period=7d&account_revision=' + revision, signal],
+    ['/api/accounts/b.json/official-usage?period=month', signal],
+    ['/api/accounts/b.json/official-usage?account_revision=' + revision, signal],
   ]);
+});
+
+test('switching usage periods cancels prior requests and never reuses a late result', async t => {
+  const reads = [];
+  const revision = 'abcdef12345678abcdef9012';
+  const heartbeat = await mount(t, 'accounts', {
+    ...checkinServices, list: async () => ({accounts: [{...account, account_revision: revision}]}),
+    officialUsage: (file, group, signal, period, rev) =>
+      new Promise(resolve => reads.push({file, group, signal, period, rev, resolve})),
+  });
+  assert.equal(reads.length, 0);
+  await openUsage();
+  await selectUsagePeriod('today');
+  assert.equal(reads.length, 1);
+  await selectUsagePeriod('last7');
+  assert.equal(reads[0].signal.aborted, true);
+  assert.equal(usagePeriod('last7').getAttribute('aria-pressed'), 'true');
+  assert.equal(statusText(), 'common.loading');
+  await selectUsagePeriod('month');
+  assert.equal(reads[1].signal.aborted, true);
+  assert.equal(usagePeriod('month').getAttribute('aria-pressed'), 'true');
+  await act(async () => reads[2].resolve({
+    ...usage, period: 'month', start_day: '2026-12-01', sampled: 100, total: 250, credits: 88.5, complete: true,
+  }));
+  await act(async () => {
+    reads[0].resolve({code: 401, message: 'secret'});
+    reads[1].resolve({...usage, period: '7d', start_day: '2026-12-22', credits: 999});
+  });
+  await heartbeat();
+  assert.deepEqual(reads.map(r => r.period), ['today', '7d', 'month']);
+  assert.ok(reads.every(r => r.rev === revision));
+  assert.match(statusText(), /officialUsage.subtotal88\.5officialUsage.partial 100.*2026-12-01 – 2026-12-28/);
+  assert.doesNotMatch(statusText(), /officialUsage\.credits|999|secret/);
+  await closeUsage();
+  await openUsage();
+  assert.equal(reads[3].period, 'today');
+  await closeUsage();
+  assert.equal(reads[3].signal.aborted, true);
+});
+
+test('usage never labels an old server response or an invalid calendar range as period totals', async t => {
+  let data;
+  await mount(t, 'accounts', {...checkinServices, officialUsage: async () => data});
+  await openUsage();
+  for (const [key, result, label] of [
+    ['month', usage, 'periodUnsupported'],
+    ['last7', {...usage, period: '7d', start_day: '2026-12-21'}, 'failed'],
+    ['month', {...usage, period: '7d', start_day: '2026-12-22'}, 'failed'],
+    ['last7', {...usage, period: '7d', start_day: '2026-02-25', day: '2026-02-31'}, 'failed'],
+    ['month', {...usage, period: 'month', start_day: '2026-12-02'}, 'failed'],
+  ]) {
+    data = result;
+    await selectUsagePeriod(key);
+    assert.equal(statusText(), 'officialUsage.' + label);
+  }
+  data = {...usage, period: '7d', start_day: '2024-02-26', day: '2024-03-03'};
+  await selectUsagePeriod('last7');
+  assert.match(statusText(), /officialUsage.credits0\.00000001.*2024-02-26 – 2024-03-03/);
+});
+
+test('official usage authorization failures and server waits block period switches', async t => {
+  let code, calls = 0;
+  await mount(t, 'accounts', {
+    ...checkinServices, officialUsage: async () => { calls++; return {code}; },
+  });
+  for (code of [429, 401, 403, 12153, -2]) {
+    await openUsage();
+    const before = calls;
+    assert.equal(usagePeriod('month').disabled, true);
+    await selectUsagePeriod('month');
+    assert.equal(calls, before);
+    await closeUsage();
+  }
 });
 
 test('usage is click-only, distinguishes totals from partial credits and preserves precision and zero', async t => {
@@ -495,6 +578,130 @@ const restrictedCredit = () => ({
   meta: {[account.uid]: {cached: false, auth_status: 'account_restricted'}},
 });
 
+function withRevision(response, revision) {
+  response.meta[account.uid].account_revision = revision;
+  return response;
+}
+
+test('another administrator can replace a file without leaving the old credit restriction on screen', async t => {
+  let revision = 'first', reads = 0;
+  const heartbeat = await mount(t, 'accounts', {
+    list: async () => ({accounts: [{...account, account_revision: revision}]}),
+    status: async () => status,
+    credits: async () => { reads++; return withRevision(restrictedCredit(), 'first'); },
+  });
+  assert.match(document.body.textContent, /accounts.badgeCreditRestricted/);
+  revision = 'second';
+  await heartbeat();
+  assert.doesNotMatch(document.body.textContent, /accounts.badgeCreditRestricted|accounts.creditRestrictedTitle/);
+  assert.match(document.body.textContent, /22accounts.snapshot/);
+  assert.equal(reads, 1);
+});
+
+test('the existing heartbeat expires a temporary credit warning without making another query', async t => {
+  const initial = Date.now();
+  const now = t.mock.method(Date, 'now', () => initial);
+  let reads = 0;
+  const heartbeat = await mount(t, 'accounts', {
+    list: async () => ({accounts: [{...account, account_revision: 'unchanged'}]}),
+    status: async () => status,
+    credits: async () => { reads++; return withRevision(restrictedCredit(), 'unchanged'); },
+  });
+  now.mock.mockImplementation(() => initial + 30_000);
+  await heartbeat();
+  assert.match(document.body.textContent, /accounts.badgeCreditRestricted/);
+  now.mock.mockImplementation(() => initial + 61_000);
+  await heartbeat();
+  assert.doesNotMatch(document.body.textContent, /accounts.badgeCreditRestricted/);
+  assert.match(document.body.textContent, /accounts.badgeOnline/);
+  assert.equal(reads, 1);
+});
+
+test('a changed revision cancels the old check-in and usage views and rejects a late balance result', async t => {
+  let revision = 'old', finish;
+  const reports = [];
+  const report = (file, group, signal) => new Promise(resolve => reports.push({file, group, signal, resolve}));
+  const heartbeat = await mount(t, 'accounts', {
+    list: async () => ({accounts: [{...account, account_revision: revision}]}),
+    status: async () => status, checkinStatus: report, officialUsage: report,
+    credits: async () => new Promise(resolve => { finish = resolve; }),
+  });
+  await inspect();
+  await openUsage();
+  await heartbeat();
+  assert.equal(reports.length, 2);
+  assert.ok(reports.every(r => !r.signal.aborted));
+  revision = 'new';
+  await heartbeat();
+  assert.ok(reports.every(r => r.signal.aborted));
+  await act(async () => {
+    reports[0].resolve({ok: false, code: 401});
+    reports[1].resolve({ok: false, code: 401});
+    finish(withRevision(credit(999), 'old'));
+  });
+  assert.equal(document.querySelector('aside'), null);
+  assert.doesNotMatch(document.body.textContent, /999accounts.live|checkinStatus.auth|officialUsage.auth/);
+  assert.match(document.body.textContent, /22accounts.snapshot/);
+  assert.equal(reports.length, 2);
+});
+
+test('legacy file refresh timestamps drop older live balances when the uid and filename stay the same', async t => {
+  let refreshed = 1, reads = 0;
+  const heartbeat = await mount(t, 'accounts', {
+    list: async () => ({accounts: [{...account, refresh_succeeded_at: refreshed}]}),
+    status: async () => status,
+    credits: async () => { reads++; return credit(888); },
+  });
+  assert.match(document.body.textContent, /888accounts.live/);
+  refreshed++;
+  await heartbeat();
+  assert.doesNotMatch(document.body.textContent, /888accounts.live/);
+  assert.match(document.body.textContent, /22accounts.snapshot/);
+  assert.equal(reads, 1);
+});
+
+test('the dashboard rejects a different revision’s credit balance and restriction', async t => {
+  await mount(t, 'dashboard', {
+    groups: [{id: null, name: 'main', is_default: true, auth_dir: '/auths'}],
+    list: async () => ({accounts: [{...account, account_revision: 'new'}]}),
+    status: async () => status,
+    credits: async () => withRevision(credit(777), 'old'),
+  });
+  assert.match(document.querySelector('[data-stat="dashboard.availableCredits"]').textContent, /^22/);
+  assert.doesNotMatch(document.body.textContent, /777accounts.live/);
+});
+
+test('same-uid status for another edition and ambiguous upstream identities never prompt a relogin', async t => {
+  let snapshot = {connected: true, accounts: [{uid: account.uid, realm: 'cn',
+    disabled: true, disabled_reason: '401 token revoked'}]};
+  const heartbeat = await mount(t, 'accounts', {
+    realm: 'global', showActions: true,
+    list: async () => ({accounts: [{...account, realm: 'global'}]}),
+    status: async () => snapshot,
+    credits: async () => credit(444),
+  });
+  const checkConflict = () => {
+    assert.match(document.body.textContent, /creditQueue.reason.ambiguous/);
+    assert.doesNotMatch(document.body.textContent, /badgeRevoked|badgeNeedsRelogin|444accounts.live/);
+    assert.ok(!statusButton());
+    assert.ok(!usageButton());
+    assert.equal(document.querySelector('tbody [title="accounts.reloginQueueRelogin"]'), null);
+  };
+  checkConflict();
+  snapshot = {...status, ambiguous_uids: [account.uid]};
+  await heartbeat();
+  checkConflict();
+  snapshot = {connected: true, accounts: [{uid: account.uid, realm: 'global', realm_unavailable: true}]};
+  await heartbeat();
+  assert.match(document.body.textContent, /accounts.badgeRealmUnavailable/);
+  assert.ok(!statusButton());
+  assert.ok(!usageButton());
+  snapshot = {connected: true, accounts: [{uid: account.uid, realm: 'global', healthy: true}]};
+  await heartbeat();
+  assert.match(document.body.textContent, /accounts.badgeOnline/);
+  assert.ok(statusButton());
+});
+
 test('a restricted credit check hides the old snapshot and relogin advice until a successful recheck', async t => {
   let result = restrictedCredit();
   const fresh = {...account, needs_relogin: true};
@@ -539,7 +746,7 @@ test('a policy block can be manually paused but not cleared by login, and restor
   const action = name => row().querySelector('button[title="' + name + '"]');
   const entry = {uid: account.uid, disabled: true, disabled_reason: 'account restricted by upstream (policy restriction)'};
   const heartbeat = await mount(t, 'accounts', {
-    list: async () => ({accounts: [account]}),
+    list: async () => ({accounts: [{...account, proxy: 'bound-route'}]}),
     status: async () => ({...status, accounts: [{...entry}]}),
     credits: async () => credit(444),
     setDisabled: async (...args) => {
@@ -561,12 +768,72 @@ test('a policy block can be manually paused but not cleared by login, and restor
   assert.equal(action('logs.hintRevoked').disabled, true);
   await act(async () => action('accounts.reloginQueueRelogin').click());
   assert.equal(document.getElementById('login').textContent, account.uid);
+  assert.equal(document.getElementById('login').dataset.route, 'bound-route');
   entry.disabled = false;
   await act(async () => document.getElementById('login').click());
   assert.match(row().textContent, /accounts.badgeManualDisabled/);
   assert.match(row().textContent, /22accounts.snapshot/);
   assert.equal(action('accounts.enableTitle').disabled, false);
   assert.equal(calls.length, 1, 'a successful login must not re-enable a manually paused account');
+});
+
+for (const order of [['list', 'status'], ['status', 'list']]) {
+  test('successful login waits for both snapshots without reviving a stale warning, first response ' + order[0], async t => {
+    const replies = {};
+    let pending = false;
+    let checks = 0;
+    const initial = {uid: account.uid, disabled: true, disabled_reason: '401 token revoked', manual_disabled: true};
+    const fresh = {
+      list: {accounts: [{...account, account_revision: 'new'}]},
+      status: {...status, accounts: [{uid: account.uid, disabled: false, manual_disabled: true}]},
+    };
+    await mount(t, 'accounts', {
+      list: async () => pending ? new Promise(resolve => { replies.list = resolve; })
+        : {accounts: [{...account, account_revision: 'old', needs_relogin: true}]},
+      status: async () => pending ? new Promise(resolve => { replies.status = resolve; })
+        : {...status, accounts: [initial]},
+      credits: async () => { checks++; return withRevision(credit(992), 'old'); },
+    });
+    const row = () => document.querySelector('tbody tr[data-uid="account-A"]');
+    const relogin = () => row().querySelector('[title="accounts.reloginQueueRelogin"]');
+    await act(async () => relogin().click());
+    pending = true;
+    await act(async () => document.getElementById('login').click());
+    assert.equal(relogin(), null);
+    assert.match(row().textContent, /addAccount.checking/);
+    await act(async () => replies[order[0]](fresh[order[0]]));
+    assert.match(row().textContent, /addAccount.checking/);
+    assert.doesNotMatch(row().textContent, /sessionInvalid|badgeRevoked|badgeOnline|992/);
+    await act(async () => replies[order[1]](fresh[order[1]]));
+    assert.match(row().textContent, /accounts.badgeManualDisabled/);
+    assert.doesNotMatch(row().textContent, /sessionInvalid|badgeRevoked|addAccount.checking|992/);
+    assert.equal(checks, 1);
+  });
+}
+
+test('failed list verification after login never restores the previous credential warning', async t => {
+  let stage = 'old';
+  const heartbeat = await mount(t, 'accounts', {
+    list: async () => {
+      if (stage === 'offline') throw Error('temporarily offline');
+      return {accounts: [{...account, account_revision: stage, needs_relogin: stage === 'old'}]};
+    },
+    status: async () => stage === 'old' ? {...status, accounts: [{
+      uid: account.uid, disabled: true, disabled_reason: '401 token revoked', manual_disabled: true,
+    }]} : status,
+    credits: async () => withRevision(credit(992), 'old'),
+  });
+  const row = () => document.querySelector('tbody tr[data-uid="account-A"]');
+  await act(async () => row().querySelector('[title="accounts.reloginQueueRelogin"]').click());
+  stage = 'offline';
+  await act(async () => document.getElementById('login').click());
+  assert.match(document.body.textContent, /accounts.refreshFailed/);
+  assert.match(row().textContent, /accounts.badgeUnknown/);
+  assert.doesNotMatch(row().textContent, /sessionInvalid|badgeRevoked|badgeNeedsRelogin|992|addAccount.checking/);
+  stage = 'new';
+  await heartbeat();
+  assert.match(row().textContent, /accounts.badgeOnline/);
+  assert.doesNotMatch(row().textContent, /badgeUnknown|992/);
 });
 
 test('a removed local file keeps the server restriction or revoked-session reason outside the live pool', async t => {

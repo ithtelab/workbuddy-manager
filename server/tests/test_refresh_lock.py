@@ -1,6 +1,7 @@
 """共享账号目录下，另一个面板或上游可能正在续期或刚完成密钥轮换。"""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,160 @@ class RefreshLockTest(unittest.IsolatedAsyncioTestCase):
 
     def run_refresh(self):
         return renew.refresh_and_save(self.path.name, self.base, self.payload)
+
+    async def test_retry_only_local_rename_and_recheck_original(self):
+        original = os.replace
+        attempts = []
+
+        def busy(source, target):
+            if Path(target) == self.path:
+                attempts.append(source)
+                if len(attempts) == 1:
+                    raise OSError(errno.EBUSY, 'in use')
+            original(source, target)
+
+        with mock.patch.object(os, 'replace', busy):
+            self.assertTrue((await self.run_refresh())[0])
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.refresh.assert_awaited_once()
+        self.assertEqual(json.loads(self.path.read_text())['auth']['refreshToken'], 'new-rt')
+        self.assertFalse(list(self.base.glob('*.tmp')))
+
+    async def test_rename_delay_never_overwrites_a_later_login(self):
+        original = os.replace
+
+        def busy(source, target):
+            if Path(target) == self.path:
+                self.raw['auth'].update(accessToken='later-at', refreshToken='later-rt')
+                self.write()
+                raise OSError(errno.EBUSY, 'in use')
+            original(source, target)
+
+        with mock.patch.object(os, 'replace', busy):
+            self.assertFalse((await self.run_refresh())[0])
+        self.refresh.assert_awaited_once()
+        self.assertEqual(json.loads(self.path.read_text())['auth']['accessToken'], 'later-at')
+        self.assertFalse(list(self.base.glob('*.tmp')))
+
+    async def test_uncertain_outcome_blocks_more_refreshes_after_restart(self):
+        self.refresh.side_effect = self.real_refresh
+        self.enterContext(mock.patch.object(accountrisk, 'paused', return_value=False))
+        def reply(request):
+            return httpx.Response(200, json={'code': 0, 'data': {'refreshToken': 'private-fixture'}})
+        self.enterContext(mock.patch.object(tencent, '_account_http_client',
+                          side_effect=lambda _: httpx.AsyncClient(transport=httpx.MockTransport(reply))))
+        ok, message, info = await self.run_refresh()
+        self.assertFalse(ok)
+        self.assertEqual(info['refresh_wait'], 60)
+        self.assertNotIn('private-fixture', message)
+        wait_file = filelock.refresh_lock_path(self.path).with_suffix('.wait')
+        record = wait_file.read_text('utf-8')
+        self.assertEqual(json.loads(record)['state'], 'wait')
+        for secret in ('account', 'org', 'private-fixture', 'old-at', 'old-rt'):
+            self.assertNotIn(secret, record)
+        renew._backoff.clear()
+        again = (await self.run_refresh())[2]
+        self.assertTrue(again['refresh_skipped'])
+        self.assertGreater(again['refresh_wait'], 0)
+        self.refresh.assert_awaited_once()
+        self.reject.assert_not_called()
+
+    async def test_unsaved_rotation_survives_restart_and_access_only_change(self):
+        with mock.patch.object(tencent, '_atomic_write_json', side_effect=OSError()):
+            self.assertTrue((await self.run_refresh())[2]['refresh_unsaved'])
+        renew._unsaved.clear()
+        self.raw['auth'].update(accessToken='changed-but-same-rt')
+        self.write()
+        self.payload = renew._account_payload(self.raw, self.base)
+        self.assertTrue((await self.run_refresh())[2]['refresh_unsaved'])
+        self.refresh.assert_awaited_once()
+        self.raw['auth'].update(refreshToken='new-login-rt')
+        self.write()
+        self.payload = renew._account_payload(self.raw, self.base)
+        self.assertTrue((await self.run_refresh())[0])
+        self.assertEqual(self.refresh.await_count, 2)
+        self.assertFalse(filelock.refresh_lock_path(self.path).with_suffix('.wait').exists())
+
+    async def test_unsafe_record_does_not_issue_a_request_or_modify_file(self):
+        marker = filelock.refresh_lock_path(self.path).with_suffix('.wait')
+        for raw in (b'', b'{}', b'{"state":"pending"}', b'x' * 513):
+            marker.write_bytes(raw)
+            ok, message, fields = await self.run_refresh()
+            self.assertFalse(ok)
+            self.assertTrue(fields['refresh_skipped'])
+            self.assertNotIn(str(self.base), message)
+            self.assertEqual(marker.read_bytes(), raw)
+        marker.unlink()
+        os.link(self.path, marker)
+        self.assertFalse((await self.run_refresh())[0])
+        self.refresh.assert_not_awaited()
+        self.reject.assert_not_called()
+
+    async def test_rotated_but_superseded_token_is_not_reused(self):
+        for index, field in enumerate(('accessToken', 'expiresAt', 'domain', 'proxy', 'device_token', 'proxy_session')):
+            with self.subTest(field=field):
+                self.raw = {'account': {'uid': 'account', 'enterpriseId': 'org'},
+                            'auth': {'accessToken': 'old-at', 'refreshToken': f'old-{index}',
+                                     'expiresAt': 1, 'realm': 'cn'}}
+                self.write()
+                self.payload = renew._account_payload(self.raw, self.base)
+
+                def change_while_in_flight(_):
+                    if field in ('accessToken', 'expiresAt', 'domain'):
+                        self.raw['auth'][field] = 2 if field == 'expiresAt' else 'updated'
+                    else:
+                        self.raw[field] = 'updated'
+                    self.write()
+                    return True, 'ok', {'access_token': 'old-at' if index % 2 else 'rotated-at',
+                                        'refresh_token': 'rotated-rt'}
+
+                self.refresh.reset_mock()
+                self.refresh.side_effect = change_while_in_flight
+                ok, _, fields = await self.run_refresh()
+                self.assertFalse(ok)
+                self.assertTrue(fields['refresh_skipped'])
+                self.assertTrue(fields['refresh_unsaved'])
+                self.assertEqual(json.loads(self.path.read_bytes()), self.raw)
+                self.payload = renew._account_payload(self.raw, self.base)
+                self.assertTrue((await self.run_refresh())[2]['refresh_unsaved'])
+                renew._unsaved.clear()
+                self.assertTrue((await self.run_refresh())[2]['refresh_unsaved'])
+                self.refresh.assert_awaited_once()
+                self.refresh.side_effect = None
+                self.raw['auth']['refreshToken'] = 'relogin'
+                self.write()
+                self.payload = renew._account_payload(self.raw, self.base)
+                self.assertTrue((await self.run_refresh())[0])
+
+    async def test_unsaved_memory_guard_still_applies_if_wait_update_failed(self):
+        with mock.patch.object(tencent, '_atomic_write_json', side_effect=OSError()):
+            self.assertTrue((await self.run_refresh())[2]['refresh_unsaved'])
+        filelock.refresh_lock_path(self.path).with_suffix('.wait').unlink()
+        self.raw['auth']['accessToken'] = 'some-other-at'
+        self.write()
+        self.payload = renew._account_payload(self.raw, self.base)
+        self.assertTrue((await self.run_refresh())[2]['refresh_unsaved'])
+        self.refresh.assert_awaited_once()
+
+    async def test_business_waits_and_confirmation_are_not_interchangeable(self):
+        self.refresh.side_effect = self.real_refresh
+        self.enterContext(mock.patch.object(accountrisk, 'paused', return_value=False))
+        pause = self.enterContext(mock.patch.object(accountrisk, 'pause_refresh', return_value=True))
+        for body, flag in (({'code': 6020}, 'refresh_throttled'),
+                           ({'error': {'code': '429'}}, 'refresh_throttled'),
+                           ({'code': 503}, 'refresh_wait')):
+            def reply(request):
+                return httpx.Response(200, json={**body, 'retry_after': 870, 'msg': 'private-fixture'})
+            with mock.patch.object(tencent, '_account_http_client',
+                                   side_effect=lambda _: httpx.AsyncClient(transport=httpx.MockTransport(reply))):
+                ok, message, info = await self.run_refresh()
+            self.assertFalse(ok)
+            self.assertTrue(info[flag])
+            self.assertEqual(info['retry_after'], 870)
+            self.assertNotIn('private-fixture', message)
+            self.reject.assert_not_called()
+        self.assertEqual(pause.await_count, 2)
 
     async def test_saved_credentials_are_authoritative_when_invalidation_fails(self):
         self.refresh.return_value[2]['expires_at'] = int(time.time()) + 3600

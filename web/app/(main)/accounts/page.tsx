@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
   Gift,
   Zap,
@@ -60,8 +60,10 @@ import {
   availabilityOf,
   availabilityTitleKey,
   canCheckin,
+  creditMatchesAccount,
   creditQueryRestricted,
   withCreditStatus,
+  isAccountAmbiguous,
   isAccountBanned,
   isLongIdle,
   isRealmUnavailable,
@@ -150,6 +152,14 @@ type PageSize = (typeof PAGE_SIZE_OPTIONS)[number];
 const DEFAULT_PAGE_SIZE: PageSize = PAGE_SIZE_OPTIONS[0];
 const EMPTY_GROUPS: UpstreamEndpoint[] = [];
 const PAGE_SIZE_STORAGE_KEY = 'wb.accounts.page-size';
+type BalanceMeta = CreditsMeta & {restrictedUntil?: number};
+// 与服务端 credits.TTL_SECONDS 一致。在已有的账号列表刷新上清理临时限制。
+const CREDIT_RESTRICTION_MS = 60_000;
+
+function accountSessionKey(a: Account) {
+  return JSON.stringify([a.file, a.uid, a.realm ?? 'cn', a.enterprise_id, a.account_revision,
+    a.issued_at, a.refresh_succeeded_at, a.expires_at]);
+}
 
 /**
  * localStorage 里可能是任意脏数据（手改过、旧版本写的），必须过白名单才敢用：
@@ -189,6 +199,8 @@ export default function AccountsPage() {
   const {t, tp} = useI18n();
   const {isAdmin} = useAuth();
   const [login, setLogin] = useState<{target?: ReloginTarget} | null>(null);
+  // null 表示登录后读取账号列表失败。下一次成功读到列表前不能再显示旧的失效结论。
+  const [confirmingLogins, setConfirmingLogins] = useState(new Map<string, symbol | null>());
   const [queueOpen, setQueueOpen] = useState(false);
   const [proxyRoutes, setProxyRoutes] = useState<string[] | null>(null);
   // 备注编辑（issue #67）：记的是**哪个账号**而不是布尔——弹窗要以该账号当前的
@@ -265,6 +277,7 @@ export default function AccountsPage() {
     creditsGeneration.current += 1;
     setReserveTarget(null);
     setLogin(null);
+    setConfirmingLogins(new Map());
     setProbeOpen(false);
     setTaskTarget(null);
     selectGroup(id);
@@ -273,7 +286,7 @@ export default function AccountsPage() {
   const [moveTarget, setMoveTarget] = useState<Account | null>(null);
   const [checkinAllBusy, setCheckinAllBusy] = useState(false);
   /** 每个账号积分是实时查询还是命中缓存（含缓存已存在秒数） */
-  const [creditsMeta, setCreditsMeta] = useState<Record<string, CreditsMeta>>({});
+  const [creditsMeta, setCreditsMeta] = useState<Record<string, BalanceMeta>>({});
   /**
    * 查到的积分按 uid 单独存一份，渲染时再叠加到账号上。
    * 不能直接改写账号列表：积分请求与账号列表是并发的，
@@ -300,8 +313,10 @@ export default function AccountsPage() {
     replace: boolean, pending?: Set<string>,
   ) => {
     const balances = updateLiveCredits(data.credits);
-    const meta = Object.fromEntries(Object.entries(data.meta ?? {}).filter(([uid, item]) =>
-      Object.hasOwn(balances, uid) || item?.auth_status === 'account_restricted'));
+    const restrictedUntil = Date.now() + CREDIT_RESTRICTION_MS;
+    const meta = Object.fromEntries(Object.entries(data.meta ?? {})
+      .filter(([uid, item]) => Object.hasOwn(balances, uid) || item?.auth_status === 'account_restricted')
+      .map(([uid, item]) => [uid, item.auth_status === 'account_restricted' ? {...item, restrictedUntil} : item]));
     function merge<T>(prev: Record<string, T>, incoming: Record<string, T>) {
       const next = replace ? {...incoming} : {...prev, ...incoming};
       for (const uid of Object.keys(data.credits)) {
@@ -363,6 +378,36 @@ export default function AccountsPage() {
 
   /** 账号池；`undefined` = 还没取到（首屏加载中，或它自己失败了） */
   const accounts: Account[] | undefined = values.pool?.accounts;
+  useEffect(() => {
+    if (!('pool' in errors) && [...confirmingLogins.values()].includes(null)) {
+      setConfirmingLogins(prev => new Map([...prev].filter(([, request]) => request !== null)));
+    }
+  }, [errors, confirmingLogins]);
+  // 导入、其他管理员重登和上游自动续期都可能在不换 UID 的情况下替换文件。
+  // 兼容未返回 revision 的旧服务。丢弃旧值，同时让旧的在途请求不再覆盖新列表。
+  const previousSessions = useRef<{groupId: number | null; keys: Map<string, string>} | null>(null);
+  useLayoutEffect(() => {
+    if (!accounts) return;
+    const keys = new Map(accounts.map(a => [a.uid, accountSessionKey(a)]));
+    const previous = previousSessions.current;
+    previousSessions.current = {groupId, keys};
+    const stale = new Set<string>();
+    const now = Date.now();
+    if (previous?.groupId === groupId) {
+      for (const uid of previous.keys.keys()) {
+        if (!keys.has(uid)) stale.add(uid);
+      }
+    }
+    for (const a of accounts) {
+      const meta = creditsMeta[a.uid];
+      if (meta?.restrictedUntil && meta.restrictedUntil <= now) stale.add(a.uid);
+      const old = previous?.groupId === groupId ? previous.keys.get(a.uid) : undefined;
+      if (old && old !== keys.get(a.uid) && !(meta?.account_revision && creditMatchesAccount(a, meta))) {
+        stale.add(a.uid);
+      }
+    }
+    if (stale.size) resetBalances([...stale]);
+  }, [accounts, creditsMeta, groupId, resetBalances]);
   // useAsyncAll 在刷新失败时保留上一次的值，旧的“在线”不能覆盖最新的禁用或失效信息。
   const upstreamFailed = 'upstream' in poolStatus.errors;
   const upstream: UpstreamStatus | null = upstreamFailed ? null : poolStatus.values.upstream ?? null;
@@ -599,8 +644,18 @@ export default function AccountsPage() {
    * 规则（此前它只看 Token 有效期，于是同一个账号首页说「在线」、这里说
    * 「未加载」，用户看到自相矛盾的面板）。
    */
-  const merged = useMemo(() => mergePoolStatus(accounts ?? [], upstream)
-    .map((a) => withCreditStatus(a, creditsMeta[a.uid])), [accounts, upstream, creditsMeta]);
+  const merged = useMemo(() => mergePoolStatus(accounts ?? [], upstream).map((a) => {
+    // 授权已落盘，但 /accounts 和 /status 会先后返回。不能把旧会话的认证失败
+    // 叠到新凭证上，也不能在核对结束之前宣称账号已恢复。保留手动停用和政策限制。
+    if (confirmingLogins.has(a.uid) && !isAccountBanned(a) && !isAccountAmbiguous(a) && !isRealmUnavailable(a)) {
+      return {
+        ...a, poolUnknown: true, in_pool: undefined, needs_relogin: false, auth_status: null,
+        creditRestricted: false, credits: null, checkin_supported: false, expires_at: 0,
+        disabled: null, disabled_reason: '', cooling: null, cool_reason: '',
+      } satisfies Account;
+    }
+    return withCreditStatus(a, creditsMeta[a.uid]);
+  }), [accounts, upstream, creditsMeta, confirmingLogins]);
 
   // 以实际执行选号的后端为准，包括 localhost 与回环地址、目录别名。
   // 旧版本未返回该字段时，仅在同址且目录明确独立时说明本地组的启停规则。
@@ -627,12 +682,13 @@ export default function AccountsPage() {
     () => merged.filter((a) => (a.realm ?? 'cn') === realm),
     [merged, realm],
   );
-  const routable = useMemo(() => visible.filter((a) => !isRealmUnavailable(a)), [visible]);
+  const routable = useMemo(() => visible.filter((a) =>
+    !isRealmUnavailable(a) && !isAccountAmbiguous(a) && !confirmingLogins.has(a.uid)), [visible, confirmingLogins]);
   useEffect(() => {
-    if (taskTarget && merged.some((a) => a.file === taskTarget.file && isRealmUnavailable(a))) {
+    if (taskTarget && !routable.some((a) => accountSessionKey(a) === accountSessionKey(taskTarget))) {
       setTaskTarget(null);
     }
-  }, [merged, taskTarget]);
+  }, [routable, taskTarget]);
 
   /**
    * 各状态组（外加「全部」）的条数，给筛选按钮上的数字。
@@ -695,9 +751,11 @@ export default function AccountsPage() {
     () => visible.filter((a) => selectedUids.has(a.uid)),
     [visible, selectedUids],
   );
-  const batchEnableBlocked = selectedAccounts.some((a) => isRealmUnavailable(a))
-    ? 'accounts.realmUnavailableTitle'
-    : selectedAccounts.some((a) => isAccountBanned(a) || sessionInvalid(a)) ? 'accounts.batchEnableBlocked' : null;
+  const batchEnableBlocked = selectedAccounts.some(isAccountAmbiguous)
+    ? 'creditQueue.reason.ambiguous'
+    : selectedAccounts.some((a) => isRealmUnavailable(a))
+      ? 'accounts.realmUnavailableTitle'
+      : selectedAccounts.some((a) => isAccountBanned(a) || sessionInvalid(a)) ? 'accounts.batchEnableBlocked' : null;
   /** 当前筛选结果里已选中的数量——决定「选择全部筛选结果」按钮是否还需要出现。 */
   const selectedFilteredCount = useMemo(
     () => filtered.filter((a) => selectedUids.has(a.uid)).length,
@@ -955,15 +1013,17 @@ export default function AccountsPage() {
         return;
       }
       const ok = res.ok !== false;
-      const uid = generation === creditsGeneration.current
-        ? accounts?.find((a) => a.file === file)?.uid : undefined;
+      const account = generation === creditsGeneration.current
+        ? accounts?.find((a) => a.file === file) : undefined;
+      const uid = account?.uid;
       if (uid && (res.credits !== undefined || (ok && options.resetBalance))) {
         // “今日已签”也可能返回空的 expiries。没有数值就不能把旧缓存标成实时。
         if (typeof res.credits === 'number' && Number.isFinite(res.credits)) {
           creditsRequest.current?.add(uid);
           applyCredits({
             credits: {[uid]: res.credits},
-            meta: {[uid]: {cached: false, cache_age: null, expiries: res.expiries ?? []}},
+            meta: {[uid]: {account_revision: account.account_revision, cached: false,
+              cache_age: null, expiries: res.expiries ?? []}},
           }, false);
         } else {
           resetBalances([uid]);
@@ -1093,8 +1153,23 @@ export default function AccountsPage() {
   const loginCheck = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(loginCheck.current), [groupId]);
   function handleLoginSuccess(uid?: string) {
-    if (uid) resetBalances([uid]);
-    void reloadAll();
+    if (uid) {
+      resetBalances([uid]);
+      const check = Symbol();
+      setConfirmingLogins(prev => new Map(prev).set(uid, check));
+      void reloadGroups();
+      void Promise.all([reload(), reloadStatus()]).then(([loaded]) => {
+        setConfirmingLogins(prev => {
+          if (prev.get(uid) !== check) return prev;
+          const next = new Map(prev);
+          if (loaded) next.delete(uid);
+          else next.set(uid, null);
+          return next;
+        });
+      });
+    } else {
+      void reloadAll();
+    }
     // 合并短时间内多次重登。等待文件重载和列表缓存到期后仅核对一次。
     window.clearTimeout(loginCheck.current);
     loginCheck.current = window.setTimeout(heartbeatReload, 6500);
@@ -1107,6 +1182,9 @@ export default function AccountsPage() {
    *  于是同一个账号首页说「在线」、这里说「未加载」）。
    *  这里只负责「怎么画」，不再自行判断。 */
   function renderStatus(a: Account) {
+    if (confirmingLogins.get(a.uid) && !isAccountBanned(a) && !isAccountAmbiguous(a) && !isRealmUnavailable(a)) {
+      return <Badge variant="secondary" className="rounded-full" role="status">{t('addAccount.checking')}</Badge>;
+    }
     const tier = availabilityOf(a);
     const label = t(availabilityLabelKey(tier, a));
 
@@ -1279,7 +1357,7 @@ export default function AccountsPage() {
     // 也可能只是「刚添加、上游还没重载」，所以文案不写成故障，
     // 而是说明它尚未进入账号池、并给出可做的动作。
     if (tier === 'notLoaded') {
-      const why = String(a.invalid_reason || '');
+      const why = isAccountAmbiguous(a) ? t('creditQueue.reason.ambiguous') : String(a.invalid_reason || '');
       return (
         <Badge
           variant="secondary"
@@ -1347,12 +1425,14 @@ export default function AccountsPage() {
    */
   function renderBalance(a: Account) {
     // 认证失效后旧快照与实时余额都不可信，具体原因已由状态徽章说明。
-    if (sessionInvalid(a)) return <span className="text-xs text-muted-foreground">—</span>;
-    const live = liveCredits[a.uid];
+    if (sessionInvalid(a) || isAccountAmbiguous(a) || confirmingLogins.has(a.uid)) {
+      return <span className="text-xs text-muted-foreground">—</span>;
+    }
+    const live = creditMatchesAccount(a, creditsMeta[a.uid]) ? liveCredits[a.uid] : undefined;
     const value = accountBalance(a, liveCredits);
-    const usage = canViewGroupUsage && a.file && (
+    const usage = canViewGroupUsage && !isRealmUnavailable(a) && a.file && (
       <OfficialUsageButton
-        key={JSON.stringify([groupId, a.file, a.uid, a.realm, a.issued_at, a.expires_at])}
+        key={JSON.stringify([groupId, accountSessionKey(a)])}
         account={a}
         upstreamId={groupId}
         disabled={busyFile === a.file}
@@ -1535,9 +1615,14 @@ export default function AccountsPage() {
 
   /** 单账号操作按钮组 */
   function renderActions(a: Account) {
+    if (confirmingLogins.has(a.uid)) {
+      return <span className="text-xs text-muted-foreground">
+        {t(confirmingLogins.get(a.uid) ? 'common.loading' : 'accounts.badgeUnknown')}
+      </span>;
+    }
     const busy = busyFile === a.file;
     // 单签不要求重新启用转发，仍检查系统禁用、会话失效与保护暂停。
-    const unavailable = isRealmUnavailable(a);
+    const unavailable = isRealmUnavailable(a) || isAccountAmbiguous(a);
     const checkinAllowed = canCheckin(a, 'single');
     // 活动任务仍是国内版专属；不能跟着签到一起对国际版放开。
     const canRunTasks = !unavailable && (a.realm ?? 'cn') === 'cn';
@@ -1571,7 +1656,8 @@ export default function AccountsPage() {
     const stopped = off || (autoDisabled && !protectedHold);
     const blockedEnable = stopped && (protectedHold || unavailable);
     const toggleHint = blockedEnable
-      ? unavailable ? t('accounts.realmUnavailableTitle')
+      ? isAccountAmbiguous(a) ? t('creditQueue.reason.ambiguous')
+        : unavailable ? t('accounts.realmUnavailableTitle')
         : restricted ? disabledHint(a) : t(availabilityTitleKey('needsRelogin', a) ?? 'accounts.badgeNeedsReloginTitle')
       : stopped ? t('accounts.enableTitle') : t(protectedHold ? 'accounts.manualStopTitle' : 'accounts.disableTitle');
     const hasClearableState =
@@ -1659,7 +1745,7 @@ export default function AccountsPage() {
         )}
         {!unavailable && a.checkin_supported !== false && a.file && (
           <CheckinStatusButton
-            key={JSON.stringify([groupId, a.file, a.uid])}
+            key={JSON.stringify([groupId, accountSessionKey(a)])}
             account={a}
             upstreamId={groupId}
             disabled={busy || checkinAllBusy}
@@ -1767,7 +1853,8 @@ export default function AccountsPage() {
             aria-label={t('addAccount.reloginTitle', {name: a.nickname || a.uid})}
             disabled={busy}
             onClick={() => setLogin({target: {
-              uid: a.uid, nickname: a.nickname, file: a.file, realm: a.realm ?? 'cn', panel_disabled: paused,
+              uid: a.uid, nickname: a.nickname, file: a.file, realm: a.realm ?? 'cn',
+              proxy: a.proxy ?? '', panel_disabled: paused,
             }})}
           >
             <QrCode className="h-3.5 w-3.5" />
@@ -2381,6 +2468,9 @@ export default function AccountsPage() {
               {/* 移动端没有悬停提示，直接显示恢复办法。 */}
               {isRealmUnavailable(a) && (
                 <p className="text-xs leading-5 text-muted-foreground">{t('accounts.realmUnavailableTitle')}</p>
+              )}
+              {isAccountAmbiguous(a) && (
+                <p className="text-xs leading-5 text-muted-foreground">{t('creditQueue.reason.ambiguous')}</p>
               )}
               {!isRealmUnavailable(a) && (availabilityOf(a) === 'disabled' || isAccountBanned(a)) && (
                 <div className="break-words text-xs leading-5 text-destructive">

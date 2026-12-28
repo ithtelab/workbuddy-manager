@@ -1,9 +1,6 @@
-"""密钥导出：把一把面板密钥生成为 cc-switch / ZCode 的配置片段。
+"""把一把面板密钥生成为 cc-switch、ZCode、OpenCode 或 Claude Code 配置片段。
 
-**为什么只能在创建时导出**：面板只存密钥哈希（`keysvc.create_key` 里
-`out['key'] = token` 是唯一一次明文），列表行里的 `prefix` 拼不出完整密钥。
-因此本模块的入口只接受**调用方当场传进来的明文**，自己从不读库取密钥——
-拿不到明文时函数无法凭空造出配置，这一点由签名强制。
+本模块只接受调用方当场传入的密钥，不从数据库或本机客户端读取凭据。
 
 **纯函数、无副作用**：只做「参数 → 配置 dict/文本」的转换，不写文件、
 不碰客户端数据、不发网络。落盘/导入是后续步骤的事（见 docs 提案 §4），
@@ -12,13 +9,14 @@
 **模型 id 用网关口径**（带 `cn:` / `global:` 前缀）：面板「模型中心」显示的是
 腾讯返回的裸名（`glm-5.2`），而上游 `/v1/models` 与客户端实际调用用的是
 带前缀的 id（`cn:glm-5.2`）。两者混用会让客户端选中模型后 404，所以这里
-统一产出**带前缀**的 id，并在白名单为空时要求调用方给出完整清单。
+对真实模型补版本前缀。网关按原名精确匹配别名，不能给别名加前缀。
 
-**两种 base url 口径，不能混用**（同一个面板地址，三类客户端要的值不同）：
+**两种 base url 口径，不能混用**（同一个面板地址，不同客户端要的值不同）：
 
 | 客户端 | 需要的值 | 原因 |
 |---|---|---|
-| cc-switch / claude | `http://host`（根，不带 `/v1`） | Anthropic SDK 自己拼 `/v1/messages` |
+| Claude Code、cc-switch / claude | `http://host`（根，不带 `/v1`） | Anthropic SDK 自己拼 `/v1/messages` |
+| OpenCode | `http://host/v1` | OpenAI 兼容客户端拼接 `/chat/completions` |
 | cc-switch / codex  | `http://host/v1` | Codex 在 base url 后拼 `/responses` |
 | ZCode（openai-responses） | `http://host/v1` | 同上 |
 
@@ -28,16 +26,20 @@
 """
 from __future__ import annotations
 
+from collections.abc import Collection
+from urllib.parse import urlsplit
+
 # 两个版本的前缀：与上游 /v1/models 的 id 约定一致（见 server/routers/gateway.py
 # 与 keysvc._bare_model 的说明——`cn:` 是路由约定，`global:` 决定版本）。
 REALM_PREFIX = {'cn': 'cn:', 'global': 'global:'}
 
-# 支持的客户端。cc-switch 还要再分应用（claude / codex），ZCode 只有一个。
-CLIENTS = ('ccswitch', 'zcode')
+# 两个原生片段只返回给浏览器，不注册为本机导入目标。
+NATIVE_FILES = {'opencode': 'opencode.json', 'claude-code': 'settings.json'}
+CLIENTS = ('ccswitch', 'zcode', *NATIVE_FILES)
 CCSWITCH_APPS = ('claude', 'codex')
 
 
-def gateway_model_id(model: str, realm: str = 'cn') -> str:
+def gateway_model_id(model: str, realm: str = 'cn', *, aliases: Collection[str] = ()) -> str:
     """把模型名补成**网关口径**（带版本前缀）。已带前缀的原样返回。
 
     两种前缀都要认：`cn:` 与 `global:` 都是合法输入（用户可能从上游清单里
@@ -47,8 +49,13 @@ def gateway_model_id(model: str, realm: str = 'cn') -> str:
     name = str(model or '').strip()
     if not name:
         raise ValueError('模型名不能为空')
-    if name.startswith('cn:') or name.startswith('global:'):
+    if name in aliases:
         return name
+    prefix, sep, bare = name.partition(':')
+    if sep and prefix.lower() in REALM_PREFIX:
+        if not bare.strip():
+            raise ValueError('模型名不能为空')
+        return REALM_PREFIX[prefix.lower()] + bare
     prefix = REALM_PREFIX.get(str(realm or 'cn').strip().lower(), REALM_PREFIX['cn'])
     return prefix + name
 
@@ -63,6 +70,14 @@ def gateway_base_url(public_base: str) -> str:
     base = str(public_base or '').strip().rstrip('/')
     if not base:
         raise ValueError('面板对外地址不能为空')
+    try:
+        url = urlsplit(base)
+        if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None
+                or url.port == 0 or any(c in base for c in '?#\\{}')
+                or not base.isprintable() or any(c.isspace() for c in base)):
+            raise ValueError
+    except ValueError:
+        raise ValueError('请填写有效的 HTTP 或 HTTPS 面板地址，不含账号、查询参数或片段') from None
     # 已经带 /v1 的不再重复追加（用户可能直接填了完整地址）
     return base if base.endswith('/v1') else base + '/v1'
 
@@ -87,7 +102,8 @@ def anthropic_base_url(openai_base_url: str) -> str:
     return base + '/'
 
 
-def _pick_models(models: list[str] | None, realm: str, fallback: str | None) -> list[str]:
+def _pick_models(models: list[str] | None, realm: str, fallback: str | None,
+                 aliases: Collection[str] = ()) -> list[str]:
     """规范化模型清单；空清单时至少给一个默认模型（否则配置不可用）。
 
     这里是**最后一道**兜底：正常路径上，调用方（`routers/keys.py` 的
@@ -95,29 +111,75 @@ def _pick_models(models: list[str] | None, realm: str, fallback: str | None) -> 
     真落到这句错误，说明调用方既没拿到清单、也没给默认模型——文案仍要可照做，
     不要只丢一句"清单为空"让人去猜。
     """
-    out = [gateway_model_id(m, realm) for m in (models or []) if str(m or '').strip()]
+    out = [gateway_model_id(m, realm, aliases=aliases) for m in models or [] if str(m or '').strip()]
     if not out:
         if not fallback:
             raise ValueError('没有可用的模型：请为该密钥填写模型白名单后重试')
-        out = [gateway_model_id(fallback, realm)]
+        out = [gateway_model_id(fallback, realm, aliases=aliases)]
     # 去重但保留顺序（上游清单本身有先后含义，客户端按 modelOrder 展示）
     seen: set[str] = set()
     return [m for m in out if not (m in seen or seen.add(m))]
 
 
 def first_model(models: list[str] | None, realm: str,
-                default_model: str | None = None) -> str:
+                default_model: str | None = None, *, aliases: Collection[str] = ()) -> str:
     """这份配置实际会用的主模型（网关口径）。
 
     抽出来是因为「一键导入」走深链时要把同一个模型名塞进 URL 参数，而真正
     决定它的是 `_pick_models`——两处各推一遍迟早会漂移，所以只留一个出口。
     """
-    return _pick_models(models, realm, default_model)[0]
+    return _pick_models(models, realm, default_model, aliases)[0]
+
+
+def to_opencode(*, token: str, base_url: str, name: str, provider_id: str,
+                models: list[str], realm: str, aliases: Collection[str] = ()) -> dict:
+    """OpenCode 当前 providers 结构。每个版本、每把密钥分别占用一个供应商。"""
+    picked = _pick_models(models, realm, None, aliases)
+    # OpenCode 会展开配置中的环境变量、文件引用，且使用 # 选择模型变体。
+    # 供应商名与模型目录可能来自外部，不应让它们触发客户端展开。
+    if (not name.strip() or not token.strip() or not provider_id.strip()
+            or '/' in provider_id or '#' in provider_id
+            or any(not s.isprintable() or '{' in s or '}' in s or '\\' in s
+                   for s in (name, token, provider_id, *picked))
+            or any('#' in s or s in ('__proto__', 'constructor', 'prototype') for s in picked)):
+        raise ValueError('OpenCode 的供应商名称、密钥或模型名含有不支持的字符')
+    return {
+        '$schema': 'https://opencode.ai/config.json',
+        'providers': {
+            provider_id: {
+                'name': name,
+                'package': '@opencode/ai/providers/openai-compatible',
+                'settings': {'apiKey': token, 'baseURL': gateway_base_url(base_url)},
+                'models': {model: {'name': model} for model in picked},
+            },
+        },
+        'model': f'{provider_id}/{picked[0]}',
+    }
+
+
+def _claude_env(token: str, base_url: str, model: str) -> dict:
+    return {
+        'ANTHROPIC_AUTH_TOKEN': token,
+        'ANTHROPIC_BASE_URL': anthropic_base_url(base_url),
+        'ANTHROPIC_MODEL': model,
+        'ANTHROPIC_DEFAULT_HAIKU_MODEL': model,
+        'ANTHROPIC_DEFAULT_SONNET_MODEL': model,
+        'ANTHROPIC_DEFAULT_OPUS_MODEL': model,
+    }
+
+
+def to_claude_code(*, token: str, base_url: str, model: str) -> dict:
+    """Claude Code 的 settings.json 片段，直接使用网关模型名或原样别名。"""
+    if any(not value.strip() or not value.isprintable() for value in (token, model)):
+        raise ValueError('密钥和模型名不能为空或包含控制字符')
+    env = _claude_env(token, gateway_base_url(base_url), model)
+    env['ANTHROPIC_DEFAULT_FABLE_MODEL'] = model
+    return {'model': model, 'env': env}
 
 
 def to_ccswitch(*, token: str, base_url: str, app: str, name: str,
                 models: list[str] | None = None, realm: str = 'cn',
-                default_model: str | None = None) -> dict:
+                default_model: str | None = None, aliases: Collection[str] = ()) -> dict:
     """生成 cc-switch 的 `providers.settings_config`（字典，调用方再 json.dumps）。
 
     结构取自 cc-switch 库中真实数据（2026-09-24 实测）：
@@ -134,21 +196,11 @@ def to_ccswitch(*, token: str, base_url: str, app: str, name: str,
     if not str(name or '').strip():
         raise ValueError('供应商名不能为空')
 
-    picked = _pick_models(models, realm, default_model)
+    picked = _pick_models(models, realm, default_model, aliases)
     chosen = picked[0]
 
     if app == 'claude':
-        return {'env': {
-            'ANTHROPIC_AUTH_TOKEN': token,
-            # 根地址而非 /v1：SDK 自己拼 /v1/messages（见 anthropic_base_url）
-            'ANTHROPIC_BASE_URL': anthropic_base_url(base_url),
-            'ANTHROPIC_MODEL': chosen,
-            # 三个档位都指向同一模型：面板按模型名路由，没有 haiku/sonnet/opus
-            # 的概念；留空会让 cc-switch 回退到官方模型名而打到错误的端点。
-            'ANTHROPIC_DEFAULT_HAIKU_MODEL': chosen,
-            'ANTHROPIC_DEFAULT_SONNET_MODEL': chosen,
-            'ANTHROPIC_DEFAULT_OPUS_MODEL': chosen,
-        }}
+        return {'env': _claude_env(token, base_url, chosen)}
 
     # codex：TOML 文本。转义双引号以免模型名里出现引号时破坏 TOML。
     def _q(value: str) -> str:
@@ -173,7 +225,8 @@ def to_ccswitch(*, token: str, base_url: str, app: str, name: str,
 def to_zcode(*, token: str, base_url: str, name: str, provider_id: str,
              models: list[str] | None = None, realm: str = 'cn',
              default_model: str | None = None,
-             context_windows: dict[str, int] | None = None) -> dict:
+             context_windows: dict[str, int] | None = None,
+             aliases: Collection[str] = ()) -> dict:
     """生成 ZCode 的供应商配置片段（可直接并入 provider_config.json）。
 
     返回**片段**而非整份文件：整份文件里还有用户自己的其它供应商与顺序，
@@ -187,7 +240,7 @@ def to_zcode(*, token: str, base_url: str, name: str, provider_id: str,
     if not str(name or '').strip():
         raise ValueError('供应商名不能为空')
 
-    picked = _pick_models(models, realm, default_model)
+    picked = _pick_models(models, realm, default_model, aliases)
     ctx = context_windows or {}
     rules = []
     for model_id in picked:
