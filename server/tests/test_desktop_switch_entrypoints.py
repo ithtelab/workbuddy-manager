@@ -12,7 +12,11 @@
 """
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -44,6 +48,78 @@ class AllEntrypointsDesktopSwitchTest(unittest.TestCase):
         self.assertIn('.workbuddy/auth', src)
         self.assertIn('WB_DESKTOP_NEW_AUTH_HOST', src)
         self.assertIn('WB_DESKTOP_NEW_AUTH_GLOBAL_HOST', src)
+
+    def test_enable_disable_desktop_script(self) -> None:
+        """无 getent 的主机上，单独安装国际版也能启用。所有目录和配置都在临时目录中。"""
+        bash = shutil.which('bash')
+        if os.name == 'nt':
+            bash = shutil.which('bash', path=str(Path(os.environ.get('ProgramFiles', '')) / 'Git/bin'))
+        if not bash:
+            self.skipTest('未安装 Bash')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = _ROOT / 'deploy' / 'enable-desktop-switch.sh'
+            shutil.copyfile(script, root / 'setup.sh')
+            envfile = root / '.env'
+            home = root / 'Test User'
+            home.mkdir()
+            envfile.write_text('KEEP=sample\n# WB_DESKTOP_AUTH_DIR=example\n', encoding='utf8')
+
+            def run(*args: str, code: int = 0) -> None:
+                result = subprocess.run(
+                    [bash, '--noprofile', '--norc', '-c', '''
+                    uname() { echo Linux; }
+                    getent() { return 127; }
+                    unset SUDO_USER
+                    export HOME="$PWD/Test User" ENV_FILE="$PWD/.env"
+                    source ./setup.sh "$@"
+                    ''', 'desktop-test', *args], cwd=root, capture_output=True, timeout=15,
+                    env={k: v for k, v in os.environ.items() if k.upper() in
+                         ('PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR')},
+                )
+                self.assertEqual(result.returncode, code, result.stderr.decode('utf8', 'replace'))
+
+            original = envfile.read_bytes()
+            run(code=1)
+            self.assertEqual(envfile.read_bytes(), original)
+            (home / '.workbuddy-ai/auth').mkdir(parents=True)
+            run()
+            enabled = envfile.read_text(encoding='utf8')
+            self.assertIn('WB_DESKTOP_NEW_AUTH_GLOBAL_HOST=', enabled)
+            self.assertIn('WB_DESKTOP_CONFIG_DIR=', enabled)
+            self.assertNotIn('WB_DESKTOP_NEW_AUTH_HOST=', enabled)
+            self.assertNotIn('\nWB_DESKTOP_AUTH_DIR=', enabled)
+            run()
+            run('--path', 'bad\nOTHER=1', code=2)
+            self.assertEqual(envfile.read_text(encoding='utf8'), enabled)
+            (home / '.workbuddy/auth').mkdir(parents=True)
+            (home / '.local/share/CodeBuddyExtension/Data/Public/auth').mkdir(parents=True)
+            run()
+            enabled = envfile.read_text(encoding='utf8')
+            self.assertIn('WB_DESKTOP_NEW_AUTH_HOST=', enabled)
+            self.assertIn('\nWB_DESKTOP_AUTH_DIR=', enabled)
+            self.assertIn('WB_DESKTOP_AUTH_HOST=', enabled)
+            other = root / 'other-user'
+            legacy = other / 'legacy'
+            legacy.mkdir(parents=True)
+            run('--path', legacy.as_posix())
+            manual = envfile.read_text(encoding='utf8')
+            self.assertIn(f'WB_DESKTOP_AUTH_DIR={legacy.as_posix()}', manual)
+            self.assertNotIn('WB_DESKTOP_CONFIG_DIR=', manual)
+            self.assertNotIn('WB_DESKTOP_NEW_AUTH', manual)
+            global_dir = other / '.workbuddy-ai/auth'
+            global_dir.mkdir(parents=True)
+            run('--path', global_dir.as_posix())
+            manual = envfile.read_text(encoding='utf8')
+            self.assertIn(f'WB_DESKTOP_CONFIG_DIR={other.as_posix()}', manual)
+            self.assertIn(f'WB_DESKTOP_NEW_AUTH_GLOBAL_HOST={global_dir.as_posix()}', manual)
+            self.assertNotIn('\nWB_DESKTOP_AUTH_DIR=', manual)
+            self.assertNotIn('WB_DESKTOP_NEW_AUTH_HOST=', manual)
+            with envfile.open('a', encoding='utf8') as fh:
+                fh.write('export WB_DESKTOP_MOUNT_DIR = /example\n')
+            run('--disable')
+            self.assertEqual(envfile.read_text(encoding='utf8'), 'KEEP=sample\n# WB_DESKTOP_AUTH_DIR=example\n')
+            self.assertFalse(list(root.glob('.env.wb-desktop.*')))
 
     def test_composes_are_valid_yaml(self) -> None:
         """挂载行缩进必须合法——曾出现 7 空格导致 compose 解析失败。"""
@@ -79,12 +155,21 @@ class AllEntrypointsDesktopSwitchTest(unittest.TestCase):
         self.assertIn('_chkDesktopSwitch', src)
         self.assertIn('启用 WorkBuddy 桌面端账号切换', src)
         self.assertIn('_chkDesktopSwitch.Checked = false', src)  # 默认不勾
-        self.assertIn('WriteDesktopAuthDir', src)
+        self.assertIn('bool enableDesktopSwitch = _chkDesktopSwitch.Checked;', src)
+        guard = src.index('if (enableDesktopSwitch)')
+        self.assertGreater(src.index('EnvConfig.WriteDesktopAuthDir('), guard)
+        self.assertGreater(src.index('Environment.SpecialFolder.UserProfile'), guard)
+        self.assertGreater(src.index('Environment.SpecialFolder.LocalApplicationData'), guard)
 
     def test_windows_envconfig_has_writer(self) -> None:
         src = _text('windows/launcher/src/EnvConfig.cs')
         self.assertIn('WriteDesktopAuthDir', src)
         self.assertIn('WB_DESKTOP_AUTH_DIR=', src)
+        self.assertIn('WB_DESKTOP_CONFIG_DIR=', src)
+        self.assertIn('Path.Combine(profile, ".workbuddy", "auth")', src)
+        self.assertIn('Path.Combine(profile, ".workbuddy-ai", "auth")', src)
+        self.assertIn('DesktopPathLine.Match', src)
+        self.assertIn('IsLocalDesktopRoot', src)
         self.assertIn('DefaultDesktopAuthDir', src)
         self.assertIn('CodeBuddyExtension', src)
 

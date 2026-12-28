@@ -191,9 +191,13 @@ RUN set -eu; \
 # docker CLI 与 compose 插件都是 Go 静态二进制，和 musl/glibc 无关，可直接在
 # Alpine 里跑。这里下载后 strip 掉调试符号（体积大头），再拷进运行镜像。
 # 只装 CLI（约 50MB 未 strip），不装 dockerd —— 我们只要控制宿主上的 docker。
-FROM alpine:3.21 AS bins
+FROM alpine:3.25 AS bins
 
 ARG DOCKER_CLI_VERSION=27.3.1
+# 默认版本按目标架构固定官方文件的 SHA-256，镜像源也须完全匹配。
+# 自选版本时，分别用 DOCKER_CLI_SHA256（原始 tgz）和 COMPOSE_SHA256
+# （原始插件文件）指定对应架构的摘要。不要从加速镜像动态读取校验值。
+ARG DOCKER_CLI_SHA256=""
 ARG TARGETARCH
 # 可选：docker 静态包镜像基址。download.docker.com 走国外 CDN，国内实测很慢。
 # 可选值：https://mirrors.aliyun.com/docker-ce / https://mirrors.tuna.tsinghua.edu.cn/docker-ce
@@ -210,35 +214,59 @@ ARG DOCKER_CLI_BASE=""
 # 改为调用外部 buildx 插件且无回退分支；我们只装了 CLI + compose，升到 v5 会让
 # 「一键更新上游」重新坏在 `up --build` 上（正是 issue #28 的那个失败）。
 ARG COMPOSE_VERSION=v2.40.3
+ARG COMPOSE_SHA256=""
 # 可选：GitHub Releases 加速前缀，用法是「前缀 + 原始 URL」，例如 https://ghfast.top/。
 ARG COMPOSE_URL_PREFIX=""
-# 下载后会 strip 掉这两个 Go 二进制的调试符号（对功能无影响，显著减小镜像）。
-RUN set -eux; \
-    apk add --no-cache curl binutils su-exec shadow; \
+# CLI 摘要取自 download.docker.com 的 stable 静态包，Compose 对照官方 Release 的 .sha256。
+# 更新版本时一并更新下方版本判断与三个架构的摘要。
+RUN set -eu; \
     case "${TARGETARCH:-$(uname -m)}" in \
-        amd64 | x86_64)  DOCKER_ARCH=x86_64;  COMPOSE_ARCH=x86_64 ;; \
-        arm64 | aarch64) DOCKER_ARCH=aarch64; COMPOSE_ARCH=aarch64 ;; \
-        arm | armv7l)    DOCKER_ARCH=armhf;   COMPOSE_ARCH=armv7 ;; \
+        amd64 | x86_64) DOCKER_ARCH=x86_64; COMPOSE_ARCH=x86_64; \
+            cli_pin=9b4f6fe406e50f9085ee474c451e2bb5adb119a03591f467922d3b4e2ddf31d3; \
+            compose_pin=dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372 ;; \
+        arm64 | aarch64) DOCKER_ARCH=aarch64; COMPOSE_ARCH=aarch64; \
+            cli_pin=4da6a6c7502b7ab561675a5ff5ac192d9b49d76d0b8847cf17ade246122279f4; \
+            compose_pin=d26373b19e89160546d15407516cc59f453030d9bc5b43ba7faf16f7b4980137 ;; \
+        arm | armv7l) DOCKER_ARCH=armhf; COMPOSE_ARCH=armv7; \
+            cli_pin=3bb75ca75ae485e0e10014da8da6a72b850a0ad4d7ad7f0f3a4564e4469f45cc; \
+            compose_pin=66aa2f460820b17aaa71e65b2c70e55eb27c11bdb9816169c322065a5b016d29 ;; \
         *) echo "不支持的架构：${TARGETARCH:-$(uname -m)}" >&2; exit 1 ;; \
     esac; \
+    if [ "$DOCKER_CLI_VERSION" != 27.3.1 ]; then cli_pin=""; fi; \
+    if [ "$COMPOSE_VERSION" != v2.40.3 ]; then compose_pin=""; fi; \
+    expected_sha() { \
+        digest="${2:-$3}"; \
+        if [ "${#digest}" -ne 64 ] || ! printf '%s\n' "$digest" | grep -Eq '^[0-9a-fA-F]{64}$'; then \
+            echo "请通过 --build-arg $1 指定目标架构的 64 位 SHA-256 摘要" >&2; exit 1; \
+        fi; \
+        digest="$(printf '%s' "$digest" | tr 'A-F' 'a-f')"; \
+        if [ -n "$3" ] && [ "$digest" != "$3" ]; then \
+            echo "$1 与默认版本的官方文件摘要不符" >&2; exit 1; \
+        fi; \
+        printf '%s' "$digest"; \
+    }; \
+    cli_sha="$(expected_sha DOCKER_CLI_SHA256 "$DOCKER_CLI_SHA256" "$cli_pin")"; \
+    compose_sha="$(expected_sha COMPOSE_SHA256 "$COMPOSE_SHA256" "$compose_pin")"; \
+    apk add --no-cache curl binutils; \
     DOCKER_URL="https://download.docker.com/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_CLI_VERSION}.tgz"; \
     if [ -n "${DOCKER_CLI_BASE}" ]; then \
-        echo "docker-cli: 使用镜像 ${DOCKER_CLI_BASE}"; \
         DOCKER_URL="${DOCKER_CLI_BASE}/linux/static/stable/${DOCKER_ARCH}/docker-${DOCKER_CLI_VERSION}.tgz"; \
     fi; \
-    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "${DOCKER_URL}" -o /tmp/docker.tgz; \
-    tar -xzf /tmp/docker.tgz -C /tmp; \
-    install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
-    rm -rf /tmp/docker /tmp/docker.tgz; \
     COMPOSE_URL="https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-${COMPOSE_ARCH}"; \
     if [ -n "${COMPOSE_URL_PREFIX}" ]; then \
-        echo "compose: 使用加速前缀 ${COMPOSE_URL_PREFIX}"; \
         COMPOSE_URL="${COMPOSE_URL_PREFIX}${COMPOSE_URL}"; \
     fi; \
+    download() { \
+        curl -fsSL --globoff --proto '=https,http' --retry 5 --retry-delay 2 --retry-all-errors \
+            --url "$1" -o "$2"; \
+        printf '%s  %s\n' "$3" "$2" | sha256sum -c -; \
+    }; \
+    download "$DOCKER_URL" /tmp/docker.tgz "$cli_sha"; \
+    download "$COMPOSE_URL" /tmp/docker-compose "$compose_sha"; \
+    tar -xzf /tmp/docker.tgz -C /tmp; \
+    install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
     mkdir -p /usr/local/lib/docker/cli-plugins; \
-    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
-        "${COMPOSE_URL}" -o /usr/local/lib/docker/cli-plugins/docker-compose; \
-    chmod +x /usr/local/lib/docker/cli-plugins/docker-compose; \
+    install -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose; \
     strip --strip-all /usr/local/bin/docker /usr/local/lib/docker/cli-plugins/docker-compose; \
     docker --version; \
     docker compose version

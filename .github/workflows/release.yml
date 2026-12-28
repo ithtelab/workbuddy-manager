@@ -156,9 +156,17 @@ jobs:
           # `.upstream-id` 时必须让发布失败，不能发出一个用户无法更新上游的包。
           UPSTREAM_SRC_URL="${UPSTREAM_SRC_URL:-https://github.com/${{ github.repository }}/releases/download/upstream-src/workbuddy2api-src.tar.gz}"
           mkdir -p "$STAGE/upstream"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 120 \
-                 "$UPSTREAM_SRC_URL" -o /tmp/upstream-src.tar.gz \
-             && tar -xzf /tmp/upstream-src.tar.gz -C "$STAGE/upstream" --strip-components=1 \
+          # 在解压和运行任何上游代码之前，先核验此提交审核过的附件。
+          EXPECTED_SHA="$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' dev/upstream-source.json)"
+          EXPECTED_ID="$(jq -er '.upstream_id | select(test("^[a-f0-9]{64}$"))' dev/upstream-source.json)"
+          SRC="$RUNNER_TEMP/workbuddy2api-src.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --max-time 120 \
+            "$UPSTREAM_SRC_URL" -o "$SRC"
+          if [ "$(sha256sum "$SRC" | cut -d' ' -f1)" != "$EXPECTED_SHA" ]; then
+            echo "::error::上游源码附件与当前版本记录的摘要不符，已停止打包。"
+            exit 1
+          fi
+          if tar -xzf "$SRC" -C "$STAGE/upstream" --strip-components=1 \
              && [ -f "$STAGE/upstream/docker-compose.yml" ]; then
             echo "已内嵌上游源码：$(find "$STAGE/upstream" -type f | wc -l) 个文件"
             echo "has_upstream=1" >> $GITHUB_OUTPUT
@@ -175,6 +183,10 @@ jobs:
           # 不再要求镜像部署用户的磁盘上有源码目录（issue #254）。
           UPSTREAM_ID="$(cat "$STAGE/upstream/.upstream-id")"
           UPSTREAM_ID="${UPSTREAM_ID%$'\r'}"
+          if [[ "$UPSTREAM_ID" != "$EXPECTED_ID" ]]; then
+            echo "::error::上游源码标识与当前版本不匹配。"
+            exit 1
+          fi
           if [[ ! "$UPSTREAM_ID" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::error::包内 upstream/.upstream-id 应为 64 位小写十六进制标识"
             exit 1
@@ -208,7 +220,7 @@ jobs:
         if: steps.pack.outputs.has_upstream == '1'
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: ${{ steps.pack.outputs.stage }}/upstream/go.mod
+          go-version: '1.27.5'
           cache: false
 
       # 发布前把「随包上游」当成一次真正的构建来验：补丁是否齐全、能否编译、
@@ -622,6 +634,13 @@ jobs:
           $has = Test-Path 'windows/launcher/build.ps1'
           "has_launcher=$($has.ToString().ToLower())" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
           if (-not $has) { "::warning::这个 tag 里没有 windows/launcher，跳过安装器构建" }
+
+      - name: 安装与网关镜像相同的 Go 版本
+        if: steps.check.outputs.has_launcher == 'true'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.5'
+          cache: false
 
       - name: 构建安装器（含上游编译与预置运行时）
         if: steps.check.outputs.has_launcher == 'true'
