@@ -36,6 +36,8 @@ class _Client:
         self.calls = 0
 
     async def post(self, *args, **kwargs):
+        if args[0].endswith('/checkin-activity-status'):
+            return _Resp({'code': 0, 'data': {'today_checked_in': False}})
         self.calls += 1
         return _Resp(self._payload)
 

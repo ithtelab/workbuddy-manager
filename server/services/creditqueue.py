@@ -17,7 +17,7 @@ from weakref import WeakValueDictionary
 
 from .. import db, upstreamsvc
 from . import accountcache, accountrisk, credits, globalinit, reload, taskpacing, taskrun, updater, wb2api
-from .realm import realm_of
+from .realm import routable_realm
 
 logger = logging.getLogger(__name__)
 
@@ -330,7 +330,9 @@ class _Round:
         for a in wb2api.merge_pool_status(files, status, self.path):
             uid = a['uid']
             p = pool.get(uid)
-            if not p or a['disabled_by_panel']:
+            # 关闭国际版时，旧上游可能把国际账号报告为 cn。不可用的凭证不参与
+            # 账号复核、查分或恢复，以免用错误版本的状态清除手动保护和候补记录。
+            if not p or a['disabled_by_panel'] or a.get('realm_unavailable'):
                 continue
             if (counts[uid] != 1 or uid in ('.', '..') or quote(uid, safe='') != uid
                     or (self.path / a['file']).is_symlink()
@@ -359,8 +361,10 @@ class _Round:
                 raise ValueError('changed')
             raw = wb2api.read_account_file(account['file'], self.path)
             auth = globalinit.auth_dict_from_raw(raw, self.path)
-            if (auth['uid'] != uid or realm_of(auth) != account['realm']
-                    or auth['enterprise_id'] != account['enterprise_id']
+            # 等待期间文件或版本开关可能改变。版本不再匹配时，原账号也不能继续占用名额。
+            if routable_realm(raw) != account['realm'] or routable_realm(auth) != account['realm']:
+                raise _Pause('changed')
+            if (auth['uid'] != uid or auth['enterprise_id'] != account['enterprise_id']
                     or auth['expires_at'] and auth['expires_at'] <= time.time()):
                 raise ValueError('changed')
             auth['_strict_credits'] = True
@@ -370,6 +374,8 @@ class _Round:
             if ok is True and not cached and _valid_balance(value):
                 self.balances[uid] = value
                 return True
+        except _Pause:
+            raise
         except Exception:  # 不记上游异常原文，可能含敏感字段。
             pass
         self.last['unknown'] += 1

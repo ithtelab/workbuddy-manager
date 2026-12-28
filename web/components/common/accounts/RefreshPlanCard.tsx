@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useId, useRef, useState} from 'react';
 import {CalendarClock, Loader2, Play, Plus, RotateCcw, Save, TriangleAlert, X} from 'lucide-react';
 import {accountApi, errText, settingsApi} from '@/lib/api';
 import type {
@@ -27,6 +27,7 @@ import {notify} from '@/lib/toast';
 import {useI18n, useT} from '@/lib/i18n/provider';
 import {RichText} from '@/lib/i18n/rich-text';
 import {useRealm} from '@/lib/realm-context';
+import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {CreditQueueSection} from './CreditQueueSection';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
 import {Button} from '@/components/ui/button';
@@ -214,6 +215,7 @@ function UnifiedTaskRow({
   runDisabled,
   runTitle,
   onRunNow,
+  onConfirmFull,
 }: {
   checked: boolean;
   disabled?: boolean;
@@ -227,11 +229,27 @@ function UnifiedTaskRow({
   runDisabled?: boolean;
   runTitle?: string;
   onRunNow?: () => void;
+  onConfirmFull?: () => Promise<void>;
 }) {
   const t = useT();
+  const descriptionId = useId();
+  const runButton = (
+    <Button
+      size="sm"
+      variant="outline"
+      className="rounded-full"
+      disabled={runDisabled}
+      title={runTitle}
+      onClick={onConfirmFull ? undefined : onRunNow}
+    >
+      {runBusy ? <Loader2 className="animate-spin" /> : <Play />}
+      {t('tasks.planRunNow')}
+    </Button>
+  );
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-      <Switch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} aria-label={label} />
+      <Switch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange}
+        aria-label={label} aria-describedby={descriptionId} />
       <div className="min-w-[9rem] flex-1">
         <div className="flex items-center gap-1.5 text-xs">
           {warn && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
@@ -245,8 +263,9 @@ function UnifiedTaskRow({
           )}
         </div>
         <div
+          id={descriptionId}
           className={
-            'text-[11px] leading-4 ' +
+            'text-xs leading-5 ' +
             (warn ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground')
           }
         >
@@ -254,17 +273,17 @@ function UnifiedTaskRow({
         </div>
       </div>
       {controls}
-      <Button
-        size="sm"
-        variant="outline"
-        className="rounded-full"
-        disabled={runDisabled}
-        title={runTitle}
-        onClick={onRunNow}
-      >
-        {runBusy ? <Loader2 className="animate-spin" /> : <Play />}
-        {t('tasks.planRunNow')}
-      </Button>
+      {onConfirmFull ? (
+        <ConfirmDialog
+          trigger={runButton}
+          title={t('tasks.runFullConfirmTitle')}
+          description={t('tasks.dailyFullConfirmBody')}
+          confirmText={t('tasks.runFullConfirmOk')}
+          destructive
+          confirmDisabled={runDisabled}
+          onConfirm={onConfirmFull}
+        />
+      ) : runButton}
     </div>
   );
 }
@@ -626,10 +645,13 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
     }
   }, [draft, delayErr, load, panelDirty, t, tp, upDirty, upDraft]);
 
-  const runNow = useCallback(async (task: DailyTask) => {
-    setRunning(task);
+  const runLock = useRef(false);
+  const runNow = useCallback(async (...args: Parameters<typeof accountApi.runDailyTask>) => {
+    if (runLock.current) return;
+    runLock.current = true;
+    setRunning(args[0]);
     try {
-      const r = await accountApi.runDailyTask(task);
+      const r = await accountApi.runDailyTask(...args);
       if (r.ok) {
         notify.ok(t('tasks.dailyRunDone'), r.message);
       } else {
@@ -640,6 +662,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
     } catch (e) {
       notify.err(errText(e));
     } finally {
+      runLock.current = false;
       setRunning(null);
     }
   }, [load, onRan, t]);
@@ -781,7 +804,8 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
                 }
                 runBusy={running === key}
                 runDisabled={running !== null}
-                onRunNow={() => void runNow(key)}
+                onRunNow={key === 'full' ? undefined : () => void runNow(key)}
+                onConfirmFull={key === 'full' ? () => runNow('full', true) : undefined}
               />
             );
           })}
@@ -793,8 +817,8 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
                 <UnifiedTaskRow
                   checked={upDraft.travel_enabled}
                   onCheckedChange={(v) => patchUp('travel_enabled', v)}
-                  label={tp('猫猫旅行')}
-                  description={tp('自动推进「猫猫旅行」：领养 / 派出 / 领取到站奖励，可获得积分')}
+                  label={t('tasks.kindTravel')}
+                  description={t('tasks.travelScheduleHint')}
                   controls={
                     <HoursMultiSelect
                       hours={upDraft.travel_hours}
@@ -810,8 +834,8 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
               <UnifiedTaskRow
                 checked={upDraft.activity_enabled}
                 onCheckedChange={(v) => patchUp('activity_enabled', v)}
-                label={tp('活跃上报')}
-                description={tp('每日上报一次对话活跃，点亮连续登录并解锁领养前置任务（领猫需要）')}
+                label={t('tasks.kindActivity')}
+                description={t('tasks.activityScheduleHint')}
                 controls={
                   <>
                     <UnitSelect

@@ -1,0 +1,2024 @@
+diff --git a/scripts/school_open_day_2026.py b/scripts/school_open_day_2026.py
+index e8e751a9f7699b7b889df7793a0e92edb7eadac2..03ba58cdc03a06ea5d370dd5c0e82dfd12509728 100644
+--- a/scripts/school_open_day_2026.py
++++ b/scripts/school_open_day_2026.py
+@@ -13,12 +13,11 @@
+   账号参数为 auths/workbuddy-<uid8>.json 的 uid 前缀，可多个；缺省或 ALL 即全部。
+ 
+ 参数：
+-  accounts        uid 前缀（可多个）或 ALL；--token 时可不传
++  accounts        已启用账号的文件名、唯一 uid 前缀（可多个）或 ALL
+   --list          只读盘点（默认行为）
+   --run           执行点亮/领取动作（需 --yes 放行写）
+   --lottery-only  只抽奖不做任务（任务已全领时的日常补抽）
+   --yes           放行写操作（配合 --run / --lottery-only）
+-  --token         显式覆盖 token（不同源凭证逃生门），可用 --uid 指定日志 uid
+   --gap           写动作间隔秒数（默认 1.5，最小 1.0）
+ 
+ 风险提示：
+@@ -35,6 +34,8 @@
+ """
+ import sys, os, json, time, hashlib, argparse, glob, uuid, urllib.request, urllib.error
+ 
++WB_ACTIVITY_API = 2
++
+ # Windows 中文区域的 stdout 默认按 ANSI 代码页（cp936）编码：账号昵称里带 emoji
+ # （🏅）时，打印昵称的那一行会抛 UnicodeEncodeError，整个脚本就死在那儿
+ # （issue #147）。面板侧已把子进程环境钉成 UTF-8，这里是脚本被单独运行
+@@ -83,7 +84,6 @@ KNOWN_TASKS = {
+ }
+ 
+ # 活动接口成功判据：返回 code===0 视为成功
+-OK_CODES = (0,)
+ 
+ # 抽奖转盘奖品映射（/config prizes 返回的 prize_code -> 标签）：
+ # school_credit_6=6积分 / school_credit_66=66积分，school_voucher_* 为实物券
+@@ -112,11 +112,6 @@ def derive_id(auth, salt):
+     return hashlib.md5(f"{salt}:{auth['uid']}".encode()).hexdigest()[:36]
+ 
+ 
+-def mask(token):
+-    """脱敏 token，仅留首 8 位。"""
+-    return (token[:8] + "...") if token else "(none)"
+-
+-
+ def _build_headers(token, extra=None):
+     """组装小程序域请求头（Authorization Bearer + 可选 extra 覆盖）。"""
+     h = {
+@@ -134,7 +129,7 @@ def _parse_response(status, raw_bytes):
+     try:
+         return status, json.loads(raw_bytes.decode("utf-8", "replace"))
+     except Exception:
+-        return status, {"raw": raw_bytes.decode("utf-8", "replace")[:300]}
++        return status, {}
+ 
+ 
+ def _request(token, method, url, body=None, headers=None, timeout=30):
+@@ -142,17 +137,23 @@ def _request(token, method, url, body=None, headers=None, timeout=30):
+     req = urllib.request.Request(url, data=data, headers=_build_headers(token, headers),
+                                  method=method)
+     try:
+-        with urllib.request.urlopen(req, timeout=timeout) as r:
+-            return _parse_response(r.status, r.read())
++        with tc.open_task_request(req, timeout=timeout) as r:
++            status, result = _parse_response(r.status, r.read())
+     except urllib.error.HTTPError as e:
+-        return _parse_response(e.code, e.read())
+-    except urllib.error.URLError as e:
+-        raise TransientError(repr(e.reason))
++        with e:
++            status, result = _parse_response(e.code, e.read())
++    except tc.TaskStopped:
++        raise
+     except Exception as e:
+-        raise TransientError(repr(e))
++        raise TransientError(type(e).__name__) from e
++    tc.stop_on_rejection(status, result)
++    return status, result
+ 
+ 
+ def request_retry(token, method, url, body=None, headers=None, retries=3, gap=1.0):
++    # 超时或 5xx 并不能证明服务端未处理写操作，禁止再次写入。
++    if method != "GET":
++        return _request(token, method, url, body, headers)
+     last = None
+     for i in range(1, retries + 1):
+         try:
+@@ -163,7 +164,7 @@ def request_retry(token, method, url, body=None, headers=None, retries=3, gap=1.
+             if i < retries:
+                 time.sleep(gap * i)
+             continue
+-        if 500 <= st < 600 and i < retries:
++        if 500 <= st < 600 and st != 503 and i < retries:
+             last = TransientError(f"http {st}")
+             print(f"  [warn] 5xx={st} 重试 {i}/{retries}")
+             time.sleep(gap * i)
+@@ -176,8 +177,6 @@ def request_retry(token, method, url, body=None, headers=None, retries=3, gap=1.
+ 
+ def _interpret_failure(st, r):
+     code = r.get("code") if isinstance(r, dict) else None
+-    msg = (r.get("message") or r.get("msg") or (r.get("raw") if r else "") or "") \
+-        if isinstance(r, dict) else str(r)
+     if st == 401 or code in ("401", 401, "40100", 40100):
+         return f"401/40100 未绑微信或 token 失效（小程序会静默刷新，本脚本不刷新）", True
+     if st == 403:
+@@ -192,33 +191,63 @@ def _interpret_failure(st, r):
+         return "83400 验证码已过期", False
+     if code in ("50300", 50300):
+         return "50300 学生认证服务暂不可用", False
+-    return f"http={st} code={code} {str(msg)[:120]}", False
++    safe_code = code if type(code) is int else "unknown"
++    return f"http={st} code={safe_code}", False
+ 
+ 
+ # --------------------------------------------------------------------------
+ # 只读盘点
+ # --------------------------------------------------------------------------
++def task_state(task):
++    """只对已确认的校园活动任务使用进度。"""
++    if (not isinstance(task, dict) or task.get("locked", False) is not False
++            or task.get("enabled", True) is not True or task.get("in_period", True) is not True):
++        return None
++    state = task.get("status")
++    if not isinstance(state, str) or state.lower() not in ("pending", "in_progress", "completed", "claimed"):
++        return None
++    progress = task.get("progress", 0)
++    target = task.get("target_count", 1)
++    if type(progress) is not int or type(target) is not int or progress < 0 or target <= 0:
++        return None
++    return state.lower()
++
++
+ def fetch_school_tasks(token):
+     """GET /portal/activity/school/tasks -> (tasks, in_period)。只读。"""
+     st, r = request_retry(token, "GET", SCHOOL + "/tasks")
+-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
++    if st != 200 or not tc.success(r):
+         msg, is_auth = _interpret_failure(st, r)
+         raise (AuthError if is_auth else RuntimeError)(f"school/tasks {msg}")
+-    data = (r or {}).get("data") or {}
+-    return data.get("tasks") or [], bool(data.get("in_period"))
++    data = r.get("data")
++    if (not isinstance(data, dict) or data.get("in_period") is not True
++            or data.get("enabled", True) is not True):
++        return [], False
++    tasks = data.get("tasks")
++    if not isinstance(tasks, list):
++        raise RuntimeError("无法确认校园任务列表")
++    seen = set()
++    for item in tasks:
++        code = item.get("task_code") if isinstance(item, dict) else None
++        if not tc.valid_task_code(code) or code in seen:
++            raise RuntimeError("校园任务列表格式异常")
++        seen.add(code)
++    return tasks, True
+ 
+ 
+ def fetch_profile(token, which):
+     base = FRESHMAN if which == "freshman" else TEACHER
+     st, r = request_retry(token, "GET", base + "/profile")
+-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
++    if st != 200 or not tc.success(r):
+         msg, is_auth = _interpret_failure(st, r)
+         raise (AuthError if is_auth else RuntimeError)(f"{which}/profile {msg}")
+-    return (r or {}).get("data") or None
++    data = r.get("data")
++    return data if isinstance(data, dict) else None
+ 
+ 
+ def list_account(auth, stats):
+     """只读盘点单个账号。"""
++    tc.check_account(auth)
+     uid8 = (auth.get("uid") or "")[:8] or "?"
+     print(f"== {uid8} ({auth.get('nick') or '-'}) ==")
+     try:
+@@ -226,12 +255,17 @@ def list_account(auth, stats):
+     except (AuthError, RuntimeError) as e:
+         print(f"[school2026] {uid8} school/tasks 拉取失败: {e}")
+         stats["fail"] += 1
+-        tasks, in_period = [], False
++        return
+ 
+     print(f"[school2026] {uid8} school/tasks in_period={in_period} tasks={len(tasks)}")
++    if in_period is not True:
++        return
+     for t in tasks:
+         code = t.get("task_code") or "?"
+-        status = t.get("status") or "?"
++        status = task_state(t)
++        if not status:
++            print("  - 任务状态未知，跳过")
++            continue
+         prog = t.get("progress") or 0
+         target = t.get("target_count") or 1
+         kinds = {"single": "单次", "recurring": "每日"}.get(t.get("task_type"), t.get("task_type"))
+@@ -270,7 +304,7 @@ def list_account(auth, stats):
+ def post_viewed(token, code):
+     """POST /tasks/{code}/viewed —— 「接任务」动作（pending -> in_progress）。"""
+     st, r = request_retry(token, "POST", f"{SCHOOL}/tasks/{code}/viewed")
+-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
++    if st != 200 or not tc.success(r):
+         msg, is_auth = _interpret_failure(st, r)
+         raise (AuthError if is_auth else RuntimeError)(f"viewed {code} {msg}")
+     return st, r
+@@ -280,7 +314,7 @@ def post_share_complete(token):
+     """POST /tasks/share-complete {channel:"wechat"} —— share_invite 完成判据。"""
+     st, r = request_retry(token, "POST", f"{SCHOOL}/tasks/share-complete",
+                           {"channel": "wechat"})
+-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
++    if st != 200 or not tc.success(r):
+         msg, is_auth = _interpret_failure(st, r)
+         raise (AuthError if is_auth else RuntimeError)(f"share-complete {msg}")
+     return st, r
+@@ -289,7 +323,7 @@ def post_share_complete(token):
+ def post_claim(token, code):
+     """POST /tasks/{code}/claim —— 领奖（completed -> claimed），发抽奖机会。"""
+     st, r = request_retry(token, "POST", f"{SCHOOL}/tasks/{code}/claim")
+-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
++    if st != 200 or not tc.success(r):
+         msg, is_auth = _interpret_failure(st, r)
+         raise (AuthError if is_auth else RuntimeError)(f"claim {code} {msg}")
+     return st, r
+@@ -306,11 +340,18 @@ def fetch_lottery_config(token):
+       chance = data.chance = {balance, total_earned, voucher_won, lottery_limit}；
+       chance.balance 即抽奖次数余额。"""
+     st, r = request_retry(token, "GET", SCHOOL + "/config")
+-    if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
++    if st != 200 or not tc.success(r):
+         msg, is_auth = _interpret_failure(st, r)
+         raise (AuthError if is_auth else RuntimeError)(f"config {msg}")
+-    data = (r or {}).get("data") or {}
+-    return data, (data.get("chance") or {})
++    data = r.get("data")
++    if (not isinstance(data, dict) or data.get("in_period") is not True
++            or data.get("enabled", True) is not True):
++        return {"in_period": False}, {"balance": 0}
++    chance = data.get("chance")
++    if (not isinstance(chance, dict) or type(chance.get("balance")) is not int
++            or chance["balance"] < 0):
++        raise RuntimeError("无法确认当前可用次数")
++    return data, chance
+ 
+ 
+ def post_lottery_draw(token, draw_uuid):
+@@ -340,8 +381,10 @@ def lottery_prize_text(prize_code, credit_amount):
+ # --------------------------------------------------------------------------
+ def report_events(auth, events, host=CLOUD_AGENT, extra_headers=None):
+     """POST {host}/v2/report，body=[event,...]。返回 (http_status, resp_dict)。"""
++    tc.check_account(auth)
+     st, r = request_retry(auth["token"], "POST", host + "/v2/report", events,
+                           headers=extra_headers)
++    tc.report_ok(st, r.get("code") if isinstance(r, dict) else None)
+     return st, r
+ 
+ 
+@@ -368,7 +411,7 @@ def fetch_school_expert(token):
+             "categories": [SCHOOL_EXPERT_CATEGORY], "expert_type": "agent"}
+     try:
+         st, r = request_retry(token, "POST", CLOUD_AGENT + "/v2/operation-platform/market/expert/list", body)
+-        if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
++        if st != 200 or not tc.success(r):
+             raise RuntimeError(f"expert/list {r.get('code') if isinstance(r, dict) else r}")
+         exps = ((r or {}).get("data", {}) or {}).get("experts") or []
+         for e in exps:
+@@ -549,6 +592,7 @@ def make_report_events(auth, kind):
+ # --------------------------------------------------------------------------
+ def run_account(auth, opts, stats):
+     """--run：viewed 激活 -> 执行判据（share-complete/report 事件）-> 轮询 -> claim。"""
++    tc.check_account(auth)
+     uid8 = (auth.get("uid") or "")[:8] or "?"
+     stats["accounts"] += 1
+     try:
+@@ -557,22 +601,27 @@ def run_account(auth, opts, stats):
+         print(f"[school2026] {uid8} run 拉取任务失败: {e}")
+         stats["fail"] += 1
+         return
+-    if not in_period:
++    if in_period is not True:
+         print(f"[school2026] {uid8} 活动非进行期（in_period=false），跳过")
+         return
+ 
+-    by_code = {t.get("task_code"): t for t in tasks}
+ 
+     def refetch(code):
+         try:
+-            ts, _ = fetch_school_tasks(auth["token"])
++            ts, active = fetch_school_tasks(auth["token"])
++            if active is not True:
++                return None
+             return next((x for x in ts if x.get("task_code") == code), None)
+         except (AuthError, RuntimeError):
+             return None
+ 
+     for t in tasks:
+         code = t.get("task_code") or "?"
+-        status = (t.get("status") or "?").lower()
++        status = task_state(t)
++        if not status:
++            print(f"[school2026] {uid8} 任务状态未知，跳过")
++            stats["skip"] += 1
++            continue
+         spec = KNOWN_TASKS.get(code, {})
+         mode = spec.get("mode", "unknown")
+ 
+@@ -597,7 +646,7 @@ def run_account(auth, opts, stats):
+                 except (AuthError, RuntimeError) as e:
+                     print(f"[school2026] {uid8} {code}: viewed 激活失败: {e}")
+                     stats["fail"] += 1
+-                    continue
++                    return
+                 print(f"[school2026] {uid8} {code}: viewed 激活 pending->in_progress")
+                 time.sleep(opts.gap)
+             # 2) 触发完成判据。share 一次即完成；report 按 target-当前进度 循环触发
+@@ -624,14 +673,16 @@ def run_account(auth, opts, stats):
+                               f"code={r.get('code') if isinstance(r, dict) else r}")
+                 except (AuthError, RuntimeError) as e:
+                     print(f"[school2026] {uid8} {code}: {mode} 触发 #{ri+1} 失败: {e}")
+-                    break
++                    stats["fail"] += 1
++                    return
+                 time.sleep(opts.gap)
+                 # 每轮回读一次，判断是否已到 target/completed，提早终止
+                 t2 = refetch(code)
+-                if not t2:
+-                    continue
++                after = task_state(t2)
++                if not after:
++                    stats["skip"] += 1
++                    return
+                 after_prog = t2.get("progress") or 0
+-                after = (t2.get("status") or "?").lower()
+                 if after_prog > cur_prog:
+                     cur_prog = after_prog
+                     progress_changed = True
+@@ -639,11 +690,11 @@ def run_account(auth, opts, stats):
+                     break
+             # 3) 最终回读确认
+             t2 = refetch(code)
+-            if not t2:
+-                print(f"[school2026] {uid8} {code}: 回读任务失败，跳过")
++            after = task_state(t2)
++            if not after:
++                print(f"[school2026] {uid8} {code}: 回读任务失败，停止本轮")
+                 stats["fail"] += 1
+-                continue
+-            after = (t2.get("status") or "?").lower()
++                return
+             after_prog = t2.get("progress") or 0
+             if after in ("completed", "claimed") or progress_changed:
+                 print(f"[school2026] {uid8} {code}: {status}/{t.get('progress')} -> "
+@@ -662,6 +713,7 @@ def run_account(auth, opts, stats):
+                 except (AuthError, RuntimeError) as e:
+                     print(f"[school2026] {uid8} {code}: claim 失败: {e}（可稍后手动补领）")
+                     stats["fail"] += 1
++                    return
+         else:  # unknown
+             print(f"[school2026] {uid8} {code}: {status} -> 未知任务类型（{t.get('title') or ''}），"
+                   f"无分类证据，保守跳过")
+@@ -681,6 +733,7 @@ def lottery_account(auth, opts, stats, count_account=True):
+       余额 0 时再抽返回 HTTP 409 code=40900 "no chance"（安全边界，脚本借此优雅停）。
+     dry-run 只打印将执行的调用不发送。结果如实记录（含积分/实物券，不编造）。
+     count_account=False：供 --run 任务循环收尾复用（账号数已由 run_account 计入）。"""
++    tc.check_account(auth)
+     uid8 = (auth.get("uid") or "")[:8] or "?"
+     if count_account:
+         stats["accounts"] += 1
+@@ -709,7 +762,7 @@ def lottery_account(auth, opts, stats, count_account=True):
+         stats["fail"] += 1
+         return
+ 
+-    if not cfg.get("in_period"):
++    if cfg.get("in_period") is not True:
+         print(f"[school2026] {uid8} 活动非进行期（in_period=false），抽奖跳过")
+         return
+ 
+@@ -726,7 +779,6 @@ def lottery_account(auth, opts, stats, count_account=True):
+     results = []
+     total_credit = 0
+     prev_bal = bal
+-    stall = 0
+     while bal > 0:
+         draw_uuid = str(uuid.uuid4())  # 每轮一次性，抽后即弃
+         try:
+@@ -735,27 +787,30 @@ def lottery_account(auth, opts, stats, count_account=True):
+             print(f"[school2026] {uid8} draw 失败: {e}")
+             stats["fail"] += 1
+             break
+-        if st != 200 or (isinstance(r, dict) and r.get("code") not in OK_CODES):
+-            code = (r or {}).get("code") if isinstance(r, dict) else None
+-            msg = (r or {}).get("message") if isinstance(r, dict) else r
++        if st != 200 or not tc.success(r):
++            code = r.get("code") if isinstance(r, dict) else None
+             if code == 40900:
+                 print(f"[school2026] {uid8} draw http={st} code=40900（次数耗尽：no chance），"
+                       f"按边界正常结束")
+                 bal = 0  # 「no chance」边界，如实结束
+                 break
+-            print(f"[school2026] {uid8} draw http={st} code={code} msg={msg}（未中奖，停）")
++            print(f"[school2026] {uid8} draw http={st}，未确认结果，停止")
++            stats["fail"] += 1
++            break
++        d = r.get("data")
++        if (not isinstance(d, dict) or type(d.get("chance_balance")) is not int
++                or d["chance_balance"] < 0 or type(d.get("credit_amount", 0)) is not int
++                or not isinstance(d.get("prize_code"), str)):
++            print(f"[school2026] {uid8} 未能确认抽奖结果，已停止")
++            stats["fail"] += 1
++            break
++        prize_code = d["prize_code"]
++        credit = d.get("credit_amount", 0)
++        bal = d["chance_balance"]
++        if bal >= prev_bal:
++            print(f"[school2026] {uid8} draw 余额未递减，已停止")
++            stats["fail"] += 1
+             break
+-        d = (r or {}).get("data") or {}
+-        prize_code = d.get("prize_code") or "?"
+-        credit = d.get("credit_amount") or 0
+-        bal = d.get("chance_balance", bal)  # 服务端回读余额，驱动循环
+-        if bal >= prev_bal:   # 余额未降：服务端异常，防死循环
+-            stall += 1
+-            if stall >= 3:
+-                print(f"[school2026] {uid8} draw 余额未递减（服务端异常），提前停")
+-                break
+-        else:
+-            stall = 0
+         prev_bal = bal
+         label = lottery_prize_text(prize_code, credit)
+         results.append({"prize_code": prize_code, "credit": credit, "label": label})
+@@ -788,17 +843,20 @@ def print_notes():
+ 
+ def main():
+     ap = argparse.ArgumentParser(description="小程序开学季任务中心：只读盘点 + 事件上报自动化")
+-    ap.add_argument("accounts", nargs="*", help="uid 前缀（可多个）或 ALL；--token 时可不传")
++    ap.add_argument("accounts", nargs="*", help="已启用账号文件名、唯一 uid 前缀（可多个）或 ALL")
+     ap.add_argument("--list", action="store_true", help="只读盘点（默认行为）")
+     ap.add_argument("--run", action="store_true", help="执行上报/领取动作（需 --yes 放行真实写）")
+     ap.add_argument("--lottery-only", action="store_true",
+                     help="只抽奖不做任务（读余额+抽到空）")
+     ap.add_argument("--yes", action="store_true", help="放行写操作（配合 --run/--lottery-only）")
+-    ap.add_argument("--token", default=None, help="显式覆盖 token（不同源凭证逃生门）")
+-    ap.add_argument("--uid", default="", help="配合 --token 指定 uid（仅日志用）")
++    # 旧命令必须得到明确提示，不能让 argparse 在报错中回显凭证。
++    ap.add_argument("--token", default=None, help=argparse.SUPPRESS)
++    ap.add_argument("--uid", default=None, help=argparse.SUPPRESS)
+     ap.add_argument("--gap", type=float, default=1.5, help="写动作间隔秒数（默认 1.5，最小 1.0）")
+     tc.add_account_spacing_arguments(ap)
+     a = ap.parse_args()
++    if a.token is not None or a.uid is not None:
++        ap.error("无法从命令行令牌核验账号归属和任务设置，请使用已启用的账号文件")
+     account_spacing = tc.account_spacing_from_args(a, ap)
+ 
+     if a.gap < 1.0:
+@@ -815,28 +873,18 @@ def main():
+         print(f"mode={mode} {'REAL' if a.yes else ''} gap={a.gap}")
+ 
+     auths = []
+-    if a.token:
+-        auths.append({"token": a.token, "uid": a.uid or "", "nick": "--token--", "file": "<cli>"})
+-    else:
+-        prefixes = []
+-        if not a.accounts or (len(a.accounts) == 1 and a.accounts[0].upper() == "ALL"):
+-            prefixes = [os.path.basename(p)[10:18]
+-                        for p in sorted(glob.glob(tc.AUTHS + "/workbuddy-*.json"))]
+-        else:
+-            prefixes = a.accounts
+-        seen, prefixes2 = set(), []
+-        for p in prefixes:
+-            if p not in seen:
+-                seen.add(p)
+-                prefixes2.append(p)
+-        for p in prefixes2:
+-            try:
+-                auths.append(tc.load_auth(p))
+-            except SystemExit as e:
+-                print(f"ERR: {e}")
+-
+-    if not auths:
+-        print("ERR: 无可用账号（检查 auths/ 或 --token）")
++    prefixes = a.accounts
++    if not prefixes or (len(prefixes) == 1 and prefixes[0].upper() == "ALL"):
++        prefixes = [os.path.basename(p)
++                    for p in sorted(glob.glob(tc.AUTHS + "/workbuddy-*.json"))]
++    for p in dict.fromkeys(prefixes):
++        try:
++            auths.append(tc.load_auth(p))
++        except SystemExit as e:
++            print(f"[skip] {e}")
++            stats["skip"] += 1
++    if not auths and not stats["skip"]:
++        print("ERR: 无可用账号，请检查账号目录")
+         sys.exit(1)
+ 
+     for auth in auths:
+@@ -848,12 +896,13 @@ def main():
+             continue
+         account_spacing.wait()
+         try:
+-            if a.lottery_only:
+-                lottery_account(auth, a, stats)
+-            elif run_mode:
+-                run_account(auth, a, stats)
+-            else:
+-                list_account(auth, stats)
++            with tc.task_scope(auth):
++                if a.lottery_only:
++                    lottery_account(auth, a, stats)
++                elif run_mode:
++                    run_account(auth, a, stats)
++                else:
++                    list_account(auth, stats)
+         except (AuthError, RuntimeError) as e:
+             uid8 = (auth.get("uid") or "")[:8] or "?"
+             print(f"ERR: [school2026] {uid8} 处理失败: {e}")
+@@ -867,4 +916,4 @@ def main():
+ 
+ 
+ if __name__ == "__main__":
+-    main()
+\ No newline at end of file
++    main()
+diff --git a/scripts/task_common.py b/scripts/task_common.py
+index 70375f1647c4eba145f1ff3c8a9cc3336047cea8..e54d7bfef51bc2eed3feeb528835dd05894f1701 100644
+--- a/scripts/task_common.py
++++ b/scripts/task_common.py
+@@ -5,25 +5,31 @@
+ 请求，供 task_*.py 复用。全部默认 dry-run（写动作由调用脚本显式 --yes 放行）。
+ 
+ 端点权威来源（Go 代码实测 + 本次实测确认）：
+-  - chat 域（copilot.tencent.com）：growth / tasks / buddy / streak / chat/completions
++  - chat 域（copilot.tencent.com）：growth / tasks / streak / chat/completions
+   - billing 域（www.codebuddy.cn）：/v2/report
+   - accept : POST /v2/activity/growth/tasks/accept  {"task_codes":[code]}
+-  - claim  : POST /activity/growth/tasks/{task_code}/claim  （路径含 code、无 body；
+-     chat 域 400 时降级 web 域 www.workbuddy.cn 同路径 + x-client-platform: web）
+-  - 领养   : POST /activity/growth/buddy/agreement + /buddy/first（幂等，+300c+8e）
++  - claim  : POST /activity/growth/tasks/{task_code}/claim（请求失败不换域重发）
++  - Buddy 协议确认和领养仅由本人在官方服务中操作。
+ """
+ import json, os, time, glob, urllib.request, urllib.error
+ import random
++import re
++import urllib.parse
++from contextlib import contextmanager
++from contextvars import ContextVar
++from functools import lru_cache
++
++WB_ACTIVITY_API = 2
+ 
+ 
+ def _resolve_auths_dir() -> str:
+-    """解析 auths 凭证目录：WB2A_AUTHS > 仓库根 auths/ > /root/workbuddy2api/auths 兜底。
++    """解析 auths 凭证目录：WB2A_AUTHS > WB2A_AUTH_DIR > 仓库根 auths/ > /root/workbuddy2api/auths。
+ 
+     env 显式覆盖最优先；本地仓库 auths/ 按 __file__ 自定位（脚本位于 scripts/ 下，
+     仓库根为其上两级），非 Linux 部署（auth 不在 /root/workbuddy2api）自动回落
+     本地 auths/；兜底保持 Linux 服务器行为不变。
+     """
+-    env = os.environ.get("WB2A_AUTHS")
++    env = os.environ.get("WB2A_AUTHS") or os.environ.get("WB2A_AUTH_DIR")
+     if env:
+         return env
+     local = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "auths")
+@@ -33,15 +39,13 @@ def _resolve_auths_dir() -> str:
+ 
+ 
+ AUTHS = _resolve_auths_dir()
+-CHAT_BASE = "https://copilot.tencent.com"   # growth / tasks / buddy / streak / chat
++CHAT_BASE = "https://copilot.tencent.com"   # growth / tasks / streak / chat
+ BILL_BASE = "https://www.codebuddy.cn"      # report / billing
+ 
+ # growth 域常量（travel.go / report.go 与本次实测对齐）
+ PATH_LIST_TASKS     = "/v2/activity/growth/tasks"
+ PATH_ACCEPT_TASKS   = "/v2/activity/growth/tasks/accept"
+ PATH_CLAIM_REWARD   = "/activity/growth/tasks"   # + "/{code}/claim"（M15 chat 域实测口径）
+-PATH_BUDDY_FIRST    = "/activity/growth/buddy/first"
+-PATH_BUDDY_AGREEMENT = "/activity/growth/buddy/agreement"
+ PATH_STREAK         = "/activity/growth/streak"
+ PATH_REPORT         = "/v2/report"
+ PATH_CHAT           = "/v2/chat/completions"
+@@ -52,42 +56,173 @@ CLIENT_UA = "CLI/2.63.2 CodeBuddy/2.63.2"
+ def load_auth(uid_or_file: str) -> dict:
+     """从 auths/ 加载账号凭证，uid_or_file 为 uid 前缀或 auths 文件名。
+ 
+-    返回 {token, uid, domain, nick, file, realm} 六元组。
+-    realm 读取兼容嵌套形（`auth.realm`，login.sh --realm=global 落盘形态）与
+-    扁平形（顶层 `realm`）；两种都缺省 → "cn"（老 CN 凭证零回归）。
++    仅允许唯一匹配的启用文件。任务开始后在发请求前重读，防止排队期间
++    账号被停用、换号或重新登录后继续使用旧的凭证。
+     """
+     if os.path.sep in uid_or_file or uid_or_file.endswith(".json"):
+-        p = uid_or_file
+-        if not os.path.isabs(p):
+-            p = os.path.join(AUTHS, p)
++        p = os.path.abspath(os.path.join(AUTHS, uid_or_file))
++        if (os.path.dirname(p) != os.path.abspath(AUTHS)
++                or not os.path.basename(p).startswith("workbuddy")):
++            raise SystemExit("请使用账号目录中已启用的账号文件")
+     else:
+-        pre = uid_or_file
+-        hits = glob.glob(os.path.join(AUTHS, f"workbuddy-{pre}*.json"))
+-        if not hits:
+-            raise SystemExit(f"no auth for {pre}")
++        hits = glob.glob(os.path.join(glob.escape(AUTHS),
++                                      f"workbuddy-{glob.escape(uid_or_file)}*.json"))
++        if len(hits) != 1:
++            raise SystemExit("账号不存在或匹配到多个文件，请指定完整的账号文件名")
+         p = hits[0]
+-    # encoding="utf-8" 必须显式指定：Windows 上 open() 默认用 locale 代码页
+-    # （中文系统为 GBK），而 auth 文件是 UTF-8 写入的，非 ASCII 昵称会触发
+-    # UnicodeDecodeError，使所有脚本类任务（school/cat/trial 等）直接中断。
+-    d = json.load(open(p, encoding="utf-8"))
+-    a, acc = d["auth"], d["account"]
+-    realm = a.get("realm") or d.get("realm") or ""
+-    return {"token": a["accessToken"], "domain": a.get("domain") or "",
+-            "uid": acc["uid"], "nick": acc.get("nickname", ""),
+-            "file": os.path.basename(p), "realm": realm}
++    try:
++        if (not p.endswith(".json") or os.path.islink(p) or not os.path.isfile(p)
++                or os.path.lexists(p + ".disabled")):
++            raise ValueError()
++        with open(p, encoding="utf-8") as source:
++            d = json.load(source)
++        a, acc = d["auth"], d["account"]
++        token, uid = a["accessToken"], acc["uid"]
++        if not all(isinstance(value, str) and value.strip() for value in (token, uid)):
++            raise ValueError()
++        if d.get("skip_tasks", False) is not False:
++            raise SystemExit("该账号已关闭成长任务，已跳过。可在面板重新开启后手动执行")
++        proxy = str(d.get("proxy") or "").strip()
++        if proxy != "__direct__" and (proxy or os.environ.get("WB_ACTIVITY_PROXY_REQUIRED") == "1"):
++            raise SystemExit("任务脚本暂不支持已配置的代理线路，已暂停，未改用直连")
++        expiry = a.get("expiresAt")
++        if type(expiry) is int and expiry >= 10**12:
++            expiry //= 1000
++        if expiry is not None and (type(expiry) is not int or not 0 <= expiry <= 253402300799
++                                   or 0 < expiry <= time.time()):
++            raise SystemExit("无法确认访问令牌有效，请先在面板检查登录状态")
++        # 遇到冲突，以更严格的非国内版标识为准，不能把国际版凭证发送到国内。
++        if auth_is_global(d) or auth_is_global(a):
++            raise SystemExit("国际版或版本未知，不适用国内成长任务")
++        return {"token": token, "domain": a.get("domain") or "",
++                "uid": uid, "nick": acc.get("nickname", ""),
++                "file": os.path.basename(p), "realm": a.get("realm") or d.get("realm") or "",
++                "_source": os.path.abspath(p), "_direct": proxy == "__direct__"}
++    except (KeyError, OSError, TypeError, ValueError, AttributeError) as exc:
++        raise SystemExit("账号文件不可用或已停用，已跳过") from exc
+ 
+ 
+ def auth_is_global(auth: dict) -> bool:
+-    """判定账号是否属于 global realm：realm==global 或 domain 后缀 .workbuddy.ai。
+-
+-    与 Go auth.Realm() 的判定口径一致（显式 realm 优先于 domain 回落）。
+-    供 CN-only 任务脚本跳过 global 账号、明确提示，避免把 global token 打向
+-    copilot.tencent.com/codebuddy.cn（全球版无任务中心，打 CN 端点属错误行为）。
+-    """
+-    if (auth.get("realm") or "").strip().lower() == "global":
++    """国际版或无法确认版本时禁止调用国内任务接口。"""
++    if str(auth.get("realm") or "").strip().lower() not in ("", "cn"):
+         return True
+-    d = (auth.get("domain") or "").strip().lower()
+-    return d == "workbuddy.ai" or d.endswith(".workbuddy.ai")
++    domain = str(auth.get("domain") or "").strip()
++    if not domain:
++        return False
++    try:
++        parts = urllib.parse.urlsplit(domain if "://" in domain else "//" + domain)
++        host = (parts.hostname or "").lower().rstrip(".")
++        return not host or host == "workbuddy.ai" or host.endswith(".workbuddy.ai")
++    except ValueError:
++        return True
++
++
++class TaskStopped(RuntimeError):
++    """账号或服务端状态发生变化，当前账号不再出站。"""
++
++
++class _NoRedirect(urllib.request.HTTPRedirectHandler):
++    def redirect_request(self, req, fp, code, msg, headers, newurl):
++        return None
++
++
++@lru_cache(maxsize=2)
++def _task_opener(direct):
++    if direct:
++        return urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
++    return urllib.request.build_opener(_NoRedirect())
++
++
++_active = ContextVar("task_account", default=None)
++
++
++@contextmanager
++def task_scope(auth):
++    handle = _active.set(auth)
++    try:
++        yield
++    finally:
++        _active.reset(handle)
++
++
++def check_account(auth):
++    if not auth:
++        return
++    if auth.get("_task_stopped") or auth.get("skip_tasks") or auth_is_global(auth):
++        raise TaskStopped("当前账号不可执行国内成长任务")
++    if not auth.get("_direct") and os.environ.get("WB_ACTIVITY_PROXY_REQUIRED") == "1":
++        raise TaskStopped("任务脚本暂不支持已配置的代理线路，已暂停，未改用直连")
++    if auth.get("_source"):
++        try:
++            current = load_auth(auth["_source"])
++        except SystemExit as exc:
++            raise TaskStopped("账号已停用或不可用，请在面板确认") from exc
++        keys = ("uid", "token", "realm", "domain", "_direct")
++        if any(auth.get(key) != current.get(key) for key in keys):
++            raise TaskStopped("账号已变更，请重新读取后再试")
++
++
++def success(result):
++    return isinstance(result, dict) and type(result.get("code")) is int and result["code"] == 0
++
++
++def stop_on_rejection(status, result, auth=None):
++    account = auth or _active.get()
++    values = [result]
++    if isinstance(result, dict):
++        values.extend(result.get(k) for k in ("data", "error", "extError"))
++    codes = {str(value.get("code")).lower() for value in values if isinstance(value, dict)}
++    revoked = any(isinstance(value, dict) and value.get("externalRevocation") is True
++                  for value in values)
++    denied = {"401", "403", "429", "40100", "11140", "12153", "invalid_grant", "session_dead",
++              "token_revoked", "token_expired", "expired_token", "invalid_token", "auth_rejected",
++              "unauthorized", "account_restricted", "soft_rate", "rate_limited"}
++    if status in (401, 403, 429, 503) or 300 <= status < 400 or revoked or codes & denied:
++        if account:
++            account["_task_stopped"] = True
++        raise TaskStopped("服务端拒绝、限流或重定向，已停止本账号的任务")
++
++
++def accepted(result, code):
++    """只有与本次请求对应的唯一成功回执才算接取。"""
++    if not success(result) or not isinstance(result.get("data"), dict):
++        return False
++    results = result["data"].get("results")
++    return (isinstance(results, list) and len(results) == 1 and isinstance(results[0], dict)
++            and results[0].get("task_code", code) == code and results[0].get("status") == "accepted")
++
++
++def report_ok(status, code):
++    if status != 200 or type(code) is not int or code != 0:
++        account = _active.get()
++        if account:
++            account["_task_stopped"] = True
++        raise TaskStopped("活动操作未确认成功，已停止本账号的任务")
++
++
++def open_task_request(req, timeout, auth=None):
++    """仅向任务的 HTTPS 服务发送凭证，不跟随任何重定向。"""
++    account = _active.get() or auth
++    check_account(account)
++    if req.get_header("Authorization") is None:
++        allowed = {"acc-1258344699.cos.accelerate.myqcloud.com", "static.workbuddy.cn"}
++    else:
++        allowed = {"copilot.tencent.com", "www.codebuddy.cn", "www.workbuddy.cn", "open.workbuddy.cn"}
++        if account and req.get_header("Authorization") != "Bearer " + account["token"]:
++            raise TaskStopped("任务账号已变更")
++    if req.type != "https" or req.host not in allowed:
++        raise TaskStopped("任务请求地址不受支持")
++    # 面板显式关闭代理时，不能被系统环境或注册表中的代理覆盖。
++    direct = bool(account and account.get("_direct")) or os.environ.get("WB_ACTIVITY_PROXY_REQUIRED") == "0"
++    try:
++        return _task_opener(direct).open(req, timeout=timeout)
++    except urllib.error.HTTPError as exc:
++        try:
++            stop_on_rejection(exc.code, {}, account)
++        except TaskStopped:
++            exc.close()
++            raise
++        raise
+ 
+ 
+ def chat_base(auth: dict) -> str:
+@@ -99,6 +234,8 @@ def billing_base(auth: dict) -> str:
+ 
+ 
+ def _headers(auth: dict) -> dict:
++    if auth is not _active.get():
++        check_account(auth)
+     hdr = {"Authorization": "Bearer " + auth["token"],
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+@@ -113,23 +250,31 @@ def _headers(auth: dict) -> dict:
+ 
+ 
+ def _request(auth, method, base, path, body=None, headers=None, timeout=30):
+-    url = path if path.startswith("http") else base + path
++    if not path.startswith("/") or path.startswith("//"):
++        raise TaskStopped("任务路径无效")
++    url = base + path
+     hdr = _headers(auth)
+     if headers:
+         hdr.update(headers)
+     data = json.dumps(body).encode() if body is not None else None
+     req = urllib.request.Request(url, data=data, headers=hdr, method=method)
+     try:
+-        with urllib.request.urlopen(req, timeout=timeout) as r:
+-            return r.status, json.loads(r.read().decode("utf-8", "replace"))
++        with open_task_request(req, timeout=timeout, auth=auth) as r:
++            status = r.status
++            result = json.loads(r.read().decode("utf-8", "replace"))
+     except urllib.error.HTTPError as e:
+-        t = e.read().decode("utf-8", "replace")
++        status = e.code
+         try:
+-            return e.code, json.loads(t)
+-        except Exception:
+-            return e.code, {"raw": t[:300]}
++            with e:
++                result = json.loads(e.read().decode("utf-8", "replace"))
++        except (OSError, ValueError):
++            result = {}
++    except TaskStopped:
++        raise
+     except Exception as e:
+-        return -1, {"err": repr(e)}
++        return -1, {"err": type(e).__name__}
++    stop_on_rejection(status, result, auth)
++    return status, result
+ 
+ 
+ def do_get(auth, base, path, headers=None) -> tuple:
+@@ -139,15 +284,32 @@ def do_get(auth, base, path, headers=None) -> tuple:
+ 
+ def do_post(auth, base, path, body, headers=None) -> tuple:
+     """POST 写请求，返回 (status, dict)。body 为 dict。"""
+-    return _request(auth, "POST", base, path, body, headers)
+-
+-
+-def list_tasks(auth) -> list:
+-    """GET /v2/activity/growth/tasks 全量任务列表（元素为原始 dict）。"""
+-    st, d = do_get(auth, chat_base(auth), PATH_LIST_TASKS)
+-    if st != 200:
+-        raise RuntimeError(f"list_tasks http={st}")
+-    tasks = (d.get("data", {}) or {}).get("tasks") or []
++    status, result = _request(auth, "POST", base, path, body, headers)
++    if path == PATH_REPORT:
++        report_ok(status, result.get("code") if isinstance(result, dict) else None)
++    return status, result
++
++
++def valid_task_code(code):
++    return (isinstance(code, str) and ".." not in code
++            and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", code) is not None)
++
++
++def list_tasks(auth, headers=None) -> list:
++    """只接受有效的任务列表。错误信封中可能仍有旧的 data，不能据此写入。"""
++    st, d = do_get(auth, chat_base(auth), PATH_LIST_TASKS, headers=headers)
++    data = d.get("data") if isinstance(d, dict) else None
++    tasks = data.get("tasks") if isinstance(data, dict) else None
++    if (st != 200 or not isinstance(tasks, list) or not success(d)
++            or data.get("in_period", True) is not True
++            or data.get("enabled", True) is not True):
++        raise RuntimeError(f"无法确认成长任务状态，http={st}")
++    seen = set()
++    for task in tasks:
++        code = task.get("task_code") if isinstance(task, dict) else None
++        if not valid_task_code(code) or code in seen:
++            raise RuntimeError("任务列表格式无效")
++        seen.add(code)
+     return tasks
+ 
+ 
+@@ -161,6 +323,10 @@ def task_status(auth, task_code) -> dict | None:
+ 
+ def accept_tasks(auth, task_codes) -> tuple:
+     """POST accept 任务（not_accepted → accepted）。返回 (status, resp)。"""
++    if any(not valid_task_code(code) for code in task_codes):
++        raise TaskStopped("任务编码无效")
++    if "first_buddy" in task_codes:
++        raise TaskStopped("请本人在官方服务中确认协议并领养 Buddy")
+     return do_post(auth, chat_base(auth), PATH_ACCEPT_TASKS,
+                    {"task_codes": task_codes})
+ 
+@@ -173,42 +339,14 @@ def get_streak(auth) -> int:
+     return (d.get("data", {}).get("streak", {}) or {}).get("days", 0)
+ 
+ 
+-def claim_reward(auth, task_code, web_fallback=True) -> tuple:
+-    """POST {chat}/activity/growth/tasks/{code}/claim 领奖（M15 实测端点。
+-
+-    路径含 task_code、无 body。chat 域 400 时降级 web 域 www.workbuddy.cn 同路径，
+-    带 Origin/Referer/x-client-platform: web 头（fork ClaimReward 同款）。
+-    重复领返回业务错误码（already_claimed），幂等安全。
+-    """
+-    path = f"{PATH_CLAIM_REWARD}/{task_code}/claim"
+-    st, r = do_post(auth, chat_base(auth), path, None)
+-    if web_fallback and st == 400:
+-        # 400 降级 web 域（fork 实测 Web 成长中心端点）：chat 域路径对部分任务 400
+-        web_hdr = {
+-            "Authorization": "Bearer " + auth["token"],
+-            "Accept": "application/json, text/plain, */*",
+-            "Content-Type": "application/json",
+-            "Origin": "https://www.workbuddy.cn",
+-            "Referer": "https://www.workbuddy.cn/profile/growth-center",
+-            "x-client-platform": "web",
+-            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+-                           "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"),
+-            "X-User-Id": auth["uid"],
+-            "X-Domain": "https://www.workbuddy.cn",
+-        }
+-        st, r = do_post(auth, "https://www.workbuddy.cn", path, None, headers=web_hdr)
+-    return st, r
+-
+-
+-def buddy_adopt(auth, gap=1.05) -> tuple:
+-    """领养第一只 Buddy：agree 协议 → buddy/first（幂等，无猫时送 +300c+8e）。
+-
+-    前置是当日活跃上报（chat_request_send）——缺口门槛返回 HTTP 400
+-    "first_buddy task not completed yet"，调用方按预期跳过。返回 (st_first, resp_first)。
+-    """
+-    do_post(auth, chat_base(auth), PATH_BUDDY_AGREEMENT, {"agree": True})
+-    time.sleep(gap)
+-    return do_post(auth, chat_base(auth), PATH_BUDDY_FIRST, {})
++def claim_reward(auth, task_code, web_fallback=False, headers=None) -> tuple:
++    """只请求当前任务接口一次。兼容旧参数，不允许拒绝后切换到其它域名。"""
++    if not valid_task_code(task_code):
++        raise TaskStopped("任务编码无效")
++    if task_code == "first_buddy":
++        raise TaskStopped("请本人在官方服务中确认协议并领养 Buddy")
++    return do_post(auth, chat_base(auth), f"{PATH_CLAIM_REWARD}/{task_code}/claim",
++                   None, headers=headers)
+ 
+ 
+ def chat_event(auth, conversation_id=None, model_id="deepseek-v4-flash",
+@@ -273,7 +411,7 @@ def chat_completion(auth, model_id="glm-5.2", prompt="hi", max_tokens=32,
+                                  headers=req_headers, method="POST")
+     first = ""
+     try:
+-        with urllib.request.urlopen(req, timeout=timeout) as r:
++        with open_task_request(req, timeout=timeout, auth=auth) as r:
+             status = r.status
+             for raw in r:
+                 line = raw.decode("utf-8", "replace")
+@@ -291,10 +429,12 @@ def chat_completion(auth, model_id="glm-5.2", prompt="hi", max_tokens=32,
+                         pass
+             return status, first
+     except urllib.error.HTTPError as e:
+-        t = e.read().decode("utf-8", "replace")
+-        return e.code, t[:200]
++        e.close()
++        return e.code, "对话服务未接受请求"
++    except TaskStopped:
++        raise
+     except Exception as e:
+-        return -1, repr(e)[:200]
++        return -1, type(e).__name__
+ 
+ class AccountSpacing:
+     """Delay between eligible accounts; the first account runs immediately."""
+diff --git a/scripts/task_runner.py b/scripts/task_runner.py
+index 4de1aba42bac8c60b4cbed7d52ef9c1b0d356dd4..bfc9ff69c9814ae6e03830e0d68da4db6ae2d39a 100644
+--- a/scripts/task_runner.py
++++ b/scripts/task_runner.py
+@@ -35,8 +35,7 @@
+     chat_5               chat_request_send                  5  （5 条独立 conversation）
+     Model_chat_GLM5.2    chat_request_send(glm-5.2)         1
+     black_cat            chat_request_send(glm-5.2)         3  （★夜猫窗口 23-08 CST，窗口内最多补 1 次）
+-  领养链路（fork adoptBuddy：report 前置解锁 → agreement → buddy/first → claim）：
+-    first_buddy         领养第一只 Buddy                       1  （+300c+8e，buddy/first 直给积分）
++  first_buddy 的协议确认和领养仅限本人在官方服务完成。
+   桌面指纹事件链（fork autotask.go 实测吸收：POST {chat}/v2/report + desktopFingerprint 注入）：
+     RichMeow_Chat       桌面对话链 6 连事件组                   1  （agent_task_created→…→chat_request_response）
+     Buddy_App/_QQ       buddyapp 五连（discover→…→bind_skip）  1  （application_id: open-platform search）
+@@ -71,9 +70,7 @@
+ 领奖端点（M15 突破，勿用旧端点）
+   POST {chat}/activity/growth/tasks/{task_code}/claim   —— 路径含 task_code、无 body（M15 实测）。
+   旧 /v2/activity/growth/tasks/reward/claim 是 404 错端点。
+-  chat 域 400 时自动降级 web 域：POST https://www.workbuddy.cn/activity/growth/tasks/{code}/claim，
+-  带 Origin/Referer/x-client-platform: web 头（fork ClaimReward 同款，web_claim_fallback）。
+-  accept: POST {chat}/activity/growth/tasks/accept  body {"task_codes":[...]}（复数数组）。
++  领奖失败后不切换域名重发。accept: POST {chat}/v2/activity/growth/tasks/accept。
+ 
+ 来源：scripts/task_*.py 实测沉淀 + 各里程碑报告（M1-M15）+ 参考实现。
+ linguo2625469/workbuddy2api-panel（autotask.go/desktop.go/report.go/tasks.go 三账号实测）。
+@@ -83,8 +80,6 @@ linguo2625469/workbuddy2api-panel（autotask.go/desktop.go/report.go/tasks.go 
+ 注意
+   - 不修改 task_common.py（保持纯 HTTP 工具层）；本次映射逻辑全部留在本文件。
+   - claim 用真实端点验证过幂等：已领任务返回 already_claimed，不重复入账。
+-  - first_buddy 走领养链路：report（前置解锁）→ agreement → buddy/first；buddy/first
+-    直接发 +300c+8e，任务变 completed 后再 claim（已是 already_claimed，幂等）。
+   - richmeow/buddy 走 chat 域 /v2/report + 桌面指纹（ideName=WorkBuddy/extName=workbuddy-desktop，
+     machineId/sessionId 由 uid+盐 md5 稳定派生，勿每次随机）；library 走 web 域 web 指纹。
+   - 日志前缀 [task_runner]，行为 action ∈ query/accept/report/claim，汇总行 task_runner done: ...
+@@ -92,6 +87,8 @@ linguo2625469/workbuddy2api-panel（autotask.go/desktop.go/report.go/tasks.go 
+ import sys, os, json, time, argparse, glob, re, urllib.request, urllib.error
+ import urllib.parse
+ 
++WB_ACTIVITY_API = 2
++
+ # Windows 中文区域的 stdout 默认按 ANSI 代码页（cp936）编码：账号昵称里带 emoji
+ # （🏅）时，打印昵称的那一行会抛 UnicodeEncodeError，整个脚本就死在那儿
+ # （issue #147）。面板侧已把子进程环境钉成 UTF-8，这里是脚本被单独运行
+@@ -140,6 +137,10 @@ _TRUSTED_JUMP_HOST_SUFFIXES = ("workbuddy.cn", "codebuddy.cn", "tencent.com")
+ #   manual  —— 必须真人完成（微信关注 / 学生认证）
+ #   capture —— 参数或接口尚未在本仓验证：不盲发请求，等抓包确认
+ UNSUPPORTED_TASKS = {
++    "first_buddy": {
++        "reason_kind": "manual",
++        "reason": "需人工完成，请在官方服务中自行确认协议并领养 Buddy",
++    },
+     "wb_wechat_oa_subscribe_task": {
+         "reason_kind": "manual",
+         "reason": "需人工完成：在微信内关注公众号（真人扫码，关注满 24h 才计）",
+@@ -194,8 +195,6 @@ MAPPING = {
+     "Model_chat_GLM5.2":      {"kind": "glmchat",    "target": 1, "src": "无(glm-5.2)"},
+     # 特殊：时段敏感（夜猫窗口 23-08 CST），窗口内最多补 1 次
+     "black_cat":              {"kind": "cat",        "target": 3, "src": "无(glm-5.2 夜猫)"},
+-    # 领养链路（fork adoptBuddy：report 前置解锁 → agreement → buddy/first → claim）
+-    "first_buddy":            {"kind": "buddyfirst", "target": 1, "src": "无(report→agreement→first)"},
+     # 桌面指纹 6 连对话事件链（fork DesktopChatSequence，三账号实测点亮）
+     "RichMeow_Chat":          {"kind": "richmeow",   "target": 1, "src": "无(桌面指纹对话链)"},
+     # web 域 web_element_click（fork ReportWebEvent，三账号实测点亮）
+@@ -436,21 +435,6 @@ def _web_event_headers(auth, page_url):
+     }
+ 
+ 
+-def _web_claim_headers(auth):
+-    """web 域领奖头（fork ClaimReward 同款，web_claim_fallback 用）。"""
+-    return {
+-        "Authorization": "Bearer " + auth["token"],
+-        "Accept": "application/json, text/plain, */*",
+-        "Content-Type": "application/json",
+-        "Origin": WEB_BASE,
+-        "Referer": f"{WEB_BASE}/profile/growth-center",
+-        "x-client-platform": "web",
+-        "User-Agent": WEB_UA,
+-        "X-User-Id": auth["uid"],
+-        "X-Domain": WEB_BASE,
+-    }
+-
+-
+ # --------------------------------------------------------------------------
+ # 对象 id 来源（只读 fetch；均返回 [(id, meta_dict), ...] 有序去重列表）
+ # --------------------------------------------------------------------------
+@@ -557,7 +541,7 @@ def _fetch_market_experts(auth, team_only=False, keyword=None):
+     # M4 实测 COS 有 52 个 team，作为 team_only 的主/补来源；普通专家用市场 ex_ id。
+     try:
+         req = urllib.request.Request(COS_EXPERT_URL, headers={"User-Agent": "Mozilla/5.0"})
+-        with urllib.request.urlopen(req, timeout=20) as rr:
++        with tc.open_task_request(req, timeout=20, auth=auth) as rr:
+             data = json.loads(rr.read().decode("utf-8", "replace"))
+         seen = {i for i, _ in out}
+         for e in (data.get("experts") or []):
+@@ -670,12 +654,12 @@ def _create_skill_share_channel(auth, skill):
+         st, r = tc.do_post(auth, SKILL_SHARE_BASE, SKILL_SHARE_CHANNEL_PATH, body,
+                            headers=headers)
+     except Exception as ex:
+-        return {"ok": False, "status": -1, "msg": repr(ex)[:160]}
++        return {"ok": False, "status": -1, "msg": type(ex).__name__}
+     code = r.get("code") if isinstance(r, dict) else None
+-    if st != 200 or code not in (0, 200, "0", "200"):
+-        msg = r.get("msg") if isinstance(r, dict) else ""
+-        return {"ok": False, "status": st, "code": code, "msg": str(msg or "")[:160]}
+-    data = r.get("data") or {}
++    if (st != 200 or type(code) not in (int, str) or code not in (0, 200, "0", "200")
++            or not isinstance(r.get("data"), dict)):
++        return {"ok": False, "status": st, "msg": "服务端未确认创建成功"}
++    data = r["data"]
+     channel_id = str(data.get("channel_id") or "").strip()
+     share_code = str(data.get("share_code") or "").strip()
+     link = ""
+@@ -713,7 +697,7 @@ def _fetch_playbook_cases():
+     try:
+         req = urllib.request.Request(f"{PLAYBOOK_BASE}/registry.json",
+                                      headers={"User-Agent": "Mozilla/5.0"})
+-        with urllib.request.urlopen(req, timeout=20) as r:
++        with tc.open_task_request(req, timeout=20) as r:
+             data = json.loads(r.read().decode("utf-8", "replace"))
+         for c in (data.get("cases") or []):
+             if c.get("id"):
+@@ -835,9 +819,9 @@ def ids_for(spec, auth, need, offset=0):
+     if kind == "miniexpert":
+         # 专家 id 取自小程序自身的专家市场端点（mp 口径，与 school 段的 school 分类不同源）
+         return _dedup_slice(_fetch_market_experts(auth), offset, need)
+-    if kind in ("buddy5", "library", "buddyfirst", "minichat", "schoolseason",
++    if kind in ("buddy5", "library", "minichat", "schoolseason",
+                 "miniautomation", "miniglmchat"):
+-        # history/current 不是顺序语义：buddy5/library/buddyfirst 是固定事件组按需补 1 次（offset 无意义）
++        # history/current 不是顺序语义，固定事件组无需 offset
+         return [("", {}) for _ in range(need)]
+     if kind == "school":
+         # school 任务的进度语义同上（每次事件独立 +1，无对象 id）；school 域进度不在 growth 任务里
+@@ -960,7 +944,7 @@ def _lighthouse_real_chat(auth, expert_id):
+         tc.chat_base(auth) + tc.PATH_CHAT,
+         data=json.dumps(body).encode(), headers=headers, method="POST")
+     try:
+-        with urllib.request.urlopen(req, timeout=90) as resp:
++        with tc.open_task_request(req, timeout=90, auth=auth) as resp:
+             if resp.status != 200:
+                 return conv, "", f"chat http {resp.status}"
+             for raw in resp:
+@@ -979,9 +963,12 @@ def _lighthouse_real_chat(auth, expert_id):
+                     return conv, rid, ""
+             return conv, "", "SSE 中未找到服务端 requestId"
+     except urllib.error.HTTPError as exc:
++        exc.close()
+         return conv, "", f"chat http {exc.code}"
+-    except Exception as exc:  # noqa: BLE001 —— 网络/解析失败统一交给调用方记日志
+-        return conv, "", repr(exc)[:200]
++    except tc.TaskStopped:
++        raise
++    except Exception as exc:
++        return conv, "", type(exc).__name__
+ 
+ 
+ def desktop_expert_summon_sequence(expert):
+@@ -1324,26 +1311,26 @@ def build_event(auth, kind, obj_id, meta, idx):
+ 
+ # --------------------------------------------------------------------------
+ # 领奖（M15 真实端点：POST {chat}/activity/growth/tasks/{code}/claim，无 body）
+-# 400 自动降级 web 域：POST https://www.workbuddy.cn/activity/growth/tasks/{code}/claim，
+-# 带 Origin/Referer/x-client-platform: web（fork ClaimReward 同款，web_claim_fallback）。
+ # --------------------------------------------------------------------------
+-def _claim_parse(auth, code, uid8, stats, gap, st, r, via_web=False):
+-    """解析 claim 响应信封；业务判定成功/已领/失败。via_web 仅用于日志标注。"""
+-    tag = " web" if via_web else ""
+-    if st != 200 or not isinstance(r, dict) or r.get("code") != 0:
+-        msg = r.get("msg") if isinstance(r, dict) else r
+-        print(f"[task_runner] {uid8} {code}: claim{tag} {st} {msg} -> ERR")
++def claim_one(auth, code, uid8, stats, gap, mp=False):
++    """仅对已完成任务领取一次，不切换域名重发。"""
++    st, r = tc.claim_reward(auth, code, headers=MP_PLATFORM_HEADER if mp else None)
++    data = r.get("data") if isinstance(r, dict) else None
++    if (st != 200 or not isinstance(data, dict) or not tc.success(r)
++            or not any(key in data for key in ("credit", "energy", "already_claimed"))
++            or type(data.get("already_claimed", False)) is not bool
++            or any(type(data.get(k, 0)) is not int or data.get(k, 0) < 0 for k in ("credit", "energy"))):
++        print(f"[task_runner] {uid8} {code}: claim {st} -> ERR，未确认入账")
+         stats["fail"] += 1
+         return 0
+-    data = r.get("data") or {}
+-    credit = data.get("credit") or 0
+-    energy = data.get("energy") or 0
++    credit = data.get("credit", 0)
++    energy = data.get("energy", 0)
+     if data.get("already_claimed"):
+-        print(f"[task_runner] {uid8} {code}: claim{tag} 200 already_claimed(credit=+{credit} energy=+{energy})")
++        print(f"[task_runner] {uid8} {code}: claim 200 already_claimed(credit=+{credit} energy=+{energy})")
+         stats["already"] += 1
+         time.sleep(gap)
+         return 2
+-    print(f"[task_runner] {uid8} {code}: claim{tag} 200 ok(credit=+{credit} energy=+{energy})")
++    print(f"[task_runner] {uid8} {code}: claim 200 ok(credit=+{credit} energy=+{energy})")
+     stats["ok"] += 1
+     stats["credit"] += credit
+     stats["energy"] += energy
+@@ -1351,36 +1338,6 @@ def _claim_parse(auth, code, uid8, stats, gap, st, r, via_web=False):
+     return 1
+ 
+ 
+-def _claim_via_web(auth, code, uid8, stats, gap):
+-    """web 域领奖（fork ClaimReward 同款头：Origin/Referer/x-client-platform: web）。"""
+-    st, r = tc.do_post(auth, WEB_BASE,
+-                       f"/activity/growth/tasks/{code}/claim", None,
+-                       headers=_web_claim_headers(auth))
+-    return _claim_parse(auth, code, uid8, stats, gap, st, r, via_web=True)
+-
+-
+-def claim_one(auth, code, uid8, stats, gap, mp=False):
+-    """领单个任务。返回 1=新入账 2=already_claimed 0=失败。
+-
+-    chat 域（M15 实测成功）先行；400 则自动降级 web 域带完整头（web_claim_fallback）。
+-    幂等语义保持：already_claimed 不算失败（返回 2）。
+-    mp=True 时带 X-Client-Platform: miniprogram（小程序限定任务 claim 必需）。
+-    """
+-    st, r = tc.do_post(auth, tc.chat_base(auth),
+-                       f"/activity/growth/tasks/{code}/claim", None,
+-                       headers=MP_PLATFORM_HEADER if mp else None)
+-    if st != 200 or not isinstance(r, dict) or r.get("code") != 0:
+-        msg = r.get("msg") if isinstance(r, dict) else r
+-        # 400 降级到 web 域（fork 实测 Web 成长中心端点）：chat 域路径对部分任务 400
+-        if st == 400:
+-            print(f"[task_runner] {uid8} {code}: claim 400 {msg} -> 降级 web 域")
+-            return _claim_via_web(auth, code, uid8, stats, gap)
+-        print(f"[task_runner] {uid8} {code}: claim {st} {msg} -> ERR")
+-        stats["fail"] += 1
+-        return 0
+-    return _claim_parse(auth, code, uid8, stats, gap, st, r)
+-
+-
+ # --------------------------------------------------------------------------
+ # 小程序开学季任务（school 域）：独立任务空间 /portal/activity/school/tasks，
+ # 复用 school_open_day_2026.py 的全部判据与端点（同指纹、同 accept→claim 链路）。
+@@ -1407,12 +1364,16 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
+     """
+     def refetch():
+         try:
+-            ts, _ = school_fetch_tasks(auth)
+-            return _school_find(ts, code)
++            ts, in_period = school_fetch_tasks(auth)
++            return _school_find(ts, code) if in_period is True else None
+         except Exception:
+             return None
+ 
+-    status = (t.get("status") or "?").lower()
++    status = school.task_state(t)
++    if not status:
++        print(f"[task_runner] {uid8} {code}: 校园任务状态未知，跳过")
++        stats["skip"] += 1
++        return
+     cur = t.get("progress") or 0
+     target = t.get("target_count") or 1
+     reward = t.get("reward_credit") or 0
+@@ -1474,12 +1435,13 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
+         except Exception as e:
+             print(f"[task_runner] {uid8} {code}: report 失败 #{ri + 1}: {e}")
+             stats["fail"] += 1
+-            break
++            return
+         time.sleep(opts.gap)
+         t2 = refetch()
+-        if t2 is None:
+-            continue
+-        after = (t2.get("status") or "?").lower()
++        after = school.task_state(t2)
++        if not after:
++            stats["skip"] += 1
++            return
+         after_prog = t2.get("progress") or 0
+         if after_prog > cur:
+             cur, progressed = after_prog, True
+@@ -1487,14 +1449,17 @@ def process_school_task(auth, code, t, st_tasks, uid8, opts, stats):
+             break
+ 
+     # 3) 回读 + claim（school 域端点，发抽奖机会/积分）
+-    t2 = refetch() or t
+-    after = (t2.get("status") or "?").lower()
++    t2 = refetch()
++    after = school.task_state(t2)
++    if not after:
++        stats["skip"] += 1
++        return
+     after_prog = t2.get("progress") or 0
+     if after == "claimed":
+         print(f"[task_runner] {uid8} {code}: {status}/{cur} -> claimed（本轮已入账）")
+         stats["already"] += 1
+         return
+-    if after == "completed" or after_prog >= target:
++    if after == "completed":
+         print(f"[task_runner] {uid8} {code}: {status} -> {after}/{after_prog}（点亮）")
+         try:
+             stc, rc = school.post_claim(auth["token"], code)
+@@ -1522,7 +1487,7 @@ def process_school_tasks(auth, opts, stats, uid8):
+         print(f"[task_runner] {uid8} school/tasks 拉取失败: {e}")
+         stats["fail"] += 1
+         return
+-    if not in_period:
++    if in_period is not True:
+         print(f"[task_runner] {uid8} school 活动非进行期（in_period=false），school 段跳过")
+         return
+     print(f"[task_runner] {uid8} school/tasks in_period={in_period} tasks={len(tasks)}")
+@@ -1540,11 +1505,7 @@ def process_school_tasks(auth, opts, stats, uid8):
+ # --------------------------------------------------------------------------
+ def _mp_list_tasks(auth):
+     """带 X-Client-Platform: miniprogram 拉任务列表（小程序限定任务仅在该口径下发）。"""
+-    st, r = tc.do_get(auth, tc.chat_base(auth), tc.PATH_LIST_TASKS,
+-                      headers=MP_PLATFORM_HEADER)
+-    if st != 200 or not isinstance(r, dict):
+-        raise RuntimeError(f"mp list_tasks http={st}")
+-    return (r.get("data") or {}).get("tasks") or []
++    return tc.list_tasks(auth, headers=MP_PLATFORM_HEADER)
+ 
+ 
+ def _mp_task_status(auth, code):
+@@ -1577,7 +1538,10 @@ def process_minichat_task(auth, code, opts, stats, uid8):
+         stats["skip"] += 1
+         return
+ 
+-    ast = t.get("accept_status")
++    ast = task_state(t)
++    if not ast:
++        stats["skip"] += 1
++        return
+     prog = t.get("progress") or {}
+     cur = prog.get("current") or 0
+     # 未 accept 的 mp 任务 progress 为 null（实测 Sequential_Tasks_3 未激活时全空），
+@@ -1589,15 +1553,7 @@ def process_minichat_task(auth, code, opts, stats, uid8):
+         print(f"[task_runner] {uid8} {code}: query claimed({cur}/{target}) -> 已领，跳过")
+         stats["already"] += 1
+         return
+-    # 未到上线时间（服务端 locked + unlock_at，如 Sequential_Tasks_5 的 2026-09-25）：
+-    # accept 实测被拒（"task locked until 2026-09-25"），此时上报/claim 均无意义。
+-    # 按日期自终止——解锁后同一命令无需改参数即自然开始执行；解锁前记 pending
+-    # （可做但条件未到），不记 fail（既非错误也非死任务）。
+-    if t.get("locked"):
+-        print(f"[task_runner] {uid8} {code}: query locked（解锁 {t.get('unlock_at') or '?'}）-> 未到上线时间，跳过")
+-        stats["pending"] += 1
+-        return
+-    if ast == "completed" or cur >= target:
++    if ast == "completed":
+         if not opts.yes:
+             print(f"[task_runner] {uid8} {code}: query completed({cur}/{target}) -> 可领(claim)，dry-run 跳过")
+             stats["pending"] += 1
+@@ -1610,6 +1566,10 @@ def process_minichat_task(auth, code, opts, stats, uid8):
+         stats["pending"] += 1
+         return
+ 
++    if opts.only_claim or cur >= target or (ast != "not_accepted" and not prog):
++        stats["pending"] += 1
++        return
++
+     # 判据上报的对象 id 先经 ids_for 解析（miniexpert 需真实专家 id，空 id 服务端
+     # 不入账）；无对象 id 的 kind 由 ids_for 返回空的 obj_id/meta，行为与原先一致。
+     # 与 process_task 同口径：ids 为空说明该类任务缺少可用载体，保守不点亮。
+@@ -1630,11 +1590,8 @@ def process_minichat_task(auth, code, opts, stats, uid8):
+     if ast == "not_accepted":
+         st, r = tc.do_post(auth, tc.chat_base(auth), tc.PATH_ACCEPT_TASKS,
+                            {"task_codes": [code]}, headers=MP_PLATFORM_HEADER)
+-        res = (((r.get("data") or {}).get("results") or [{}])[0].get("status")
+-               if isinstance(r, dict) else r)
+-        print(f"[task_runner] {uid8} {code}: accept {st} {res}")
+-        time.sleep(opts.gap)
+-        if st != 200 or res != "accepted":
++        if st != 200 or not tc.accepted(r, code):
++            print(f"[task_runner] {uid8} {code}: accept {st} 未获确认，停止")
+             stats["fail"] += 1
+             return
+ 
+@@ -1645,13 +1602,19 @@ def process_minichat_task(auth, code, opts, stats, uid8):
+         ev = build_event(auth, kind, obj_id, meta, i)
+         st, sc = report_mp_event(auth, ev)
+         print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st} code={sc} (mini growth)")
++        if st != 200 or type(sc) is not int or sc != 0:
++            stats["fail"] += 1
++            return
+         time.sleep(opts.gap)
+ 
+     time.sleep(2.0)  # 服务端归账留时
+ 
+     # 3) 回读 + claim（mp 头）
+-    t2 = _mp_task_status(auth, code) or t
+-    ast2 = t2.get("accept_status")
++    t2 = _mp_task_status(auth, code)
++    ast2 = task_state(t2)
++    if not ast2:
++        stats["skip"] += 1
++        return
+     prog2 = t2.get("progress") or {}
+     cur2 = prog2.get("current", 0)
+     # 回读同样要防 progress: null（键存在但值为 None 时 dict.get 的默认值不生效，
+@@ -1662,7 +1625,7 @@ def process_minichat_task(auth, code, opts, stats, uid8):
+         print(f"[task_runner] {uid8} {code}: {ast} -> claimed（本轮已入账）")
+         stats["already"] += 1
+         return
+-    if ast2 == "completed" or cur2 >= target2:
++    if ast2 == "completed":
+         claim_one(auth, code, uid8, stats, opts.gap, mp=True)
+         return
+     print(f"[task_runner] {uid8} {code}: report 未达 target（{cur2}/{target2}），WARN 待下次")
+@@ -1672,6 +1635,23 @@ def process_minichat_task(auth, code, opts, stats, uid8):
+ # --------------------------------------------------------------------------
+ # 单任务处理
+ # --------------------------------------------------------------------------
++def task_state(task):
++    """锁定、停用或状态不明时，不根据猜测的进度触发写操作。"""
++    if (not isinstance(task, dict) or task.get("locked", False) is not False
++            or task.get("enabled", True) is not True or task.get("in_period", True) is not True):
++        return None
++    state = task.get("accept_status")
++    if state not in ("not_accepted", "accepted", "in_progress", "completed", "claimed"):
++        return None
++    progress = task.get("progress")
++    if progress is not None:
++        if (not isinstance(progress, dict) or type(progress.get("current")) is not int
++                or type(progress.get("target")) is not int or progress["current"] < 0
++                or progress["target"] <= 0):
++            return None
++    return state
++
++
+ def process_task(auth, code, t, opts, stats):
+     uid8 = auth["uid"][:8]
+     spec = resolve_task_spec(code, t)
+@@ -1681,7 +1661,12 @@ def process_task(auth, code, t, opts, stats):
+         stats["total"] += 1
+         stats["skip"] += 1
+         return
+-    ast = t.get("accept_status")
++    ast = task_state(t)
++    if not ast:
++        print(f"[task_runner] {uid8} {code}: query 任务未开放或状态未知，skip")
++        stats["total"] += 1
++        stats["skip"] += 1
++        return
+     prog = t.get("progress") or {}
+     cur = prog.get("current") or 0
+     target = prog.get("target") or spec.get("target") or 1
+@@ -1694,36 +1679,21 @@ def process_task(auth, code, t, opts, stats):
+         stats["skip"] += 1
+         return
+ 
+-    # 只领奖 模式：对已满足/已领任务执行 claim（已领->already_claimed 幂等），
+-    # 未满足任务跳过（服务端对未完成任务返回 task not completed，不强行）。
+-    if opts.only_claim:
+-        if ast != "claimed" and (cur < target and ast != "completed"):
+-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 未 completed，only_claim 跳过")
+-            stats["pending"] += 1
+-            return
+-        if not opts.yes:
+-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> only_claim dry-run 跳过")
+-            stats["pending"] += 1
+-            return
+-        claim_one(auth, code, uid8, stats, opts.gap)
+-        return
+-
+-    # 已领：跳过（除 only_claim 外不重复领）
+     if ast == "claimed":
+         print(f"[task_runner] {uid8} {code}: query claimed({cur}/{target}) -> 已领，跳过")
+         stats["already"] += 1
+         return
+-
+-    claimed_or_done = (cur >= target or ast == "completed")
+-
+-    # 已满足：走 claim
+-    if claimed_or_done:
++    if ast == "completed":
+         if not opts.yes:
+             print(f"[task_runner] {uid8} {code}: query completed({cur}/{target}) -> 可领(claim)，dry-run 跳过")
+             stats["pending"] += 1
+             return
+         claim_one(auth, code, uid8, stats, opts.gap)
+         return
++    if opts.only_claim or cur >= target:
++        print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 未确认完成，跳过")
++        stats["pending"] += 1
++        return
+ 
+     # black_cat 特殊：时段敏感
+     if code == "black_cat":
+@@ -1741,14 +1711,6 @@ def process_task(auth, code, t, opts, stats):
+ 
+     # 可点亮：计算需要上报次数（按 target 补齐）
+     need = max(0, target - cur)
+-    if need <= 0:
+-        if not opts.yes:
+-            print(f"[task_runner] {uid8} {code}: query {ast}({cur}/{target}) -> 可领(claim)，dry-run 跳过")
+-            stats["already"] += 1
+-            return
+-        claim_one(auth, code, uid8, stats, opts.gap)
+-        return
+-
+     if not opts.yes:
+         ids = ids_for(spec, auth, need, offset=cur)
+         shown = [i for i, _ in ids][:6]
+@@ -1760,75 +1722,43 @@ def process_task(auth, code, t, opts, stats):
+     light_up(auth, code, spec, cur, target, uid8, opts, stats)
+ 
+ 
+-def _accept_with_verify(auth, code, uid8, gap) -> bool:
+-    """accept 并验证登记生效：读 results[].status（而非只看 HTTP 200/msg——
+-    实测上游存在 200 + msg=OK 但 status 非 accepted、accept 未真正登记的形态，
+-    此时上报事件全部不归账，任务永远点不亮）。
+-
+-    返回 True=accept 已生效（本轮或此前）；False=重试后仍未生效。
+-    判定以回读 accept_status 为准（响应 status 只是初筛）。
+-    """
+-    for attempt in (1, 2):
+-        st, r = tc.accept_tasks(auth, [code])
+-        status = ""
+-        if isinstance(r, dict):
+-            results = ((r.get("data") or {}).get("results") or [])
+-            status = (results[0].get("status") or "") if results else (r.get("msg") or "")
+-        else:
+-            status = str(r)
+-        # 回读确认登记生效（响应可能说 accepted 但服务端未落账）
+-        t = tc.task_status(auth, code) or {}
+-        ast = t.get("accept_status") or "not_accepted"
+-        ok = (st == 200 and status == "accepted" and ast != "not_accepted")
+-        print(f"[task_runner] {uid8} {code}: accept 尝试{attempt} {st} status={status} "
+-              f"回读={ast}{' -> 生效' if ok else ''}")
+-        if ok:
+-            return True
+-        time.sleep(gap)
+-    return False
++def _accept_with_verify(auth, code, uid8) -> bool:
++    """服务端明确接受后只读确认一次，不重试写入。"""
++    st, r = tc.accept_tasks(auth, [code])
++    if st != 200 or not tc.accepted(r, code):
++        print(f"[task_runner] {uid8} {code}: accept {st} 未获确认，停止")
++        return False
++    return task_state(tc.task_status(auth, code)) in ("accepted", "in_progress")
+ 
+ 
+ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
+-    """accept(若未接，带登记验证与重试) → 按 target 补齐上报 → 回读 → 已满则 claim。"""
+-    ast = tc.task_status(auth, code)
+-    ast = ast.get("accept_status") if ast else "not_accepted"
++    """只有当前任务明确开放，且仍处于已接取状态时才执行原计划。"""
++    if code == "first_buddy" or spec.get("unsupported"):
++        print(f"[task_runner] {uid8} {code}: 需人工完成，请在官方服务中自行确认")
++        stats["skip"] += 1
++        return
++    ast = task_state(tc.task_status(auth, code))
++    if ast not in ("not_accepted", "accepted", "in_progress"):
++        stats["skip"] += 1
++        return
+     if ast == "not_accepted":
+-        if not _accept_with_verify(auth, code, uid8, opts.gap):
++        if not _accept_with_verify(auth, code, uid8):
+             print(f"[task_runner] {uid8} {code}: accept 未登记生效，本轮跳过待下次")
+             stats["fail"] += 1
+             return
+ 
+-    t_now = tc.task_status(auth, code) or {}
+-    prog = t_now.get("progress") or {}
+-    cur = prog.get("current") or cur
+-    tgt = prog.get("target") or target
++    t_now = tc.task_status(auth, code)
++    if task_state(t_now) not in ("accepted", "in_progress") or not t_now.get("progress"):
++        print(f"[task_runner] {uid8} {code}: 任务状态或进度无法确认，跳过")
++        stats["skip"] += 1
++        return
++    prog = t_now["progress"]
++    cur, tgt = prog["current"], prog["target"]
+     need = max(0, tgt - cur)
+     if cap > 0:
+         need = min(need, cap)
+     if need <= 0:
+         print(f"[task_runner] {uid8} {code}: report 无需上报（{cur}/{tgt}）")
+-    elif spec["kind"] == "buddyfirst":
+-        # 领养第一只 Buddy：report（前置解锁）→ agreement → buddy/first
+-        # （fork adoptBuddy。buddy/first 直接发积分 +300c+8e，任务状态随之 completed；
+-        #   门槛未达时服务端返回 HTTP 400 "first_buddy task not completed yet"，如实标注）。
+-        st_r, sc = tc.report_activity(auth, count=1, gap=opts.gap)[0]
+-        print(f"[task_runner] {uid8} {code}: report {st_r} code={sc} 前置解锁")
+-        time.sleep(2.0)  # 服务端事件归账留时
+-        st_a, ag = tc.do_post(auth, tc.chat_base(auth), tc.PATH_BUDDY_AGREEMENT, {"agree": True})
+-        print(f"[task_runner] {uid8} {code}: buddy/agreement -> {st_a} code={(ag.get('code') if isinstance(ag, dict) else ag)}")
+-        time.sleep(opts.gap)
+-        st_b, bf = tc.do_post(auth, tc.chat_base(auth), tc.PATH_BUDDY_FIRST, {})
+-        msg = bf.get("msg") if isinstance(bf, dict) else bf
+-        data = bf.get("data") or {} if isinstance(bf, dict) else {}
+-        cred = data.get("credit") or 0 if isinstance(data, dict) else 0
+-        energy = data.get("energy") or 0
+-        print(f"[task_runner] {uid8} {code}: buddy/first -> {st_b} {msg} credit=+{cred} energy=+{energy}")
+-        # 领养直给积分即任务完成：直接计入入账汇总（后续 claim 为 already_claimed）
+-        if st_b == 200 and (isinstance(bf, dict) and bf.get("code") in (0, None)):
+-            stats["ok"] += 1
+-            stats["credit"] += cred
+-            stats["energy"] += energy
+-        time.sleep(2.0)
+     elif spec["kind"] == "richmeow":
+         # 桌面指纹 6 连对话事件链（fork DesktopChatSequence），单组即一次完整对话
+         for i in range(need):
+@@ -1838,8 +1768,7 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
+             msg = f"req-{ms}-{i}-user"
+             events = desktop_chat_sequence(auth, conv, req, msg, "fast-model", "fast-model")
+             st_r, sc = report_desktop_events(auth, events)
+-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
+-                  f"deskchain conv={conv}")
++            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
+             if i < need - 1:
+                 time.sleep(opts.gap)
+         time.sleep(2.0)  # 服务端归账可能异步
+@@ -1863,7 +1792,7 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
+             if err:
+                 print(f"[task_runner] {uid8} {code}: 真实对话失败({err})，本轮跳过")
+                 stats["fail"] += 1
+-                continue
++                return
+             events = desktop_chat_sequence(auth, conv, req_id,
+                                            "msg-" + req_id[-8:], "fast-model", "fast-model")
+             for ev in events:
+@@ -1874,8 +1803,7 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
+                     ev["expert_industry_id"] = ""
+             events.append(desktop_expert_actual_use_local(expert, conv, req_id))
+             st_r, sc = report_desktop_events(auth, events)
+-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} "
+-                  f"code={sc} {spec['kind']} req={req_id}")
++            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
+             if i < len(ids) - 1:
+                 time.sleep(opts.gap)
+         time.sleep(2.0)  # 服务端归账可能异步
+@@ -1897,30 +1825,18 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
+                 return
+             ev = build_skill_share_event(skill, channel["channel_id"])
+             st_r, sc = report_desktop_events(auth, [ev])
+-            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
+-                  f"skill_share channel={channel['channel_id']}")
++            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
+             if i < need - 1:
+                 time.sleep(opts.gap)
+         time.sleep(2.0)  # 服务端归账可能异步
+     elif spec["kind"] == "buddy5":
+-        # 五连「进入 Buddy 应用」事件（fork DesktopBuddyAppSequence，两账号实测点亮）；
+-        # 上报失败（非 200 / code!=0）降级为单发 buddyapp_enter_click（旧形状兜底）。
++        # 报告未获确认时停止，不能改成另一种事件重发。
+         buddy_id, buddy_name = BUDDY_APPS.get(code, ("", "Buddy"))
+         for i in range(need):
+             events = desktop_buddy5_sequence(auth, buddy_id, buddy_name)
+             st_r, sc = report_desktop_events(auth, events)
+-            if st_r != 200 or sc != 0:
+-                now = int(time.time() * 1000)
+-                single = {"eventCode": "buddyapp_enter_click", "timestamp": now,
+-                          "reportDelay": 0, "elementId": buddy_id,
+-                          "elementName": buddy_name, "position": 1,
+-                          "isFirstPage": "0", "userId": auth["uid"]}
+-                st2, sc2 = report_desktop_events(auth, [single])
+-                print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
+-                      f"buddy5 失败 -> 降级单发 {st2} code={sc2}")
+-            else:
+-                print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc} "
+-                      f"buddy5 id={buddy_id}")
++            tc.report_ok(st_r, sc)
++            print(f"[task_runner] {uid8} {code}: report {i + 1}/{need} {st_r} code={sc}")
+             if i < need - 1:
+                 time.sleep(opts.gap)
+         time.sleep(2.0)  # 服务端归账可能异步
+@@ -1951,11 +1867,14 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
+ 
+     # 回读确认
+     t2 = tc.task_status(auth, code)
+-    prog2 = (t2.get("progress") or {}) if t2 else {}
++    ast2 = task_state(t2)
++    if not ast2:
++        stats["skip"] += 1
++        return
++    prog2 = t2.get("progress") or {}
+     cur2 = prog2.get("current", 0)
+-    ast2 = t2.get("accept_status") if t2 else "?"
+     print(f"[task_runner] {uid8} {code}: query re-read {cur2}/{prog2.get('target', tgt)} accept_status={ast2}")
+-    if ast2 != "claimed" and cur2 >= prog2.get("target", tgt):
++    if ast2 == "completed":
+         claim_one(auth, code, uid8, stats, opts.gap)
+     elif ast2 != "claimed":
+         # 未点亮：如实标注，不强行刷
+@@ -1967,13 +1886,22 @@ def light_up(auth, code, spec, cur, target, uid8, opts, stats, cap=0):
+ # --------------------------------------------------------------------------
+ def process_account(auth, opts, stats):
+     uid8 = auth["uid"][:8]
++    tc.check_account(auth)
++    if opts.only_codes and set(opts.only_codes) == {"first_buddy"}:
++        print(f"[task_runner] {uid8} first_buddy: {UNSUPPORTED_TASKS['first_buddy']['reason']}，skip")
++        stats["total"] += 1
++        stats["skip"] += 1
++        return
+     print(f"== {uid8} ({auth['nick']}) ==")
+     # 只读 oracle：能量余额（上下文参考，dry-run/REAL 都显示）
+     try:
+         st_e, r_e = tc.do_get(auth, tc.chat_base(auth), PATH_ENERGY)
+-        if st_e == 200 and isinstance(r_e, dict) and r_e.get("code") == 0:
+-            bal = (r_e.get("data") or {}).get("balance", "?")
+-            print(f"[task_runner] {uid8} query energy balance={bal}")
++        if st_e == 200 and tc.success(r_e) and isinstance(r_e.get("data"), dict):
++            bal = r_e["data"].get("balance")
++            if type(bal) is int and bal >= 0:
++                print(f"[task_runner] {uid8} query energy balance={bal}")
++    except tc.TaskStopped:
++        raise
+     except Exception:
+         pass
+     try:
+@@ -2087,7 +2015,7 @@ def main():
+     ap.add_argument("--only", action="append", default=None, dest="only_codes",
+                     help="只处理指定 task_code（可多次）")
+     ap.add_argument("--only-claim", action="store_true",
+-                    help="只领奖不点亮（已完成任务直接 claim，已领幂等）")
++                    help="只对服务端确认已完成且未领取的任务发起一次领取")
+     ap.add_argument("--gap", type=float, default=1.0, help="动作间隔秒数（默认 1.0）")
+     tc.add_account_spacing_arguments(ap)
+     a = ap.parse_args()
+@@ -2102,7 +2030,7 @@ def main():
+     prefixes = []
+     for acc in a.accounts:
+         if acc.upper() == "ALL":
+-            prefixes += [os.path.basename(p)[10:18]
++            prefixes += [os.path.basename(p)
+                          for p in sorted(glob.glob(tc.AUTHS + "/workbuddy-*.json"))]
+         else:
+             prefixes.append(acc)
+@@ -2114,16 +2042,15 @@ def main():
+             prefixes2.append(p)
+ 
+     mode = "REAL" if a.yes else "DRY-RUN"
+-    print(f"mode={mode} accounts={prefixes2} only={a.only_codes or 'all'} "
++    print(f"mode={mode} accounts={len(prefixes2)} only={a.only_codes or 'all'} "
+           f"only_claim={a.only_claim} gap={a.gap}")
+-    if a.yes and len(prefixes2) > 2 and not a.only_codes and not a.only_claim:
+-        print("WARN: 全量批量 + --yes 未限定 --only，注意 54 号批量——请确认 Hermes 决策后再跑")
+ 
+     for p in prefixes2:
+         try:
+             c = tc.load_auth(p)
+         except SystemExit as e:
+-            print(f"ERR: {e}")
++            print(f"[skip] {e}")
++            stats["skip"] += 1
+             continue
+         stats["accounts"] += 1
+         # global realm 不适用 CN 任务中心：明确跳过、不发起任何请求（P2 门控结论）。
+@@ -2133,10 +2060,15 @@ def main():
+             stats["skip"] += 1
+             continue
+         account_spacing.wait()
+-        process_account(c, a, stats)
++        try:
++            with tc.task_scope(c):
++                process_account(c, a, stats)
++        except RuntimeError as e:
++            print(f"[task_runner] 本账号已停止: {e}")
++            stats["fail"] += 1
+ 
+     print_summary(stats)
+ 
+ 
+ if __name__ == "__main__":
+-    main()
+\ No newline at end of file
++    main()
+diff --git a/scripts/test_activity_safety.py b/scripts/test_activity_safety.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1eb5a708cda43210d7c614c8259512c9666970d4
+--- /dev/null
++++ b/scripts/test_activity_safety.py
+@@ -0,0 +1,277 @@
++"""Offline regression coverage for activity consent, account and request boundaries."""
++import contextlib
++import io
++import json
++import os
++import sys
++import tempfile
++import time
++import unittest
++import urllib.error
++import urllib.request
++from collections import Counter
++from pathlib import Path
++from types import SimpleNamespace
++from unittest import mock
++
++import task_common as tc
++import task_runner as runner
++import school_open_day_2026 as school
++
++
++class ActivitySafetyTest(unittest.TestCase):
++    def setUp(self):
++        self.stack = contextlib.ExitStack()
++        self.addCleanup(self.stack.close)
++        enter = self.stack.enter_context
++        self.root = Path(enter(tempfile.TemporaryDirectory()))
++        self.path = self.root / "workbuddy-sample.json"
++        enter(mock.patch.object(tc, "AUTHS", str(self.root)))
++        enter(mock.patch.dict(os.environ, {"WB_ACTIVITY_PROXY_REQUIRED": "0"}))
++        enter(mock.patch.object(time, "sleep"))
++        self.out = enter(contextlib.redirect_stdout(io.StringIO()))
++        self.net = enter(mock.patch.object(urllib.request.OpenerDirector, "open",
++                                           side_effect=AssertionError("unexpected outbound call")))
++        self.opts = SimpleNamespace(yes=True, only_codes=None, only_claim=False, gap=1.0)
++        self.fixture = {"auth": {"accessToken": "local-test-only", "realm": "cn"},
++                        "account": {"uid": "sample", "nickname": "example"}}
++        self.save()
++        self.auth = tc.load_auth(self.path.name)
++        self.stats = Counter()
++
++    def save(self):
++        self.path.write_text(json.dumps(self.fixture), encoding="utf-8")
++
++    def test_first_buddy_never_accepts_agreement_or_runs_actions(self):
++        self.assertEqual(runner.resolve_task_spec("first_buddy")["reason_kind"], "manual")
++        with mock.patch.object(tc, "do_get") as read, mock.patch.object(tc, "do_post") as write:
++            for only_claim in (False, True):
++                self.opts.only_claim = only_claim
++                self.opts.only_codes = ["first_buddy"]
++                runner.process_account(self.auth, self.opts, self.stats)
++                for state in ("not_accepted", "accepted", "completed", "claimed"):
++                    runner.process_task(self.auth, "first_buddy", {"accept_status": state},
++                                        self.opts, self.stats)
++            with self.assertRaises(tc.TaskStopped):
++                tc.claim_reward(self.auth, "first_buddy")
++            with self.assertRaises(tc.TaskStopped):
++                tc.accept_tasks(self.auth, ["chat_5", "first_buddy"])
++            read.assert_not_called()
++            write.assert_not_called()
++        self.assertIn("官方服务", self.out.getvalue())
++        self.net.assert_not_called()
++
++    def test_conflicting_realms_expiry_and_skip_tasks_block_at_source(self):
++        for change in ({"realm": "global"}, {"domain": "https://app.workbuddy.ai:443/"},
++                       {"realm": "unknown"}, {"skip_tasks": True}):
++            with self.subTest(change=change):
++                self.path.write_text(json.dumps({**self.fixture, **change}), encoding="utf-8")
++                with self.assertRaises(SystemExit):
++                    tc.load_auth(self.path.name)
++        for expiry in (int(time.time()) - 1, (int(time.time()) - 1) * 1000, "invalid", True):
++            self.fixture["auth"]["expiresAt"] = expiry
++            self.save()
++            with self.assertRaises(SystemExit):
++                tc.load_auth(self.path.name)
++        self.net.assert_not_called()
++
++    def test_cannot_select_another_file_by_ambiguous_prefix_or_disabled_alias(self):
++        (self.root / "workbuddy-sample2.json").write_text(self.path.read_text(), encoding="utf-8")
++        with self.assertRaises(SystemExit):
++            tc.load_auth("sample")
++        Path(str(self.path) + ".disabled").touch()
++        with self.assertRaises(SystemExit):
++            tc.load_auth(self.path.name)
++        self.net.assert_not_called()
++
++    def test_stale_credentials_are_never_replayed_after_wait(self):
++        with tc.task_scope(self.auth):
++            for change in ({"skip_tasks": True}, {"realm": "global"}, {"proxy": "__direct__"},
++                           {"auth": {"accessToken": "new-example"}}, {"account": {"uid": "other"}}):
++                with self.subTest(change=change):
++                    self.path.write_text(json.dumps({**self.fixture, **change}), encoding="utf-8")
++                    with self.assertRaises(tc.TaskStopped):
++                        tc.do_get(self.auth, tc.CHAT_BASE, tc.PATH_LIST_TASKS)
++                    with self.assertRaises(tc.TaskStopped):
++                        school.fetch_school_tasks(self.auth["token"])
++        self.net.assert_not_called()
++
++    def test_required_proxy_never_uses_system_or_direct_fallback(self):
++        self.fixture["proxy"] = "http://user:private-value@proxy.invalid"
++        self.save()
++        with self.assertRaises(SystemExit) as denied:
++            tc.load_auth(self.path.name)
++        self.assertNotIn("private-value", str(denied.exception))
++        self.fixture.pop("proxy")
++        self.save()
++        with mock.patch.dict(os.environ, {"WB_ACTIVITY_PROXY_REQUIRED": "1"}):
++            with self.assertRaises(SystemExit):
++                tc.load_auth(self.path.name)
++            self.fixture["proxy"] = "__direct__"
++            self.save()
++            self.assertTrue(tc.load_auth(self.path.name)["_direct"])
++            tc._task_opener.cache_clear()
++            with mock.patch.object(urllib.request, "getproxies") as env_proxy:
++                opener = tc._task_opener(True)
++            env_proxy.assert_not_called()
++            self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) and h.proxies
++                                 for h in opener.handlers))
++        self.net.assert_not_called()
++
++    def test_no_foreign_host_http_or_redirect_for_authenticated_requests(self):
++        for base in ("https://outside.invalid", "http://copilot.tencent.com"):
++            with self.assertRaises(tc.TaskStopped):
++                tc.do_get(self.auth, base, tc.PATH_LIST_TASKS)
++        with self.assertRaises(tc.TaskStopped):
++            tc.do_get(self.auth, tc.CHAT_BASE, "https://outside.invalid/")
++        self.net.assert_not_called()
++        for direct in (True, False):
++            redirects = [h for h in tc._task_opener(direct).handlers
++                         if isinstance(h, urllib.request.HTTPRedirectHandler)]
++            self.assertEqual(len(redirects), 1)
++            self.assertIsNone(redirects[0].redirect_request(None, None, 302, "", {},
++                                                           "https://outside.invalid/"))
++
++    def test_explicit_panel_direct_setting_ignores_os_proxy(self):
++        opener = mock.MagicMock()
++        opener.open.return_value.__enter__.return_value.status = 200
++        opener.open.return_value.__enter__.return_value.read.return_value = b'{"code":0,"data":{"tasks":[]}}'
++        with mock.patch.object(tc, "_task_opener", return_value=opener) as factory:
++            self.assertEqual(tc.list_tasks(self.auth), [])
++            factory.assert_called_once_with(True)
++            with mock.patch.dict(os.environ):
++                os.environ.pop("WB_ACTIVITY_PROXY_REQUIRED")
++                self.assertEqual(tc.list_tasks(self.auth), [])
++                factory.assert_called_with(False)
++
++    def test_conflicting_nested_errors_never_use_stale_success_data(self):
++        for error in ({"code": "auth_rejected"}, {"externalRevocation": True},
++                      {"code": "token_revoked"}, {"code": "rate_limited"}, {"code": 11140}):
++            with self.subTest(error=error):
++                auth = dict(self.auth)
++                with self.assertRaises(tc.TaskStopped):
++                    tc.stop_on_rejection(200, {"code": 0, "data": {"tasks": []}, "error": error}, auth)
++                with self.assertRaises(tc.TaskStopped):
++                    tc.list_tasks(auth)
++        self.net.assert_not_called()
++
++    def test_response_codes_are_plain_identifiers(self):
++        self.assertTrue(tc.valid_task_code("Model_chat_GLM5.2"))
++        for bad in ("../sample", "sample/other", "task?query", "task#fragment", "task\nextra", ""):
++            with self.assertRaises(tc.TaskStopped):
++                tc.claim_reward(self.auth, bad)
++            with self.assertRaises(tc.TaskStopped):
++                tc.accept_tasks(self.auth, [bad])
++        self.net.assert_not_called()
++
++    def test_refusal_stops_followup_even_when_handler_catches_error(self):
++        with tc.task_scope(self.auth):
++            for status in (302, 401, 403, 429, 503):
++                with self.subTest(status=status):
++                    self.auth.pop("_task_stopped", None)
++                    self.net.reset_mock()
++                    self.net.side_effect = urllib.error.HTTPError(
++                        tc.CHAT_BASE, status, "private-error", {}, io.BytesIO(b"private-response"))
++                    with self.assertRaises(tc.TaskStopped):
++                        tc.list_tasks(self.auth)
++                    with self.assertRaises(tc.TaskStopped):
++                        school.fetch_school_tasks(self.auth["token"])
++                    self.net.assert_called_once()
++        self.assertNotIn("private", self.out.getvalue())
++
++    def test_http_200_rejection_cannot_fall_through_to_next_task(self):
++        self.net.side_effect = None
++        self.net.return_value.__enter__.return_value.status = 200
++        self.net.return_value.__enter__.return_value.read.return_value = b'{"code":12153,"msg":"private"}'
++        with tc.task_scope(self.auth):
++            with self.assertRaises(tc.TaskStopped):
++                tc.list_tasks(self.auth)
++            with self.assertRaises(tc.TaskStopped):
++                tc.claim_reward(self.auth, "chat_5")
++        self.net.assert_called_once()
++        self.assertNotIn("private", self.out.getvalue())
++
++    def test_bad_task_list_envelope_is_not_a_writable_task_list(self):
++        task = {"task_code": "chat_5", "accept_status": "completed"}
++        for reply in ({"code": False, "data": {"tasks": [task]}},
++                      {"code": 429, "data": {"tasks": [task]}},
++                      {"code": 0, "data": {"tasks": [task], "enabled": False}},
++                      {"code": 0, "data": {"tasks": [task, task]}},
++                      {"code": 0, "data": {"tasks": [None]}}, {"code": 0}):
++            with mock.patch.object(tc, "do_get", return_value=(200, reply)):
++                with self.assertRaises(RuntimeError):
++                    tc.list_tasks(self.auth)
++                with self.assertRaises(RuntimeError):
++                    runner._mp_list_tasks(self.auth)
++        self.net.assert_not_called()
++
++    def test_locked_unknown_or_inconsistent_progress_is_not_completion(self):
++        with mock.patch.object(runner, "claim_one") as claim, mock.patch.object(runner, "light_up") as action:
++            for task in ({}, {"accept_status": "expired"}, {"accept_status": "claimed"},
++                         {"accept_status": "completed", "locked": True},
++                         {"accept_status": "completed", "in_period": "false"},
++                         {"accept_status": "accepted", "progress": {"current": 5, "target": 5}},
++                         {"accept_status": "accepted", "progress": {"current": 1, "target": -1}}):
++                runner.process_task(self.auth, "chat_5", task, self.opts, self.stats)
++            claim.assert_not_called()
++            action.assert_not_called()
++        self.net.assert_not_called()
++
++    def test_claim_is_sent_once_and_only_when_completion_confirmed(self):
++        self.opts.only_claim = True
++        with mock.patch.object(tc, "do_post", return_value=(400, {"msg": "private"})) as post:
++            for state in ("claimed", "accepted", "completed"):
++                runner.process_task(self.auth, "chat_5", {"accept_status": state}, self.opts, self.stats)
++            post.assert_called_once_with(self.auth, tc.CHAT_BASE, tc.PATH_CLAIM_REWARD + "/chat_5/claim",
++                                         None, headers=None)
++        self.assertEqual(self.stats["fail"], 1)
++        self.assertNotIn("private", self.out.getvalue())
++        self.assertEqual(self.stats["ok"], 0)
++
++    def test_uncertain_acceptance_is_not_retried(self):
++        with mock.patch.object(tc, "accept_tasks", return_value=(200, {"code": 0})) as accept:
++            self.assertFalse(runner._accept_with_verify(self.auth, "chat_5", "uid"))
++            accept.assert_called_once()
++        self.net.assert_not_called()
++
++    def test_unconfirmed_or_ended_school_period_never_permits_writes(self):
++        for active in (None, "false", "true", 0, 1, False):
++            reply = {"code": 0, "data": {"in_period": active, "chance": {"balance": 1},
++                                          "tasks": [{"task_code": "task_x", "status": "pending"}]}}
++            with mock.patch.object(school, "_request", return_value=(200, reply)) as request:
++                school.run_account(self.auth, self.opts, self.stats)
++                school.lottery_account(self.auth, self.opts, self.stats)
++                self.assertEqual([call.args[1] for call in request.call_args_list], ["GET", "GET"])
++        self.net.assert_not_called()
++
++    def test_write_timeout_or_5xx_never_replayed(self):
++        with mock.patch.object(school, "_request", side_effect=school.TransientError()) as write:
++            with self.assertRaises(school.TransientError):
++                school.post_viewed(self.auth["token"], "task_x")
++            write.assert_called_once()
++        with mock.patch.object(school, "_request", return_value=(500, {})) as write:
++            with self.assertRaises(RuntimeError):
++                school.post_claim(self.auth["token"], "task_x")
++            write.assert_called_once()
++        self.net.assert_not_called()
++
++    def test_lottery_stops_on_missing_invalid_or_non_decreasing_receipt(self):
++        for balance in (None, 1, 2, False, -1, "0"):
++            result = {"code": 0, "data": {"prize_code": "example", "chance_balance": balance}}
++            with mock.patch.object(school, "fetch_lottery_config",
++                                   return_value=({"in_period": True}, {"balance": 1})), \
++                    mock.patch.object(school, "post_lottery_draw", return_value=(200, result)) as draw:
++                school.lottery_account(self.auth, self.opts, self.stats)
++                draw.assert_called_once()
++        self.net.assert_not_called()
++
++    def test_command_line_token_cannot_bypass_account_safeguards(self):
++        with mock.patch.object(sys, "argv", ["school.py", "--token", "private", "--run", "--yes"]), \
++                contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
++            school.main()
++        self.assertNotIn("private", error.getvalue())
++        self.net.assert_not_called()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/scripts/test_task_lighthouse.py b/scripts/test_task_lighthouse.py
+index e5e9745c2f838a5e3302ab54f8e71eb4fed53227..26f699804c395ef64542f70ab64ab20733a81943 100644
+--- a/scripts/test_task_lighthouse.py
++++ b/scripts/test_task_lighthouse.py
+@@ -35,7 +35,7 @@ class LighthouseTest(unittest.TestCase):
+             'data: {"id":"%s","choices":[]}\n' % rid,
+             'data: [DONE]\n',
+         ])
+-        with mock.patch.object(runner.urllib.request, 'urlopen', return_value=resp):
++        with mock.patch.object(runner.tc, 'open_task_request', return_value=resp):
+             conv, got, err = runner._lighthouse_real_chat({'uid': 'u1', 'token': 't'}, 'ex_1')
+         self.assertEqual(got, rid)
+         self.assertEqual(err, '')
+@@ -43,7 +43,7 @@ class LighthouseTest(unittest.TestCase):
+ 
+     def test_real_chat_rejects_client_made_id(self) -> None:
+         resp = _Resp(['data: {"id":"wb-run-123","choices":[]}\n', 'data: [DONE]\n'])
+-        with mock.patch.object(runner.urllib.request, 'urlopen', return_value=resp):
++        with mock.patch.object(runner.tc, 'open_task_request', return_value=resp):
+             _, got, err = runner._lighthouse_real_chat({'uid': 'u1', 'token': 't'}, 'ex_1')
+         self.assertEqual(got, '')
+         self.assertIn('requestId', err)

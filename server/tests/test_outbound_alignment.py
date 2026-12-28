@@ -65,6 +65,8 @@ class RecordingClient:
 
     async def post(self, url, **kw):
         RecordingClient.calls.append(('POST', url, kw))
+        if url.endswith('/checkin-activity-status'):
+            return FakeResp({'code': 0, 'data': {'today_checked_in': False}})
         return FakeResp()
 
     async def get(self, url, **kw):

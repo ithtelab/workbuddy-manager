@@ -144,7 +144,11 @@ class GatewayPassthroughTest(unittest.TestCase):
             rel = str(f.relative_to(root)).replace('\\', '/')
             if rel in allow:
                 continue
-            if 'tool_calls' in f.read_text(encoding='utf-8'):
+            source = f.read_text(encoding='utf-8')
+            if rel == 'services/grouppool.py':
+                # 请求的并行开关不含工具参数，仍检查本文件对返回帧的任何处理。
+                source = source.replace("payload['parallel_tool_calls'] = False", '', 1)
+            if 'tool_calls' in source:
                 hits.append(str(f.relative_to(root)))
         self.assertEqual(hits, [], f'以下文件开始处理 tool_calls：{hits}')
 

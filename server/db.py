@@ -373,7 +373,8 @@ CREATE TABLE IF NOT EXISTS checkin_logs (
   kind     TEXT NOT NULL DEFAULT 'checkin',
   success  INTEGER NOT NULL DEFAULT 0,
   code     INTEGER,
-  message  TEXT
+  message  TEXT,
+  scope    TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_checkin_ts ON checkin_logs(ts);
 
@@ -1039,6 +1040,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('usage_hourly', 'cost', 'REAL'),
     # 旧日志没有可核验的账号目录，不根据 uid 猜测其来源。
     ('task_logs', 'scope', "TEXT NOT NULL DEFAULT ''"),
+    ('checkin_logs', 'scope', "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -1474,15 +1476,26 @@ def add_checkin_log(
     code: int | None = None,
     message: str = '',
     kind: str = 'checkin',
+    *,
+    scope: str = '',
 ) -> None:
-    execute(
-        'INSERT INTO checkin_logs(ts, uid, nickname, source, kind, success, code, message) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
-        (int(time.time()), uid or '', nickname or '', source, kind, 1 if success else 0, code, message),
-    )
+    fields = (int(time.time()), uid or '', nickname or '', source, kind, int(bool(success)), code, message)
+    try:
+        execute(
+            'INSERT INTO checkin_logs(ts, uid, nickname, source, kind, success, code, message, scope) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)', (*fields, scope),
+        )
+    except sqlite3.OperationalError as exc:
+        # 升级尚未完成时仍保留审计记录，归属未知的记录不用于阻止签到。
+        if 'checkin_logs has no column named scope' not in str(exc):
+            raise
+        execute(
+            'INSERT INTO checkin_logs(ts, uid, nickname, source, kind, success, code, message) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?)', fields,
+        )
 
 
-def checkin_done_since(ts_from: int) -> dict[str, int]:
+def checkin_done_since(ts_from: int, *, scope: str | None = None) -> dict[str, int]:
     """每个账号在 `ts_from` 之后**最近一次成功**签到的时刻（uid → ts）。
 
     没有记录的账号不出现在结果里，调用方用 `.get(uid)` 判空即可。
@@ -1495,11 +1508,20 @@ def checkin_done_since(ts_from: int) -> dict[str, int]:
     仅取时间不取 code / source：界面要的是「签没签、什么时候签的」，多取列反而
     得为「同一 ts 多条」写去重。
     """
-    rows = query(
-        'SELECT uid, MAX(ts) AS ts FROM checkin_logs '
-        "WHERE success = 1 AND ts >= ? AND uid != '' GROUP BY uid",
-        (int(ts_from),),
-    )
+    if scope == '':
+        return {}
+    sql = ("SELECT uid, MAX(ts) AS ts FROM checkin_logs WHERE kind = 'checkin' "
+           "AND success = 1 AND ts >= ? AND uid != '' ")
+    args: tuple = (int(ts_from),)
+    if scope is not None:
+        sql += 'AND scope = ? '
+        args += (scope,)
+    try:
+        rows = query(sql + 'GROUP BY uid', args)
+    except sqlite3.OperationalError as exc:
+        if scope is None or 'no such column: scope' not in str(exc):
+            raise
+        return {}
     return {str(r['uid']): int(r['ts']) for r in rows if r['ts'] is not None}
 
 

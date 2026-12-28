@@ -28,7 +28,7 @@ from .creditreserve import (
 from .filelock import file_lock, upstream_config_lock
 from . import realm as _realm
 from .errtext import err_text
-from .realm import realm_of, supports_checkin
+from .realm import supports_checkin
 from .upstreamerrors import AUTH_REASONS
 
 logger = logging.getLogger(__name__)
@@ -80,6 +80,9 @@ def _read_account_json(path: Path) -> dict:
         raw.get(key) is not None and not isinstance(raw[key], dict) for key in ('account', 'auth')
     ):
         raise ValueError('账号文件格式异常')
+    native = _realm.stored_realm(raw)
+    if raw.get('_stored_realm', native) != native:
+        raise ValueError('账号版本声明冲突')
     return raw
 
 
@@ -95,6 +98,8 @@ def account_expiry(value: object) -> int:
         exp = int(value or 0)
     except (TypeError, ValueError, OverflowError):
         return 0
+    if exp >= 10**12:
+        exp //= 1000
     return exp if 0 < exp <= 253402300799 else 0  # 9999-12-31 23:59:59 UTC
 
 
@@ -206,11 +211,9 @@ def set_account_credit_reserve(filename: str, credit_reserve: object,
                 raise ValueError('账号文件格式异常') from exc
             # 换令牌可以重试；同名文件已换绑到另一账号时不能把旧设置写给新用户。
             acct = raw.get('account', raw) or {}
-            auth = raw.get('auth', raw) or {}
-            uid = str(acct.get('uid') or '').strip()
-            identity = (uid, str(acct.get('enterpriseId') or ''),
-                        _realm.resolve_realm(str(raw.get('realm') or auth.get('realm') or ''),
-                                             str(auth.get('domain') or '')))
+            uid = str(acct.get('uid') or raw.get('uid') or '').strip()
+            enterprise = acct.get('enterpriseId') or raw.get('enterpriseId') or raw.get('enterprise_id') or ''
+            identity = (uid, str(enterprise), _realm.stored_realm(raw))
             if ((expected_uid is not None and expected_uid != uid)
                     or (original_identity is not None and identity != original_identity)):
                 raise AuthFileChangedError('账号文件已更换，请刷新列表后重试')
@@ -373,6 +376,7 @@ def token_issued_at(access_token: str) -> int | None:
 # 对用户不可感知。
 _SESSION_DEAD_CACHE: dict = {'at': 0.0, 'set': set()}
 _RELOGIN_REASON = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
+_REALM_REASON = '账号版本不可用，请检查版本开关与账号域名'
 
 
 def _session_dead_cached(auth_dir: str | Path | None = None) -> set[str]:
@@ -426,10 +430,12 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
         # 兼容上游旧版扁平账号，列表需按同一个 uid 显示该文件的保留值和池状态。
         acct = raw.get('account', raw) or {}
         auth = raw.get('auth', raw) or {}
-        exp = account_expiry(auth.get('expiresAt'))
-        token = str(auth.get('accessToken') or '')
-        realm = realm_of({'realm': str(raw.get('realm') or auth.get('realm') or ''),
-                          'domain': str(auth.get('domain') or '')})
+        exp = account_expiry(auth.get('expiresAt') or raw.get('expiresAt') or raw.get('expires_at'))
+        token = str(auth.get('accessToken') or raw.get('accessToken') or raw.get('access_token') or '')
+        refreshed = account_expiry(raw.get('refresh_succeeded_at'))
+        realm = _realm.stored_realm(raw)
+        unavailable = _realm.routable_realm(raw) is None
+        enterprise = acct.get('enterpriseId') or raw.get('enterpriseId') or raw.get('enterprise_id') or ''
 
         # 上游 `Parse` 明确拒绝的情形：accessToken 为空时直接返回
         # `parse_error: missing accessToken`，`LoadDir` 随即静默跳过该文件
@@ -437,7 +443,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
         # 显示「未加载」而不是「在线」（否则会出现面板全绿、调用却报
         # 「没有健康账号」的矛盾）。判据与上游一致：只判去空白后是否为空。
         invalid_reason = ''
-        if not str(auth.get('accessToken') or '').strip():
+        if not token.strip():
             invalid_reason = '缺少 accessToken'
         try:
             credit_reserve = validate_credit_reserve(raw.get('credit_reserve', 0))
@@ -446,8 +452,8 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
             credit_reserve = 0
             invalid_reason = invalid_reason or str(exc)
 
-        # 总时长：优先用 JWT 自身的 iat→exp（最权威）；JWT 解不出时退回用
-        # 文件修改时间推算。上游刷新 token 后会原子写回该文件，因此 mtime
+        # 总时长优先用 JWT 自身的 iat→exp，其次用两端写回的实际续期时间。
+        # 两者都无时才按文件修改时间推算。上游刷新 token 后会原子写回该文件，因此 mtime
         # 近似等于「最近一次写入/刷新」时刻，于是 exp - mtime ≈ 本次有效期。
         # 这比原来那种「解不出就假定 60 天」的猜测更贴近真实：一个 7 天的
         # 令牌若按 60 天算，进度条只会显示 12%，看着像快过期，属于误报。
@@ -457,10 +463,11 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
             mtime = int(path.stat().st_mtime)
         except OSError:
             mtime = 0
-        if ttl is None and exp > mtime > 0:
-            ttl = exp - mtime
-        if issued is None and 0 < mtime < exp:
-            issued = mtime
+        inferred = refreshed if 0 < refreshed <= now and refreshed < exp else mtime
+        if ttl is None and exp > inferred > 0:
+            ttl = exp - inferred
+        if issued is None and 0 < inferred < exp:
+            issued = inferred
 
         out.append(
             {
@@ -469,10 +476,11 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 会话名：旧版线路地址里的 `{account}` 靠它认出口 IP（界面不展示）。
                 # 旧的 proxy_pool（一个账号挂多条线路）已废弃，不再透传。
                 'proxy_session': str(raw.get('proxy_session') or ''),
-                'uid': str(acct.get('uid', '')),
+                'uid': str(acct.get('uid') or raw.get('uid') or ''),
                 'nickname': str(acct.get('nickname') or '未命名'),
-                'enterprise_id': acct.get('enterpriseId', '') or '',
+                'enterprise_id': enterprise,
                 'expires_at': exp,
+                'refresh_succeeded_at': refreshed,
                 # expiresAt=0 is an unknown expiry, not an already expired token.
                 'is_expired': exp > 0 and now >= exp,
                 'remain_seconds': max(0, int(exp - now)),
@@ -484,7 +492,8 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 管理端据此做视图过滤与端点分派；存量文件无 realm 字段时
                 # 按 domain 回退，domain 也为空则判 cn（行为与升级前一致）
                 'realm': realm,
-                'domain': str(auth.get('domain') or ''),
+                'realm_unavailable': unavailable,
+                'domain': str(auth.get('domain') or raw.get('domain') or ''),
                 # 手写权重（issue #187）：0 = 未设置（上游按 1.0 处理）。
                 # 原样给出，不做钳制——界面要按文件里的真实值回显，
                 # 钳制与默认值只在选号时生效（上游 auth.PickWeight）。
@@ -499,12 +508,13 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 2026-12-16 抓包）；企业账号（enterpriseId 非空）没有个人成长体系：
                 # 签到端点恒返回 400 code=10001「企业账号不支持该操作」（实测 2026-10-18）。
                 # 这里把企业账号置 False，面板不渲染签到按钮、定时任务也不发起请求。
-                'checkin_supported': not str(acct.get('enterpriseId') or '').strip() and supports_checkin(realm),
+                'checkin_supported': not unavailable and not str(enterprise).strip() and supports_checkin(realm),
                 'source': 'file',
                 # 已知上游不会加载该文件时的原因（空 = 没发现明显问题）。
                 # 只标记上游 Parse 明确拒绝的空令牌、非法余额保留值；其余情况（例如文件
                 # 能读但我们没解析出 uid）不臆测原因，交给 in_pool 如实反映。
-                'invalid_reason': invalid_reason,
+                'invalid_reason': invalid_reason or (_REALM_REASON if unavailable else ''),
+                **({'invalid_reason_code': 'realm_unavailable'} if unavailable and not invalid_reason else {}),
                 # 本面板的「临时禁用」标记（文件名带 .disabled 后缀）。
                 # 与上游的 disabled 是两回事：那个是上游按错误分类自动禁的，
                 # 这个是运维手动停用的，解除方式也不同（见 set_account_disabled）。
@@ -552,6 +562,18 @@ def merge_pool_status(accounts: list[dict], status: dict,
     for a in accounts:
         p = pool.get(a['uid'])
         a['in_pool'] = p is not None
+        # 面板先读本地文件，上游重启后可能才读到新的开关。任一端尚未放行时都不能
+        # 使用该凭证。这里不改停用、冷却或登录失败记录，恢复时重新合并。
+        was_unavailable = a.get('realm_unavailable') is True
+        unavailable = _realm.routable_realm(a) is None or bool(p and p.get('realm_unavailable') is True)
+        a['realm_unavailable'] = unavailable
+        if a.get('invalid_reason_code') == 'realm_unavailable':
+            a.pop('invalid_reason_code')
+            if a.get('invalid_reason') == _REALM_REASON:
+                a['invalid_reason'] = ''
+        if was_unavailable and not unavailable:
+            a['checkin_supported'] = (not str(a.get('enterprise_id') or '').strip()
+                                      and supports_checkin(a.get('realm', 'cn')))
         # 配置值与上游已加载的值分开显示。旧版上游未回报时不能猜成 0。
         a.pop('active_credit_reserve', None)
         if p and 'credit_reserve' in p:
@@ -584,7 +606,13 @@ def merge_pool_status(accounts: list[dict], status: dict,
             kind = _AUTH_BY_REASON.get(str(p.get(field) or '').strip().lower())
             if kind:
                 a['auth_status'] = kind
-        a['needs_relogin'] = not restricted and a['uid'] in dead
+        a['needs_relogin'] = not unavailable and not restricted and a['uid'] in dead
+        if unavailable:
+            a['checkin_supported'] = False
+            a['credits'] = None
+            if not a.get('invalid_reason'):
+                a['invalid_reason'] = _REALM_REASON
+                a['invalid_reason_code'] = 'realm_unavailable'
         if a['needs_relogin']:
             a['credits'] = None
             if not a.get('invalid_reason'):
@@ -610,7 +638,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
             continue
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。
-        if a.get('auth_status'):
+        if a.get('auth_status') or unavailable:
             a['credits'] = None
         elif not a['needs_relogin']:
             a['credits'] = int(credits) if isinstance(credits, (int, float)) else None

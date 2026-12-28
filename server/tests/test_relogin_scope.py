@@ -156,6 +156,11 @@ class AuthStartTargetTest(_Base):
         (self.auth_dir / f'workbuddy-{UID}.json').write_text(
             json.dumps(_doc(UID, realm='global')), encoding='utf-8')
         with mock.patch.object(realm, 'global_enabled', return_value=False):
+            with self.assertRaises(HTTPException) as ctx:
+                self._start({'uid': UID, 'realm': 'cn'})
+            self.assertEqual(ctx.exception.status_code, 409)
+            self.assertEqual(accounts._relogin_target(UID, self.group)['realm'], 'global')
+        with mock.patch.object(realm, 'global_enabled', return_value=True):
             out, calls = self._start({'uid': UID, 'realm': 'cn'})
         self.assertEqual(calls, ['global'])
         self.assertEqual(out['target']['realm'], 'global')

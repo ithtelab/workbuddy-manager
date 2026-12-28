@@ -69,7 +69,7 @@ from urllib.parse import urljoin, urlparse
 from .. import config, db, upstreamsvc
 from . import qq as qqsvc
 from . import tencent, wb2api
-from .realm import realm_of
+from .realm import routable_realm, supports_compensation
 
 logger = logging.getLogger(__name__)
 
@@ -784,6 +784,8 @@ def rule_verdict(diff: dict, hits: list[dict]) -> dict:
 def _account_groups() -> list[dict]:
     out, seen = [], set()
     for group in upstreamsvc.list_upstreams():
+        if group.get('enabled', True) is not True:
+            continue
         raw = str(group.get('auth_dir') or '').strip()
         if not raw:
             continue
@@ -802,6 +804,7 @@ async def scan_compensation() -> dict:
     """逐账号查「活动补偿」状态（**只读**，不发领取请求）。
 
     返回 `{ok, total, claimable, already, unknown, failed, results[]}`。
+    仅统计有资格参与活动的国内版账号。跳过停用账号、关闭的版本和停用定时任务的账号。
     `claimable` 的判据是真实回执（未领过 + 有金额/按钮文案），不是关键词——
     关键词只能说明页面上有「领取」两个字，不能说明这个账号有得领。
     """
@@ -809,33 +812,48 @@ async def scan_compensation() -> dict:
     results: list[dict] = []
 
     async def one(group: dict, account: dict) -> None:
+        # 排队期间文件可能被移走、重登或换版本。拿到名额后才读本次要用的凭据。
+        async with sem:
+            await query(group, account)
+
+    async def query(group: dict, account: dict) -> None:
         filename = str(account.get('file') or '')
         nickname = str(account.get('nickname') or '')
         base_dir = Path(group['auth_dir'])
         try:
             raw = wb2api.read_account_file(filename, base_dir)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             results.append({'file': filename, 'nickname': nickname,
-                            'status': 'failed', 'message': f'读取失败: {exc}'})
+                            'status': 'failed', 'message': '读取账号文件失败'})
             return
-        auth = raw.get('auth') or {}
+        version = routable_realm(raw)
+        if version is None or not supports_compensation(version) or raw.get('skip_tasks') is True:
+            return
+        auth = raw.get('auth', raw) or {}
+        acct = raw.get('account', raw) or {}
+        uid = str(acct.get('uid') or '')
+        if not uid or uid != str(account.get('uid') or ''):
+            return
         token = str(auth.get('accessToken') or '')
-        if not token:
+        if not token.strip():
             results.append({'file': filename, 'nickname': nickname,
                             'status': 'failed', 'message': '无有效 accessToken'})
             return
         self_auth = {
+            '_risk_auth_dir': str(base_dir),
+            '_risk_cached': not group.get('is_default'),
             'access_token': token,
-            'uid': str((raw.get('account') or {}).get('uid') or account.get('uid') or ''),
-            'enterprise_id': str((raw.get('account') or {}).get('enterpriseId') or ''),
+            'uid': uid,
+            'enterprise_id': str(acct.get('enterpriseId') or ''),
             'domain': str(auth.get('domain') or ''),
-            'realm': auth.get('realm'),
+            'realm': version,
             'device_token': str(raw.get('device_token') or ''),
             'proxy': str(raw.get('proxy') or ''),
         }
-        realm = realm_of(auth)
-        async with sem:
-            ok, data, message = await tencent.compensation_status(self_auth, realm)
+        try:
+            ok, data, message = await tencent.compensation_status(self_auth, version)
+        except Exception:  # 单个查询异常不应丢掉同组其余账号已确认的结果。
+            ok, data, message = False, {}, '活动补偿状态查询失败'
         if not ok:
             results.append({'file': filename, 'nickname': nickname,
                             'status': 'failed', 'message': message})
@@ -844,8 +862,12 @@ async def scan_compensation() -> dict:
             results.append({'file': filename, 'nickname': nickname,
                             'status': 'already', 'message': '已领过'})
             return
-        credit = data.get('credit_num') if isinstance(data, dict) else None
-        button = str((data or {}).get('button_text') or '')
+        if not isinstance(data, dict) or data.get('claimed') is not False:
+            results.append({'file': filename, 'nickname': nickname,
+                            'status': 'unknown', 'message': '无法确认补偿状态'})
+            return
+        credit = data.get('credit_num')
+        button = str(data.get('button_text') or '')
         if (isinstance(credit, (int, float)) and not isinstance(credit, bool) and credit > 0) \
                 or '领' in button:
             results.append({'file': filename, 'nickname': nickname,
@@ -863,6 +885,11 @@ async def scan_compensation() -> dict:
         except Exception:  # noqa: BLE001
             continue
         for account in accounts:
+            version = routable_realm(account)
+            if (account.get('realm_unavailable') or account.get('invalid_reason')
+                    or account.get('disabled_by_panel') or account.get('skip_tasks')
+                    or version is None or not supports_compensation(version)):
+                continue
             tasks.append(one(group, account))
     if tasks:
         await asyncio.gather(*tasks)
@@ -1250,14 +1277,17 @@ async def run_once(trigger: str = 'manual') -> dict:
 
         if (changed and cfg.get('auto_claim') and scan
                 and scan.get('claimable')):
-            try:
-                # 复用每日计划的实现：逐分组、幂等（有则领、无则空），
-                # 与手动「领补偿」是同一条路，不另写一份协议。
-                from . import dailyplan  # noqa: PLC0415
-                ok, message = await dailyplan.run_task('compensation')
-                claim_result = {'ok': ok, 'message': message}
-            except Exception as exc:  # noqa: BLE001
-                claim_result = {'ok': False, 'message': f'自动领取异常: {exc}'}
+            # 每日计划会遍历整批。某个账号查到可领，也不能因此再次请求
+            # 同批刚被限流、被拒绝或状态未明的其他账号。
+            if not scan.get('ok') or scan.get('failed') or scan.get('unknown'):
+                claim_result = {'ok': False, 'message': '部分账号的补偿状态未确认，本轮已跳过自动领取'}
+            else:
+                try:
+                    from . import dailyplan  # noqa: PLC0415
+                    ok, message = await dailyplan.run_task('compensation')
+                    claim_result = {'ok': ok, 'message': message}
+                except Exception as exc:  # noqa: BLE001
+                    claim_result = {'ok': False, 'message': f'自动领取异常: {exc}'}
 
         qq_result = None
         if changed:

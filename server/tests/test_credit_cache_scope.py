@@ -588,11 +588,60 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(credits._cache)
 
     async def test_runtime_realm_override_does_not_merge_bills(self):
-        a = {'uid': 'same', 'realm': 'global'}
-        await credits.get_credits(a, record=False)
+        a = {'uid': 'same', 'realm': 'global', 'access_token': 'fake-global'}
+        await credits.get_credits(a)
+        before = credits._billing_scope(a)
+        self.assertIsNotNone(credits.cached_credits('same', scope=before))
         with mock.patch.object(realm, 'global_enabled', return_value=False):
-            self.assertFalse((await credits.get_credits(a, record=False))[3])
-            self.assertFalse((await credits.get_credits(dict(a, realm='cn'), record=False))[3])
+            self.assertEqual(credits._billing_scope(a), before)
+            self.assertIsNone(credits.cached_credits('same', scope=before))
+            self.assertIsNone(credits.cache_age('same', scope=before))
+            self.assertFalse(credits.snapshot_entries(accounts=[a])['accounts'])
+            self.assertEqual(credits.snapshot_entries()['count'], 1)
+            for force in (False, True):
+                ok, value, message, cached, age, expiry = await credits.get_credits(a, force=force)
+                self.assertEqual((ok, value, cached, age, expiry), (False, None, False, None, []))
+                self.assertIn('版本', message)
+            self.assertEqual(self.fetch.await_count, 1)
+            domestic = await credits.get_credits(dict(a, realm='cn'), record=False)
+            self.assertTrue(domestic[0])
+            self.assertFalse(domestic[3])
+            self.assertEqual(self.fetch.await_count, 2)
+        self.assertEqual(credits.snapshot_entries(accounts=[a])['count'], 1)
+
+    async def test_unroutable_bills_do_not_use_missing_uid_or_legacy_snapshot_fallbacks(self):
+        self.settings[credits._SNAP_KEY] = {'same': 470}
+        with mock.patch.object(realm, 'global_enabled', return_value=False):
+            for info in ({'realm': 'global'}, {'domain': 'www.workbuddy.ai'},
+                         {'realm': 'cn', 'auth': {'realm': 'global'}},
+                         {'realm': 'cn', '_stored_realm': 'global'},
+                         {'realm': 'cn', 'realm_unavailable': True}):
+                with self.subTest(info=info):
+                    self.assertFalse((await credits.get_credits(info))[0])
+                    row = dict(info, uid='same')
+                    self.assertFalse((await credits.get_credits(row))[0])
+                    self.assertFalse(credits.snapshot_entries(accounts=[row])['accounts'])
+        self.fetch.assert_not_awaited()
+        self.assertFalse(credits._pending_checks)
+        self.assertFalse(credits._cache)
+
+    async def test_closing_global_during_query_discards_result_without_marking_failure(self):
+        a = {'uid': 'same', 'realm': 'global', 'access_token': 'fake-global'}
+        enabled = True
+
+        async def delayed(_auth):
+            nonlocal enabled
+            enabled = False
+            return False, None, '查询失败 code=401', []
+
+        self.fetch.side_effect = delayed
+        with mock.patch.object(realm, 'global_enabled', side_effect=lambda: enabled):
+            result = await credits.get_credits(a)
+        self.assertFalse(result[0])
+        self.assertIn('版本', result[2])
+        self.assertFalse(credits._pending_checks)
+        self.assertFalse(credits._cache)
+        self.assertFalse(self.settings)
 
     async def test_scoped_snapshots_do_not_leak_to_another_group(self):
         await self.read(2)

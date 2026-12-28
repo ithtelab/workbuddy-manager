@@ -9,6 +9,8 @@ on:
       - 'dev/pack_upstream_src.py'
       - 'dev/pack_fixed_upstream_src.py'
       - 'dev/verify_paired_upstream.py'
+      - 'dev/verify_refresh_lock.py'
+      - 'server/services/filelock.py'
       - 'dev/test_verify_paired_upstream.py'
       - '.gitattributes'
       - '.github/workflows/upstream-tests.yml'

@@ -433,8 +433,9 @@ def _parse_group_account(path: Path, raw: object) -> dict | None:
     expires_at = wb2api.account_expiry(nested_auth.get('expiresAt') or raw.get('expiresAt')
                                       or raw.get('expires_at'))
     domain = str(nested_auth.get('domain') or raw.get('domain') or '').strip()
-    explicit_realm = str(raw.get('realm') or nested_auth.get('realm') or '').strip()
-    acct_realm = realmsvc.realm_of({'realm': explicit_realm, 'domain': domain})
+    acct_realm = realmsvc.routable_realm(raw)
+    if acct_realm is None:
+        return None
     nickname = str(nested_acct.get('nickname') or raw.get('nickname') or '').strip()
     enterprise_id = str(nested_acct.get('enterpriseId') or raw.get('enterpriseId')
                         or raw.get('enterprise_id') or '').strip()
@@ -449,7 +450,7 @@ def _parse_group_account(path: Path, raw: object) -> dict | None:
         'expires_at': expires_at,
         'domain': domain,
         'realm': acct_realm,
-        '_stored_realm': realmsvc.resolve_realm(explicit_realm, domain),
+        '_stored_realm': acct_realm,
         'credit_reserve': raw.get('credit_reserve', 0),
         'proxy': str(raw.get('proxy') or '').strip(),
         'proxy_session': str(raw.get('proxy_session') or '').strip(),
@@ -602,6 +603,87 @@ def _enum_scalar_type(vals: list) -> str:
     return typ
 
 
+class _InvalidToolChoice(ValueError):
+    """指定工具或范围无法等价转换。发请求前失败，避免误放行其它工具。"""
+
+
+def _choice_name(choice: object) -> str:
+    if not isinstance(choice, dict) or not isinstance(choice.get('type'), str):
+        raise _InvalidToolChoice('tool_choice 必须指定工具类型')
+    if choice['type'].strip().lower() not in ('function', 'tool'):
+        raise _InvalidToolChoice('tool_choice 仅支持已声明的函数工具')
+    fn = choice.get('function', choice)
+    name = fn.get('name') if isinstance(fn, dict) else None
+    if 'name' in choice and choice['name'] != name:
+        raise _InvalidToolChoice('tool_choice 含有冲突的函数名称')
+    if not isinstance(name, str) or not name.strip() or name.strip().lower() in ('none', 'auto', 'required'):
+        raise _InvalidToolChoice('tool_choice 缺少有效的函数名称或名称与选择模式冲突')
+    return name.strip()
+
+
+def _restrict_tools(payload: dict, choice: dict) -> str:
+    """只转发白名单里有唯一定义的函数。Chat 与 Responses 的限制对象层级不同。"""
+    if 'allowed_tools' in choice and ('tools' in choice or 'mode' in choice):
+        raise _InvalidToolChoice('allowed_tools 请只提供一套限制')
+    spec = choice.get('allowed_tools', choice)
+    allowed = spec.get('tools') if isinstance(spec, dict) else None
+    tools = payload.get('tools')
+    if not isinstance(allowed, list) or not allowed or not isinstance(tools, list):
+        raise _InvalidToolChoice('allowed_tools 必须列出本次可用的函数')
+    mode = spec.get('mode', 'auto')
+    if mode not in ('auto', 'required'):
+        raise _InvalidToolChoice('allowed_tools.mode 只支持 auto 或 required')
+    names = {_choice_name(item) for item in allowed}
+    selected = []
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get('type') != 'function':
+            continue
+        fn = tool.get('function')
+        name = fn.get('name') if isinstance(fn, dict) else None
+        if isinstance(name, str) and name in names:
+            selected.append(tool)
+    if len(selected) != len(names) or {tool['function']['name'] for tool in selected} != names:
+        raise _InvalidToolChoice('allowed_tools 引用了未声明或重复定义的函数')
+    payload['tools'] = selected
+    # 旧式函数声明和选择不能在白名单以外另开入口。
+    payload.pop('functions', None)
+    payload.pop('function_call', None)
+    return mode
+
+
+def _normalize_tool_choice(payload: dict) -> None:
+    """本地分组不会经过 Go 的 normalizeToolChoice，需在这里转换成上游的字符串。"""
+    choice = payload.pop('tool_choice', None)
+    if choice is None:
+        return
+    if isinstance(choice, str):
+        mode = choice.strip()
+        if not mode:
+            raise _InvalidToolChoice('tool_choice 不能为空')
+    elif isinstance(choice, dict):
+        if 'disable_parallel_tool_use' in choice and type(choice['disable_parallel_tool_use']) is not bool:
+            raise _InvalidToolChoice('disable_parallel_tool_use 必须是布尔值')
+        if choice.get('disable_parallel_tool_use') is True:
+            payload['parallel_tool_calls'] = False
+        kind = choice.get('type')
+        mode = kind.strip().lower() if isinstance(kind, str) else ''
+        if mode == 'any':
+            mode = 'required'
+        elif mode in ('function', 'tool'):
+            mode = _choice_name(choice)
+        elif mode == 'allowed_tools':
+            mode = _restrict_tools(payload, choice)
+        elif mode not in ('none', 'auto', 'required'):
+            raise _InvalidToolChoice('不能在本组执行该 tool_choice 类型')
+    else:
+        raise _InvalidToolChoice('tool_choice 必须为字符串或对象')
+    if mode.lower() == 'none':
+        for field in ('tools', 'functions', 'function_call'):
+            payload.pop(field, None)
+        return
+    payload['tool_choice'] = mode
+
+
 def _prepare_outbound_body(body: dict, bare_model: str) -> dict:
     """归一化发往腾讯对话接口的请求体：裸模型名、强制流式、工具枚举补全。
 
@@ -616,10 +698,10 @@ def _prepare_outbound_body(body: dict, bare_model: str) -> dict:
     if 'stream_options' not in payload:
         payload['stream_options'] = {'include_usage': True}
     # 上游只认 max_tokens；OpenAI 新客户端只发 max_completion_tokens。
-    if 'max_tokens' not in payload and 'max_completion_tokens' in payload:
-        alias = payload.pop('max_completion_tokens')
-        if isinstance(alias, int) and not isinstance(alias, bool) and alias > 0:
-            payload['max_tokens'] = alias
+    alias = payload.pop('max_completion_tokens', None)
+    if 'max_tokens' not in payload and type(alias) is int and alias > 0:
+        payload['max_tokens'] = alias
+    _normalize_tool_choice(payload)
 
     msgs = payload.get('messages')
     if isinstance(msgs, list):
@@ -670,6 +752,8 @@ def _classify_failure(
     low = (raw_text or '').lower()
 
     signal = auth_signal or upstreamerrors.auth_signal(status_code, raw_text, headers)
+    if signal in ('auth_gateway_unavailable', 'auth_realm_unavailable'):
+        return signal  # 终止本次请求，不改变凭据状态、失败次数或冷却时间。
     if signal:
         with _state_change(gkey, uid, attempt) as rt:
             if rt is None:
@@ -794,6 +878,9 @@ async def _account_paused(acct: dict) -> bool:
 
 async def _try_refresh_account_token(acct: dict) -> bool:
     """用账号自带的 refreshToken 续期并原子写回本分组目录。"""
+    acct.pop('_refresh_busy', None)
+    acct.pop('_refresh_wait', None)
+    acct.pop('_refresh_failure', None)
     path = acct.get('path')
     if not isinstance(path, Path) or path.is_symlink() or not acct.get('refresh_token'):
         return False
@@ -816,6 +903,10 @@ async def _try_refresh_account_token(acct: dict) -> bool:
         ok, message, fields = await renew.refresh_and_save(path.name, path.parent, current)
         if ok:
             acct.update(fields)
+        elif fields.get('refresh_busy'):
+            acct['_refresh_busy'] = True
+        elif fields.get('refresh_wait'):
+            acct['_refresh_wait'] = fields['refresh_wait']
         else:
             # 仅在本次请求中传递固定枚举，不保存服务端的认证响应。
             for code, summary in upstreamerrors.AUTH_MESSAGES.items():
@@ -931,6 +1022,16 @@ def _auth_error(signal: str, label: str) -> _GroupResponse:
     if signal == 'account_changed':
         return _oai_err_response(upstreamerrors.ACCOUNT_CHANGED, 503, code=signal, account_label=label)
     return _oai_err_response(upstreamerrors.AUTH_MESSAGES[signal], 503, code=signal, account_label=label)
+
+
+def _refresh_wait_error(acct: dict, label: str) -> _GroupResponse | None:
+    if acct.get('_refresh_busy'):
+        return _unavailable('busy', label)
+    if wait := acct.get('_refresh_wait'):
+        signal = 'auth_gateway_unavailable'
+        return _oai_err_response(upstreamerrors.AUTH_MESSAGES[signal], 503, code=signal,
+                                 account_label=label, retry_at=time.time() + wait)
+    return None
 
 
 def _blocked_reason(rt: _AccountRuntime, acct: dict, bare_model: str, now: float) -> tuple[str, float | None]:
@@ -1114,6 +1215,54 @@ def _can_dispatch(group: dict, gkey: str, attempt: _Attempt, model: str = '') ->
             return False
 
 
+def _listed_model(model: dict, realm: str, now: int) -> dict | None:
+    """只投影公开能力。独立组的模型目录不应回填其它组或版本的信息。"""
+    raw = model.get('id')
+    if not isinstance(raw, str) or not raw.strip() or model.get('disabled'):
+        return None
+    mid = raw.strip()
+    prefixes = ('cn:', 'global:')
+    if mid.lower().startswith(prefixes):
+        declared, mid = split_model_realm(mid)
+        if declared != realm or not mid or mid.lower().startswith(prefixes):
+            return None
+    item = {'id': f'global:{mid}' if realm == 'global' else mid,
+            'object': 'model', 'created': now, 'owned_by': 'workbuddy'}
+    for key in ('name', 'description', 'credits', 'vendor'):
+        value = model.get(key)
+        if isinstance(value, str) and value.strip():
+            item[key] = value.strip()
+    tags = model.get('tags')
+    if isinstance(tags, list):
+        valid = [tag for tag in tags if isinstance(tag, str) and tag]
+        if valid:
+            item['tags'] = valid
+    for source, key in (('max_input_tokens', 'context_length'), ('context_length', 'context_length'),
+                        ('max_output_tokens', 'max_output_tokens')):
+        value = model.get(source)
+        if type(value) is int and 0 < value < 2**53:
+            item[key] = value
+    for key in ('supports_images', 'supports_tool_call', 'supports_reasoning'):
+        if type(model.get(key)) is bool:
+            item[key] = model[key]
+    if model.get('is_default') is True:
+        item['is_default'] = True
+    if item.get('supports_reasoning') is False:
+        return item
+    if model.get('only_reasoning') is True:
+        item['only_reasoning'] = True
+    if isinstance(model.get('reasoning_summary'), str) and model['reasoning_summary']:
+        item['reasoning_summary'] = model['reasoning_summary']
+    raw_efforts = model.get('efforts')
+    if isinstance(raw_efforts, list):
+        efforts = list(dict.fromkeys(e.strip() for e in raw_efforts if isinstance(e, str) and e.strip()))
+        if efforts:
+            item['reasoning_supported_efforts'] = efforts
+            if model.get('default_effort') in efforts:
+                item['reasoning_default_effort'] = model['default_effort']
+    return item
+
+
 class GroupPoolClient:
     """面向单个同址账号分组的异步上游客户端（替代直连默认上游的 `httpx.AsyncClient`）。"""
 
@@ -1184,6 +1333,8 @@ class GroupPoolClient:
         if not _can_dispatch(self.upstream, gkey, attempt, model):
             return False, _auth_error('account_changed', label)
         if not await _try_refresh_account_token(acct):
+            if error := _refresh_wait_error(acct, label):
+                return False, error
             signal = acct.get('_refresh_failure', '')
             verdict = _classify_failure(gkey, acct['uid'], model, 0, 'refresh_failed', '',
                                         auth_signal=signal, attempt=attempt)
@@ -1204,14 +1355,18 @@ class GroupPoolClient:
         *,
         want_stream: bool,
     ) -> _GroupResponse:
-        group_dir = self._auth_dir()
-        gkey = _group_key(self.upstream)
-        accounts = _load_group_accounts(group_dir)
         requested_model = str(body.get('model') or '').strip()
         target_realm, bare_model = split_model_realm(requested_model)
         if not bare_model:
             return _oai_err_response('model 不能为空', 400, err_type='invalid_request_error', code='invalid_model')
 
+        try:
+            outbound_body = _prepare_outbound_body(body, bare_model)
+        except _InvalidToolChoice as exc:
+            return _oai_err_response(str(exc), 400, err_type='invalid_request_error', code='invalid_tool_choice')
+        group_dir = self._auth_dir()
+        gkey = _group_key(self.upstream)
+        accounts = _load_group_accounts(group_dir)
         accounts, failure = _pinned_candidates(self.upstream, gkey, accounts, target_realm, bare_model)
         if failure is not None:
             return failure
@@ -1219,7 +1374,6 @@ class GroupPoolClient:
             return _unavailable('empty')
 
         sticky_key = _extract_sticky_key(body)
-        outbound_body = _prepare_outbound_body(body, bare_model)
         trace_id = inbound_headers.get('X-Trace-ID') or inbound_headers.get('x-trace-id')
         conv_id = ''
         if sticky_key.startswith('conv:'):
@@ -1388,6 +1542,8 @@ class GroupPoolClient:
                         acct, conversation_id=conv_id, request_id=turn_req_id, trace_id=trace_id,
                     )
                     return None
+                if error := _refresh_wait_error(acct, label):
+                    return {'kind': 'no_retry', 'response': error}
                 signal = acct.get('_refresh_failure') or signal
             return _failure_outcome(gkey, uid, bare_model, status, code, message, text, path, label,
                                     headers=resp.headers, auth_signal=signal, attempt=attempt)
@@ -1660,31 +1816,10 @@ class GroupPoolClient:
                         break
                     continue
                 for m in models:
-                    if not isinstance(m, dict) or not m.get('id'):
+                    item = _listed_model(m, target_realm, now) if isinstance(m, dict) else None
+                    if not item or item['id'] in seen:
                         continue
-                    raw_id = str(m['id']).strip()
-                    mid = (f'global:{raw_id}' if target_realm == 'global'
-                           and not raw_id.lower().startswith('global:') else raw_id)
-                    if mid in seen:
-                        continue
-                    seen.add(mid)
-                    item: dict = {
-                        'id': mid,
-                        'object': 'model',
-                        'created': now,
-                        'owned_by': 'workbuddy',
-                    }
-                    if m.get('name'):
-                        item['name'] = m['name']
-                    ctx_len = m.get('context_length') or m.get('max_input_tokens')
-                    if ctx_len:
-                        item['context_length'] = ctx_len
-                    if m.get('max_output_tokens'):
-                        item['max_output_tokens'] = m['max_output_tokens']
-                    if type(m.get('supports_images')) is bool:
-                        item['supports_images'] = m['supports_images']
-                    if isinstance(m.get('efforts'), list) and m['efforts']:
-                        item['reasoning_supported_efforts'] = list(m['efforts'])
+                    seen.add(item['id'])
                     entries.append(item)
                 break
 

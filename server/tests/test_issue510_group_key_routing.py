@@ -743,6 +743,31 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
                     refresh.assert_not_called()
                     self.assertEqual([h['uid'] for h in self.harness.tencent_hits], [UID_IN_1])
 
+    def test_html_gateway_401_stops_dispatch_without_account_state(self) -> None:
+        from server.services import grouppool
+
+        gid = self._create_same_instance_group('网关暂不可用', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1, weight=20)
+        self._write_account(self.group_a_dir, UID_IN_2, weight=1)
+        key = self._create_key('gateway', upstream_id=gid, realm='cn')
+        auth = {'Authorization': f"Bearer {key['key']}"}
+        raw = b'<html>APISIX 401 Authorization Required private-fixture access token revoked</html>'
+        for uid in (UID_IN_1, UID_IN_2):
+            self.harness.account_behaviors[uid] = lambda *_: httpx.Response(401, content=raw)
+        with mock.patch.object(grouppool, '_try_refresh_account_token') as refresh:
+            for count, stream in enumerate((False, True, False, True), start=1):
+                response = self.client.post('/v1/chat/completions', headers=auth, json={
+                    'model': 'chat', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': stream})
+                self.assertEqual(response.status_code, 503, response.text)
+                self.assertEqual(response.json()['error']['code'], 'auth_gateway_unavailable')
+                self.assertNotIn('private-fixture', response.text)
+                self.assertEqual(len(self.harness.tencent_hits), count)
+            refresh.assert_not_called()
+        status = self.client.get('/api/upstream/status', params={'upstream_id': gid}).json()
+        self.assertEqual(status['healthy'], 2)
+        self.assertEqual(status['cooling'], 0)
+        self.assertEqual(self.harness.default_upstream_hits, [])
+
     def test_channel_check_after_partial_output_is_never_replayed(self) -> None:
         gid = self._create_same_instance_group('中途失败', self.group_a_dir)
         self._write_account(self.group_a_dir, UID_IN_1)

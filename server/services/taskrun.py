@@ -40,10 +40,15 @@
 """
 from __future__ import annotations
 
+import ast
 import asyncio
+import functools
 import logging
 import re
+import tempfile
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .. import config, db
@@ -83,7 +88,7 @@ _MAX_LOG_LINES = 400
 
 # 账号标识：uid 前缀（16 进制）或字面量 ALL。做白名单式字符校验，
 # 因为它会作为独立 argv 传进子进程。
-_ACCOUNT_RE = re.compile(r'^[0-9a-zA-Z_-]{1,64}$')
+_ACCOUNT_RE = re.compile(r'[0-9a-zA-Z_][0-9a-zA-Z_-]{0,63}')
 # 账号文件名（workbuddy*.json）：上游脚本的 load_auth 接受这个形态，用于
 # 「ALL 但需要剔除 skip_tasks 账号」时把过滤后的名单显式传进去（issue #437）。
 # 只放行字母/数字/下划线/点/连字符，不含路径分隔符。
@@ -102,7 +107,7 @@ _state: dict = {
     'error': '',
     'lines': [],
 }
-_task: asyncio.Task | None = None
+_task: asyncio.Task[tuple[bool, str]] | None = None
 
 
 def _host_script() -> Path | None:
@@ -122,12 +127,44 @@ def _host_script() -> Path | None:
 # docker.sock（= 交出宿主 root）。对 NAS / 图形化部署的用户两条都不是「拉个
 # 镜像就能用」，而成长任务又恰恰只缺这一个文件。
 _BUNDLED_SCRIPT_DIR = Path('/app/upstream/scripts')
+_TASK_SCRIPTS = ('task_runner.py', 'task_common.py', 'school_open_day_2026.py')
+_UPGRADE_REQUIRED = '成长任务脚本缺失或版本不兼容，请同步更新面板与 workbuddy2api 后再试'
+_extract_lock = threading.Lock()
 
 
 def _bundled_script() -> Path | None:
-    """镜像自带的脚本副本（`/app/upstream/scripts`），没有则 None。"""
-    p = _BUNDLED_SCRIPT_DIR / 'task_runner.py'
+    """容器或原生安装随包提供的脚本，不依赖用户指定的上游目录。"""
+    p = config.ROOT / 'upstream' / 'scripts' / 'task_runner.py'
+    if not p.is_file() and _BUNDLED_SCRIPT_DIR.is_absolute():
+        p = _BUNDLED_SCRIPT_DIR / 'task_runner.py'
     return p if p.is_file() else None
+
+
+@functools.lru_cache(maxsize=6)
+def _has_activity_api(source: bytes) -> bool:
+    # 任务页会轮询可用性。按实际源码缓存解析结果，内容更新后立即失效。
+    module = ast.parse(source.decode('utf-8-sig'))
+    versions = [node.value for node in module.body if isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == 'WB_ACTIVITY_API'
+                        for t in node.targets)]
+    return (len(versions) == 1 and isinstance(versions[0], ast.Constant)
+            and type(versions[0].value) is int and versions[0].value == 2)
+
+
+def _compatible(script: Path | None) -> bool:
+    """三件套必须都实现新活动保护。只检查版本声明，不导入或执行待选脚本。"""
+    if script is None or script.name != _TASK_SCRIPTS[0]:
+        return False
+    try:
+        for name in _TASK_SCRIPTS:
+            path = script.with_name(name)
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 << 20:
+                return False
+            if not _has_activity_api(path.read_bytes()):
+                return False
+    except (OSError, ValueError, SyntaxError, RecursionError):
+        return False
+    return True
 
 
 def _extract_dir() -> Path:
@@ -155,7 +192,7 @@ _IMAGE_ID_TTL_SECONDS = 5
 _image_id_cache: dict = {'at': 0.0, 'id': ''}
 
 
-def _cache_is_fresh() -> bool:
+def _cache_is_fresh(*, refresh: bool = False) -> bool:
     """提取出来的脚本是否还对应**当前**上游容器镜像。
 
     用镜像 ID 作指纹：上游更新（`docker compose up -d --build` 重建镜像）后 ID
@@ -164,12 +201,15 @@ def _cache_is_fresh() -> bool:
     """
     stamp = _extract_dir() / '.image-id'
     try:
-        return stamp.read_text(encoding='utf-8').strip() == _upstream_image_id()
-    except OSError:
+        if stamp.parent.is_symlink() or stamp.is_symlink() or not stamp.is_file():
+            return False
+        recorded = stamp.read_text(encoding='utf-8').strip()
+        return bool(recorded) and recorded == _upstream_image_id(refresh=refresh)
+    except (OSError, ValueError):
         return False
 
 
-def _upstream_image_id() -> str:
+def _upstream_image_id(*, refresh: bool = False) -> str:
     """上游容器的镜像 ID；取不到返回空串（视为「无法比较」，走重取）。
 
     这是**阻塞**调用（`docker inspect`，最多 15 秒），且被 `available()` 间接
@@ -185,7 +225,7 @@ def _upstream_image_id() -> str:
 
     now = time.time()
     cached_at, cached_id = _image_id_cache['at'], _image_id_cache['id']
-    if now - cached_at < _IMAGE_ID_TTL_SECONDS:
+    if not refresh and 0 <= now - cached_at < _IMAGE_ID_TTL_SECONDS:
         return cached_id
 
     value = ''
@@ -218,6 +258,11 @@ def extract_scripts(rep: logging.Logger | None = None) -> tuple[bool, str]:
     失败后 60 秒内不再重试（见 `_EXTRACT_COOLDOWN_SECONDS`）：调用方是轮询路径，
     没冷却会变成每 15 秒 fork 一次必然失败的 docker。
     """
+    with _extract_lock:
+        return _extract_scripts_locked(rep)
+
+
+def _extract_scripts_locked(rep: logging.Logger | None) -> tuple[bool, str]:
     import subprocess
 
     now = time.time()
@@ -226,41 +271,52 @@ def extract_scripts(rep: logging.Logger | None = None) -> tuple[bool, str]:
 
     container = config.WB2API_CONTAINER
     dest = _extract_dir()
+    extracted = dest / 'task_runner.py'
+    if _compatible(extracted) and _cache_is_fresh(refresh=True):
+        return True, str(extracted)
 
     def _fail(reason: str) -> tuple[bool, str]:
         _last_extract_failure.update({'at': time.time(), 'reason': reason})
         return False, reason
 
     try:
+        image = _upstream_image_id(refresh=True)
+        if not image:
+            return _fail('无法确认上游镜像版本，未使用本地脚本缓存')
+        if dest.is_symlink():
+            return _fail('任务脚本缓存目录不能是符号链接')
         dest.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
-            ['docker', 'cp', f'{container}:/app/scripts/.', str(dest)],
-            capture_output=True, text=True, timeout=60,
-        )
+        # 每次都提取到空目录，避免缺少某个依赖时误用上一版残留的同名文件。
+        with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+            incoming = Path(folder)
+            proc = subprocess.run(
+                ['docker', 'cp', f'{container}:/app/scripts/.', str(incoming)],
+                capture_output=True, text=True, timeout=60,
+            )
+            if proc.returncode != 0:
+                return _fail('从上游容器提取脚本失败，未使用旧缓存')
+            if not _compatible(incoming / 'task_runner.py'):
+                return _fail(_UPGRADE_REQUIRED)
+            if image != _upstream_image_id(refresh=True):
+                return _fail('提取期间上游镜像已变更，未使用该批脚本')
+            # 只安装校验过的文件。提交最后一步才写指纹，中断时不得命中旧缓存。
+            stamp = dest / '.image-id'
+            stamp.unlink(missing_ok=True)
+            for name in _TASK_SCRIPTS:
+                (incoming / name).replace(dest / name)
+            stamp.write_text(image, encoding='utf-8')
     except FileNotFoundError:
         return _fail('未找到 docker 命令，无法从上游容器提取脚本')
     except Exception as exc:  # noqa: BLE001
         return _fail(f'从上游容器提取脚本失败：{err_text(exc)}')
 
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or '').strip()
-        return _fail(f'从上游容器提取脚本失败（{container}）：{err}')
-
-    if not (dest / 'task_runner.py').is_file():
-        return _fail('提取后仍未找到 task_runner.py（容器内 /app/scripts/ 是否存在？）')
-
-    # 记指纹：写失败不影响本次可用（下次会重取，只是多花一次 docker cp）
-    try:
-        (dest / '.image-id').write_text(_upstream_image_id(), encoding='utf-8')
-    except OSError:
-        pass
     _last_extract_failure.update({'at': 0.0, 'reason': ''})
     if rep:
         rep.info('已从上游容器提取任务脚本到 %s', dest)
     return True, str(dest / 'task_runner.py')
 
 
-def _script_path() -> Path:
+def _script_path() -> Path | None:
     """定位 task_runner.py：宿主目录 → 镜像内置 → 容器提取。
 
     三条来源按「对用户的要求从少到多」排序：
@@ -277,18 +333,18 @@ def _script_path() -> Path:
     都要重来一次，迟早版本对不上（issue 里正是这么抱怨的）。
     """
     host = _host_script()
-    if host is not None:
+    if _compatible(host):
         return host
     bundled = _bundled_script()
-    if bundled is not None:
+    if _compatible(bundled):
         return bundled
+    if config.WB2API_MODE != 'docker':
+        return None
     extracted = _extract_dir() / 'task_runner.py'
-    if extracted.is_file() and _cache_is_fresh():
+    if _compatible(extracted) and _cache_is_fresh():
         return extracted
     ok, _ = extract_scripts()
-    if ok:
-        return extracted
-    return extracted  # 返回该路径，由 available() 给出可读的失败说明
+    return extracted if ok else None
 
 
 def _python() -> str:
@@ -316,17 +372,15 @@ def available(auth_dir: Path | str | None = None) -> tuple[bool, str]:
     调用请改用 `available_async()`，否则一次 docker 卡顿会冻住整个服务。
     """
     script = _script_path()
-    if not script.is_file():
+    if script is None or not script.is_file():
         return False, (
-            f'未找到上游任务脚本（{script}）。'
+            f'{_UPGRADE_REQUIRED}。'
             '该功能调用的是上游 workbuddy2api 自带的 scripts/task_runner.py。\n'
-            '下面三条来源按顺序自动尝试，任意一条成立即可用：\n'
-            '  · 镜像内置副本：新版管理端镜像自带 /app/upstream/scripts，'
-            '用官方镜像重建容器即可（不需要上游源码，也不需要 docker.sock）；\n'
-            '  · 上游源码目录：确认上游目录（WB_UPSTREAM_DIR）已挂载且版本较新，'
-            '可到「设置 → 系统更新」同步随包分发的上游源码；\n'
-            '  · 从上游容器提取：需要能访问 docker（挂载 /var/run/docker.sock，'
-            '且容器名与 WB2API_CONTAINER 一致），然后点「预览」重试。'
+            '请先确认上游目录（WB_UPSTREAM_DIR）里的配套脚本已更新，'
+            '也可到「设置 → 系统更新」同步随包分发的上游源码。\n'
+            '新版镜像和原生安装包均提供脚本副本。'
+            '只有 Docker 部署需要从容器提取时才需访问 docker.sock，'
+            '此时请确认容器名与 WB2API_CONTAINER 一致。'
         )
     auths = _auth_dir(auth_dir)
     if not auths.is_dir():
@@ -370,8 +424,7 @@ def status() -> dict:
     # 可用性按**这次/上次运行的账号目录**判断（多分组，issue #274）：
     # 非默认分组的目录不存在时，不能因为默认分组可用就显示「可执行」。
     snap['available'], snap['unavailable_reason'] = available(snap.get('auth_dir') or None)
-    snaps = db.get_setting('task_claim_schedule') or {}
-    snap['schedule'] = snaps if isinstance(snaps, dict) else {}
+    snap['schedule'] = get_schedule()
     return snap
 
 
@@ -389,19 +442,22 @@ def build_command(mode: str, target: str,
         if not accounts:
             raise ValueError('没有可执行的账号')
         for account in accounts:
-            if not (_ACCOUNT_RE.match(account or '')
-                    or _AUTH_FILE_RE.match(account or '')):
+            if not (_ACCOUNT_RE.fullmatch(account or '')
+                    or _AUTH_FILE_RE.fullmatch(account or '')):
                 raise ValueError(f'账号标识不合法：{account!r}')
         targets = list(accounts)
     else:
-        if not _ACCOUNT_RE.match(target or ''):
+        if not _ACCOUNT_RE.fullmatch(target or ''):
             raise ValueError('账号标识不合法（只允许 uid 前缀或 ALL）')
-        targets = [target]
+        targets = ['ALL' if target.upper() == 'ALL' else target]
     # `-u` 必须加：非交互（管道）时 Python 的 stdout 是**块缓冲**，攒满 8KB 才刷。
     # 脚本每行约 80 字节，于是一次全量要跑满约 100 行才会吐出第一批输出——
     # 用户看到的就是「点了做任务，卡半天没有任何输出，然后突然冒出一大段」
     # （线上实测）。加 -u 后每行实时可见，面板才真的能当进度看。
-    return [_python(), '-u', str(_script_path()), *targets, *_MODE_ARGS[mode],
+    script = _script_path()
+    if script is None:
+        raise ValueError(_UPGRADE_REQUIRED)
+    return [_python(), '-u', str(script), *targets, *_MODE_ARGS[mode],
             *(taskpacing.script_args() if mode in ('claim', 'full') else [])]
 
 
@@ -428,9 +484,9 @@ def _prepare(mode: str, target: str, auth_dir: Path | str | None = None,
     if _state['running']:
         return False, f'已有任务正在执行（{_state["mode"]} / {_state["target"]}），请等它结束'
     accounts: list[str] | None = None
-    if target == 'ALL' and exclude_skip_tasks:
+    if target.upper() == 'ALL' and exclude_skip_tasks:
         # 账号级「不参与定时任务」（issue #437）：上游脚本只会按名单逐个加载，
-        # 自己不认 skip_tasks。于是这里把过滤后的**文件名**显式传给它。
+        # 明确传入已过滤的文件名，脚本在请求前也会重读账号设置。
         #
         # 只有目录里确实有账号时才替换 ALL：空目录（测试/镜像未配账号）保持
         # 原来的行为，交给脚本自己报「无可用账号」，不改变既有错误路径。
@@ -474,16 +530,33 @@ def _launch(payload: dict, mode: str, target: str, loop) -> tuple[bool, str]:
     })
     _task = loop.create_task(_run(
         list(payload['argv']), mode, target,
-        str(payload.get('auth_dir') or ''), group,
+        str(payload.get('auth_dir') or ''), group, current=payload.get('current'),
     ))
     where = f'{group} / ' if group else ''
     return True, f'已开始执行（{where}{mode}）'
 
 
+async def _target_paused(auth_dir: Path | str | None, target: str) -> bool:
+    from . import accountrisk, wb2api
+    paused = await accountrisk.paused_targets(auth_dir)
+    if not paused:
+        return False
+    # 脚本将 all 的大小写变体都当成全量，Windows 文件前缀也不区分大小写。
+    prefix = target.casefold()
+    if prefix == 'all' or any(uid.casefold().startswith(prefix) for uid in paused):
+        return True
+    # 导入的文件名不一定与真实 uid 相同，脚本按文件名前缀加载。
+    rows = await asyncio.to_thread(wb2api.list_auth_accounts, _auth_dir(auth_dir))
+    return any(row.get('uid') in paused and
+               str(row.get('file') or '').casefold().startswith('workbuddy-' + prefix)
+               for row in rows)
+
+
 async def start_async(mode: str, target: str = 'ALL',
                       auth_dir: Path | str | None = None,
                       group_name: str = '',
-                      exclude_skip_tasks: bool = True) -> tuple[bool, str]:
+                      exclude_skip_tasks: bool = True, *,
+                      current: Callable[[], bool] | None = None) -> tuple[bool, str]:
     """启动一次执行（**不阻塞事件循环**的版本）。
 
     定时领奖循环与启动任务的 async 接口都走这里：把阻塞的准备丢进线程池，
@@ -491,14 +564,17 @@ async def start_async(mode: str, target: str = 'ALL',
 
     `auth_dir` / `group_name` 用于多分组（issue #274）：不传 = 默认分组。
     """
-    from . import accountrisk
-    paused = await accountrisk.paused_targets(auth_dir)
-    if paused and (target == 'ALL' or any(uid.startswith(target) for uid in paused)):
+    if await _target_paused(auth_dir, target):
         return False, '账号存在保护性暂停；请改选正常账号单独执行，或检查预警后手动恢复'
     ok, payload = await asyncio.to_thread(_prepare, mode, target, auth_dir, group_name,
                                           exclude_skip_tasks)
     if not ok:
         return False, payload  # type: ignore[return-value]
+    if current is not None:
+        if not current():
+            return False, '计划或分组已变更，未执行任务'
+        assert isinstance(payload, dict)
+        payload['current'] = current
     return _launch(payload, mode, target, asyncio.get_running_loop())  # type: ignore[arg-type]
 
 
@@ -522,21 +598,33 @@ def start(mode: str, target: str = 'ALL',
     return _launch(payload, mode, target, loop)  # type: ignore[arg-type]
 
 
-async def _run(argv: list[str], mode: str, target: str,
-               auth_dir: str = '', group: str = '') -> None:
-    """跑子进程并把输出累积到状态里（尾部保留）。"""
-    from . import accountrisk
-    paused = await accountrisk.paused_targets(auth_dir)
-    if paused and (target == 'ALL' or any(uid.startswith(target) for uid in paused)):
-        _state.update(running=False, finished_at=int(time.time()), exit_code=1,
-                      error='账号存在保护性暂停，未执行批量活动脚本')
-        return
+class _LaunchBlocked(ValueError):
+    """只携带可直接展示的、固定的任务拦截原因。"""
+
+
+def _launch_settings() -> tuple[Path, bool]:
+    """排队期间可能同步了上游或更换镜像，启动前重新核实。"""
+    script = _script_path()
+    if script is None:
+        raise _LaunchBlocked(_UPGRADE_REQUIRED)
+    if script == _extract_dir() / 'task_runner.py' and not _cache_is_fresh(refresh=True):
+        raise _LaunchBlocked('上游镜像已变更或无法确认，未运行已提取的任务脚本')
+    try:
+        proxy_required = bool(config.global_http_proxy() or
+                              (config.proxy_pool_config()['enabled'] and config.pool_routes()))
+    except Exception:
+        proxy_required = True
+    return script.absolute(), proxy_required
+
+
+def _script_env(auth_dir: str) -> dict:
     env = dict(os_environ())
     # 显式指定账号目录：脚本自身的回落顺序（WB2A_AUTHS > 仓库内 auths/ >
     # /root/...）不一定指向本面板管的那批文件，传错会「跑了个寂寞」还看不出来。
     # 多分组时这里是该分组的目录（issue #274），不是默认分组。
-    env['WB2A_AUTHS'] = auth_dir or str(config.AUTH_DIR)
-    env['WB2A_PROXY_CONFIG'] = str(config.UPSTREAM_CONFIG)
+    # 切换脚本来源会改变子进程的 cwd，分组相对路径必须先在面板侧固定。
+    env['WB2A_AUTHS'] = str(Path(auth_dir or config.AUTH_DIR).absolute())
+    env['WB2A_PROXY_CONFIG'] = str(config.UPSTREAM_CONFIG.absolute())
     # 与 argv 里的 `-u` 双保险：两者都是「不缓冲」的表达，任一被忽略时另一个兜住
     # （脚本将来若自己拉起子进程，环境变量也能继承下去）。
     env['PYTHONUNBUFFERED'] = '1'
@@ -548,53 +636,63 @@ async def _run(argv: list[str], mode: str, target: str,
     # PYTHONIOENCODING 作为双保险（即使环境里已被设置了别的值也覆盖掉）。
     env['PYTHONUTF8'] = '1'
     env['PYTHONIOENCODING'] = 'utf-8:replace'
-    # 上游目录作为 cwd：脚本以 __file__ 自定位，但仍按上游惯例从仓库根运行。
-    # 丢进线程池：`_script_path()` 在脚本缺失时会触发 docker 提取（阻塞），
-    # 而本函数跑在事件循环里。
-    script_path = await asyncio.to_thread(_script_path)
-    cwd = str(script_path.parent.parent)
+    return env
 
+
+async def _run(argv: list[str], mode: str, target: str,
+               auth_dir: str = '', group: str = '', *,
+               current: Callable[[], bool] | None = None) -> tuple[bool, str]:
+    """跑子进程并把输出累积到状态里（尾部保留）。"""
     proc = None
-    # A configured account gap can exceed the usual five-minute idle timeout.
-    idle_timeout = IDLE_TIMEOUT_SECONDS
-    if taskpacing.is_scheduled():
-        idle_timeout = max(idle_timeout, taskpacing.delay_bounds()[1] + 30)
     try:
+        env = _script_env(auth_dir)
+        # A configured account gap can exceed the usual five-minute idle timeout.
+        idle_timeout = IDLE_TIMEOUT_SECONDS
+        if taskpacing.is_scheduled():
+            idle_timeout = max(idle_timeout, taskpacing.delay_bounds()[1] + 30)
+        # 镜像检查可能阻塞。只使用最后一次核验通过的解释器入口和工作目录，
+        # 避免重新定位后仍然执行准备阶段 argv 中过期的脚本。
+        script, required = await asyncio.to_thread(_launch_settings)
+        env['WB_ACTIVITY_PROXY_REQUIRED'] = '1' if required else '0'
+        # 缓存目录可能留有旧依赖的字节码，读取本次校验的源码且不写新缓存。
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        env['PYTHONPYCACHEPREFIX'] = str(script.parent / f'.task-cache-{time.monotonic_ns()}')
+        if await _target_paused(auth_dir, target):
+            raise _LaunchBlocked('账号存在保护性暂停，未执行活动脚本')
+        if current is not None and not current():
+            raise _LaunchBlocked('计划或分组已变更，未执行任务')
         proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, env=env,
+            _python(), '-u', str(script), *argv[3:], cwd=str(script.parent.parent), env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             stdin=asyncio.subprocess.DEVNULL,
         )
-        # 按**空闲**判定卡死，而不是总时长（理由见 IDLE_TIMEOUT_SECONDS 注释）：
-        # 每读到一行就把「最后一次活动」往后推，静默超过阈值才判定卡死。
-        last_seen = time.time()
-        started = time.time()
+        # 空闲超时与总时长分别判断，避免持续有进展的任务被当成卡死。
+        last_seen = time.monotonic()
 
-        async def pump_with_deadline() -> None:
+        async def pump_and_wait() -> int:
             nonlocal last_seen
             while True:
                 try:
                     raw = await asyncio.wait_for(proc.stdout.readline(), timeout=5)
                 except asyncio.TimeoutError:
-                    idle = time.time() - last_seen
+                    idle = time.monotonic() - last_seen
                     if idle > idle_timeout:
                         raise _Stalled(idle)
-                    if time.time() - started > MAX_TOTAL_SECONDS:
-                        raise _Stalled(time.time() - started, total=True)
                     continue
                 if not raw:
-                    return
+                    return await proc.wait()
                 line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
                 if line:
                     _append(line)
-                    last_seen = time.time()
+                    last_seen = time.monotonic()
 
         try:
-            await pump_with_deadline()
-        except _Stalled as exc:
+            # 连续输出和提前关闭 stdout 的脚本也受总时长上限约束。
+            code = await asyncio.wait_for(pump_and_wait(), timeout=MAX_TOTAL_SECONDS)
+        except (_Stalled, asyncio.TimeoutError) as exc:
             _state['timed_out'] = True
-            if getattr(exc, 'total', False):
+            if isinstance(exc, asyncio.TimeoutError):
                 _append(f'!! 运行超过 {MAX_TOTAL_SECONDS // 3600} 小时上限，已终止')
             else:
                 _append(f'!! 已 {int(exc.args[0])}s 无输出，判定卡死并终止')
@@ -602,26 +700,60 @@ async def _run(argv: list[str], mode: str, target: str,
                 proc.kill()
             except ProcessLookupError:
                 pass
-        code = await proc.wait()
+            code = await asyncio.wait_for(proc.wait(), timeout=5)
         _state['exit_code'] = code
-    except FileNotFoundError as exc:
-        _state['error'] = f'无法启动脚本：{err_text(exc)}'
-        logger.warning('任务脚本启动失败: %s', exc)
+    except asyncio.CancelledError:
+        _state['error'] = '任务已停止'
+        raise
+    except _LaunchBlocked as exc:
+        _state.update(exit_code=1, error=str(exc))
+    except FileNotFoundError:
+        _state['error'] = '无法启动脚本，请检查解释器和脚本路径'
+        logger.warning('任务脚本启动失败，文件不存在')
     except Exception as exc:  # noqa: BLE001
-        _state['error'] = str(exc)[:300]
-        logger.warning('任务执行异常: %s', exc)
+        _state['error'] = '任务执行异常'
+        logger.warning('任务执行异常（%s）', type(exc).__name__)
     finally:
         if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
-            except ProcessLookupError:
-                pass
+            except OSError as exc:
+                logger.warning('终止任务脚本失败（%s）', type(exc).__name__)
         _state['finished_at'] = int(time.time())
-        # 先写历史再置 running=False：多分组串行执行时，下一组会在
-        # wait_idle() 看到 False 的瞬间立刻 _launch 并重置 _state ——
-        # 顺序反了会把上一组的历史记录写成本组的参数。
+        # 在下一组重置共享状态之前，先记录本组历史并返回本次任务自己的结果。
         _record_history(mode, target, group)
         _state['running'] = False
+    return _execution_result()
+
+
+def _execution_result() -> tuple[bool, str]:
+    """只允许明确的成功退出。失败时不向每日计划回显脚本输出或异常原文。"""
+    if _state['timed_out']:
+        return False, '执行超时'
+    if _state['error']:
+        return False, _state['error']
+    code = _state['exit_code']
+    if type(code) is not int:
+        return False, '未能确认任务结果'
+    return (True, '已完成') if code == 0 else (False, f'执行失败，退出码 {code}')
+
+
+class TaskStopped(Exception):
+    """管理员停止正在执行的任务时，后续分组也不应启动。"""
+
+
+async def wait_result() -> tuple[bool, str]:
+    """只等待刚启动的这次执行。下一组启动后也不会把它的结果算给上一组。"""
+    task = _task
+    if task is None or task.get_loop() is not asyncio.get_running_loop():
+        return False, '未能确认任务结果'
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        waiter = asyncio.current_task()
+        if waiter is not None and waiter.cancelling():
+            raise
+        raise TaskStopped from None
 
 
 class _Stalled(Exception):
@@ -644,16 +776,15 @@ def _record_history(mode: str, target: str, group: str = '') -> None:
     """
     if mode not in ('claim', 'full'):
         return
-    summary = _summarize()
+    ok, result = _execution_result()
+    summary = _summarize() if ok else result
     label = {'claim': '一键领奖', 'full': '一键做任务'}[mode]
-    level = 'ok'
-    if _state['error'] or _state['timed_out'] or (_state['exit_code'] not in (0, None)):
-        level = 'fail'
+    level = 'ok' if ok else 'fail'
     scope = f'{group}·{target}' if group else target
     try:
         db.add_task_logs([{
             'ts': _state['finished_at'] or int(time.time()),
-            'uid': '' if target == 'ALL' else target,
+            'uid': '' if target.upper() == 'ALL' else target,
             'kind': 'taskrun',
             'level': level,
             'credits': 0,
@@ -698,27 +829,28 @@ async def stop() -> bool:
     以前只 cancel 不 await，紧接着再点「开始」可能在新旧两个任务之间看到
     `running=False` 的瞬间，从而起出第二个子进程。
     """
-    global _task
-    if not _state['running'] or _task is None or _task.done():
+    task = _task
+    if not _state['running'] or task is None or task.done():
         return False
     _append('!! 已手动停止')
-    _task.cancel()
+    task.cancel()
     try:
-        await _task
+        await task
     except asyncio.CancelledError:
         pass
     except Exception:  # noqa: BLE001
         # 子进程失败已经在 _run 里记进状态；这里只等它收尾。
         pass
     # _run 的 finally 已把 running 置回 False；任务若在启动前就被取消，兜一次底。
-    _state['running'] = False
-    _state['finished_at'] = int(time.time())
+    if _task is task:
+        _state['running'] = False
+        _state['finished_at'] = int(time.time())
     return True
 
 
 async def wait_idle(poll_seconds: float = 1.0,
                     timeout_seconds: float | None = None) -> bool:
-    """等待当前执行结束（多分组定时任务串行执行时用，issue #274）。
+    """等待脚本空闲。需要确认任务成败的调用方应使用 wait_result。
 
     脚本一次只允许跑一个账号目录，所以定时计划必须「启动 → 等结束 → 下一组」。
     返回 True = 已空闲；False = 超时仍没结束（调用方如实记为失败）。
@@ -760,11 +892,10 @@ def get_schedule() -> dict:
     if not isinstance(raw, dict):
         raw = {}
     hours = raw.get('hours')
-    if not isinstance(hours, list):
-        hours = [10]
-    hours = sorted({int(h) for h in hours
-                    if isinstance(h, int) and not isinstance(h, bool) and 0 <= h <= 23})
-    return {'enabled': bool(raw.get('enabled')), 'hours': hours or [10]}
+    if (not isinstance(hours, list) or not hours
+            or any(type(h) is not int or not 0 <= h <= 23 for h in hours)):
+        return {'enabled': False, 'hours': [10]}
+    return {'enabled': raw.get('enabled') is True, 'hours': sorted(set(hours))}
 
 
 def set_schedule(enabled: bool, hours: list[int]) -> dict:
@@ -803,7 +934,8 @@ async def _claim_loop() -> None:
                             # 可能 fork docker（脚本缺失时），在事件循环里同步跑
                             # 会冻住整个服务连同对外网关。
                             with taskpacing.scheduled_execution():
-                                await start_async('claim', 'ALL')
+                                await start_async('claim', 'ALL',
+                                                  current=lambda saved=cfg: get_schedule() == saved)
         except Exception as exc:  # noqa: BLE001
             logger.warning('定时领奖检查失败: %s', exc)
         await asyncio.sleep(_CLAIM_TICK_SECONDS)

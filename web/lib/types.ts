@@ -120,7 +120,9 @@ export interface Account {
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
   /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
-  invalid_reason_code?: 'panel_disabled';
+  invalid_reason_code?: 'panel_disabled' | 'realm_unavailable';
+  /** 账号所属版本在上游关闭或不可路由，独立于手动停用和认证状态。 */
+  realm_unavailable?: boolean;
   /**
    * 积分查询或刷新令牌连续收到明确的认证拒绝（issue #490）。
    *

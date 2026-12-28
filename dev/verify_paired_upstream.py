@@ -130,6 +130,8 @@ def verify(path: Path, asset: Path | None = None) -> None:
                      ['test', '-count=1', '-timeout=180s', './...'], ['vet', './...']):
             print('go', *args, flush=True)
             subprocess.run(['go', *args], cwd=packed, env=env, check=True)
+        subprocess.run([sys.executable, '-I', '-B', str(DEV / 'verify_refresh_lock.py'), str(packed)],
+                       env=env, check=True, timeout=120)
         scripts = packed / 'scripts'
         if not any(scripts.glob('test_*.py')):
             raise ValueError('找不到上游脚本测试')

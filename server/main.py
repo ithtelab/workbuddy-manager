@@ -194,7 +194,7 @@ def _warn_if_exposed() -> None:
 
 app = FastAPI(
     title='WorkBuddy Manager',
-    version='2.14.1',
+    version='2.15.0',
     lifespan=lifespan,
     # 生产环境默认关闭交互式文档与 OpenAPI 描述：
     # 它们会把管理接口全貌（路径、参数、结构）暴露给任何未认证访问者，
@@ -667,6 +667,10 @@ async def cache_headers(request: Request, call_next):
     elif path.startswith(('/api/', '/healthz')) or _is_gateway_path(path):
         response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
         response.headers['Pragma'] = 'no-cache'
+        # Nginx 仍可能缓冲禁止缓存的响应。只对实际的 SSE 关闭缓冲，
+        # 流式请求也可能收到 JSON 错误，文件下载同样使用 StreamingResponse。
+        if response.headers.get('content-type', '').partition(';')[0].strip().lower() == 'text/event-stream':
+            response.headers['X-Accel-Buffering'] = 'no'
     elif path.startswith('/favicon/') or path.endswith(('.png', '.ico', '.svg', '.woff2', '.webmanifest')):
         # 图标 / 字体等静态资源，内容基本不变，缓存一天
         response.headers['Cache-Control'] = 'public, max-age=86400'

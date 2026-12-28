@@ -15,7 +15,7 @@ import httpx
 
 from server import config, db, security, upstreamsvc
 from server.routers import accounts
-from server.services import creditqueue as queue, credits, taskrun, tencent, updater, wb2api
+from server.services import creditqueue as queue, credits, realm, taskrun, tencent, updater, wb2api
 
 
 class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
@@ -345,6 +345,116 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
             (realm + '1', True, g['base_url'], g['api_key'])
             for g in (self.default, other) for realm in ('cn', 'global')])
         self.assertEqual([g['managed'] for g in queue.status()['groups']], [2, 2, 0, 0])
+
+    async def test_unavailable_or_conflicting_realms_do_not_consume_cn_slots(self):
+        self.save(slots=1)
+        self.account('cn1', 100)
+        self.account('cn2', 300)
+        self.account('global', 900, realm='global')['realm'] = 'cn'
+        self.account('legacy', 900).pop('realm')
+        self.account('conflict', 900, realm='global')['realm'] = 'cn'
+        self.account('wrong-domain', 900)
+        self.account('mixed-domains', 900)
+        self.account('upstream-blocked', 900, realm_unavailable=True)
+        # 旧版上游可能统一回报 cn，或省略版本。以原始凭证为准。
+        base = Path(self.default['auth_dir'])
+        for uid in ('legacy', 'conflict', 'wrong-domain', 'mixed-domains'):
+            file = base / f'workbuddy-{uid}.json'
+            raw = json.loads(file.read_text('utf-8'))
+            if uid == 'conflict':
+                raw['realm'] = 'cn'
+            elif uid == 'mixed-domains':
+                raw['domain'] = 'eu.workbuddy.ai'
+                raw['auth']['domain'] = 'codebuddy.cn'
+            else:
+                raw['auth']['domain'] = 'eu.workbuddy.ai'
+                if uid == 'legacy':
+                    raw['auth'].pop('realm')
+            file.write_text(json.dumps(raw), encoding='utf-8')
+        with mock.patch.object(realm, 'global_enabled', return_value=False):
+            result = await self.run_once()
+        self.assertEqual(result['last_round']['reason'], '')
+        self.assertEqual(result['last_round']['active'], 1)
+        self.assertEqual(self.queries, ['cn1', 'cn2'])
+        self.assertEqual([w[:2] for w in self.writes], [('cn1', True)])
+
+    async def test_reopening_global_preserves_manual_protection_and_standby(self):
+        self.save(slots=1)
+        a = self.account('a', 1, realm='global')
+        b = self.account('b', 150, realm='global')
+        self.account('c', 300, realm='global')
+        await self.run_once()
+        a.update(manual_disabled=False, manual_reason='')
+        queue.note_manual_change(self.default, 'a', False)
+        self.queries.clear()
+        self.writes.clear()
+        # 关闭国际版后，不能把此时池中同 uid 的国内版状态当成管理员的启停操作。
+        saved = deepcopy((a, b))
+        a.update(realm='cn', manual_disabled=True, manual_reason='manual')
+        b.update(realm='cn', manual_disabled=False, manual_reason='')
+        with mock.patch.object(realm, 'global_enabled', return_value=False):
+            result = await self.run_once()
+        self.assertEqual(result['last_round']['reason'], '')
+        self.assertEqual(result['last_round']['active'], 0)
+        self.assertEqual((result['exempt'], result['managed']), (1, 1))
+        self.assertFalse(self.queries)
+        self.assertFalse(self.writes)
+        a.update(saved[0])
+        b.update(saved[1])
+        result = await self.run_once()
+        self.assertEqual((result['exempt'], result['managed']), (1, 1))
+        self.assertEqual(self.queries, ['a', 'c'])
+        self.assertFalse(self.writes)
+
+    async def test_disabled_global_cannot_be_restored_until_routable_again(self):
+        a = self.account('a', 1, realm='global')
+        self.account('b', 300, realm='global')
+        await self.run_once()
+        self.save(enabled=False)
+        self.writes.clear()
+        with mock.patch.object(realm, 'global_enabled', return_value=False):
+            result = await self.run_once(restore=True)
+        self.assertEqual(result['last_round']['reason'], '')
+        self.assertEqual(result['managed'], 1)
+        self.assertTrue(a['manual_disabled'])
+        self.assertFalse(self.writes)
+        self.assertEqual((await self.run_once(restore=True))['managed'], 0)
+        self.assertEqual([w[:2] for w in self.writes], [('a', False)])
+
+    async def test_recheck_native_realm_after_listing_before_balance_query(self):
+        self.account('a', 1)
+        self.account('b', 300)
+        file = Path(self.default['auth_dir']) / 'workbuddy-a.json'
+
+        def switched(**kwargs):
+            raw = json.loads(file.read_text('utf-8'))
+            raw['auth']['realm'] = 'global'
+            file.write_text(json.dumps(raw), encoding='utf-8')
+            return self.get_status(**kwargs)
+
+        wb2api.get_status.side_effect = switched
+        with mock.patch.object(realm, 'global_enabled', return_value=False):
+            result = await self.run_once()
+        self.assertEqual(result['last_round']['reason'], 'changed')
+        self.assertIsNone(result['last_round']['active'])
+        self.assertNotIn('a', self.queries)
+        self.assertFalse(self.writes)
+
+    async def test_global_disabled_between_query_and_write_invalidates_decision(self):
+        self.account('a', 1, realm='global')
+        self.account('b', 300, realm='global')
+        with mock.patch.object(realm, 'global_enabled', return_value=True) as enabled:
+            def switched(**kwargs):
+                if self.queries:
+                    enabled.return_value = False
+                return self.get_status(**kwargs)
+
+            wb2api.get_status.side_effect = switched
+            result = await self.run_once()
+        self.assertEqual(self.queries, ['a', 'b'])
+        self.assertEqual(result['last_round']['reason'], 'changed')
+        self.assertEqual(result['managed'], 0)
+        self.assertFalse(self.writes)
 
     async def test_scope_change_never_restores_to_another_upstream(self):
         self.account('a', 1)
@@ -784,10 +894,10 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         result = await self.run_once()
         self.assertEqual(result['last_round']['unknown'], len(responses))
         self.assertEqual([w[:2] for w in self.writes], [('free', True)])
-        # 普通余额显示沿用原本的兼容逻辑。
+        # 普通展示也不能将未知套餐当成明确的零余额。
         ok, amount, *_ = await parse({'uid': '0', 'access_token': 'fake-token', 'realm': 'cn'})
-        self.assertTrue(ok)
-        self.assertEqual(amount, 0)
+        self.assertFalse(ok)
+        self.assertIsNone(amount)
 
     async def test_explicit_rejection_drops_only_new_intent_while_ambiguous_errors_keep_it(self):
         self.account('a', 0)

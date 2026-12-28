@@ -464,6 +464,11 @@ _MESSAGE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 _MESSAGE_EXACT = {
     'checkin ok code=0': '签到成功',
     'keepalive ok': '令牌保活成功',
+    'skip (buddy setup required)': '请在官方服务确认协议并完成领养后再开启旅行',
+    'skip (travel unavailable)': '旅行未开放或目的地不可用',
+    'skip (travel status unconfirmed)': '无法确认旅行状态，已跳过',
+    'skip (travel request paused)': '上游限制了旅行请求，已暂停',
+    'skip (travel result unconfirmed)': '未能确认本次旅行操作结果，请在官方服务核实',
     'buddy-info': '获取 Buddy 信息失败',
     'agreement': '签署协议失败',
     'adopt': '领养失败',

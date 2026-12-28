@@ -30,6 +30,9 @@ const RULES: ResultRule[] = [
   [/^执行成功（([\s\S]+)）$/, (m) => tStatic('tasks.runResultOk', {script: m[1]})],
   [/^执行失败（([\s\S]+)）$/, (m) => tStatic('tasks.runResultFail', {msg: m[1]})],
 
+  // 保留旧版领养奖励的历史记录及其实际积分数。
+  [/^领养成功：获得 (\d+) 积分$/, (m) => tStatic('tasks.travelAdoptionReward', {n: m[1]})],
+
   // ── 计划阶段跳过：理由来自上游，是数据，原样保留 ──────────────────
   [/^计划任务未执行[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.runScheduledSkip', {reason: m[1]})],
 

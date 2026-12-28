@@ -1,6 +1,6 @@
 'use client';
 
-import {useMemo, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {CheckCheck, Loader2, ScanSearch, TriangleAlert, X} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import {
@@ -74,7 +74,7 @@ export function ModelProbeDialog({
   onFinished?: () => void;
 }) {
   const {t} = useI18n();
-  const [pickedAccounts, setPickedAccounts] = useState<string[]>(
+  const [selection, setPickedAccounts] = useState<string[]>(
     () => accounts.map((a) => a.file),
   );
   const [pickedModels, setPickedModels] = useState<string[]>([]);
@@ -89,6 +89,13 @@ export function ModelProbeDialog({
   const catalog = useAsyncAll({catalog: () => modelApi.catalog(realm)}, [realm]);
   const models = catalog.values.catalog?.models ?? [];
   const modelName = (id: string) => models.find((m) => m.id === id)?.name || id;
+
+  // 弹窗打开时上游版本可能被关闭。只提交仍在父页可探测名单里的账号。
+  const current = useMemo(() => new Set(accounts.map((a) => a.file)), [accounts]);
+  const pickedAccounts = selection.filter((file) => current.has(file));
+  const allowedFiles = useRef(current);
+  useEffect(() => { allowedFiles.current = current; }, [current]);
+  useEffect(() => () => { stopRequested.current = true; }, []);
 
   const combos = pickedAccounts.length * pickedModels.length;
   const batches = planProbeBatches(pickedAccounts, pickedModels);
@@ -124,7 +131,9 @@ export function ModelProbeDialog({
     try {
       for (const batch of batches) {
         if (stopRequested.current) break;
-        const r = await accountApi.probeModels(batch.accounts, batch.models, upstreamId);
+        const files = batch.accounts.filter((file) => allowedFiles.current.has(file));
+        if (!files.length) continue;
+        const r = await accountApi.probeModels(files, batch.models, upstreamId);
         merged.results.push(...r.results);
         merged.requests += r.requests;
         for (const status of STATUS_ORDER) merged.summary[status] += r.summary[status] ?? 0;

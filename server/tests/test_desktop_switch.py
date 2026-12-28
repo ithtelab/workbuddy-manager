@@ -739,16 +739,28 @@ class DesktopSwitchApiTest(unittest.TestCase):
         self.assertTrue((self.desktop_dir / 'workbuddy-desktop-ai.info').exists())
 
     def test_flat_and_nested_account_global_product(self) -> None:
-        nested = _account()
+        nested = _account('global')
         nested['realm'] = 'global'
         flat = {**nested['account'], **nested['auth'], 'realm': 'global'}
-        for raw in (flat, nested):
+        old = _account('global')
+        old['realm'] = old['auth'].pop('realm')
+        for raw in (flat, nested, old):
             (self.auth_dir / 'workbuddy-flat.json').write_text(json.dumps(raw), encoding='utf8')
             resp = self.client.post('/api/accounts/workbuddy-flat.json/switch-desktop', json={})
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertEqual(resp.json()['product'], 'global')
         self.assertTrue((self.desktop_dir / 'workbuddy-desktop-ai.info').is_file())
         self.assertFalse((self.desktop_dir / 'workbuddy-desktop.info').exists())
+
+    def test_conflicting_realm_does_not_write_either_desktop_session(self) -> None:
+        for edition, conflicting in [('cn', 'global'), ('global', 'cn')]:
+            data = dict(_account(edition), realm=conflicting)
+            (self.auth_dir / 'workbuddy-conflict.json').write_text(json.dumps(data), encoding='utf8')
+            resp = self.client.post('/api/accounts/workbuddy-conflict.json/switch-desktop', json={})
+            self.assertEqual(resp.status_code, 400)
+            self.assertNotIn('a.b.c', resp.text)
+            self.assertFalse((self.desktop_dir / 'workbuddy-desktop-ai.info').exists())
+            self.assertFalse((self.desktop_dir / 'workbuddy-desktop.info').exists())
 
     def test_restore_conflict_retains_backup_and_current_session(self) -> None:
         def route(uid: str) -> str:

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .. import config
 from . import accountcache, credits as creditsvc, tencent, updater, wb2api
-from .realm import GLOBAL, realm_of
+from .realm import CN, GLOBAL, routable_realm
 
 logger = logging.getLogger(__name__)
 
@@ -37,13 +37,14 @@ def auth_dict_from_raw(
     """从落盘的账号 JSON 构造 `tencent.*` / `creditsvc.get_credits` 所需的 auth dict。"""
     acct = raw.get('account', raw) or {}
     auth = raw.get('auth', raw) or {}
-    expires_at = wb2api.account_expiry(auth.get('expiresAt'))
+    expires_at = wb2api.account_expiry(auth.get('expiresAt') or raw.get('expiresAt') or raw.get('expires_at'))
     out: dict = {
-        'access_token': str(auth.get('accessToken') or ''),
-        'uid': str(acct.get('uid') or ''),
+        **({'_stored_realm': None} if routable_realm(raw) is None else {}),
+        'access_token': str(auth.get('accessToken') or raw.get('accessToken') or raw.get('access_token') or ''),
+        'uid': str(acct.get('uid') or raw.get('uid') or ''),
         'nickname': str(acct.get('nickname') or ''),
-        'enterprise_id': str(acct.get('enterpriseId') or ''),
-        'domain': str(auth.get('domain') or ''),
+        'enterprise_id': str(acct.get('enterpriseId') or raw.get('enterpriseId') or raw.get('enterprise_id') or ''),
+        'domain': str(auth.get('domain') or raw.get('domain') or ''),
         'realm': raw.get('realm') or auth.get('realm'),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
@@ -91,19 +92,20 @@ async def init_account(
     """初始化单个国际版账号，成功后按需清理 14017 冷却并刷新实时积分。"""
     uid = str(auth.get('uid') or '')
     nickname = str(auth.get('nickname') or '')
-    if realm_of(auth) != GLOBAL:
+    edition = routable_realm(auth)
+    if edition != GLOBAL:
         return {
-            'ok': True,
+            'ok': edition == CN,
             'skipped': True,
             'uid': uid,
-            'registered': True,
+            'registered': edition == CN,
             'trial_claimed': False,
             'region': '',
             'region_source': '',
             'activated': False,
             'cooling_cleared': False,
             'credits': None,
-            'message': '国内版账号无需国际版初始化',
+            'message': '国内版账号无需国际版初始化' if edition == CN else '账号版本不可用，请检查版本设置',
         }
 
     res = await init_stored_account(auth, uid, region=region, auto_detect=auto_detect)
@@ -157,7 +159,7 @@ async def init_accounts(
 
     candidates: list[dict] = []
     for acc in accounts:
-        if acc.get('realm') != GLOBAL:
+        if acc.get('realm') != GLOBAL or acc.get('realm_unavailable') or routable_realm(acc) is None:
             continue
         if acc.get('disabled_by_panel') or acc.get('invalid_reason') or acc.get('is_expired'):
             continue

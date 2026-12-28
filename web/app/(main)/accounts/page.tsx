@@ -64,6 +64,7 @@ import {
   withCreditStatus,
   isAccountBanned,
   isLongIdle,
+  isRealmUnavailable,
   needsRelogin,
   disabledReasonText,
   isDegraded,
@@ -97,6 +98,8 @@ import {AddAccountDialog, type ReloginTarget} from '@/components/common/accounts
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountInviteButton} from '@/components/common/accounts/AccountInviteButton';
+import {CheckinStatusButton} from '@/components/common/accounts/CheckinStatusButton';
+import {OfficialUsageButton} from '@/components/common/accounts/OfficialUsageButton';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
 import {AccountCreditReserveDialog} from '@/components/common/accounts/AccountCreditReserveDialog';
@@ -262,6 +265,8 @@ export default function AccountsPage() {
     creditsGeneration.current += 1;
     setReserveTarget(null);
     setLogin(null);
+    setProbeOpen(false);
+    setTaskTarget(null);
     selectGroup(id);
   }
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
@@ -372,6 +377,8 @@ export default function AccountsPage() {
 
   /** 分组清单没取到 → 切换条上只剩「默认分组」，看着像没有别的分组 */
   const groupsFailed = 'groups' in groupList.errors;
+  const canViewGroupUsage = isAdmin && groupInfo?.manageable === true &&
+    (groupId === null || (!groupsFailed && groups.some(group => group.id === groupId && group.enabled)));
 
   /**
    * 刷新：三份数据各刷各的。
@@ -620,6 +627,12 @@ export default function AccountsPage() {
     () => merged.filter((a) => (a.realm ?? 'cn') === realm),
     [merged, realm],
   );
+  const routable = useMemo(() => visible.filter((a) => !isRealmUnavailable(a)), [visible]);
+  useEffect(() => {
+    if (taskTarget && merged.some((a) => a.file === taskTarget.file && isRealmUnavailable(a))) {
+      setTaskTarget(null);
+    }
+  }, [merged, taskTarget]);
 
   /**
    * 各状态组（外加「全部」）的条数，给筛选按钮上的数字。
@@ -682,7 +695,9 @@ export default function AccountsPage() {
     () => visible.filter((a) => selectedUids.has(a.uid)),
     [visible, selectedUids],
   );
-  const batchEnableBlocked = selectedAccounts.some((a) => isAccountBanned(a) || sessionInvalid(a));
+  const batchEnableBlocked = selectedAccounts.some((a) => isRealmUnavailable(a))
+    ? 'accounts.realmUnavailableTitle'
+    : selectedAccounts.some((a) => isAccountBanned(a) || sessionInvalid(a)) ? 'accounts.batchEnableBlocked' : null;
   /** 当前筛选结果里已选中的数量——决定「选择全部筛选结果」按钮是否还需要出现。 */
   const selectedFilteredCount = useMemo(
     () => filtered.filter((a) => selectedUids.has(a.uid)).length,
@@ -1148,10 +1163,11 @@ export default function AccountsPage() {
         </Badge>
       );
     }
-    if (tier === 'creditRestricted') {
+    if (tier === 'creditRestricted' || tier === 'realmUnavailable') {
+      const title = availabilityTitleKey(tier, a);
       return (
         <Badge variant="outline" className="max-w-full whitespace-normal rounded-full text-amber-600 dark:text-amber-400"
-          title={t('accounts.creditRestrictedTitle')}>
+          title={title ? t(title) : undefined}>
           {label}
         </Badge>
       );
@@ -1334,15 +1350,24 @@ export default function AccountsPage() {
     if (sessionInvalid(a)) return <span className="text-xs text-muted-foreground">—</span>;
     const live = liveCredits[a.uid];
     const value = accountBalance(a, liveCredits);
+    const usage = canViewGroupUsage && a.file && (
+      <OfficialUsageButton
+        key={JSON.stringify([groupId, a.file, a.uid, a.realm, a.issued_at, a.expires_at])}
+        account={a}
+        upstreamId={groupId}
+        disabled={busyFile === a.file}
+      />
+    );
     if (value === null || value === undefined) {
       return (
-        <span className="text-xs text-muted-foreground" title={t('accounts.creditsNoneTitle')}>
-          —
+        <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+          <span title={t('accounts.creditsNoneTitle')}>—</span>
+          {usage}
         </span>
       );
     }
     const meta = creditsMeta[a.uid];
-    const fromSnapshot = live === undefined;
+    const fromSnapshot = isRealmUnavailable(a) || live === undefined;
     const tone = fromSnapshot
       ? 'text-muted-foreground'
       : value <= 0
@@ -1382,6 +1407,7 @@ export default function AccountsPage() {
               </span>
             ))
           )}
+          {usage}
         </span>
         <CreditCountdown expiries={fromSnapshot ? undefined : meta?.expiries} />
       </span>
@@ -1511,9 +1537,10 @@ export default function AccountsPage() {
   function renderActions(a: Account) {
     const busy = busyFile === a.file;
     // 单签不要求重新启用转发，仍检查系统禁用、会话失效与保护暂停。
+    const unavailable = isRealmUnavailable(a);
     const checkinAllowed = canCheckin(a, 'single');
     // 活动任务仍是国内版专属；不能跟着签到一起对国际版放开。
-    const canRunTasks = (a.realm ?? 'cn') === 'cn';
+    const canRunTasks = !unavailable && (a.realm ?? 'cn') === 'cn';
     // 今天已经签过：按钮转为「已签到」并禁用。
     // 为什么要在界面上拦：腾讯对重复签到回 10001（幂等成功），所以点下去「看着
     // 也能成功」——但每次都真打一次 RPC，还会在签到记录里堆一串「今日已签到」，
@@ -1542,9 +1569,10 @@ export default function AccountsPage() {
     const invalid = sessionInvalid(a);
     const protectedHold = restricted || invalid;
     const stopped = off || (autoDisabled && !protectedHold);
-    const blockedEnable = stopped && protectedHold;
+    const blockedEnable = stopped && (protectedHold || unavailable);
     const toggleHint = blockedEnable
-      ? restricted ? disabledHint(a) : t(availabilityTitleKey('needsRelogin', a) ?? 'accounts.badgeNeedsReloginTitle')
+      ? unavailable ? t('accounts.realmUnavailableTitle')
+        : restricted ? disabledHint(a) : t(availabilityTitleKey('needsRelogin', a) ?? 'accounts.badgeNeedsReloginTitle')
       : stopped ? t('accounts.enableTitle') : t(protectedHold ? 'accounts.manualStopTitle' : 'accounts.disableTitle');
     const hasClearableState =
       a.cooling === true ||
@@ -1610,7 +1638,7 @@ export default function AccountsPage() {
             }
           />
         </Button>
-        {a.checkin_supported !== false && (
+        {!unavailable && a.checkin_supported !== false && (
           <Button
             variant="ghost"
             size="icon"
@@ -1629,6 +1657,14 @@ export default function AccountsPage() {
             {checkinDone ? <Check className="h-3.5 w-3.5" /> : <Gift className="h-3.5 w-3.5" />}
           </Button>
         )}
+        {!unavailable && a.checkin_supported !== false && a.file && (
+          <CheckinStatusButton
+            key={JSON.stringify([groupId, a.file, a.uid])}
+            account={a}
+            upstreamId={groupId}
+            disabled={busy || checkinAllBusy}
+          />
+        )}
         {/* 活动任务（单账号）：与「任务」页的一键执行是同一套（调用上游
             task_runner.py），区别是只对这一个账号跑 —— 池子里某个号想单独
             补一轮任务时，不必把全部账号再跑一遍。国际版不适用 CN 任务中心
@@ -1646,7 +1682,7 @@ export default function AccountsPage() {
             <Sparkles className="h-3.5 w-3.5" />
           </Button>
         )}
-        {(!off || viaBit) && (
+        {!unavailable && (!off || viaBit) && (
           <>
             <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md" title={t('accounts.test')} disabled={busy}
               onClick={() => run(a.file, () => accountApi.test(a.file, groupId),
@@ -1667,7 +1703,7 @@ export default function AccountsPage() {
             </Button>
           </>
         )}
-        {!paused && !protectedHold && hasClearableState && (
+        {!unavailable && !paused && !protectedHold && hasClearableState && (
           <ConfirmDialog
             title={t('accounts.forceClearCoolingTitle')}
             description={t('accounts.forceClearCoolingDesc')}
@@ -1692,7 +1728,7 @@ export default function AccountsPage() {
             }
           />
         )}
-        {!paused && (
+        {!unavailable && !paused && (
           <Button
             variant="ghost"
             size="icon"
@@ -1722,7 +1758,7 @@ export default function AccountsPage() {
             <FolderInput className="h-3.5 w-3.5" />
           </Button>
         )}
-        {off && a.uid && !restricted && !creditQueryRestricted(a) && (invalid || paused || a.is_expired) && (
+        {!unavailable && off && a.uid && !restricted && !creditQueryRestricted(a) && (invalid || paused || a.is_expired) && (
           <Button
             variant="ghost"
             size="icon"
@@ -1913,7 +1949,7 @@ export default function AccountsPage() {
                 variant="outline"
                 className="rounded-full"
                 onClick={() => void refreshCredits(true)}
-                disabled={creditsBusy || !visible.length}
+                disabled={creditsBusy || !routable.length}
                 title={t('accounts.refreshCreditsTitle')}
               >
                 <Coins className={creditsBusy ? 'animate-pulse' : ''} />
@@ -1930,7 +1966,7 @@ export default function AccountsPage() {
                 variant="outline"
                 className="rounded-full"
                 onClick={refreshAllTokens}
-                disabled={refreshTokensBusy || !visible.length}
+                disabled={refreshTokensBusy || !routable.length}
                 title={t('accounts.refreshTokensTitle')}
               >
                 <RefreshCw className={refreshTokensBusy ? 'animate-spin' : ''} />
@@ -1944,7 +1980,7 @@ export default function AccountsPage() {
                 variant="outline"
                 className="rounded-full"
                 onClick={() => setProbeOpen(true)}
-                disabled={!visible.length}
+                disabled={!routable.length}
                 title={t('accounts.probeTitle')}
               >
                 <ScanSearch />
@@ -2122,11 +2158,13 @@ export default function AccountsPage() {
       {creditsFailed && (
         <LoadError
           message={t('accounts.creditsAutoFailed')}
-          onRetry={creditsBusy ? undefined : () => void refreshCredits(false)}
+          onRetry={creditsBusy || !routable.length ? undefined : () => void refreshCredits(false)}
         />
       )}
 
-      <SingleAccountSummary upstream={upstream} realm={realm} expected={localSingle} />
+      {(!visible.length || routable.length > 0) && (
+        <SingleAccountSummary upstream={upstream} realm={realm} expected={localSingle} />
+      )}
 
       {/* 账号池：首屏还没取到就渲染骨架，取不到就给错误态 + 重试。
           ⚠️ 判据是「有没有数据」而不是「请求在不在飞」（见 lib/async-state 的
@@ -2251,8 +2289,8 @@ export default function AccountsPage() {
             size="sm"
             className="h-7 rounded-full text-xs"
             onClick={() => void runBatchDisabled(false)}
-            disabled={batchBusy || batchEnableBlocked}
-            title={t(batchEnableBlocked ? 'accounts.batchEnableBlocked' : 'accounts.batchEnableTitle')}
+            disabled={batchBusy || !!batchEnableBlocked}
+            title={t(batchEnableBlocked ?? 'accounts.batchEnableTitle')}
           >
             <Play className="h-3.5 w-3.5" />
             {t('accounts.batchEnable')}
@@ -2285,7 +2323,7 @@ export default function AccountsPage() {
             {t('accounts.batchClear')}
           </Button>
           {batchEnableBlocked && (
-            <span className="text-xs text-muted-foreground">{t('accounts.batchEnableBlocked')}</span>
+            <span className="text-xs text-muted-foreground">{t(batchEnableBlocked)}</span>
           )}
         </section>
       )}
@@ -2341,13 +2379,16 @@ export default function AccountsPage() {
               </div>
 
               {/* 移动端没有悬停提示，直接显示恢复办法。 */}
-              {(availabilityOf(a) === 'disabled' || isAccountBanned(a)) && (
+              {isRealmUnavailable(a) && (
+                <p className="text-xs leading-5 text-muted-foreground">{t('accounts.realmUnavailableTitle')}</p>
+              )}
+              {!isRealmUnavailable(a) && (availabilityOf(a) === 'disabled' || isAccountBanned(a)) && (
                 <div className="break-words text-xs leading-5 text-destructive">
                   {a.disabled_reason && <span>{t('accounts.disabledReason', {reason: disabledReasonText(a)})} </span>}
                   <span className="text-muted-foreground">{disabledHint(a)}</span>
                 </div>
               )}
-              {creditQueryRestricted(a) && !isAccountBanned(a) && (
+              {!isRealmUnavailable(a) && creditQueryRestricted(a) && !isAccountBanned(a) && (
                 <p className="text-xs leading-5 text-muted-foreground">{t('accounts.creditRestrictedTitle')}</p>
               )}
               {sessionInvalid(a) && (
@@ -2643,7 +2684,7 @@ export default function AccountsPage() {
         <ModelProbeDialog
           open={probeOpen}
           onOpenChange={setProbeOpen}
-          accounts={visible}
+          accounts={routable}
           upstreamId={groupId}
           realm={realm}
           onFinished={reloadAll}

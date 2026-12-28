@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .. import config, db
-from . import accountcache, realm, tencent
+from . import accountcache, realm, tencent, upstreamerrors
 
 # 同一 UID 可在不同分组使用个人和企业账单。凭证变化仅清除本目录的余额。
 # 到期列表跟着积分一起缓存：两者出自同一次账单请求，分开放会出现「余额是刚查的、
@@ -42,6 +42,7 @@ class _CacheEntry(NamedTuple):
     owner: str
     # 仅驻留进程内。上游自行换发凭证后，同一账单也不能命中旧会话的余额。
     credential: bytes
+    version: realm.Realm
 
 
 _cache: dict[str, dict[str, _CacheEntry]] = {}
@@ -99,21 +100,33 @@ def session_scope(auth_dir: str | Path | None = None) -> str:
     return hashlib.sha256(os.fsencode(os.path.normcase(path))).hexdigest()
 
 
+def _billing_realm(auth: dict) -> realm.Realm | None:
+    return None if auth.get('realm_unavailable') else realm.routable_realm(auth)
+
+
 def _billing_scope(auth: dict, auth_dir: str | Path | None = None) -> str:
     """只用账单身份和目录做来源标记，不将凭据或宿主机路径写入设置表。"""
     directory = auth_dir or auth.get('_risk_auth_dir') or config.AUTH_DIR
     domain = str(auth.get('domain') or '').strip()
-    stored = realm.resolve_realm(auth.get('_stored_realm') or auth.get('realm'), domain)
-    version = realm.realm_of(auth)
+    # 路由开关只决定当前能否查询，不改变已登记的版本和账单归属。
+    version = realm.stored_realm(auth)
+    stored = auth.get('_stored_realm', version)
     source = (str(Path(directory)), stored, version, realm.billing_base(version), domain,
               str(auth.get('enterprise_id') or '').strip())
     return hashlib.sha256(json.dumps(source).encode()).hexdigest()
 
 
+def _cached_item(uid: str, scope: str | None) -> _CacheEntry | None:
+    item = _cache.get(uid, {}).get(scope or _billing_scope({}))
+    if item and item.version == realm.GLOBAL and not realm.global_enabled():
+        return None
+    return item
+
+
 def cached_credits(uid: str, *, scope: str | None = None,
                    credential: bytes | None = None) -> tuple[bool, int | float | None, str, list[dict]] | None:
     """命中未过期的缓存则返回，否则 None。"""
-    item = _cache.get(uid, {}).get(scope or _billing_scope({}))
+    item = _cached_item(uid, scope)
     if not item or (credential is not None and item.credential != credential):
         return None
     if not 0 <= time.time() - item.at <= TTL_SECONDS:
@@ -123,7 +136,7 @@ def cached_credits(uid: str, *, scope: str | None = None,
 
 def cache_age(uid: str, *, scope: str | None = None) -> int | None:
     """缓存已存在多少秒（未命中返回 None），用于界面标注「x 秒前」。"""
-    item = _cache.get(uid, {}).get(scope or _billing_scope({}))
+    item = _cached_item(uid, scope)
     if not item:
         return None
     return max(0, int(time.time() - item.at))
@@ -488,7 +501,11 @@ def move_session(uid: str, source: Path, destination: Path, auth: dict) -> None:
         # 快照只存每个 UID 最后一份账单，必须核对来源，不能迁走第三组的同号余额。
         snap = _load_snapshot()
         entry = snap.get(uid)
-        if isinstance(entry, dict) and entry.get('billing_scope') == _billing_scope(auth, source):
+        try:
+            source_scope = _billing_scope(auth, source)
+        except ValueError:
+            return  # 版本声明冲突，不能确认是同一份账单。
+        if isinstance(entry, dict) and entry.get('billing_scope') == source_scope:
             entry.update(billing_scope=_billing_scope(auth, destination), session_scope=new)
             _save_snapshot(snap)
 
@@ -503,6 +520,8 @@ def _file_identity(filename: str, directory: str | Path | None) -> bytes | None:
     try:
         raw = wb2api.read_account_file_any(filename, Path(directory or config.AUTH_DIR))
     except (ValueError, OSError, RecursionError):
+        return None
+    if _billing_realm(raw) is None:
         return None
     account = raw.get('account', raw) or {}
     token = raw.get('auth', raw) or {}
@@ -550,9 +569,15 @@ async def get_credits(
     到期列表见 tencent.fetch_credits 的说明。
     真实查询成功且 record=True 时，顺带比对余额并记录积分变动流水。
     """
+    version = _billing_realm(auth)
+    unavailable = (False, None, upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'], False, None, [])
+    if version is None:
+        return unavailable
     uid = str(auth.get('uid') or '')
     if not uid:
         ok, value, message, expiries = await tencent.fetch_credits(auth)
+        if _billing_realm(auth) != version:
+            return unavailable
         return ok, value, message, False, None, expiries
 
     directory = auth.get('_risk_auth_dir') or config.AUTH_DIR
@@ -574,6 +599,8 @@ async def get_credits(
     try:
         # 只在网络请求两端加锁。签到、导入等操作会摘掉原批次，后续请求另起一批。
         ok, credits, message, expiries = await tencent.fetch_credits(auth)
+        if _billing_realm(auth) != version:
+            return unavailable
         if (not credit_file_current(auth) or session_scope(directory) != owner
                 or _billing_scope(auth) != scope):
             return False, None, '账号凭证或账单已更新，请刷新列表后重试', False, None, []
@@ -608,7 +635,7 @@ async def get_credits(
                 now = time.time()
                 entries = {k: item for k, item in _cache.get(uid, {}).items()
                            if 0 <= now - item.at <= TTL_SECONDS}
-                checks.published = _CacheEntry(now, ok, credits, message, expiries, owner, credential)
+                checks.published = _CacheEntry(now, ok, credits, message, expiries, owner, credential, version)
                 entries[scope] = checks.published
                 _cache[uid] = entries
                 if record:
@@ -705,7 +732,8 @@ def snapshot_entries(*, accounts: Iterable[dict] | None = None,
     """
     # 分组调用只取归属已核对的账号。升级前的记录没有来源，仍按已有 UID 归属过滤。
     sources = None if accounts is None else {
-        str(a['uid']): _billing_scope(a, auth_dir) for a in accounts if a.get('uid')
+        str(a['uid']): _billing_scope(a, auth_dir)
+        for a in accounts if a.get('uid') and _billing_realm(a) is not None
     }
     snap = _load_snapshot()
     rows: list[dict] = []

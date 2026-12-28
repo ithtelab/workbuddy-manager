@@ -8,8 +8,10 @@
 口径**严格镜像上游**（读其 Go 源码确认，非猜测）：
 
   - `auth.realm` 嵌在 auth 对象内（与 domain 同级），值 "cn" / "global"
-  - 判定顺序：`global.enabled=false` → 恒 cn（逃生门）；
-    否则 realm == "global" 或 domain 是 workbuddy.ai / *.workbuddy.ai → global
+  - 凭证归属由 stored_realm 判定，出站使用 routable_realm。关闭国际版时
+    只暂停国际版凭证，不改变归属。realm_of 仅保留旧版配置视图的兼容语义。
+  - 声明为 global 或未声明且 domain 是 workbuddy.ai / *.workbuddy.ai 时属于国际版。
+    声明为 cn 却持有国际版域名时不发送凭证。
   - 存量账号没有 realm 字段，按 domain 回退；domain 也为空则判 cn，
     因此**升级后既有部署的行为不变**
 
@@ -22,12 +24,11 @@
   | Origin/Ref  | www.codebuddy.cn          | www.workbuddy.ai          |
   | UA 品牌段   | WorkBuddy                 | WorkBuddy AI              |
   | chat 路径   | /v2/chat/completions      | /console/... 404 回落 /v2 |
-  | billing 余额| /v2/billing/meter/get-user-resource | /billing/meter/get-user-resource 404 回落 /v2 |
+  | billing 余额| /billing/meter/get-user-resource-summary | /billing/meter/get-user-resource-summary |
+  | 签到活动    | /v2/billing/meter/checkin-activity-status | /billing/meter/checkin-activity-status |
   | 每日签到    | /v2/billing/meter/daily-checkin | /v2/billing/meter/daily-checkin（5.12.5 官方桌面端抓包） |
 
-注意 billing 余额接口的回落方向两边相反（CN 只有 /v2、Global 以无前缀优先），
-这不是笔误，照上游实现来。每日签到不同：2026-12-16 国际版官方桌面端抓包确认
-两边都以 `/v2/billing/meter/daily-checkin` 为主路径，旧无前缀路径只留作兜底。
+个人余额查询直接请求汇总，失败时不切换路径。
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ from pathlib import Path
 from typing import Literal
 
 from .. import config
+from .resourcesummary import SUMMARY_PATH
 
 Realm = Literal['cn', 'global']
 
@@ -121,6 +123,48 @@ def resolve_realm(explicit: str | None, domain: str | None) -> Realm:
     if e in ('cn', 'global'):
         return e  # type: ignore[return-value]
     return GLOBAL if has_global_domain(domain or '') else CN
+
+
+def stored_realm(raw: dict) -> Realm:
+    """校验新旧账号格式中的版本声明，路由开关不能改变凭据归属。"""
+    nested = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+    declared = set()
+    for source in (raw, nested):
+        value = source.get('realm')
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise ValueError('账号版本格式异常')
+        value = value.strip().lower()
+        if value:
+            declared.add(value)
+    if len(declared) > 1 or not declared <= {CN, GLOBAL}:
+        raise ValueError('账号版本声明不一致或无法识别')
+    if (nested.get('domain') and raw.get('domain') and (
+            has_global_domain(str(nested['domain'])) != has_global_domain(str(raw['domain']))
+            or any(c in str(raw['domain']) for c in ':/@\\?#'))):
+        raise ValueError('账号域名所属版本不一致')
+    domain = str(nested.get('domain') or raw.get('domain') or '')
+    return resolve_realm(next(iter(declared), ''), domain)
+
+
+def routable_realm(raw: dict) -> Realm | None:
+    """凭证只能交给其原生版本。账号文件里的域名是身份信息，不能指定请求地址。"""
+    try:
+        native = stored_realm(raw)
+    except ValueError:
+        return None
+    if raw.get('_stored_realm', native) != native or (native == GLOBAL and not global_enabled()):
+        return None
+    nested = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+    for source in (raw, nested):
+        domain = source.get('domain')
+        if domain in (None, ''):
+            continue
+        if (not isinstance(domain, str) or any(c in domain for c in ':/@\\?#')
+                or (native == CN and has_global_domain(domain))):
+            return None
+    return native
 
 
 def realm_of(auth: dict | None) -> Realm:
@@ -320,21 +364,16 @@ def chat_paths(realm: Realm) -> list[str]:
 
 
 def billing_paths(realm: Realm, kind: str) -> list[str]:
-    """billing 相关路径候选。kind: 'user-resource' | 'daily-checkin'。
+    """按版本区分余额、签到活动状态与提交路径。
 
-    余额查询（user-resource）沿用上游旧口径：国际版无 `/v2` 前缀优先，国内版只有 `/v2`。
+    个人余额按账号选择 billing 基址，两个版本使用同一个汇总路径。
     每日签到（daily-checkin）以 2026-12-16 官方 WorkBuddy AI 5.12.5 国际版抓包为准：
-    国际版与国内版都直接 POST `/v2/billing/meter/daily-checkin`（请求体 `{}`）。
+    确认活动开放且当日未签后，两个版本均向 `/v2/billing/meter/daily-checkin` 提交。
     """
-    suffix = {
-        'user-resource': 'get-user-resource',
-        'daily-checkin': 'daily-checkin',
-    }[kind]
-    if kind == 'daily-checkin':
-        return [f'/v2/billing/meter/{suffix}']
-    if realm == GLOBAL:
-        return [f'/billing/meter/{suffix}', f'/v2/billing/meter/{suffix}']
-    return [f'/v2/billing/meter/{suffix}']
+    if kind == 'checkin-activity-status':
+        prefix = '' if realm == GLOBAL else '/v2'
+        return [prefix + '/billing/meter/checkin-activity-status']
+    return [{'user-resource': SUMMARY_PATH, 'daily-checkin': '/v2/billing/meter/daily-checkin'}[kind]]
 
 
 def headers(realm: Realm, token: str | None = None,
