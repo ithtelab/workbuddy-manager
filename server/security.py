@@ -835,7 +835,9 @@ def current_user(request: Request) -> dict:
     token = _bearer_token(request)
     if token:
         return _token_identity(request, token)
-    raise session_err or HTTPException(status_code=401, detail='未登录')
+    # 浏览器只能因面板身份失效退回登录页。测试台等接口也会返回上游的 401。
+    raise HTTPException(status_code=401, detail=session_err.detail if session_err else '未登录',
+                        headers={'X-WorkBuddy-Session': 'invalid'})
 
 
 def _origin(value: str) -> tuple[str, str, int] | None:

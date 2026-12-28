@@ -13,8 +13,8 @@
     或全部冷却/故障时直接返回明确错误，绝不回退默认上游或其它分组；
   · **均衡与粘性**：显式携带会话 ID 时保持组内会话粘性，常规请求采用平滑加权轮询
     （Smooth Weighted Round-Robin，尊重账号手写 `weight` 乘数）；
-  · **容错自愈**：组内单请求自动换号重试、6004 模型级冷却隔离、11102 单号缺模型换号、
-    11-128 渠道校验 `/v2` → `/console` 路径回落、401 令牌过期自动 `refresh_token` 续期；
+  · **容错自愈**：分发前续期已过期的访问令牌，隔离 6004 模型级冷却；仅明确缺模型、
+    端点不存在或无等待要求的临时故障可重试，收到上游拒绝后终止当次请求；
   · **协议透明**：对外暴露与 `httpx.AsyncClient` 一致的接口，使 `/v1/chat/completions`、
     `/v2/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/models`、
     `/v1/tools/search` 共用网关既有记账、抓包与流式透传管线。
@@ -69,7 +69,9 @@ _MODEL_MISSING_REASON = grouppin.MODEL_MISSING
 _MODEL_RATE_REASON = grouppin.MODEL_RATE
 # 消息解析、参数校验和工具历史错配均由请求体决定。即使出现在 200 SSE 的
 # 第一个错误事件中，也不能把合成的 502 当成账号故障去冷却整组（#440）。
-_CHAT_BAD_REQUEST_CODES = frozenset({'11101', '11133', '11148'})
+_REQUEST_REJECTIONS = frozenset({'11-128', '11128', '11158'})
+_CHAT_BAD_REQUEST_CODES = frozenset({'11101', '11133', '11148'}) | _REQUEST_REJECTIONS
+_WAIT_STATUS = {'402': 402, '14018': 402, '403': 403, '429': 429, '6004': 429, '6020': 429, '503': 503}
 
 AGENTTOOL_BASE_CN = 'https://www.workbuddy.cn'
 AGENTTOOL_BASE_GLOBAL = 'https://www.workbuddy.ai'
@@ -85,7 +87,10 @@ class _AccountRuntime:
     manual_reason: str = ''
     cool_until: float = 0.0
     cool_reason: str = ''
+    # 登录可撤销临时认证等待，不能撤销服务器要求的等待。
+    auth_until: float = 0.0
     auth_failure: str = ''
+    expired_credential: str = field(default='', repr=False)
     login_generation: object = field(default_factory=object, repr=False)
     # bare_model -> (until_ts, reason)
     model_blocks: dict[str, tuple[float, str]] = field(default_factory=dict)
@@ -102,13 +107,29 @@ class _AccountRuntime:
     def healthy_for_model(self, now: float, bare_model: str) -> bool:
         if self.disabled or self.manual_disabled:
             return False
-        if self.cool_until > now:
+        if max(self.cool_until, self.auth_until) > now:
             return False
         if bare_model:
             block = self.model_blocks.get(bare_model)
             if block and block[0] > now:
                 return False
         return True
+
+    def wait_until(self, deadline: float, reason: str) -> None:
+        if deadline >= self.cool_until:
+            self.cool_until = deadline
+            self.cool_reason = reason
+
+    def relogin(self) -> None:
+        self.login_generation = object()
+        if self.auth_failure == 'account_restricted':
+            return
+        if self.disabled_reason == upstreamerrors.AUTH_REASONS['token_revoked']:
+            self.disabled = False
+            self.disabled_reason = ''
+        self.auth_until = 0
+        self.auth_failure = ''
+        self.expired_credential = ''
 
 
 _lock = threading.RLock()
@@ -142,10 +163,10 @@ def _runtime_for(gkey: str, uid: str) -> _AccountRuntime:
     return rt
 
 
-def _save_pin(rt: _AccountRuntime) -> None:
+def _save_pin(rt: _AccountRuntime, *, relogin: bool = False) -> None:
     if rt.pin:
         try:
-            rt.pin.save(rt, time.time())
+            rt.pin.save(rt, time.time(), relogin=relogin)
         except grouppin.READ_ERRORS as exc:
             # 保留进程内的暂停，即使磁盘暂时不可写也不能让本次请求重放。
             logger.warning('分组固定接单状态未写入 group=%s error=%s', rt.pin.key[0], type(exc).__name__)
@@ -155,42 +176,68 @@ def _attach_pin(gkey: str, acct: dict, snap: grouppin.Snapshot, record: dict) ->
     rt = _runtime_for(gkey, acct['uid'])
     realm = acct['realm']
     if not rt.pin or rt.pin.key != snap.key or rt.pin.realm != realm or rt.pin.record != record:
+        if (rt.pin and rt.pin.key == snap.key and rt.pin.record['owner'] == record['owner']
+                and rt.pin.record['epoch'] != record['epoch']):
+            rt.relogin()
         rt.pin = grouppin.Binding(snap.key, realm, record)
+        now = time.time()
         auth = record.get('auth', '')
+        # 旧版将临时认证等待和服务器等待共用 until。只按记录中的实际原因迁移。
+        legacy_auth = bool(auth) and record.get('reason') in upstreamerrors.AUTH_REASONS.values()
+        auth_until = record.get('auth_until', record.get('until', 0) if legacy_auth else 0)
         if auth == 'account_restricted' or (auth == 'token_revoked' and not rt.disabled):
             rt.disabled = True
             rt.auth_failure = auth
+            rt.auth_until = 0
             rt.disabled_reason = upstreamerrors.AUTH_REASONS[auth]
-        if record.get('until', 0) > max(time.time(), rt.cool_until):
-            rt.cool_until = record['until']
-            rt.cool_reason = record['reason']
-            if not rt.disabled:
-                rt.auth_failure = auth
+        elif auth and not rt.disabled and auth_until > max(now, rt.auth_until):
+            rt.auth_failure = auth
+            rt.auth_until = auth_until
+        if not legacy_auth and record.get('until', 0) > now:
+            rt.wait_until(record['until'], record['reason'])
         for model, (until, reason) in record.get('models', {}).items():
-            if until > max(time.time(), rt.model_blocks.get(model, (0, ''))[0]):
+            if until > max(now, rt.model_blocks.get(model, (0, ''))[0]):
                 rt.model_blocks[model] = (until, reason)
     return rt
 
 
 def _restore_holds(snap: grouppin.Snapshot, gkey: str, accounts: list[dict]) -> None:
-    if snap.held:
-        for acct in accounts:
-            hold = snap.held.get(grouppin.identity(acct))
-            if hold:
-                _attach_pin(gkey, acct, snap, hold)
+    known = _runtime_by_group.get(gkey, {})
+    for acct in accounts:
+        rt = known.get(acct['uid'])
+        if not snap.held and not (rt and rt.pin and rt.auth_failure):
+            continue
+        owner = grouppin.identity(acct)
+        if hold := snap.held.get(owner):
+            _attach_pin(gkey, acct, snap, hold)
+            continue
+        # 交接后，另一进程重登原账号会移除已解除的保护记录。仅同步原先已落盘的
+        # 认证状态，不能据此撤销策略限制、尚未写回的停用或账号/模型等待。
+        current = snap.records.get(acct['realm'])
+        if (rt and rt.pin and rt.pin.key == snap.key and rt.pin.record['owner'] == owner
+                and current and current['owner'] != owner and rt.auth_failure
+                and rt.auth_failure != 'account_restricted' and rt.pin.record.get('auth') == rt.auth_failure):
+            rt.relogin()
+            rt.pin = None
 
 
-def _restore_pins(group: dict, accounts: list[dict]) -> dict[str, dict | None]:
+def _pin_file_present(group: dict, record: dict) -> bool:
+    return any(grouppin.digest(path.name) == record['file'] for path in Path(group['auth_dir']).iterdir())
+
+
+def _restore_pins(group: dict, accounts: list[dict], *, receipt: bool = False) -> dict[str, dict | None]:
     """只恢复已有绑定。状态、重登与探测都不应替首个请求决定接单账号。"""
     pins: dict[str, dict | None] = {}
     if group.get('local_single_account') is True:
-        snap = grouppin.read(grouppin.scope(group))
+        snap = grouppin.read(grouppin.scope(group), receipt=receipt)
         _restore_holds(snap, _group_key(group), accounts)
         for realm, record in snap.records.items():
             acct = next((a for a in accounts if a['realm'] == realm
                          and grouppin.identity(a) == record['owner']), None)
             if acct:
                 _attach_pin(_group_key(group), acct, snap, record)
+            elif not _pin_file_present(group, record):
+                continue  # 已删除的账号不再接单，由下一次请求选择新账号。
             pins[realm] = acct
     return pins
 
@@ -204,7 +251,8 @@ def _restore_account(group: dict, uid: str) -> _AccountRuntime | None:
                 or current['base_url'] != group['base_url'] or _group_key(current) != _group_key(group)):
             raise ValueError('固定接单分组已变更')
         directory = Path(group['auth_dir'])
-        _restore_pins(current, _load_group_accounts(directory) + _inactive_accounts(directory))
+        # 分组暂停只阻止请求，不能阻止管理员重登已绑定的账号。
+        _restore_pins(current, _load_group_accounts(directory) + _inactive_accounts(directory), receipt=True)
     return _runtime_by_group.get(_group_key(group), {}).get(uid)
 
 
@@ -231,7 +279,7 @@ class _Attempt:
             live = _parse_group_account(path, raw)
             return bool(live and live['realm'] == self.account['realm']
                         and grouppin.identity(live) == grouppin.identity(self.account)
-                        and tencent.same_credentials(raw, self.account))
+                        and tencent.same_refresh_snapshot(raw, self.account))
         except (OSError, ValueError, RuntimeError):
             return False
 
@@ -244,6 +292,18 @@ def _state_change(gkey: str, uid: str, attempt: _Attempt | None):
         matches = attempt is None or attempt.matches_file(allow_disabled=True)
         with _lock:
             rt = _runtime_for(gkey, uid)
+            if matches and attempt is not None and rt.pin:
+                # 另一进程可能刚重登或记录了更长的等待。接收回执前合并同一绑定的最新状态。
+                try:
+                    snap = grouppin.read(rt.pin.key, receipt=True)
+                    owner = grouppin.identity(attempt.account)
+                    record = snap.held.get(owner) or snap.records.get(rt.pin.realm)
+                    if not record or record['owner'] != owner:
+                        matches = False
+                    else:
+                        _attach_pin(gkey, attempt.account, snap, record)
+                except grouppin.READ_ERRORS:
+                    matches = False
             if not matches or (attempt is not None and rt.login_generation is not attempt.generation):
                 yield None
                 return
@@ -291,17 +351,8 @@ def clear_local_relogin(upstream: dict, uid: str) -> None:
             return
         if not rt:
             return
-        rt.login_generation = object()
-        if rt.auth_failure == 'account_restricted':
-            return
-        if rt.disabled_reason == upstreamerrors.AUTH_REASONS['token_revoked']:
-            rt.disabled = False
-            rt.disabled_reason = ''
-        if rt.cool_reason in ('refresh_failed', upstreamerrors.AUTH_REASONS.get(rt.auth_failure)):
-            rt.cool_until = 0
-            rt.cool_reason = ''
-        rt.auth_failure = ''
-        _save_pin(rt)
+        rt.relogin()
+        _save_pin(rt, relogin=True)
 
 
 def clear_local_missing_model(upstream: dict, uid: str, model: str) -> bool:
@@ -750,39 +801,74 @@ def _classify_failure(
     """更新本次请求实际使用的凭证状态，返回处置类别或明确的认证原因。"""
     now = time.time()
     code_str = str(code or '').strip()
-    low = (raw_text or '').lower()
 
-    signal = auth_signal or upstreamerrors.auth_signal(status_code, raw_text, headers)
-    if signal in ('auth_gateway_unavailable', 'auth_realm_unavailable', 'account_changed'):
-        return signal  # 终止本次请求，不改变凭据状态、失败次数或冷却时间。
+    if 300 <= status_code < 400:
+        return 'auth_gateway_unavailable'
+    signal = auth_signal or tencent._dispatch_auth_signal(status_code, raw_text, headers, code)
+    if not signal and status_code not in (401, 402, 403, 429, 503):
+        status_code = _WAIT_STATUS.get(code_str, status_code)
+    if signal in ('auth_realm_unavailable', 'account_changed'):
+        return signal
     if signal:
+        # 网关错误页不能证明登录失效。只采信响应头中的明确等待，不读页面文字。
+        wait = upstreamerrors.retry_seconds(headers, '' if signal == 'auth_gateway_unavailable' else raw_text,
+                                            now=now)
+        if signal == 'auth_gateway_unavailable' and not wait:
+            if status_code != 403:
+                return signal
+            wait = _DEFAULT_SOFT_COOLDOWN
         with _state_change(gkey, uid, attempt) as rt:
             if rt is None:
                 return 'account_changed'
+            if wait:
+                rt.wait_until(now + wait, f'upstream {status_code}')
+            if signal == 'auth_gateway_unavailable':
+                return signal
             rt.err_total += 1
             rt.consecutive_fails += 1
             rt.last_err = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
             # 并发请求的晚到结果不能降低保护等级，尤其不能让重登清掉策略限制。
             if not rt.disabled or signal == 'account_restricted':
                 rt.auth_failure = signal
+                # 只记住已确认过期的这份凭证。下一次独立请求可在原账号上预续期，
+                # 期间通过后台续期或重新登录取得的新凭证不受影响。
+                if signal == 'token_expired' and attempt and status_code and attempt.account.get('refresh_token'):
+                    rt.expired_credential = grouppin.digest(attempt.account.get('access_token', ''))
                 if signal in ('account_restricted', 'token_revoked'):
                     rt.disabled = True
+                    rt.auth_until = 0
                     rt.disabled_reason = upstreamerrors.AUTH_REASONS[signal]
-                elif rt.cool_until <= now + _DEFAULT_SOFT_COOLDOWN:
-                    rt.cool_until = now + _DEFAULT_SOFT_COOLDOWN
-                    rt.cool_reason = upstreamerrors.AUTH_REASONS[signal]
+                else:
+                    rt.auth_until = max(rt.auth_until, now + _DEFAULT_SOFT_COOLDOWN)
         return signal
+
+    # 错误信封可能回显请求或调试字段。只检查实际错误文案，不扫描完整 JSON。
+    low = ''
+    if status_code in (402, 503):
+        code_str = str(status_code)
+    elif status_code == 429:
+        if code_str == '6020' or 'queue.waiting.title' in tencent._parse_error_body(raw_text, status_code)[1]:
+            return 'queue'
+        if code_str not in ('6004', '14017', '14018'):
+            code_str = '429'
+    elif raw_text:
+        message = tencent._parse_error_body(raw_text, status_code)[1].lstrip()
+        if not message.startswith(('{', '[', '<', '"')):
+            low = message.lower()
 
     # 渠道校验（11-128 / 11128）是**请求级**拒绝，不是账号被封。它的封套可能
     # 带历史遗留的 `msg: request illegal`；必须先于「账号封禁」判断，且不改
     # 任何账号状态（上游补丁 0006/0039 的事故就是把它当封禁，整池被杀）。
-    if tencent._is_channel_check(code_str, raw_text) or code_str in ('11-128', '11128'):
-        return 'rotate'
+    if code_str in _REQUEST_REJECTIONS or any(marker in low for marker in (
+            'blocked by security policy', 'unapproved channel', 'illegal api invocation')):
+        return 'request_rejected'
+    if tencent._provider_rate_limit(code_str, low):
+        code_str = '429'
 
     # 该账号无此模型（11102）：仅屏蔽该模型，账号对其它模型仍健康。
     # `/console` 兜底路径的 11102 只说明这条路径没有该模型，不代表账号缺模型；
     # 不写模型负缓存、不喂连败，直接换下一个账号/路径（上游 0018/0031）。
-    if status_code != 429 and (code_str == '11102' or 'service info not found' in low):
+    if status_code not in (401, 403) and (code_str == '11102' or 'service info not found' in low):
         if bare_model and '/console' not in path:
             with _state_change(gkey, uid, attempt) as rt:
                 if rt is None:
@@ -804,42 +890,40 @@ def _classify_failure(
         rt.last_err = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
 
         # 1) 模型级 / 账号级限流（6004 / 429）
-        if (status_code == 429 and code_str not in ('14017', '14018')) or code_str in ('429', '6004'):
+        if code_str in ('429', '6004'):
             until = _parse_reset_until(raw_text, now, headers)
             if bare_model and code_str == '6004':
                 previous = rt.model_blocks.get(bare_model)
                 if previous and previous[1] == _MODEL_RATE_REASON:
                     until = max(until, previous[0])
                 rt.model_blocks[bare_model] = (until, _MODEL_RATE_REASON)
-            elif until >= rt.cool_until:
-                rt.cool_until = until
-                rt.cool_reason = '429 rate limit'
+            else:
+                rt.wait_until(until, '429 rate limit')
             return 'rate_limit'
 
         # 2) 账号封禁（渠道校验已在前面排除）
         if status_code in (400, 403) and ('request illegal' in low or 'account banned' in low):
             rt.disabled = True
             rt.auth_failure = 'account_restricted'
+            rt.auth_until = 0
             rt.disabled_reason = upstreamerrors.AUTH_REASONS['account_restricted']
             return 'account_restricted'
 
         # 3) 积分耗尽（402 / 14018）
-        if (status_code == 402 or code_str == '14018'
-                or any(h in raw_text for h in tencent._PROBE_CREDIT_HINTS)
-                or 'insufficient credit' in low):
-            rt.cool_until = max(rt.cool_until, now + _DEFAULT_CREDIT_COOLDOWN)
-            rt.cool_reason = '14018 credit exhausted'
-            return 'rotate'
+        if status_code == 402 or code_str == '14018' or any(h in low for h in tencent._PROBE_CREDIT_HINTS):
+            wait = upstreamerrors.retry_seconds(headers, raw_text, now=now) or 0
+            rt.wait_until(now + max(_DEFAULT_CREDIT_COOLDOWN, wait), '14018 credit exhausted')
+            return 'credit_exhausted'
 
         # 4) 其它上游异常。明确声明的 503 等待时间也要在后续未发出请求时保留。
-        if (status_code in (401, 403, 404) or status_code >= 500
-                or code_str in ('12153', '14017', 'refresh_failed')):
+        wait = upstreamerrors.retry_seconds(headers, raw_text, now=now)
+        if (wait or status_code in (401, 403, 404) or status_code >= 500
+                or code_str in ('12153', '14017', '11140')):
             cooldown = _DEFAULT_SERVER_COOLDOWN if status_code >= 500 else _DEFAULT_SOFT_COOLDOWN
-            if status_code == 503:
-                cooldown = upstreamerrors.retry_seconds(headers, raw_text, now=now) or cooldown
-            if now + cooldown >= rt.cool_until:
-                rt.cool_until = now + cooldown
-                rt.cool_reason = 'refresh_failed' if code_str == 'refresh_failed' else f'upstream {status_code}'
+            reason = f'upstream {status_code}'
+            if wait and status_code == 502:
+                reason = 'upstream 503'
+            rt.wait_until(now + (wait or cooldown), reason)
             return 'rotate'
 
         # 5) 明确的客户端请求体格式错误（如 11133 参数 schema 错 / 11148 历史不匹配）：不轮转
@@ -854,8 +938,9 @@ def _note_success(gkey: str, uid: str, attempt: _Attempt | None = None) -> None:
             return
         rt.success_count += 1
         rt.consecutive_fails = 0
-        if not rt.disabled and rt.cool_until <= now:
+        if not rt.disabled and rt.auth_until <= now:
             rt.auth_failure = ''
+            rt.expired_credential = ''
         rt.last_success = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
 
 
@@ -881,6 +966,7 @@ async def _try_refresh_account_token(acct: dict) -> bool:
     """用账号自带的 refreshToken 续期并原子写回本分组目录。"""
     acct.pop('_refresh_busy', None)
     acct.pop('_refresh_wait', None)
+    acct.pop('_refresh_server_wait', None)
     acct.pop('_refresh_failure', None)
     path = acct.get('path')
     if not isinstance(path, Path) or path.is_symlink() or not acct.get('refresh_token'):
@@ -902,14 +988,27 @@ async def _try_refresh_account_token(acct: dict) -> bool:
             acct.update(fields)
         elif fields.get('refresh_busy'):
             acct['_refresh_busy'] = True
+        elif fields.get('refresh_throttled'):
+            wait = fields.get('retry_after')
+            if type(wait) is not int or not 0 < wait <= 86400:
+                wait = _DEFAULT_SOFT_COOLDOWN
+            acct['_refresh_server_wait'] = wait, '429 rate limit'
         elif fields.get('refresh_wait'):
             acct['_refresh_wait'] = fields['refresh_wait']
+            if fields.get('auth_signal') == 'auth_rejected':
+                acct['_refresh_failure'] = 'auth_rejected'
+            wait = fields.get('retry_after')
+            if type(wait) is int and 0 < wait <= 86400:
+                reason = 'upstream 401' if acct.get('_refresh_failure') else 'upstream 503'
+                acct['_refresh_server_wait'] = wait, reason
         elif fields.get('refresh_skipped') or fields.get('refresh_unsaved'):
             acct['_refresh_failure'] = 'account_changed'
+        elif fields.get('auth_signal') in upstreamerrors.AUTH_MESSAGES:
+            acct['_refresh_failure'] = fields['auth_signal']
         else:
-            # 仅在本次请求中传递固定枚举，不保存服务端的认证响应。
+            # 兼容旧版续期接口返回的固定摘要，不解析远端错误正文。
             for code, summary in upstreamerrors.AUTH_MESSAGES.items():
-                if message.startswith(summary):
+                if message == summary:
                     acct['_refresh_failure'] = code
                     break
         return ok
@@ -1017,20 +1116,45 @@ def _unavailable(reason: str, label: str = '', retry_at: float | None = None) ->
                              reason=reason, account_label=label, retry_at=retry_at)
 
 
-def _auth_error(signal: str, label: str) -> _GroupResponse:
+def _auth_error(signal: str, label: str, *, gkey: str = '', uid: str = '') -> _GroupResponse:
     if signal == 'account_changed':
         return _oai_err_response(upstreamerrors.ACCOUNT_CHANGED, 503, code=signal, account_label=label)
-    return _oai_err_response(upstreamerrors.AUTH_MESSAGES[signal], 503, code=signal, account_label=label)
+    retry_at = None
+    if gkey and uid:
+        with _lock:
+            until = _runtime_for(gkey, uid).cool_until
+            if until > time.time():
+                retry_at = until
+    return _oai_err_response(upstreamerrors.AUTH_MESSAGES[signal], 503, code=signal,
+                             account_label=label, retry_at=retry_at)
 
 
-def _refresh_wait_error(acct: dict, label: str) -> _GroupResponse | None:
+async def _refresh_error(gkey: str, attempt: _Attempt, label: str) -> _GroupResponse:
+    """预续期失败时，临时故障不能沿用旧令牌的拒绝原因。"""
+    acct = attempt.account
     if acct.get('_refresh_busy'):
         return _unavailable('busy', label)
-    if wait := acct.get('_refresh_wait'):
-        signal = 'auth_gateway_unavailable'
+    now = time.time()
+    retry_at = now + acct.get('_refresh_wait', 0)
+    if server_wait := acct.get('_refresh_server_wait'):
+        wait, reason = server_wait
+        with _state_change(gkey, acct['uid'], attempt) as rt:
+            if rt is None:
+                return _auth_error('account_changed', label)
+            rt.wait_until(now + wait, reason)
+            if reason == '429 rate limit':
+                return _unavailable('cooling', label, rt.cool_until)
+            retry_at = max(retry_at, rt.cool_until)
+    if retry_at > now:
+        signal = acct.get('_refresh_failure', 'auth_gateway_unavailable')
         return _oai_err_response(upstreamerrors.AUTH_MESSAGES[signal], 503, code=signal,
-                                 account_label=label, retry_at=time.time() + wait)
-    return None
+                                 account_label=label, retry_at=retry_at)
+    if signal := acct.get('_refresh_failure'):
+        verdict = _classify_failure(gkey, acct['uid'], '', 0, '', '', auth_signal=signal, attempt=attempt)
+        return _auth_error(verdict, label)
+    if await _account_paused(acct):
+        return _unavailable('paused', label)
+    return _auth_error('auth_gateway_unavailable', label)
 
 
 def _blocked_reason(rt: _AccountRuntime, acct: dict, bare_model: str, now: float) -> tuple[str, float | None]:
@@ -1039,21 +1163,23 @@ def _blocked_reason(rt: _AccountRuntime, acct: dict, bare_model: str, now: float
         return ('reauth' if rt.auth_failure == 'token_revoked' else 'restricted'), None
     if rt.manual_disabled:
         return 'paused', None
+    if rt.auth_until > now:
+        if rt.auth_failure == 'auth_rejected' or (rt.auth_failure == 'token_expired' and acct['refresh_token']):
+            return 'cooling', max(rt.auth_until, rt.cool_until)
+        return 'reauth', None
     if 0 < acct['expires_at'] <= now and not acct['refresh_token']:
         return 'reauth', None
     if rt.in_flight >= _MAX_IN_FLIGHT_PER_ACCOUNT:
         return 'busy', None
     block = rt.model_blocks.get(bare_model)
     if rt.cool_until > now:
-        if rt.cool_reason == 'refresh_failed' or rt.cool_reason in upstreamerrors.AUTH_REASONS.values():
-            return 'reauth', None
-        if rt.cool_reason == '14018 credit exhausted':
-            return 'credit_exhausted', None
         if rt.cool_reason == 'upstream 502':
             return 'upstream_unreachable', None
         if block and block[0] > now and block[1] == _MODEL_MISSING_REASON:
             return 'unavailable', None
         until = max(rt.cool_until, block[0] if block else 0)
+        if rt.cool_reason == '14018 credit exhausted':
+            return 'credit_exhausted', until
         return 'cooling', until
     if block and block[0] > now:
         if block[1] == _MODEL_MISSING_REASON:
@@ -1092,7 +1218,9 @@ def _pool_error(
         return _oai_err_response('6004: model rate limit', 429, account_label=label,
                                  err_type='rate_limit_error', code='rate_limit_exceeded',
                                  retry_at=first_reset)
-    if reasons <= {'cooling', 'model_cooling'}:
+    if reasons == {'credit_exhausted'}:
+        return _unavailable('credit_exhausted', label, first_reset)
+    if reasons <= {'cooling', 'model_cooling', 'credit_exhausted'}:
         return _unavailable('cooling', label, first_reset)
     reason = next(iter(reasons)) if len(reasons) == 1 else 'unavailable'
     return _unavailable(reason, label)
@@ -1107,7 +1235,34 @@ def _failure_outcome(
     verdict = _classify_failure(gkey, uid, bare_model, status, code, raw, path=path,
                                 headers=headers, auth_signal=auth_signal, attempt=attempt)
     if verdict in upstreamerrors.AUTH_MESSAGES or verdict == 'account_changed':
-        return {'kind': 'no_retry', 'response': _auth_error(verdict, label)}
+        return {'kind': 'no_retry', 'response': _auth_error(verdict, label, gkey=gkey, uid=uid)}
+    key = str(code).strip()
+    wait = upstreamerrors.retry_seconds(headers, raw)
+    retry_at = time.time() + wait if wait else None
+    if verdict == 'request_rejected':
+        channel = tencent._is_channel_check(code, raw)
+        reason = '上游渠道校验未通过' if channel else '上游拒绝了本次请求'
+        error_code = 'channel_check_rejected' if channel else (
+            '11158' if key == '11158' else 'content_blocked')
+        return {'kind': 'no_retry', 'response': _oai_err_response(
+            reason, 403 if status == 403 or key == '11158' else 400,
+            err_type='invalid_request_error', code=error_code,
+            account_label=label, retry_at=retry_at)}
+    if verdict == 'queue':
+        return {'kind': 'no_retry', 'response': _oai_err_response(
+            '上游请求排队中，请稍后再试。', 429, err_type='rate_limit_error', code='upstream_queue',
+            account_label=label, retry_at=retry_at)}
+    if verdict == 'credit_exhausted' or (verdict == 'rotate' and (
+            status in (402, 403, 404, 503) or key in ('403', '503', '11140', '14017')
+            or wait or tencent._retry_disabled(raw))):
+        with _lock:
+            until = _runtime_for(gkey, uid).cool_until
+        reason = 'credit_exhausted' if verdict == 'credit_exhausted' else 'cooling'
+        return {'kind': 'no_retry', 'response': _unavailable(reason, label, until)}
+    if verdict == 'model_missing' and (wait or tencent._retry_disabled(raw)):
+        return {'kind': 'no_retry', 'response': _oai_err_response(
+            '11102: service info not found', 404, err_type='invalid_request_error',
+            code='model_not_found', account_label=label, retry_at=retry_at)}
     if verdict == 'client_error':
         return {'kind': 'client_error', 'response': _oai_err_response(
             (message or 'Invalid request')[:500], status,
@@ -1115,11 +1270,30 @@ def _failure_outcome(
     if verdict == 'rate_limit':
         with _lock:
             rt = _runtime_for(gkey, uid)
-            model_rate = str(code) == '6004' and bare_model
-            until = rt.model_blocks[bare_model][0] if model_rate else rt.cool_until
-        return {'kind': verdict, 'message': '6004: model rate limit' if model_rate else '429: rate limit',
-                'until': until}
+            model_rate = str(code).strip() == '6004' and bare_model
+            block = rt.model_blocks.get(bare_model)
+            until = max(rt.cool_until, block[0] if block and block[1] == _MODEL_RATE_REASON else 0)
+        reason = '6004: model rate limit' if model_rate else '429: rate limit'
+        return {'kind': 'no_retry', 'until': until, 'response': _oai_err_response(
+            reason, 429, err_type='rate_limit_error', code='rate_limit_exceeded',
+            account_label=label, retry_at=until)}
     return {'kind': verdict, 'message': '11102: service info not found' if verdict == 'model_missing' else ''}
+
+
+def _preflight_rejection(guard: spendguard.SpendGuard, gkey: str, uid: str, label: str,
+                         attempt: _Attempt) -> _GroupResponse | None:
+    """余额或模型预检收到明确拒绝时直接终止，不再改选其它账号。"""
+    if not guard.refusal:
+        return None
+    status, code, signal, wait = guard.refusal
+    if 300 <= status < 400:
+        return _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
+    outcome = _failure_outcome(gkey, uid, '', status, code, '', '', '', label,
+                               headers={'retry-after': str(wait)} if wait else None,
+                               auth_signal=signal, attempt=attempt)
+    if outcome['kind'] == 'no_retry':
+        return outcome['response']
+    return _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
 
 
 def _first_event_failure(
@@ -1127,9 +1301,13 @@ def _first_event_failure(
     raw: str, path: str, label: str, *, headers=None, attempt: _Attempt | None = None,
 ) -> dict:
     """首个 SSE 错误事件必须按其结构化业务字段定性，不能把后续正常内容当成错误描述。"""
-    status = 400 if str(code) in _CHAT_BAD_REQUEST_CODES else 502
     if raw.lstrip().startswith('data:'):
         raw = raw.lstrip()[5:].splitlines()[0].strip()
+    key = str(code).strip()
+    if key in _WAIT_STATUS:
+        return _failure_outcome(gkey, uid, bare_model, _WAIT_STATUS[key], code, message, raw, path,
+                                label, headers=headers, attempt=attempt)
+    status = 400 if key in _CHAT_BAD_REQUEST_CODES else 502
     signal = upstreamerrors.auth_signal(200, raw)
     if not signal:
         signal = upstreamerrors.auth_signal(200, json.dumps({'error': {'code': code, 'message': message}}))
@@ -1162,8 +1340,7 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
                 return [owner], None
             if record:
                 # 原文件仍在但解析失败、被替换或版本变化，不能当作管理员删除。
-                directory = Path(group['auth_dir'])
-                if any(grouppin.digest(path.name) == record['file'] for path in directory.iterdir()):
+                if _pin_file_present(group, record):
                     return [], _unavailable('unavailable')
             paused = set(accountrisk.local_pauses(group['auth_dir']))
             now = time.time()
@@ -1216,6 +1393,8 @@ def _can_dispatch(group: dict, gkey: str, attempt: _Attempt, model: str = '') ->
 
 def _listed_model(model: dict, realm: str, now: int) -> dict | None:
     """只投影公开能力。独立组的模型目录不应回填其它组或版本的信息。"""
+    from . import modelpromotions
+
     raw = model.get('id')
     if not isinstance(raw, str) or not raw.strip() or model.get('disabled'):
         return None
@@ -1227,6 +1406,7 @@ def _listed_model(model: dict, realm: str, now: int) -> dict | None:
             return None
     item = {'id': f'global:{mid}' if realm == 'global' else mid,
             'object': 'model', 'created': now, 'owned_by': 'workbuddy'}
+    item.update(modelpromotions.public_fields(model, now=now))
     for key in ('name', 'description', 'credits', 'vendor'):
         value = model.get(key)
         if isinstance(value, str) and value.strip():
@@ -1325,22 +1505,17 @@ class GroupPoolClient:
     async def _prepare_dispatch(
         self, gkey: str, attempt: _Attempt, label: str, model: str = '',
     ) -> tuple[bool, _GroupResponse | None]:
-        """已占用名额后，仅为到期或缺失的访问令牌续期。返回本次是否续期及拦截原因。"""
+        """仅为本地到期、之前明确报告过期或缺失的访问令牌预续期。"""
         acct = attempt.account
         if acct['access_token'] and not 0 < acct['expires_at'] <= time.time():
-            return False, None
+            with _lock:
+                expired = _runtime_for(gkey, acct['uid']).expired_credential
+            if not expired or not acct.get('refresh_token') or expired != grouppin.digest(acct['access_token']):
+                return False, None
         if not _can_dispatch(self.upstream, gkey, attempt, model):
             return False, _auth_error('account_changed', label)
         if not await _try_refresh_account_token(acct):
-            if error := _refresh_wait_error(acct, label):
-                return False, error
-            signal = acct.get('_refresh_failure', '')
-            verdict = _classify_failure(gkey, acct['uid'], model, 0, 'refresh_failed', '',
-                                        auth_signal=signal, attempt=attempt)
-            if signal or verdict == 'account_changed':
-                return False, _auth_error(verdict, label)
-            reason = 'paused' if await _account_paused(acct) else 'reauth'
-            return False, _unavailable(reason, label)
+            return False, await _refresh_error(gkey, attempt, label)
         if await _account_paused(acct):
             return False, _unavailable('paused', label)
         if not _can_dispatch(self.upstream, gkey, attempt, model):
@@ -1385,9 +1560,6 @@ class GroupPoolClient:
         saw_any_attempt = False
         reserve_skipped = False
         all_model_missing = True
-        best_rate_limit_msg: str | None = None
-        best_rate_limit_until: float = float('inf')
-        rate_limit_label = ''
         paused: set[str] = set()
         last_account_label = ''
 
@@ -1456,12 +1628,6 @@ class GroupPoolClient:
             all_model_missing = False
             if kind == 'paused':
                 paused.add(uid)
-            if kind == 'rate_limit':
-                until = float(outcome.get('until') or float('inf'))
-                if until <= best_rate_limit_until or best_rate_limit_msg is None:
-                    best_rate_limit_until = until
-                    best_rate_limit_msg = outcome['message']
-                    rate_limit_label = label
 
         if not saw_any_attempt and reserve_skipped:
             return _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
@@ -1473,15 +1639,6 @@ class GroupPoolClient:
                 err_type='invalid_request_error',
                 code='model_not_found',
                 account_label=last_account_label,
-            )
-        if best_rate_limit_msg is not None:
-            return _oai_err_response(
-                best_rate_limit_msg,
-                429,
-                err_type='rate_limit_error',
-                code='rate_limit_exceeded',
-                account_label=rate_limit_label,
-                retry_at=best_rate_limit_until,
             )
         return _pool_error(gkey, accounts, target_realm, bare_model,
                            label=last_account_label, paused=paused)
@@ -1506,7 +1663,7 @@ class GroupPoolClient:
         attempt = attempt or _Attempt.start(gkey, acct)
         if await _account_paused(acct):
             return {'kind': 'paused'}
-        did_refresh, failure = await self._prepare_dispatch(gkey, attempt, label, bare_model)
+        _, failure = await self._prepare_dispatch(gkey, attempt, label, bare_model)
         if failure is not None:
             return {'kind': 'no_retry', 'response': failure}
         acct_realm, base, headers = tencent.build_chat_headers_for_account(
@@ -1518,38 +1675,23 @@ class GroupPoolClient:
         paths = realmsvc.chat_paths(acct_realm)
         idx = 0
 
-        async def http_failure(resp, raw: bytes, path: str) -> dict | None:
-            """只允许尚未生成内容的路径兼容重试，或已过期凭证在本账号内续期一次。"""
-            nonlocal idx, did_refresh, base, headers
+        def http_failure(resp, raw: bytes | None, path: str) -> dict | None:
+            nonlocal idx
             status = resp.status_code
-            text = raw.decode('utf-8', errors='replace')
+            text = (raw or b'').decode('utf-8', errors='replace')
+            if raw is not None and idx + 1 < len(paths) and tencent._missing_chat_path(status, text, resp.headers):
+                idx += 1
+                return None
             code, message = tencent._parse_error_body(text, status)
-            signal = upstreamerrors.auth_signal(status, text, resp.headers)
-            if not signal and idx < len(paths) - 1:
-                missing_path = (status in (404, 405) and str(code) != '11102'
-                                and 'service info not found' not in text.lower())
-                if tencent._is_channel_check(code, text) or missing_path:
-                    idx += 1
-                    return None
-            if (signal in ('token_expired', 'session_dead') and not did_refresh
-                    and acct.get('refresh_token')):
-                if not _can_dispatch(self.upstream, gkey, attempt, bare_model):
-                    return {'kind': 'no_retry', 'response': _auth_error('account_changed', label)}
-                did_refresh = True
-                if await _try_refresh_account_token(acct):
-                    _, base, headers = tencent.build_chat_headers_for_account(
-                        acct, conversation_id=conv_id, request_id=turn_req_id, trace_id=trace_id,
-                    )
-                    return None
-                if error := _refresh_wait_error(acct, label):
-                    return {'kind': 'no_retry', 'response': error}
-                signal = acct.get('_refresh_failure') or signal
+            signal = 'auth_gateway_unavailable' if raw is None and status == 401 else ''
             return _failure_outcome(gkey, uid, bare_model, status, code, message, text, path, label,
                                     headers=resp.headers, auth_signal=signal, attempt=attempt)
 
         while idx < len(paths):
             # 续期和切换路径后必须按实际发送的模型、凭据重新核验。
             if not await guard.allows(acct, chat_model=bare_model, chat_base=base):
+                if rejection := _preflight_rejection(guard, gkey, uid, label, attempt):
+                    return {'kind': 'no_retry', 'response': rejection}
                 return {'kind': spendguard.CODE}
             if not _can_dispatch(self.upstream, gkey, attempt, bare_model):
                 return {'kind': 'no_retry', 'response': _auth_error('account_changed', label)}
@@ -1561,16 +1703,21 @@ class GroupPoolClient:
             if not want_stream:
                 try:
                     async with (await self._open_account_client(acct)) as client:
-                        resp = await client.post(url, json=outbound_body, headers=headers,
-                                                 **guard.request_options)
-                        raw = await resp.aread()
-                        status_code = resp.status_code
+                        async with client.stream('POST', url, json=outbound_body, headers=headers,
+                                                 **guard.request_options) as resp:
+                            status_code = resp.status_code
+                            try:
+                                raw = await resp.aread()
+                            except Exception:  # noqa: BLE001 - 保留拒绝状态，不把截断的正文当作凭证错误
+                                if status_code < 300:
+                                    raise
+                                raw = None
                 except Exception:  # noqa: BLE001
                     return _failure_outcome(gkey, uid, bare_model, 502, 'transport_error', '',
                                             '', path, label, attempt=attempt)
 
-                if status_code >= 400:
-                    failure = await http_failure(resp, raw, path)
+                if status_code >= 300:
+                    failure = http_failure(resp, raw, path)
                     if failure is None:
                         continue
                     return failure
@@ -1578,7 +1725,7 @@ class GroupPoolClient:
                 if raw.lstrip().startswith(b'{'):
                     text = raw.decode('utf-8', errors='replace')
                     if error := _detect_first_chunk_error(text):
-                        return _first_event_failure(gkey, uid, bare_model, *error, text, path, label,
+                        return _first_event_failure(gkey, uid, bare_model, *error, path, label,
                                                     headers=resp.headers, attempt=attempt)
                 completion, stream_err = tencent.aggregate_chat_sse(raw, fallback_model=requested_model)
                 if stream_err is not None:
@@ -1597,9 +1744,6 @@ class GroupPoolClient:
                                 code='upstream_stream_error', account_label=label,
                             ),
                         }
-                    if tencent._is_channel_check(s_code, s_raw) and idx < len(paths) - 1:
-                        idx += 1
-                        continue
                     return _first_event_failure(
                         gkey, uid, bare_model, s_code, str(stream_err.get('message') or ''),
                         s_raw, path, label, headers=resp.headers, attempt=attempt)
@@ -1633,15 +1777,14 @@ class GroupPoolClient:
                 return _failure_outcome(gkey, uid, bare_model, 502, 'transport_error', '',
                                         '', path, label, attempt=attempt)
 
-            if resp.status_code >= 400:
-                status_code = resp.status_code
+            if resp.status_code >= 300:
                 try:
                     raw = await resp.aread()
-                except Exception:  # noqa: BLE001 - 保留已收到的状态码，避免输出传输异常
-                    raw = f'HTTP {status_code}'.encode()
+                except Exception:  # noqa: BLE001 - 保留拒绝状态，不把截断的正文当作凭证错误
+                    raw = None
                 finally:
                     await _close_group_stream(resp, client)
-                failure = await http_failure(resp, raw, path)
+                failure = http_failure(resp, raw, path)
                 if failure is None:
                     continue
                 return failure
@@ -1666,12 +1809,9 @@ class GroupPoolClient:
             early_err = _detect_first_chunk_error(first_text)
             if early_err is not None:
                 await _close_group_stream(resp, client)
-                e_code, e_msg = early_err
-                if tencent._is_channel_check(e_code, first_text) and idx < len(paths) - 1:
-                    idx += 1
-                    continue
+                e_code, e_msg, event = early_err
                 return _first_event_failure(
-                    gkey, uid, bare_model, e_code, e_msg, first_text, path, label,
+                    gkey, uid, bare_model, e_code, e_msg, event, path, label,
                     headers=resp.headers, attempt=attempt)
 
             closed = False
@@ -1704,7 +1844,9 @@ class GroupPoolClient:
                     result = _first_event_failure(gkey, uid, bare_model, code, msg, raw, path, label,
                                                   headers=resp.headers, attempt=attempt)
                     if result['kind'] == 'no_retry':
-                        out_resp.wb_stream_error = result['response'].json()['error']['code']
+                        error = result['response'].json()['error']
+                        out_resp.wb_stream_error = (error['message'] if error['code'] == 'rate_limit_exceeded'
+                                                    else error['code'])
                     else:
                         out_resp.wb_stream_error = result.get('message') or 'upstream_stream_error'
 
@@ -1778,13 +1920,21 @@ class GroupPoolClient:
                 refused: set[str] = set()
 
                 def on_failure(status: int, signal: str, wait: int | None) -> None:
+                    if signal in ('request_rejected', 'upstream_queue'):
+                        refused.add(signal)
+                        queue = signal == 'upstream_queue'
+                        failures.append(_oai_err_response(
+                            '上游模型目录排队中' if queue else '上游拒绝了模型目录请求',
+                            429 if queue else 403, code=signal, account_label=label,
+                            retry_at=time.time() + wait if wait else None))
+                        return
                     # 不等另一路慢请求结束，立即阻止后续请求。两路的等待取最晚截止。
                     verdict = _classify_failure(
                         gkey, uid, '', status, status, '', auth_signal=signal, attempt=attempt,
                         headers={'retry-after': str(wait)} if wait else None)
                     refused.add(verdict)
                     if verdict in upstreamerrors.AUTH_MESSAGES or verdict == 'account_changed':
-                        failures.append(_auth_error(verdict, label))
+                        failures.append(_auth_error(verdict, label, gkey=gkey, uid=uid))
 
                 try:
                     _, failure = await self._prepare_dispatch(gkey, attempt, label)
@@ -1810,6 +1960,8 @@ class GroupPoolClient:
                             code='rate_limit_exceeded', retry_at=until, account_label=label))
                     elif 'rotate' in refused:
                         failures.append(_unavailable('cooling', label, until))
+                    elif 'credit_exhausted' in refused:
+                        failures.append(_unavailable('credit_exhausted', label, until))
                 if not ok or not isinstance(models, list) or not models:
                     if refused:
                         break
@@ -1911,6 +2063,8 @@ class GroupPoolClient:
                     return failure
                 # 搜索自身可能扣费，不能借用关联聊天模型的免费倍率。
                 if not await guard.allows(acct):
+                    if rejection := _preflight_rejection(guard, gkey, uid, label, attempt):
+                        return rejection
                     reserve_skipped += 1
                     continue
                 last_label = label
@@ -1944,10 +2098,6 @@ class GroupPoolClient:
                 except (ValueError, RecursionError):
                     return _oai_err_response('上游搜索响应无效', 502, code='invalid_response',
                                              account_label=label)
-                if signal := upstreamerrors.auth_signal(status_code, text, resp.headers):
-                    verdict = _classify_failure(gkey, uid, '', status_code, signal, text,
-                                                auth_signal=signal, attempt=attempt)
-                    return _auth_error(verdict, label)
                 # 只解释错误信封。成功搜索结果中的数字和文本不能触发账号暂停。
                 code = str(data.get('code', '')).strip() if isinstance(data, dict) else ''
                 if isinstance(data, dict) and data.get('error'):
@@ -1957,13 +2107,19 @@ class GroupPoolClient:
                     with _state_change(gkey, uid, attempt) as rt:
                         if rt is None:
                             return _auth_error('account_changed', label)
-                        if deadline >= rt.cool_until:
-                            rt.cool_until = deadline
-                            rt.cool_reason = '15001 web search quota'
+                        rt.wait_until(deadline, '15001 web search quota')
                     return _oai_err_response('搜索配额已耗尽', 429, err_type='rate_limit_error',
                                              code='quota_web_search', account_label=label, retry_at=rt.cool_until)
-                if code in ('429', '6004', '503'):
-                    status_code = 503 if code == '503' else 429
+                if code in _WAIT_STATUS:
+                    status_code = _WAIT_STATUS[code]
+                elif signal := upstreamerrors.auth_signal(status_code, text, resp.headers):
+                    verdict = _classify_failure(gkey, uid, '', status_code, signal, text,
+                                                headers=resp.headers, auth_signal=signal, attempt=attempt)
+                    return _auth_error(verdict, label, gkey=gkey, uid=uid)
+                elif code in _REQUEST_REJECTIONS or code in ('14017', '11140'):
+                    status_code = 403
+                elif code not in ('0', '200', '') or (isinstance(data, dict) and data.get('error')):
+                    return _oai_err_response('上游拒绝搜索请求', 502, code='upstream_error', account_label=label)
                 else:
                     if code == '0':
                         _note_success(gkey, uid, attempt)
@@ -1974,10 +2130,21 @@ class GroupPoolClient:
             verdict = _classify_failure(gkey, uid, '', status_code, code, text, headers=resp.headers,
                                         attempt=attempt)
             if verdict in upstreamerrors.AUTH_MESSAGES or verdict == 'account_changed':
-                return _auth_error(verdict, label)
-            if verdict == 'rate_limit' or status_code == 503:
+                return _auth_error(verdict, label, gkey=gkey, uid=uid)
+            if verdict in ('request_rejected', 'queue'):
+                wait = upstreamerrors.retry_seconds(resp.headers, text)
+                if verdict == 'queue':
+                    return _oai_err_response('上游搜索排队中', 429, err_type='rate_limit_error',
+                                             code='upstream_queue', account_label=label,
+                                             retry_at=time.time() + wait if wait else None)
+                return _oai_err_response('上游拒绝搜索请求', 403, code='request_rejected', account_label=label)
+            if (verdict in ('rate_limit', 'credit_exhausted') or status_code in (402, 403, 503)
+                    or (verdict == 'rotate' and (upstreamerrors.retry_seconds(resp.headers, text)
+                                                 or tencent._retry_disabled(text)))):
                 with _lock:
                     until = _runtime_for(gkey, uid).cool_until
+                if status_code == 402 or verdict == 'credit_exhausted':
+                    return _unavailable('credit_exhausted', label, until)
                 if verdict != 'rate_limit':
                     return _unavailable('cooling', label, until)
                 return _oai_err_response('上游网页搜索请求过于频繁', 429,
@@ -2052,14 +2219,14 @@ class _StreamErrorObserver:
                 text = self.pending.decode('utf-8', errors='replace')
                 error = _detect_first_chunk_error(text)
                 if error:
-                    return *error, text
+                    return error
             self.pending.clear()
             self.skip = False
         return None
 
 
-def _detect_first_chunk_error(text: str) -> tuple[object, str] | None:
-    """检查流式首块是否只包含立即返回的错误帧（尚无正常 choices 输出）。"""
+def _detect_first_chunk_error(text: str) -> tuple[object, str, str] | None:
+    """返回首个错误事件的代码、文案和原文，排除同一块中的心跳和后续事件。"""
     # 某些业务拒绝是 HTTP 200 JSON，不带 SSE 前缀。
     lines = ['data: ' + text] if text.lstrip().startswith('{') else text.splitlines()
     for raw_line in lines:
@@ -2080,10 +2247,10 @@ def _detect_first_chunk_error(text: str) -> tuple[object, str] | None:
         if obj.get('error'):
             err = obj['error']
             if isinstance(err, dict):
-                return tencent._error_fields(err)
-            return None, str(err)
+                return *tencent._error_fields(err, obj.get('code')), payload
+            return obj.get('code'), str(err), payload
         if obj.get('code') not in (None, 0, 200, '0', '200'):
-            return obj.get('code'), str(obj.get('msg') or obj.get('message') or '')
+            return obj.get('code'), str(obj.get('msg') or obj.get('message') or ''), payload
     return None
 
 
@@ -2115,6 +2282,8 @@ def _pin_status(gkey: str, realm: str, pins: dict, pauses: dict, now: float) -> 
     elif reason == 'unavailable' and rt.healthy_for_model(now, ''):
         return {**result, 'state': 'ready'}
     state = reason if reason in ('busy', 'cooling', 'reauth', 'paused') else 'unavailable'
+    if reason == 'credit_exhausted':
+        state = 'cooling'
     if until and until > now:
         result['until'] = _dt.datetime.fromtimestamp(until, _dt.timezone.utc).isoformat()
     return {**result, 'state': state, 'reason': reason}
@@ -2176,7 +2345,7 @@ def group_pool_status(upstream: dict) -> dict:
         for acct in inactive:
             rt = _runtime_by_group.get(gkey, {}).get(acct['uid'])
             if (rt and rt.auth_failure in upstreamerrors.AUTH_REASONS
-                    and (rt.disabled or rt.cool_until > now)):
+                    and (rt.disabled or rt.auth_until > now)):
                 inactive_auth[acct['uid']] = rt.auth_failure
         for acct in accounts:
             if acct.get('credit_reserve_conflict'):
@@ -2188,7 +2357,7 @@ def group_pool_status(upstream: dict) -> dict:
             uid = acct['uid']
             rt = _runtime_for(gkey, uid)
             risk = pauses.get(uid)
-            cool_until = max(rt.cool_until, risk['until'] if risk else 0)
+            cool_until = max(rt.auth_until, rt.cool_until, risk['until'] if risk else 0)
             expired = 0 < acct['expires_at'] <= now and not acct['refresh_token']
             is_cooling = cool_until > now or risk is not None or expired
             cool_rem = max(0, math.ceil(cool_until - now))
@@ -2218,8 +2387,10 @@ def group_pool_status(upstream: dict) -> dict:
                 'credits': snap_by_uid.get(uid),
                 'credit_reserve': reserve,
                 'refresh_risk': risk,
+                'refresh_succeeded_at': acct.get('refresh_succeeded_at', 0),
                 'cooling': is_cooling,
-                'cool_reason': (upstreamerrors.AUTH_REASONS['token_expired'] if expired
+                'cool_reason': (upstreamerrors.AUTH_REASONS[rt.auth_failure] if rt.auth_until > now
+                                else upstreamerrors.AUTH_REASONS['token_expired'] if expired
                                 else rt.cool_reason if rt.cool_until > now else ''),
                 'cool_remaining_sec': cool_rem or None,
                 'rate_limited_models': rate_models,

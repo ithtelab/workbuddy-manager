@@ -2,7 +2,7 @@
 
 import {useEffect, useId, useRef, useState} from 'react';
 import {ChartNoAxesColumn, CircleAlert, LoaderCircle, X} from 'lucide-react';
-import {accountApi, type OfficialUsage} from '@/lib/api';
+import {accountApi, type OfficialUsage, type OfficialUsagePeriod} from '@/lib/api';
 import {creditQueryRestricted, isAccountBanned, isRealmUnavailable, sessionInvalid} from '@/lib/account-status';
 import {intlLocale} from '@/lib/i18n';
 import {useT} from '@/lib/i18n/provider';
@@ -11,6 +11,9 @@ import {Button} from '@/components/ui/button';
 import {Popover, PopoverContent, PopoverTrigger} from '@/components/ui/popover';
 
 type Props = {account: Account; upstreamId: number | null; disabled: boolean};
+const periods = [
+  ['today', 'officialUsage.today'], ['7d', 'officialUsage.last7'], ['month', 'officialUsage.month'],
+] as const;
 
 export function OfficialUsageButton(props: Props) {
   const {account: a} = props;
@@ -41,41 +44,63 @@ function failureKey(code?: number) {
   }
 }
 
-// 只保留经过检查的汇总字段。总量未知或只取到第一页时不能显示为全天消耗。
-function summary(data: OfficialUsage) {
+// 以服务器日期计算自然日，用 UTC 避免浏览器时区与夏令时造成跨日。
+function expectedStart(day: string, period: OfficialUsagePeriod) {
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const end = new Date(day + 'T00:00:00Z');
+  if (!Number.isFinite(end.valueOf()) || end.toISOString().slice(0, 10) !== day) return null;
+  if (period === '7d') end.setUTCDate(end.getUTCDate() - 6);
+  if (period === 'month') end.setUTCDate(1);
+  return end.toISOString().slice(0, 10);
+}
+
+// 旧版面板可能忽略周期参数，只在回执确认范围时展示跨日小计。
+function summary(data: OfficialUsage, period: OfficialUsagePeriod) {
   if (data?.ok !== true || data.code !== 0) return failureKey(data?.code);
   const {day, total, sampled, credits, complete, cached} = data;
-  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+  if (period !== 'today' && data.period === undefined) return 'officialUsage.periodUnsupported';
+  const start = expectedStart(day, period);
+  if (!start || (data.period ?? 'today') !== period ||
+      (data.start_day ?? (period === 'today' ? day : undefined)) !== start ||
       !Number.isSafeInteger(sampled) || sampled < 0 || sampled > 100 ||
       (total !== null && (!Number.isSafeInteger(total) || total < sampled)) ||
       (credits !== null && (!Number.isFinite(credits) || credits < 0)) ||
       typeof complete !== 'boolean' || typeof cached !== 'boolean') return failureKey();
-  return {day, total, sampled, credits, complete: complete && total === sampled, cached};
+  return {start, day, total, sampled, credits, complete: complete && total === sampled, cached};
 }
 
 function UsagePopover({account, upstreamId, disabled}: Props) {
   const t = useT();
   const title = useId();
   const [open, setOpen] = useState(false);
+  const [period, setPeriod] = useState<OfficialUsagePeriod>('today');
   const [result, setResult] = useState<ReturnType<typeof summary> | null>(null);
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
+  const blocked = disabled || result === 'officialUsage.throttled' || result === 'officialUsage.restricted' ||
+    result === 'officialUsage.auth' || result === 'officialUsage.unavailable';
 
-  async function toggle(next: boolean) {
+  function toggle(next: boolean) {
     if (!next) {
       pending.current?.abort();
       pending.current = null;
       setOpen(false);
       return;
     }
-    if (disabled || pending.current) return;
+    if (disabled || open || pending.current) return;
+    setOpen(true);
+    void query('today');
+  }
+
+  async function query(next: OfficialUsagePeriod) {
+    pending.current?.abort();
     const request = new AbortController();
     pending.current = request;
+    setPeriod(next);
     setResult(null);
-    setOpen(true);
     try {
-      const data = await accountApi.officialUsage(account.file, upstreamId, request.signal);
-      if (!request.signal.aborted) setResult(summary(data));
+      const data = await accountApi.officialUsage(account.file, upstreamId, request.signal, next, account.account_revision);
+      if (!request.signal.aborted) setResult(summary(data, next));
     } catch (error) {
       if (request.signal.aborted) return;
       const status = (error as {response?: {status?: number}})?.response?.status;
@@ -102,9 +127,18 @@ function UsagePopover({account, upstreamId, disabled}: Props) {
             <bdi className="mt-1 block truncate text-xs text-muted-foreground">{account.nickname || account.uid}</bdi>
           </div>
           <Button type="button" size="icon" variant="ghost" className="size-7 shrink-0 rounded-full"
-            aria-label={t('common.close')} onClick={() => void toggle(false)}>
+            aria-label={t('common.close')} onClick={() => toggle(false)}>
             <X aria-hidden className="size-4" />
           </Button>
+        </div>
+        <div role="group" aria-label={t('officialUsage.period')} className="grid grid-cols-3 gap-1 rounded-xl bg-muted p-1">
+          {periods.map(([value, label]) => (
+            <button type="button" key={value} aria-pressed={period === value} disabled={blocked}
+              onClick={() => { if (period !== value) void query(value); }}
+              className="min-h-8 rounded-lg px-1 py-1 text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60 aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs">
+              {t(label)}
+            </button>
+          ))}
         </div>
         <div role="status" aria-live="polite" aria-busy={!result} className="space-y-3 text-sm">
           {!result ? (
@@ -139,7 +173,12 @@ function UsagePopover({account, upstreamId, disabled}: Props) {
                 <p className="text-xs leading-5">{t('officialUsage.partial', {count: result.sampled})}</p>
               )}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                <span>{t('officialUsage.serverDay')} <time dateTime={result.day}>{result.day}</time></span>
+                <span className="tabular-nums">
+                  {period === 'today'
+                    ? t('officialUsage.serverDay') + ' '
+                    : <><time dateTime={result.start}>{result.start}</time> – </>}
+                  <time dateTime={result.day}>{result.day}</time>
+                </span>
                 <span>{t(result.cached ? 'accounts.cache' : 'accounts.live')}</span>
               </div>
             </>

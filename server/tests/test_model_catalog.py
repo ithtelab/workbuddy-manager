@@ -247,7 +247,7 @@ class CatalogSourceTest(unittest.TestCase):
         """/v3/config 没取到时，模型中心要把这件事列出来，而不是只显示「没有媒体模型」。"""
         seen = {}
 
-        async def fake(auth, include_generation=False, notes=None):
+        async def fake(auth, include_generation=False, notes=None, **kwargs):
             seen['notes'] = notes
             if notes is not None and include_generation:
                 notes.append('/v3/config 未取到（code=400），本次只有企业端点的对话菜单')
@@ -397,7 +397,7 @@ class CatalogSourceTest(unittest.TestCase):
         ]
         with mock.patch.object(modelcatalog.wb2api, 'list_auth_accounts', return_value=accts), \
                 mock.patch.object(modelcatalog, '_load_token',
-                                 side_effect=lambda f: 'tok-b' if f == 'b.json' else 'tok-a'), \
+                                 side_effect=lambda a: 'tok-b' if a['file'] == 'b.json' else 'tok-a'), \
                 mock.patch.object(modelcatalog.tencent, 'fetch_models', fake):
             out = asyncio.run(modelcatalog.catalog('cn', force=True))
         self.assertEqual(out['source'], 'tencent')

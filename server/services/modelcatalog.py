@@ -21,9 +21,9 @@ import json
 import time
 
 from .. import config
-from .errtext import err_text
-from . import tencent, wb2api, native_modality
+from . import modelpromotions, native_modality, tencent, wb2api
 from .media_model_fallback import builtin_media_models
+from .realm import GLOBAL, routable_realm
 
 # 成功缓存 5 分钟：模型清单变化很慢，没必要每次进页面都打腾讯
 _TTL_OK = 300
@@ -34,8 +34,8 @@ _TTL_FAIL = 60
 # 后拉取的那个会把前一个覆盖掉（两个版本的模型无法共存）。
 _cache: dict[str, dict] = {}
 # 同一事件循环、同一版本的并发目录请求共用一次取数，避免缓存失效时惊群。
-# 键带 loop id：同步路由会在工作线程自建事件循环，不能跨 loop 复用 Task。
-_inflight: dict[tuple[str, int], asyncio.Task] = {}
+# 同步路由在工作线程自建事件循环。换号或改线路使缓存失效后同样不能复用旧任务。
+_inflight: dict[tuple[str, int, int], asyncio.Task] = {}
 
 
 def _slot(realm: str) -> dict:
@@ -82,8 +82,9 @@ def _generation_kind(model: dict) -> str:
                 return 'video'
             if 'image' in lowered:
                 return 'image'
+    tags = model.get('tags')
     return tencent.generation_kind_of(
-        str(model.get('id') or ''), model.get('tags') or [])
+        str(model.get('id') or ''), tags if isinstance(tags, (list, tuple)) else [])
 
 
 def _merge_builtin_media(items: list[dict], realm: str) -> tuple[list[dict], int]:
@@ -126,28 +127,47 @@ def _merge_builtin_media(items: list[dict], realm: str) -> tuple[list[dict], int
     return out, added
 
 
-def _pick_account() -> dict | None:
-    """挑一个最可能可用的本地账号（优先剩余有效期长的、未过期的）。
+def _load_token(acct: dict) -> str:
+    """列表与实际请求之间可能发生换号、停用、续期或改线路。核对后再使用同一份凭证。"""
+    from . import accountrisk
 
-    不做网络探测：那会把简单列表请求变成慢操作。选到不可用的账号时，
-    调用方会再尝试下一个，最多试 `_MAX_TRIES` 个。
-    """
-    try:
-        accounts = wb2api.list_auth_accounts()
-    except Exception:  # noqa: BLE001
-        return None
-    alive = [a for a in accounts if not a.get('is_expired') and a.get('remain_seconds', 0) > 0]
-    alive.sort(key=lambda a: a.get('remain_seconds', 0), reverse=True)
-    return alive[0] if alive else None
-
-
-def _load_token(filename: str) -> str:
-    """读取指定 auth 文件的 accessToken。只在服务端内部使用，不外传。"""
+    filename = str(acct.get('file') or '')
+    uid = str(acct.get('uid') or '').strip()
+    if not uid or not filename.endswith('.json') or acct.get('disabled_by_panel'):
+        return ''
     try:
         raw = wb2api.read_account_file(filename)
+        if routable_realm(raw) != acct.get('realm'):
+            return ''
+        if 'account_revision' in acct:
+            revision = wb2api.account_revision(config.AUTH_DIR / filename)
+            if not revision or revision != acct['account_revision']:
+                return ''
+        profile = raw.get('account', raw) or {}
+        auth = raw.get('auth') or {}
+        current = {
+            'uid': profile.get('uid') or raw.get('uid'),
+            'enterprise_id': profile.get('enterpriseId') or raw.get('enterpriseId') or raw.get('enterprise_id'),
+            'domain': auth.get('domain') or raw.get('domain'),
+            'proxy': raw.get('proxy'),
+            'proxy_session': raw.get('proxy_session'),
+        }
+        if any(str(value or '') != str(acct.get(field) or '') for field, value in current.items()):
+            return ''
+        if current['proxy'] and config.route_session_name(
+                {**current, 'nickname': profile.get('nickname')}) != config.route_session_name(acct):
+            return ''
+        expiry = wb2api.account_expiry(auth.get('expiresAt') or raw.get('expiresAt') or raw.get('expires_at'))
+        if (expiry <= time.time() or expiry != acct.get('expires_at')
+                or wb2api.account_expiry(raw.get('refresh_succeeded_at')) != acct.get('refresh_succeeded_at', 0)):
+            return ''
+        if (uid in wb2api._session_dead_cached(config.AUTH_DIR)
+                or accountrisk.paused_cached(uid, config.AUTH_DIR)):
+            return ''
+        token = auth.get('accessToken') or raw.get('accessToken') or raw.get('access_token')
+        return token.strip() if isinstance(token, str) else ''
     except Exception:  # noqa: BLE001
         return ''
-    return str((raw.get('auth') or {}).get('accessToken') or '')
 
 
 # ── 推理档位静态兜底表（按版本分表，镜像上游 effort_catalog.go）──
@@ -295,37 +315,70 @@ def _decorate(items: list[dict], realm: str = 'cn') -> list[dict]:
     return out
 
 
+def _unavailable(errors: list[str]) -> dict:
+    return {'models': [], 'source': 'none', 'source_label': '暂无可用的模型数据来源',
+            'via': '', 'errors': errors}
+
+
+def _present(result: dict, now: float) -> dict:
+    """只将当前有效的展示字段返回给客户端，不在缓存或模型价格上原地修改。"""
+    out = dict(result)
+    rules = out.pop('_promotion_rules', None)
+    if rules:
+        out['models'] = [
+            {**m, **modelpromotions.active(rules[m['id']], now)} if m['id'] in rules else m
+            for m in result['models']
+        ]
+    return out
+
+
 async def catalog(realm: str = 'cn', force: bool = False) -> dict:
     """返回**指定版本**的模型清单与统计。结果带 source / fetched_at 等元信息。
 
     realm 区分国内版与国际版：两边的模型几乎不重叠（国际版以 gpt-* 等为主），
     必须分开取、分开缓存，否则会互相覆盖。
     """
+    if routable_realm({'realm': realm}) != realm:
+        return dict(_unavailable(['该版本已停用，未请求模型目录']), cached=False, cache_age=0)
     slot = _slot(realm)
     now = time.time()
-    if not force and slot['payload'] is not None and now - slot['at'] < slot['ttl']:
-        out = dict(slot['payload'])
+    # 手动刷新也遵守服务端等待时间，避免多个入口持续重试同一份目录。
+    if slot['payload'] is not None and (
+        now < slot.get('retry_until', 0) or (not force and now - slot['at'] < slot['ttl'])
+    ):
+        out = _present(slot['payload'], now)
         out['cached'] = True
         out['cache_age'] = int(now - slot['at'])
         return out
 
     loop = asyncio.get_running_loop()
-    key = (realm, id(loop))
+    key = (realm, id(loop), id(slot))
     task = _inflight.get(key)
     if task is None:
-        task = asyncio.create_task(_build(realm, force=force))
+        task = asyncio.create_task(_refresh_catalog(realm, force, slot, key))
         _inflight[key] = task
+    result = await asyncio.shield(task)
+    return dict(_present(result, time.time()), cached=False, cache_age=0)
+
+
+async def _refresh_catalog(realm: str, force: bool, slot: dict, key: tuple[str, int, int]) -> dict:
+    """把写缓存和清理放在共享任务里，即使等候者已超时也不遗留过期结果。"""
     try:
-        result = await asyncio.shield(task)
+        if _cache.get(realm) is not slot:
+            return _unavailable(['目录已失效，请重新获取'])
+        result = await _build(realm, force=force)
+        if routable_realm({'realm': realm}) != realm:
+            return _unavailable(['该版本已停用，已丢弃目录结果'])
+        if _cache.get(realm) is not slot:
+            return _unavailable(['目录已失效，请重新获取'])
+        slot.update({
+            'at': time.time(),
+            'ttl': _TTL_OK if result.get('source') == 'tencent' and not result.get('partial') else _TTL_FAIL,
+            'payload': result,
+        })
+        return result
     finally:
-        if task.done() and _inflight.get(key) is task:
-            _inflight.pop(key, None)
-    slot.update({
-        'at': now,
-        'ttl': _TTL_OK if result.get('source') == 'tencent' else _TTL_FAIL,
-        'payload': result,
-    })
-    return dict(result, cached=False, cache_age=0)
+        _inflight.pop(key, None)
 
 
 async def _build(realm: str, force: bool = False) -> dict:
@@ -335,32 +388,61 @@ async def _build(realm: str, force: bool = False) -> dict:
     （或反过来），既取不到模型也平白多一次失败。
     """
     errors: list[str] = []
-    # 最多试 3 个账号：单个账号可能恰好凭证失效，但没必要把所有账号都试一遍
+    slot = _slot(realm)
+    # 只对普通可用性故障保留原来的候选上限，明确拒绝或要求等待时立即停止。
     try:
+        rows = [a for a in wb2api.list_auth_accounts() if a.get('realm') == realm]
         candidates = [
-            a for a in wb2api.list_auth_accounts()
-            if a.get('realm') == realm
+            a for a in rows
+            if not a.get('realm_unavailable')
+            and not a.get('disabled_by_panel') and not a.get('invalid_reason')
             and not a.get('is_expired') and a.get('remain_seconds', 0) > 0
         ]
         candidates.sort(key=lambda a: a.get('remain_seconds', 0), reverse=True)
-    except Exception as exc:  # noqa: BLE001
-        candidates = []
-        errors.append(f'读取本地账号失败: {err_text(exc)}')
+    except Exception:  # noqa: BLE001
+        return _unavailable(['读取本地账号失败'])
     if not candidates:
         errors.append(f'没有可用的{"国际版" if realm == "global" else "国内版"}账号')
+        if any(a.get('proxy') or a.get('realm_unavailable') or a.get('disabled_by_panel')
+               or a.get('invalid_reason') for a in rows):
+            return _unavailable(errors)
+
+    retry_after = 0
+    attempted = False
+
+    def on_failure(status: int, signal: str, wait: int | None) -> None:
+        nonlocal retry_after
+        retry_after = max(retry_after, _TTL_FAIL, wait or 0)
 
     for acct in candidates[:3]:
-        token = _load_token(str(acct.get('file') or ''))
+        token = _load_token(acct)
         if not token:
             continue
+        attempted = True
         notes: list[str] = []
+        promotion_rules: dict = {}
+
+        def current(account=acct, expected=token) -> bool:
+            return _cache.get(realm) is slot and _load_token(account) == expected
+
         ok, data = await tencent.fetch_models(
             {'access_token': token, 'realm': realm,
              'domain': acct.get('domain', ''),
-             'proxy': acct.get('proxy', '')},
+             'proxy': acct.get('proxy', ''),
+             'proxy_session': config.route_session_name(acct)},
             include_generation=True,
             notes=notes,
+            on_failure=on_failure,
+            promotion_rules=promotion_rules,
+            current=current,
         )
+        if not current():
+            return _unavailable(['查询期间账号或线路已变化，请重新获取模型目录'])
+        if retry_after:
+            slot['retry_until'] = max(slot.get('retry_until', 0), time.time() + retry_after)
+            errors.append(f'模型服务拒绝请求或暂不可用，请在 {retry_after} 秒后重试')
+            if not ok or not isinstance(data, list) or not data:
+                return _unavailable(errors)
         if ok and isinstance(data, list) and data:
             merged, builtin_added = _merge_builtin_media(data, realm)
             return {
@@ -371,8 +453,15 @@ async def _build(realm: str, force: bool = False) -> dict:
                                  '腾讯模型接口（含显示名与推理档位）'),
                 'via': acct.get('nickname') or acct.get('uid') or '',
                 'errors': errors + notes,
+                'partial': bool(retry_after or notes),
+                '_promotion_rules': promotion_rules,
             }
-        errors.append(f'{acct.get("nickname") or acct.get("uid")}: {data}')
+        if acct.get('proxy'):
+            return _unavailable(['账号绑定线路的模型查询失败，请检查线路'])
+        errors.append(f'{acct.get("nickname") or acct.get("uid")} 的模型查询失败')
+
+    if candidates and not attempted:
+        return _unavailable(['可查询模型的账号已变更或暂停，请稍后重试'])
 
     # 回退：上游 /v1/models（字段少，但至少保证页面有内容）。
     # 注意上游的清单里带 `cn:` / `global:` 前缀，必须按版本挑出属于本版本的那些，
@@ -400,13 +489,7 @@ async def _build(realm: str, force: bool = False) -> dict:
     else:
         errors.append(f'上游 /v1/models 失败: {data}')
 
-    return {
-        'models': [],
-        'source': 'none',
-        'source_label': '暂无可用的模型数据来源',
-        'via': '',
-        'errors': errors,
-    }
+    return _unavailable(errors)
 
 
 # 上游 /v1/models 的字段名 → 我们内部统一的字段名。
@@ -463,12 +546,50 @@ def _belongs(m: dict, realm: str) -> bool:
     带前缀的按前缀判定；不带前缀的（老版本上游）默认算国内版，
     与国际版的「裸名默认 CN」口径一致。
     """
-    mid = str(m.get('id') or '').lower()
-    if mid.startswith('global:'):
-        return realm == 'global'
-    if mid.startswith('cn:'):
-        return realm == 'cn'
-    return realm == 'cn'
+    mid = catalog_key(m.get('id')) if isinstance(m, dict) else ''
+    return bool(mid) and realm == (GLOBAL if mid.startswith('global:') else 'cn')
+
+
+def catalog_key(raw: object, realm: str = '') -> str:
+    """按实际路由比对。只有已知来源版本的腾讯目录才可给国际版裸名补前缀。"""
+    if not isinstance(raw, str):
+        return ''
+    name = raw.strip()
+    prefix, sep, rest = name.partition(':')
+    if sep and prefix.lower() in ('cn', GLOBAL):
+        if realm and prefix.lower() != realm:
+            return ''
+        realm, name = prefix.lower(), rest.strip()
+        if name.lower().startswith(('cn:', 'global:')):
+            return ''
+    if not name:
+        return ''
+    return 'global:' + name if realm == GLOBAL else name
+
+
+async def authoritative_models(realm: str = '') -> dict[str, dict] | None:
+    """仅在所需版本都取得完整直连目录时收缩列表，避免空结果或单侧故障误删。"""
+    known: dict[str, dict] = {}
+    for version in ([realm] if realm in ('cn', GLOBAL) else ['cn', GLOBAL]):
+        try:
+            cat = await asyncio.wait_for(catalog(version), timeout=5)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(cat, dict) or cat.get('source') != 'tencent' or cat.get('partial'):
+            return None
+        models = cat.get('models')
+        if not isinstance(models, list) or not models:
+            return None
+        has_chat = False
+        for model in models:
+            mid = catalog_key(model.get('id'), version) if isinstance(model, dict) else ''
+            if not mid:
+                return None
+            has_chat |= not _generation_kind(model)
+            known[mid] = model
+        if not has_chat:  # 只有媒体条目或内置兜底时，没有依据裁剪聊天模型。
+            return None
+    return known
 
 
 def invalidate(realm: str | None = None) -> None:
@@ -479,23 +600,23 @@ def invalidate(realm: str | None = None) -> None:
     _cache.pop(realm, None)
 
 
-def cached_ids(realm: str) -> set[str] | None:
+def cached_ids(realm: str, *, chat_only: bool = False) -> set[str] | None:
     """**缓存里**的模型 id 集合；没有可用缓存时返回 None。
 
     只读缓存、**不发网络请求**：调用方是「保存密钥」这类路径，不能因为要校验
     模型名就等一次上游往返（上游慢或挂着时，保存会被拖住甚至超时）。
     拿不到就返回 None，让调用方**跳过校验**——宁可这次不提示，也不要给假警报。
 
-    缓存里是 `_decorate` 之后的条目，id 形态与 `/v1/models` 一致（`global:`
-    前缀保留、`cn:` 已由上游侧归一）。判据的归一化交给 `keysvc._bare_model`，
-    这里只负责取值。
+    缓存按版本区分，id 保持模型中心的原始拼写，通常为不带版本前缀的裸名。
+    导出聊天客户端配置时可传 chat_only，排除生图、视频和对应的静态兜底模型。
     """
     slot = _cache.get(realm)
     payload = (slot or {}).get('payload')
     models = (payload or {}).get('models') if isinstance(payload, dict) else None
-    if not models:
+    if not models or routable_realm({'realm': realm}) != realm:
         return None
-    return {str(m.get('id') or '') for m in models if isinstance(m, dict) and m.get('id')}
+    return {str(m['id']) for m in models if isinstance(m, dict) and m.get('id')
+            and (not chat_only or not _generation_kind(m))} or None
 
 
 def fetch_ids_blocking(realm: str) -> dict:

@@ -10,7 +10,7 @@
 
 本测试套件覆盖：
   · 创建分组 → 绑定组内与组外账号 → 创建绑定分组的 API Key → 多次路由选号（轮询与权重）
-  · 故障转移与组内重试（429/6004 限流换号、5xx 换号、401 自动续期、11-128 路径回落）
+  · 故障转移与组内重试（6004 模型冷却、临时 502 容错、预续期、拒绝时停止）
   · 模型与版本匹配（cn/global 版本隔离、11102 单号缺模型换号与模型级隔离）
   · 多协议入口一致性（/v1/chat/completions 流式与非流式、/v1/messages、/v1/responses、
     /v1/models、/v1/tools/search、/v1/credits）
@@ -524,8 +524,8 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual({h['uid'] for h in self.harness.tencent_hits}, {UID_IN_1})
 
     # ── 3) 组内故障转移、冷却与自动续期重试 ──────────────────────────
-    def test_failover_retries_within_group_and_cools_faulty_account(self) -> None:
-        """组内一号返回 429(6004) 限流时，当次请求自动换组内二号成功，且后续请求跳过冷却中的一号。"""
+    def test_rate_limit_stops_request_but_keeps_local_model_cooldown(self) -> None:
+        """真实的 6004 不能换号重放，后续独立请求才允许根据模型冷却预选账号。"""
         gid = self._create_same_instance_group('容灾组', self.group_a_dir)
         self._write_account(self.group_a_dir, UID_IN_1, nickname='限流号')
         self._write_account(self.group_a_dir, UID_IN_2, nickname='健康号')
@@ -543,14 +543,15 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
 
         self.harness.account_behaviors[UID_IN_1] = fail_429
 
-        # 第 1 次请求：尝试 IN_1 遇 6004 → 立即故障转移至 IN_2 成功
+        # 本次请求只发送一次，返回限流。
         r1 = self.client.post(
             '/v1/chat/completions',
             headers={'Authorization': f"Bearer {key['key']}"},
             json={'model': 'deepseek-v4.1-flash', 'messages': [{'role': 'user', 'content': '1'}], 'stream': False},
         )
-        self.assertEqual(r1.status_code, 200, r1.text)
-        self.assertEqual(r1.json()['choices'][0]['message']['content'], f'FROM_ACCOUNT:{UID_IN_2}')
+        self.assertEqual(r1.status_code, 429, r1.text)
+        self.assertEqual(r1.json()['error']['code'], 'rate_limit_exceeded')
+        self.assertEqual([hit['uid'] for hit in self.harness.tencent_hits], [UID_IN_1])
         self.assertEqual(in1_calls, 1)
 
         # 第 2、3 次同一模型请求：IN_1 在该模型上冷却中，直接选 IN_2，不再白撞 IN_1
@@ -725,6 +726,8 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
             for status, headers, payload, want in (
                 (401, {'WWW-Authenticate': challenge}, {'requestId': 'private-id'}, 'token_revoked'),
                 (401, {}, {'msg': 'private-login'}, 'auth_rejected'),
+                (401, {}, {'code': 12153, 'msg': 'private-session'}, 'session_dead'),
+                (401, {}, {'code': 'token_expired', 'msg': 'private-token'}, 'token_expired'),
                 (403, {}, {'code': 11140, 'msg': 'unusual activity private-user'}, 'account_restricted'),
                 (200, {}, {'code': 11140, 'displayMsg': {'zh': '账号存在异常行为'}}, 'account_restricted'),
             ):
@@ -816,10 +819,11 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
                     self.assertFalse(rt.disabled)
                     self.assertFalse(rt.auth_failure)
 
-    def test_channel_check_falls_back_to_console_path_and_401_refreshes_token(self) -> None:
-        """单号在 /v2 遇 11-128 渠道校验时自动切 /console；遇 401 自动用 refreshToken 续期重试。"""
+    def test_channel_check_stops_before_console_or_another_account(self) -> None:
+        """渠道拒绝需要原样终止，不能更换路径或账号。"""
         gid = self._create_same_instance_group('自愈组', self.group_a_dir)
-        self._write_account(self.group_a_dir, UID_IN_1, nickname='渠道校验号')
+        self._write_account(self.group_a_dir, UID_IN_1, nickname='渠道校验号', weight=20)
+        self._write_account(self.group_a_dir, UID_IN_2, weight=1)
         key = self._create_key('heal-key', upstream_id=gid, realm='cn')
 
         def channel_check_on_v2(_req, body, path):
@@ -834,11 +838,70 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
             headers={'Authorization': f"Bearer {key['key']}"},
             json={'model': 'glm-5.2', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': False},
         )
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()['choices'][0]['message']['content'], f'CONSOLE_OK:{UID_IN_1}')
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.json()['error']['code'], 'channel_check_rejected')
+        self.assertEqual([h['uid'] for h in self.harness.tencent_hits], [UID_IN_1])
         self.assertEqual(self.harness.default_upstream_hits, [])
 
     # ── 4) 模型与版本匹配场景 ────────────────────────────────────────
+    def test_denied_chat_is_never_replayed_on_another_path_or_account(self) -> None:
+        from server.services import grouppool
+
+        class Incomplete(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"code":12153,"msg":"token revoked'
+                raise httpx.ReadError('private-marker')
+
+        gid = self._create_same_instance_group('拒绝测试', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1, weight=20)
+        self._write_account(self.group_a_dir, UID_IN_2, weight=1)
+        key = self._create_key('denied', upstream_id=gid, realm='cn')
+        auth = {'Authorization': f"Bearer {key['key']}"}
+        wait = {'Retry-After': '73'}
+        cases = (
+            (403, {}, b'<html>WAF private-marker</html>', 503, 'auth_gateway_unavailable'),
+            (403, {}, b'Forbidden private-marker', 503, 'no_healthy_account'),
+            (429, wait, b'private-marker', 429, 'rate_limit_exceeded'),
+            (429, wait, b'{"code":6020,"msg":"private-marker"}', 429, 'upstream_queue'),
+            (502, wait, b'private-marker', 503, 'no_healthy_account'),
+            (502, {}, b'{"retry_policy":{"retry":false}}', 503, 'no_healthy_account'),
+            (404, {}, b'{"retry_policy":{"retry":false}}', 503, 'no_healthy_account'),
+            (405, wait, b'{"msg":"Method Not Allowed"}', 503, 'no_healthy_account'),
+            (404, {}, b'{"code":11158,"msg":"private-marker"}', 403, '11158'),
+            (404, {}, b'{"code":12153,"msg":"private-marker"}', 503, 'auth_gateway_unavailable'),
+            (400, {}, b'{"code":11140,"msg":"provider rate-limiting private-marker"}',
+             429, 'rate_limit_exceeded'),
+            (200, {}, b'data: {"error":{"code":11128,"message":"channel verification"}}\n\n',
+             400, 'channel_check_rejected'),
+            (200, {}, b'data: {"code":"11-128","msg":"blocked by security policy"}\n\n',
+             400, 'content_blocked'),
+            (200, {}, b'{"error":{"code":11158,"message":"private-marker"}}', 403, '11158'),
+            (200, {}, b'{"code":11102,"retry_policy":{"retry":false}}', 404, 'model_not_found'),
+            (302, {'Location': 'https://elsewhere.invalid/'}, b'', 503, 'auth_gateway_unavailable'),
+            (401, {}, None, 503, 'auth_gateway_unavailable'),
+            (429, wait, None, 429, 'rate_limit_exceeded'),
+        )
+        for stream in (False, True):
+            for status, headers, raw, expected, code in cases:
+                with self.subTest(stream=stream, status=status, code=code, raw=raw):
+                    grouppool.reset_state()
+                    self.harness.tencent_hits.clear()
+
+                    def reject(*_):
+                        if raw is None:
+                            return httpx.Response(status, headers=headers, stream=Incomplete())
+                        return httpx.Response(status, headers=headers, content=raw)
+
+                    self.harness.account_behaviors[UID_IN_1] = reject
+                    result = self.client.post('/v1/chat/completions', headers=auth, json={
+                        'model': 'chat', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': stream})
+                    self.assertEqual([h['uid'] for h in self.harness.tencent_hits], [UID_IN_1])
+                    self.assertEqual(result.status_code, expected, result.text)
+                    self.assertEqual(result.json()['error']['code'], code)
+                    self.assertNotIn('private-marker', result.text)
+                    if headers == wait:
+                        self.assertIn(int(result.headers['retry-after']), (72, 73))
+
     def test_realm_and_model_matching_inside_group(self) -> None:
         """组内同时含 cn 与 global 账号时按请求模型版本精准选号；单号报 11102 自动换组内另一号。"""
         gid = self._create_same_instance_group('双域组', self.group_a_dir)
@@ -1040,8 +1103,8 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(r_ded.json()['choices'][0]['message']['content'], 'DEDICATED_UPSTREAM_OK')
 
     # ── 7) 401 自动续期写回本组目录，撤销凭证时停止请求 ──────────────
-    def test_401_refresh_writes_to_group_dir_but_revocation_stops_request(self) -> None:
-        """同一账号的会话续期可恢复，明确撤销时不能继续续期或重放。"""
+    def test_preemptive_refresh_writes_to_group_dir_but_revocation_stops_request(self) -> None:
+        """发送前可续期已过期令牌，明确撤销时不能继续续期或重放。"""
         gid = self._create_same_instance_group('续期组', self.group_a_dir)
         in1_file = self._write_account(self.group_a_dir, UID_IN_1, nickname='待续期号', weight=10.0)
         self._write_account(self.group_a_dir, UID_IN_2, nickname='备用健康号', weight=0.1)
@@ -1049,7 +1112,10 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         key = self._create_key('refresh-key', upstream_id=gid, realm='cn')
         auth = {'Authorization': f"Bearer {key['key']}"}
 
-        # 场景 A：IN_1 首次持旧令牌返回 401，续期接口下发新令牌 AT-REFRESHED-1 → 当场重试成功并落盘
+        # 本地令牌到期，预先在本账号续期后仅发送一次。
+        doc = json.loads(in1_file.read_text(encoding='utf-8'))
+        doc['auth']['expiresAt'] = 1
+        in1_file.write_text(json.dumps(doc), encoding='utf-8')
         self.harness.account_behaviors[f'refresh:{UID_IN_1}'] = lambda _r, _b, _p: httpx.Response(
             200,
             json={

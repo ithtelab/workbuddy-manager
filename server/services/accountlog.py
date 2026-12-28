@@ -42,6 +42,7 @@ import hashlib
 import logging
 import re
 import time
+from time import monotonic
 
 from .. import config, db
 from . import updater, wb2api
@@ -319,13 +320,24 @@ def parse_no_account_lines(lines: list[str], mtime: float | None = None) -> list
 
 # 最近一次采集的事实快照，供「为什么账号列一直是空的」自诊断用。
 # 采集循环每轮覆盖，读侧拿到的是一份一致的小字典。
-_last: dict = {
+_EMPTY: dict = {
     'checked_at': 0, 'lines': 0, 'parsed': 0, 'no_account': 0, 'filled': 0, 'error': '',
+    'consecutive_failures': 0, 'last_filled_at': 0,
 }
+_last = dict(_EMPTY)
 
 # 只诊断近期、且超过正常采集等待时间的记录。300 秒是回看范围，不是超时。
 _PENDING_WINDOW = 300
 _PENDING_GRACE = 60
+
+
+def _source_key() -> tuple[str, str, str, str]:
+    """区分日志配置和数据库，避免切换实例或文件后继续显示旧来源的结果。"""
+    mode = config.WB2API_MODE
+    chat_file = str(config.WB2API_CHAT_LOG_FILE)
+    source = (chat_file if mode == 'native' else config.WB2API_SERVICE if mode == 'systemd'
+              else config.WB2API_CONTAINER)
+    return mode, source, chat_file if mode == 'systemd' else '', str(config.DB_PATH)
 
 
 def _has_pending_accounts(since: int, until: int | None = None) -> bool:
@@ -352,12 +364,39 @@ def _has_pending_accounts(since: int, until: int | None = None) -> bool:
         return False
 
 
+def _record_poll(scope: tuple[str, str, str, str], *, lines: int = 0, parsed: int = 0,
+                 no_account: int = 0, filled: int = 0, error: str = '',
+                 redirected: bool | None = None, readable: bool = False, request_like: bool = False) -> None:
+    """只统计实际轮次。重复读到已消费的尾日志、没有应回填的请求，都不叫失败。"""
+    global _last
+    if _source_key() != scope:
+        return
+    previous = _last
+    if previous.get('_scope') != scope:
+        previous = {}
+    if redirected is None:
+        redirected = previous.get('redirected', False)
+    elif previous.get('redirected') != redirected:
+        previous = {}
+    now = int(time.time())
+    failed = error or (not filled and _has_pending_accounts(now - _PENDING_WINDOW, now - _PENDING_GRACE))
+    _last = {
+        '_scope': scope, '_heartbeat': monotonic(), '_readable': readable,
+        '_request_like': request_like, 'redirected': redirected,
+        'checked_at': now, 'lines': lines, 'parsed': parsed, 'no_account': no_account,
+        'filled': filled, 'error': error,
+        'consecutive_failures': previous.get('consecutive_failures', 0) + 1 if failed else 0,
+        'last_filled_at': now if filled else previous.get('last_filled_at', 0),
+    }
+
+
 def _collect_once() -> int:
     """读一次上游日志并回填账号。返回回填条数（同步，供 to_thread 调用）。"""
     # 必须读**对话日志**那个文件：上游把每请求一行（含账号）写到 stdout，
     # 签到/活跃/旅行等业务编排走 Go log → stderr，原生模式下是两个文件
     # （见 config 的 WB2API_CHAT_LOG_FILE）。读错文件时一条 chat 行都解析不到，
     # 账号列恒为空。Docker 模式这个参数被忽略，`docker logs` 本来就合并两路。
+    scope = _source_key()
     lines, mtime = wb2api.read_container_logs(
         _TAIL, timestamps=True, with_mtime=True, path=config.WB2API_CHAT_LOG_FILE,
     )
@@ -365,10 +404,10 @@ def _collect_once() -> int:
     parsed = _entries(lines, mtime) if lines else []
     no_account = [e for e in parsed if not _has_account(e)]
     entries = [e for e in parsed if _has_account(e)]
-    mode = config.WB2API_MODE
-    source = (str(config.WB2API_CHAT_LOG_FILE) if mode == 'native'
-              else config.WB2API_SERVICE if mode == 'systemd'
-              else config.WB2API_CONTAINER)
+    # 读取容器日志可能需要数秒，切换来源后不能把刚读到的旧事件归入新实例。
+    if _source_key() != scope:
+        return 0
+    mode, source = scope[:2]
     for entry in parsed:
         entry['source'] = f'{mode}:{source}'
     # 无账号事件必须排在账号事件前面。池子拒绝的请求（503、耗时零点几秒）常与
@@ -378,13 +417,12 @@ def _collect_once() -> int:
     if no_account:
         db.mark_no_account_requests(no_account)
     filled = db.attach_request_accounts(entries) if entries else 0
-    # 一次性发布完整快照，读侧不会看到新 parsed 配上上一轮 filled。
-    global _last
-    _last = {'checked_at': int(time.time()), 'lines': len(lines),
-             # systemd 也可能重定向到文件。这里只影响自诊断，
-             # 保留上面的来源键，升级时不能再消费一次历史日志。
-             'redirected': mode == 'systemd' and mtime is not None,
-             'parsed': len(entries), 'no_account': len(no_account), 'filled': filled, 'error': ''}
+    # Docker 的 stderr 可能只有命令本身的报错，没有任何带时间戳的应用日志。
+    # 不向状态接口传递这些外部文本。systemd 重定向只区分诊断，保持事件键不变。
+    readable = bool(lines) and (mode != 'docker' or any(_TS_PREFIX.match(line) for line in lines))
+    _record_poll(scope, lines=len(lines), parsed=len(entries), no_account=len(no_account),
+                 filled=filled, redirected=mode == 'systemd' and mtime is not None,
+                 readable=readable, request_like=any(re.search(r'\|\s*#\d+\s*\|', line) for line in lines))
     return filled
 
 
@@ -396,44 +434,69 @@ def status() -> dict:
     「上游换了行格式」「时钟不同步」——处理方式完全不同，却都得靠维护者反复
     索要现场信息。把事实直接摆出来，用户自己就能判断。
     """
-    mode = config.WB2API_MODE
-    snap = dict(_last)
-    redirected = snap.pop('redirected', False) and mode == 'systemd'
+    scope = _source_key()
+    mode, source = scope[:2]
+    snap = _last
+    if snap.get('_scope', scope) != scope:
+        snap = _EMPTY
+    redirected = snap.get('redirected', False) and mode == 'systemd'
     info: dict = {
         'mode': mode,
-        'source': (str(config.WB2API_CHAT_LOG_FILE) if mode == 'native' or redirected
-                   else config.WB2API_SERVICE if mode == 'systemd'
-                   else config.WB2API_CONTAINER),
-        **snap,
+        'source': str(config.WB2API_CHAT_LOG_FILE) if redirected else source,
+        'reason': '',
+        **{key: snap.get(key, default) for key, default in _EMPTY.items()},
     }
     if mode == 'native' or redirected:
         info['exists'] = config.WB2API_CHAT_LOG_FILE.is_file()
     else:
         info['exists'] = mode == 'systemd' or updater.can_control_docker()
-    if snap['error']:
+    if info['error']:
         # 首轮就失败时也要展示原因，不能被“尚未开始”和日志源提示盖住。
+        info['reason'] = 'collector_error'
         info['hint'] = f"账号采集失败：{snap['error']}。请重新检查日志读取与数据库状态。"
+        return info
+    # 采集正常时给最新一轮留出等待时间。工作线程停滞时不能仍把查询上限卡在
+    # 旧快照之前，否则几分钟后所有积压都不可见。用单调时钟避免调时误报。
+    now = int(time.time())
+    heartbeat = snap.get('_heartbeat')
+    stalled = heartbeat is not None and monotonic() - heartbeat > _PENDING_GRACE
+    until = now if stalled else min(now, info['checked_at'])
+    pending = until and _has_pending_accounts(now - _PENDING_WINDOW, until - _PENDING_GRACE)
+    if not pending:
+        info['consecutive_failures'] = 0
+    elif stalled:
+        info['reason'] = 'collector_stalled'
+        info['hint'] = '账号采集已超过 60 秒未完成，仍有请求等待回填。请检查上游日志读取和数据库状态。'
         return info
     if mode == 'native' or redirected:
         path = config.WB2API_CHAT_LOG_FILE
         if not info['exists']:
+            info['reason'] = 'native_missing'
             info['hint'] = (f'对话日志文件不存在：{path}。确认上游以原生模式运行，'
                             '并把它的 stdout 重定向到这个文件（.env 的 WB2API_CHAT_LOG_FILE）。')
             return info
         try:
             info['size'] = path.stat().st_size
         except OSError as exc:
+            info['reason'] = 'native_unreadable'
             info['hint'] = f'读不到日志文件：{type(exc).__name__}'
             return info
+        if pending and not info['lines']:
+            info['reason'] = 'native_empty'
+            info['hint'] = '有请求超过 60 秒仍未回填账号，但没有读到对话日志。请检查日志路径、读取权限和上游标准输出。'
+            return info
         if not info['size']:
+            info['reason'] = 'native_unwritten'
             info['hint'] = '日志文件是空的：上游还没写过任何请求，或输出没被重定向到这里。'
             return info
     elif mode == 'systemd':
         # journalctl 读不到时也返回空列表，和「docker 不可用」一样是静默的；
         # 这里至少把 unit 名与需要做的事说清楚（journal 权限 / unit 名写错）。
-        if not snap['checked_at']:
+        if not info['checked_at']:
+            info['reason'] = 'starting'
             info['hint'] = '采集还没跑过第一轮（启动后最多 15 秒）。稍等再看。'
-        elif not snap['lines']:
+        elif not info['lines']:
+            info['reason'] = 'journal_empty'
             info['hint'] = (f'journalctl 读不到 {config.WB2API_SERVICE} 的日志：确认 unit 名正确，'
                             '且面板进程能读 journal（加入 systemd-journal 组，或改用 '
                             'WB2API_MODE=native + WB2API_CHAT_LOG_FILE）。如果 unit 的 drop-in '
@@ -443,6 +506,7 @@ def status() -> dict:
             return info
     else:
         if not info['exists']:
+            info['reason'] = 'docker_unavailable'
             if updater.in_container():
                 info['hint'] = (
                     '当前是 docker 模式但面板容器连不上 docker（未挂载 '
@@ -461,16 +525,21 @@ def status() -> dict:
                     '或改用 WB2API_MODE=native / systemd。'
                 )
             return info
+        if pending and not snap.get('_readable', info['lines']):
+            info['reason'] = 'docker_empty'
+            info['hint'] = '有请求超过 60 秒仍未回填账号，但没有读到容器日志。请检查上游容器名、日志驱动和读取权限。'
+            return info
     # 只有未选出账号的流水也说明格式正确，不能误报成日志排版变化。
-    recognized = snap['parsed'] or snap.get('no_account', 0)
-    if not snap['checked_at']:
+    recognized = info['parsed'] or info['no_account']
+    if not info['checked_at']:
+        info['reason'] = 'starting'
         info['hint'] = '采集还没跑过第一轮（启动后最多 15 秒）。稍等再看。'
-    elif snap['lines'] and not recognized:
+    elif info['lines'] and not recognized and (pending or snap.get('_request_like', True)):
+        info['reason'] = 'format_missing'
         info['hint'] = ('读到了日志，但没有一行符合上游的请求格式。请检查日志来源和上游版本。'
                         '如需反馈，请先遮盖账号、任务号等敏感信息。')
-    elif recognized and _has_pending_accounts(
-            int(time.time()) - _PENDING_WINDOW,
-            min(int(time.time()) - _PENDING_GRACE, snap['checked_at'] - _PENDING_GRACE)):
+    elif recognized and pending:
+        info['reason'] = 'unmatched'
         info['hint'] = ('存在超过 60 秒仍未回填账号的近期请求'
                         '（匹配时间窗口 ±3 秒、模型名需一致）。请检查日志来源、模型名与'
                         '请求结束时间；可能是日志缺失、收尾延迟或时钟偏差。')
@@ -482,6 +551,10 @@ def status() -> dict:
 async def _loop() -> None:
     global _last
     while True:
+        scope = _source_key()
+        # 首轮如果就阻塞，仍然要有可用于判断停滞的起点，不能伪造已完成的采集时间。
+        if _last.get('_scope') != scope:
+            _last = {**_EMPTY, '_scope': scope, '_heartbeat': monotonic()}
         try:
             # 读 docker logs 是阻塞调用（subprocess），放线程池里跑——
             # 直接 await 会把事件循环卡住（网关的转发也在同一个循环上）。
@@ -492,8 +565,7 @@ async def _loop() -> None:
             # 采集失败只是这一轮没有数据，下一轮继续；不影响任何请求
             # 异常原文可能带凭据或日志内容。失败快照也必须完整，避免混入上一轮数据。
             error = type(exc).__name__
-            _last = {'checked_at': int(time.time()), 'lines': 0, 'parsed': 0,
-                     'no_account': 0, 'filled': 0, 'error': error}
+            _record_poll(scope, error=error)
             logger.warning('账号回填失败（不影响请求）: %s', error)
         await asyncio.sleep(_POLL_SECONDS)
 

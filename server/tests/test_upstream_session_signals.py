@@ -129,7 +129,8 @@ class UpstreamSessionSignals(IsolatedAsyncioTestCase):
         with self.response(401, text=html) as calls:
             ok, message, fields = await tencent.refresh_token(self.auth)
             self.assertFalse(ok)
-            self.assertEqual(fields, {'refresh_transient': True, 'retry_after': 0})
+            self.assertEqual(fields, {'refresh_transient': True, 'retry_after': 0,
+                                      'auth_signal': 'auth_gateway_unavailable'})
             self.assertEqual(message, upstreamerrors.AUTH_MESSAGES['auth_gateway_unavailable'])
             ok, balance, message, _ = await tencent.fetch_credits(self.auth)
             self.assertFalse(ok)
@@ -190,7 +191,7 @@ class UpstreamSessionSignals(IsolatedAsyncioTestCase):
                 ok, message, fields = await tencent.refresh_token(self.auth)
                 self.assertFalse(ok)
                 self.assertNotIn('private', message)
-                self.assertEqual(fields, {})
+                self.assertEqual(fields, {'refresh_transient': True, 'retry_after': 0})
                 self.assertEqual(len(calls), 1)
 
     async def test_refresh_blocks_cache_redirect_and_unsafe_request_headers(self):
@@ -200,7 +201,7 @@ class UpstreamSessionSignals(IsolatedAsyncioTestCase):
                 ok, message, fields = await tencent.refresh_token(self.auth)
                 self.assertFalse(ok)
                 self.assertNotIn('private', message)
-                self.assertEqual(fields, {})
+                self.assertEqual(fields, {'refresh_transient': True, 'retry_after': 0})
                 self.assertEqual(len(calls), 1)
         for key in ('access_token', 'refresh_token'):
             for value in ('x\r\nprivate', ' x', 'x' * 16385):

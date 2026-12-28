@@ -253,11 +253,11 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         self.patch(renew, 'plan_is_due', return_value=False)
         async def sleep(delay):
             if delay == 30: return
-            if delay == renew._CHECK_INTERVAL_SECONDS: raise asyncio.CancelledError
             await self.sleep(delay)
         self.patch(taskpacing.asyncio, 'sleep', side_effect=sleep)
         self.patch(taskpacing.random, 'randint', return_value=42)
-        with self.assertRaises(asyncio.CancelledError): await renew._loop()
+        self.patch(renew._ExpiryTimer, 'wait', side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError): await renew._loop(renew._ExpiryTimer())
         self.assertEqual(self.events, [('refresh', 'one'), ('wait', 42), ('refresh', 'two')])
 
     async def test_long_account_gap_does_not_trigger_script_idle_timeout(self):
@@ -310,10 +310,10 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         self.patch(renew, '_record')
         async def sleep(delay):
             if delay == 30: return
-            if delay == renew._CHECK_INTERVAL_SECONDS: raise asyncio.CancelledError
             await self.sleep(delay)
         self.patch(taskpacing.asyncio, 'sleep', side_effect=sleep)
         self.patch(taskpacing.random, 'randint', return_value=42)
-        with self.assertRaises(asyncio.CancelledError): await renew._loop()
+        self.patch(renew._ExpiryTimer, 'wait', side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError): await renew._loop(renew._ExpiryTimer())
         ordinary.assert_not_awaited()  # 到点全量刷新已经包含临近过期的账号。
         self.assertEqual(self.events, [('refresh', 'one'), ('wait', 42), ('refresh', 'two')])

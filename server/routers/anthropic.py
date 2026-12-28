@@ -1044,7 +1044,7 @@ async def _serve_web_search(request: Request, key: dict, ip: str, model: str, ma
             upstream = upstreamsvc.resolve_for_key(key)
             headers = gateway._search_headers(upstream)
             resp = await gateway._post_search(upstream, path, payload, headers)
-            account = gateway._response_account(resp)
+            account = gateway._search_response_account(resp, upstream)
             if resp.status_code == 429:
                 status, error, err_type = 429, '网页搜索配额不足或请求过于频繁', 'rate_limit_error'
                 retry_after = gateway._search_retry_after(resp)
@@ -1179,6 +1179,7 @@ async def messages(request: Request):
         # anthropic 的错误体没有 code 字段（只有 type），故第三参给 type
         return _err(exc.public_message, 503, 'api_error')
     url = f'{upstream["base_url"]}/v1/chat/completions'
+    backfill = gateway._uses_default_account_log(upstream)
     # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
     up_headers = gateway._upstream_headers(upstream)
     # 关联键：让上游的出站转储能精确对回这一轮（见 gateway 同名注释）
@@ -1213,7 +1214,8 @@ async def messages(request: Request):
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error, False,
-                usage=usage, effort=effort, protocol='anthropic', **gateway._account_fields(resp, failure),
+                usage=usage, effort=effort, protocol='anthropic',
+                **gateway._account_fields(resp, failure, backfill=backfill),
             )
             # 抓包：body 是 Anthropic 原形（客户端意图），payload 是转换后真正
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
@@ -1255,7 +1257,7 @@ async def messages(request: Request):
             diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
             gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
-                            account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
+                            account_expected=backfill and gateway._account_expected_after_error(exc), protocol='anthropic')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/messages', protocol='anthropic', status=502,
@@ -1275,11 +1277,11 @@ async def messages(request: Request):
         await client.aclose()
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='anthropic')
         return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     status_code = resp.status_code
-    account_fields = gateway._account_fields(resp)
+    account_fields = gateway._account_fields(resp, backfill=backfill)
 
     if status_code >= 400:
         # 握手已经失败，不能再向客户端宣告 HTTP 200。仍保留兼容客户端期待的
@@ -1288,7 +1290,7 @@ async def messages(request: Request):
         latency = int((time.time() - started) * 1000)
         error = failure.text[:500]
         if failure.pool_error:
-            account_fields = gateway._account_fields(resp, failure)
+            account_fields = gateway._account_fields(resp, failure, backfill=backfill)
             content = _error_stream({'type': 'error', **failure.body})
         else:
             translator = _StreamTranslator(model, thinking=want_thinking)

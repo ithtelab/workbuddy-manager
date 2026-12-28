@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from server import config, security  # noqa: E402
 from server.routers import accounts  # noqa: E402
-from server.services import desktopswitch  # noqa: E402
+from server.services import desktopswitch, filelock  # noqa: E402
 
 
 def _account(realm: str = 'cn') -> dict:
@@ -98,6 +98,102 @@ class DesktopSwitchTest(unittest.TestCase):
         data = json.loads((self.root / 'workbuddy-desktop.info').read_text(encoding='utf-8'))
         self.assertEqual(data['account']['nickname'], '蛇形')
         self.assertEqual(data['auth']['accessToken'], 't')
+
+    def test_switch_preserves_seconds_milliseconds_and_refresh_evidence(self) -> None:
+        now = 1_800_000_000
+        for expiry, expected in ((now + 3600, (now + 3600) * 1000),
+                                 (str(now * 1000 + 3600123), now * 1000 + 3600123)):
+            with self.subTest(expiry=expiry), mock.patch.object(desktopswitch.time, 'time', return_value=now):
+                raw = _account()
+                raw['refresh_succeeded_at'] = now - 60
+                raw['auth'].update(expiresAt=expiry, refreshExpiresAt=(now + 7200) * 1000 + 99)
+                desktopswitch.switch_account(raw, do_reload=False)
+                out = json.loads((self.root / 'workbuddy-desktop.info').read_bytes())['auth']
+                self.assertEqual(out['expiresAt'], expected)
+                self.assertEqual(out['expiresIn'], 3600)
+                self.assertEqual(out['refreshExpiresAt'], (now + 7200) * 1000 + 99)
+                self.assertEqual(out['refreshExpiresIn'], 7200)
+                self.assertEqual(out['lastRefreshTime'], (now - 60) * 1000)
+
+    def test_switch_does_not_invent_refresh_or_expiration_times(self) -> None:
+        raw = _account()
+        raw['auth']['expiresAt'] = 0
+        desktopswitch.switch_account(raw, do_reload=False)
+        out = json.loads((self.root / 'workbuddy-desktop.info').read_bytes())['auth']
+        for key in ('lastRefreshTime', 'expiresAt', 'refreshExpiresAt', 'expiresIn', 'refreshExpiresIn'):
+            self.assertNotIn(key, out)
+
+    def test_switch_uses_source_refresh_time_and_ignores_future_stamp(self) -> None:
+        raw = _account()
+        raw['auth']['lastRefreshTime'] = '1700000000123'
+        raw['auth']['refresh_expires_at'] = int(time.time()) + 7200
+        auth = desktopswitch.build_session(desktopswitch._normalize_account(raw))['auth']
+        self.assertEqual(auth['lastRefreshTime'], 1_700_000_000_123)
+        raw['auth']['lastRefreshTime'] = int(time.time()) + 600
+        auth = desktopswitch.build_session(desktopswitch._normalize_account(raw))['auth']
+        self.assertEqual(auth['refreshExpiresAt'], raw['auth']['refresh_expires_at'] * 1000)
+        self.assertNotIn('lastRefreshTime', auth)
+
+    def test_malformed_time_and_conflicting_domains_never_write(self) -> None:
+        for fields in ({'expiresAt': True}, {'expiresAt': -1}, {'expiresAt': 10 ** 24},
+                       {'refreshExpiresAt': 'invalid'}, {'domain': 'https://www.codebuddy.cn'},
+                       {'domain': 'www.workbuddy.ai'}, {'domain': 'www.codebuddy.cn', 'realm': 'global'}):
+            with self.subTest(fields=fields):
+                raw = _account()
+                raw['auth'].update(fields)
+                with self.assertRaises(desktopswitch.DesktopSwitchError):
+                    desktopswitch.switch_account(raw, do_reload=False)
+                self.assertFalse(list(self.root.glob('*.info*')))
+
+    def test_legacy_domains_must_agree_even_without_realm(self) -> None:
+        raw = {'auth': {'domain': 'www.codebuddy.ai'}}
+        self.assertEqual(desktopswitch.choose_product(raw), 'global')
+        raw['domain'] = 'www.workbuddy.cn'
+        with self.assertRaises(desktopswitch.DesktopSwitchError):
+            desktopswitch.choose_product(raw)
+
+    def test_busy_or_changed_source_cannot_overwrite_desktop(self) -> None:
+        pool = self.root / 'pool'
+        pool.mkdir()
+        path = pool / 'workbuddy-test.json'
+        disabled = path.with_name(path.name + '.disabled')
+        raw = _account()
+        disabled.write_text(json.dumps(raw), encoding='utf8')
+        with filelock.refresh_lock(disabled), self.assertRaisesRegex(desktopswitch.DesktopSwitchError, '续期'):
+            desktopswitch.switch_account(raw, source_path=path, do_reload=False)
+        changed = _account()
+        changed['auth']['accessToken'] = 'rotated-in-another-process'
+        disabled.write_text(json.dumps(changed), encoding='utf8')
+        with self.assertRaisesRegex(desktopswitch.DesktopSwitchError, '变化'):
+            desktopswitch.switch_account(raw, source_path=path, do_reload=False)
+        self.assertFalse(list(self.root.glob('*.info*')))
+        desktopswitch.switch_account(changed, source_path=path, do_reload=False)
+        self.assertTrue((self.root / 'workbuddy-desktop.info').is_file())
+        self.assertFalse(path.exists())
+        self.assertEqual(json.loads(disabled.read_bytes()), changed)
+        path.write_text(json.dumps(changed), encoding='utf8')
+        with self.assertRaises(desktopswitch.DesktopSwitchError):
+            desktopswitch.switch_account(changed, source_path=path, do_reload=False)
+
+    def test_source_lock_covers_desktop_write_but_not_optional_reload(self) -> None:
+        path = self.root / 'workbuddy-test.json'
+        raw = _account()
+        path.write_text(json.dumps(raw), encoding='utf8')
+        original = desktopswitch._write_sessions
+
+        def check_write(*args):
+            with self.assertRaises(filelock.RefreshLockBusy), filelock.refresh_lock(path):
+                self.fail('切换写入时必须保持续期互斥')
+            original(*args)
+
+        def check_reload(_port):
+            with filelock.refresh_lock(path):
+                return True
+
+        with mock.patch.object(desktopswitch, '_write_sessions', side_effect=check_write), \
+             mock.patch.object(desktopswitch, '_cdp_reload', side_effect=check_reload):
+            result = desktopswitch.switch_account(raw, source_path=path)
+        self.assertTrue(result['reload_triggered'])
 
     def test_missing_fields_rejected(self) -> None:
         with self.assertRaises(desktopswitch.DesktopSwitchError):
@@ -729,7 +825,7 @@ class DesktopSwitchApiTest(unittest.TestCase):
         self.assertTrue((self.desktop_dir / 'workbuddy-desktop.info').exists())
 
     def test_switch_explicit_product(self) -> None:
-        raw = _account()
+        raw = _account('global')
         (self.auth_dir / 'workbuddy-uid-1.json').write_text(
             json.dumps(raw, ensure_ascii=False), encoding='utf-8')
         resp = self.client.post('/api/accounts/workbuddy-uid-1.json/switch-desktop',
@@ -737,6 +833,31 @@ class DesktopSwitchApiTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(resp.json()['product'], 'global')
         self.assertTrue((self.desktop_dir / 'workbuddy-desktop-ai.info').exists())
+
+    def test_explicit_product_never_crosses_edition_on_switch_or_restore(self) -> None:
+        path = self.auth_dir / 'workbuddy-product.json'
+        for src, dest in (('cn', 'global'), ('global', 'cn')):
+            path.write_text(json.dumps(_account(src)), encoding='utf8')
+            for suffix in ('', '/restore'):
+                with self.subTest(src=src, suffix=suffix), \
+                     mock.patch.object(desktopswitch, '_action_paths', side_effect=AssertionError):
+                    resp = self.client.post('/api/accounts/workbuddy-product.json/switch-desktop' + suffix,
+                                            json={'product': dest})
+                    self.assertEqual(resp.status_code, 409)
+                    self.assertIn('版本', resp.json()['detail'])
+                    self.assertNotIn('a.b.c', resp.text)
+        self.audit.assert_not_called()
+
+    def test_source_refresh_returns_conflict_before_desktop_access(self) -> None:
+        path = self.auth_dir / 'workbuddy-refresh.json'
+        path.write_text(json.dumps(_account()), encoding='utf8')
+        with filelock.refresh_lock(path), \
+             mock.patch.object(desktopswitch, '_action_paths', side_effect=AssertionError):
+            resp = self.client.post('/api/accounts/workbuddy-refresh.json/switch-desktop', json={})
+            self.assertEqual(resp.status_code, 409)
+            self.assertIn('续期', resp.json()['detail'])
+            self.assertNotIn('a.b.c', resp.text)
+        self.audit.assert_not_called()
 
     def test_flat_and_nested_account_global_product(self) -> None:
         nested = _account('global')

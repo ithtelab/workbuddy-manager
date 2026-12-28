@@ -144,10 +144,12 @@ class RefreshTokenTest(unittest.TestCase):
         self.assertEqual(calls, [], '没有 refreshToken 就不该发请求')
         self.assertEqual(fields, {})
 
-    def test_http_error_mentions_relogin(self) -> None:
+    def test_unconfirmed_http_rejection_does_not_prescribe_relogin(self) -> None:
         (ok, msg, _f), _ = _refresh(_Resp(401, {'error': 'x'}), self._auth())
         self.assertFalse(ok)
-        self.assertIn('重新扫码', msg, '该告诉用户刷新失败就得重新登录')
+        self.assertNotIn('重新扫码', msg)
+        self.assertEqual(_f['auth_signal'], 'auth_rejected')
+        self.assertTrue(_f['refresh_transient'])
         self.assertNotIn('session_rejected', _f, '单次普通 401 不能确认登录凭证已作废')
 
     def test_temporary_failures_do_not_prescribe_relogin(self) -> None:
@@ -179,12 +181,13 @@ class RefreshTokenTest(unittest.TestCase):
             with self.subTest(body=body):
                 (ok, _msg, fields), _ = _refresh(_Resp(200, body), self._auth())
                 self.assertFalse(ok)
-                self.assertEqual(fields, {})
+                self.assertEqual(fields, {'refresh_transient': True, 'retry_after': 0})
 
     def test_response_without_access_token_fails(self) -> None:
         ok, msg, _ = _refresh(_Resp(200, {'refreshToken': 'rt-2'}), self._auth())[0]
         self.assertFalse(ok, '响应里没有 accessToken 却报成功 —— 用户会以为续期了')
-        self.assertIn('重新扫码', msg)
+        self.assertNotIn('重新扫码', msg)
+        self.assertIn('暂停重试', msg)
 
     def test_wrapped_in_data_key_also_accepted(self) -> None:
         """登录接口把结果包在 data 里，刷新接口两种形态都认。"""
@@ -227,6 +230,64 @@ class NeedsRenewTest(unittest.TestCase):
         """
         self.assertGreaterEqual(renew._RENEW_BEFORE_SECONDS, 86400)
         self.assertLessEqual(renew._CHECK_INTERVAL_SECONDS, renew._RENEW_BEFORE_SECONDS)
+
+
+class ExpiryTimerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_one_hour_session_wakes_at_48_minutes_without_resetting_hourly_cycle(self) -> None:
+        start = 1_800_000_000
+        timer = renew._ExpiryTimer()
+        timer.consider(start + 3600, start, start)
+        self.assertEqual(timer.next_at, start + 2880)
+        self.assertFalse(renew._needs_renew(start + 3600, start + 2879, start))
+        self.assertTrue(renew._needs_renew(start + 3600, start + 2880, start))
+        timer.consider(start + 4000, start, start)
+        self.assertEqual(timer.next_at, start + 2880)
+        with mock.patch.object(renew, 'time', wraps=time) as clock, \
+                mock.patch.object(renew, 'get_plan', return_value={'enabled': False}), \
+                mock.patch.object(renew.asyncio, 'sleep', new=mock.AsyncMock()), \
+                mock.patch.object(renew, 'refresh_all', return_value={'renewed': 0, 'failed': 0}) as run, \
+                mock.patch.object(timer, 'wait') as wait:
+            clock.time.return_value = start
+            def advance(until):
+                self.assertEqual(until, start + 3600)
+                if clock.time.return_value != start:
+                    raise asyncio.CancelledError
+                clock.time.return_value = start + 2880
+            wait.side_effect = advance
+            with self.assertRaises(asyncio.CancelledError):
+                await renew._loop(timer)
+            self.assertEqual(run.await_args_list, [
+                mock.call(force=False, now=start), mock.call(now=start + 2880, opened_after=start)])
+
+    async def test_new_login_can_advance_existing_sleep_without_extra_requests(self) -> None:
+        start = int(time.time())
+        timer = renew._ExpiryTimer()
+        sleeps = []
+        async def fake_wait(event, delay):
+            sleeps.append(delay)
+            if len(sleeps) == 1:
+                renew.note_saved_expiry({'expires_at': start + 600, 'refresh_succeeded_at': start})
+                await event
+                return
+            event.close()
+            raise asyncio.TimeoutError
+        with mock.patch.object(renew, '_expiry_timer', timer), \
+                mock.patch.object(renew.asyncio, 'wait_for', side_effect=fake_wait), \
+                mock.patch.object(renew, 'time', wraps=time) as clock:
+            clock.time.return_value = start
+            await timer.wait(start + 3600)
+        self.assertEqual(sleeps, [3600, 480])
+        self.assertIsNone(timer.next_at)
+
+    async def test_unknown_and_long_lived_credentials_do_not_schedule_extra_scans(self) -> None:
+        start = 1_800_000_000
+        timer = renew._ExpiryTimer()
+        for expires, issued in [(0, start), (start + 120, 0), (start, start - 600),
+                                (start + 300, start + 10), (start + 86400 * 60, start)]:
+            timer.consider(expires, issued, start)
+        self.assertIsNone(timer.next_at)
+        timer.consider(start + 2, start, start)
+        self.assertEqual(timer.next_at, start + 30)
 
 
 class UpdateAuthTokensTest(unittest.TestCase):
@@ -349,6 +410,25 @@ class RenewOnceTest(unittest.TestCase):
              mock.patch.object(renew.creditsvc, 'clear_session_dead', clear):
             out = asyncio.run(renew.renew_once())
         return out, calls, clear
+
+    def test_short_window_does_not_recheck_previous_failures_or_disabled_files(self) -> None:
+        now = int(time.time())
+        for uid, ttl, issued in [('short', 3600, now), ('expired', -10, now - 600),
+                                 ('legacy', 600, 0), ('disabled', 3600, now), ('later', 3900, now)]:
+            path = self.dir / self._write(uid, expires_in=ttl, disabled=uid == 'disabled')
+            data = json.loads(path.read_bytes())
+            data['refresh_succeeded_at'] = issued
+            data['auth']['expiresAt'] = now + ttl
+            path.write_text(json.dumps(data), encoding='utf-8')
+        timer = renew._ExpiryTimer()
+        with mock.patch.object(renew, '_expiry_timer', timer), \
+                mock.patch.object(renew, 'refresh_and_save', return_value=(True, 'ok', {})) as refresh, \
+                mock.patch.object(renew, '_record'):
+            early = asyncio.run(renew.refresh_all(now=now + 2880, opened_after=now))
+        self.assertEqual(early['checked'], 1)
+        self.assertEqual(early['renewed'], 1)
+        self.assertEqual(refresh.await_args.args[0], 'workbuddy-short.json')
+        self.assertEqual(timer.next_at, now + 3120)
 
     def test_renews_only_near_expiry(self) -> None:
         """只刷快到期的：刚签发的账号不该被白刷一次（那只是无效请求）。"""

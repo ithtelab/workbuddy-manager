@@ -387,7 +387,7 @@ class SearchTest(unittest.IsolatedAsyncioTestCase):
         account_client = self.enterContext(patch.object(group, '_open_account_client'))
         account_client.return_value.__aenter__.return_value = self.client
         for outcome, status in (
-            (httpx.Response(401), 503), (httpx.Response(403), 502), (httpx.Response(429), 429),
+            (httpx.Response(401), 503), (httpx.Response(403), 503), (httpx.Response(429), 429),
             (httpx.Response(200, json={'code': 15001}), 429), (httpx.ConnectError('offline'), 502),
             (httpx.Response(200, text='invalid'), 502), (httpx.Response(200, json={'code': 0, 'results': []}), 200)
         ):
@@ -395,7 +395,11 @@ class SearchTest(unittest.IsolatedAsyncioTestCase):
             self.client.post.side_effect = [outcome]
             with patch.object(grouppool, '_runtime_by_group', {}):
                 response = await anthropic.messages(_request(_messages()))
-            self.assertEqual(response.status_code, status)
+            self.assertEqual(response.status_code, status, outcome)
+            if isinstance(outcome, httpx.Response) and outcome.status_code == 403:
+                # An unclassified denial pauses this account without declaring the login dead.
+                self.assertEqual(json.loads(response.body)['error']['reason'], 'cooling')
+                self.assertGreater(int(response.headers['retry-after']), 0)
             self.client.post.assert_awaited_once()
             self.assertEqual(self.client.post.await_args.kwargs['headers'], {'Accept': 'application/json'})
         self.client.post.side_effect = [httpx.Response(200, json={'code': 0, 'results': []})]

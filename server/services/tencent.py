@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
+import errno
 import json
 import math
 import os
@@ -49,7 +50,7 @@ from .realm import (
 
 from .creditreserve import load_account_json, validate_credit_reserve
 from .errtext import err_text
-from .filelock import file_lock
+from .filelock import account_mutation_lock, file_lock
 
 class AccountExistsError(ValueError):
     """Raised when an import attempts to replace an existing account without consent."""
@@ -61,7 +62,8 @@ class AccountExistsError(ValueError):
 # 扫码 state 缓存：state -> (登记时间, 发起时的版本)。
 # 记 realm 是为了在回调时校验一致——若用户先开国内版的码、又切到国际版再轮询，
 # 不校验就会把国际版的 token 写进国内版的会话流程（上游 validateRealmMatch 同此意图）。
-_state_cache: dict[str, tuple[float, Realm] | tuple[float, Realm, str] | tuple[float, Realm, str, str]] = {}
+_state_cache: dict[str, tuple[float, Realm] | tuple[float, Realm, str] | tuple[float, Realm, str, str]
+                   | tuple[float, Realm, str, str, dict]] = {}
 
 # state 的有效期（秒）。
 #
@@ -166,20 +168,33 @@ def _billing_hdr(realm: Realm, auth: dict | str | None = None) -> dict:
 
 
 def _refresh_retry_after(resp: httpx.Response) -> int:
-    from email.utils import parsedate_to_datetime
-    raw = resp.headers.get('retry-after', '')
-    try:
-        seconds = int(raw)
-    except (ValueError, TypeError):
+    headers = getattr(resp, 'headers', None)
+    text = getattr(resp, 'text', '')
+    wait = upstreamerrors.retry_seconds(headers, text if isinstance(text, str) and len(text) <= 1 << 20 else '')
+    if not wait and isinstance(headers, Mapping):
+        raw = headers.get('retry-after', '')
+        if isinstance(raw, str) and raw.isascii() and raw.isdecimal():
+            wait = min(int(raw[:10]), 21600)
+    return max(300, wait or 0)
+
+
+async def _refresh_throttled(auth: dict, resp: httpx.Response) -> tuple[bool, str, dict]:
+    wait = _refresh_retry_after(resp)
+    paused = False
+    if '_risk_auth_dir' in auth:
+        from . import accountrisk
         try:
-            seconds = int(parsedate_to_datetime(raw).timestamp() - time.time())
-        except (ValueError, TypeError, OverflowError):
-            try:
-                body = resp.json()
-                seconds = int(body.get('retry_after') or (body.get('retry_policy') or {}).get('retry_after') or 300)
-            except (ValueError, TypeError, AttributeError):
-                seconds = 300
-    return max(300, min(21600, seconds))
+            paused = await accountrisk.pause_refresh(
+                str(auth.get('uid') or ''), auth['_risk_auth_dir'], retry_after=wait,
+                detail=f'token refresh throttled (http {resp.status_code}, retry_after={wait}s)',
+            )
+        except Exception:
+            # 预警写入失败也必须把等待传回调用方。
+            paused = False
+    return False, (f'令牌刷新接口限流（HTTP {resp.status_code}），'
+                   + ('已保护性暂停该账号，请查看账号预警' if paused else '请稍后再试')), {
+        'refresh_throttled': True, 'retry_after': wait,
+    }
 
 
 @asynccontextmanager
@@ -244,6 +259,36 @@ class _LoginReplyError(RuntimeError):
     """登录回执异常。只用固定说明，避免把凭证或响应原文转发给管理端。"""
 
 
+class LoginRejected(_LoginReplyError):
+    """授权已被明确拒绝，不能把同一二维码当作仍在等待。"""
+
+
+class LoginWait(_LoginReplyError):
+    message = '扫码请求受限，请等待指定时间后重试'
+
+    def __init__(self, seconds: int):
+        self.seconds = seconds
+        super().__init__(self.message)
+
+
+def _check_login_refusal(resp: httpx.Response) -> None:
+    # 不将错误正文或未经验证的 HTTP 头传给面板。代理网关出错仍按临时错误处理。
+    rejection = _dispatch_rejection(resp)
+    if not rejection:
+        return
+    status, _, signal, wait = rejection
+    if status == 429:
+        raise LoginWait(wait or 60)
+    if signal and signal != 'auth_gateway_unavailable':
+        raise LoginRejected(upstreamerrors.AUTH_MESSAGES[signal])
+    if (status in (401, 402, 403) and not signal) or _retry_disabled(resp.text):
+        raise LoginRejected('服务端拒绝本次扫码授权，请检查账号状态')
+    if wait:
+        raise LoginWait(wait)
+    if signal:
+        raise _LoginReplyError(upstreamerrors.AUTH_MESSAGES[signal])
+
+
 def _login_object(pairs: list[tuple[str, Any]]) -> dict:
     # 登录时不能允许后一个 code、uid 等字段覆盖前一个，大小写别名也算重复。
     out = {key.lower(): value for key, value in pairs}
@@ -257,7 +302,10 @@ def _login_data(resp: httpx.Response, *, state: str = '', polling: bool = False)
     code = None
     body = {}
     if len(resp.content) > 1 << 20 or resp.headers.get('Age') not in (None, '0'):
+        if resp.status_code == 429:
+            raise LoginWait(upstreamerrors.retry_seconds(resp.headers) or 60)
         raise _LoginReplyError('登录回执过大或已被缓存，未保存凭证')
+    _check_login_refusal(resp)
     if ok:
         try:
             body = resp.json(object_pairs_hook=_login_object)
@@ -268,11 +316,6 @@ def _login_data(resp: httpx.Response, *, state: str = '', polling: bool = False)
         except (ValueError, TypeError, RecursionError):
             raise _LoginReplyError('登录回执格式异常，未保存凭证') from None
     if code != 0:
-        signal = _response_auth_signal(resp)
-        if signal:
-            raise _LoginReplyError(upstreamerrors.AUTH_MESSAGES[signal])
-        if resp.status_code == 429:
-            raise _LoginReplyError('登录请求已限流，请稍后重试')
         if polling and ok:
             # 扫码尚未完成时，取 token 接口用非零业务码表示等待。
             return {}
@@ -287,11 +330,20 @@ def _login_data(resp: httpx.Response, *, state: str = '', polling: bool = False)
             raise _LoginReplyError('登录回执包含错误，未保存凭证')
     if state and data.get('state') not in (None, state):
         raise _LoginReplyError('登录回执与本次授权不匹配，未保存凭证')
+    if polling and 'accesstoken' not in data and 'access_token' not in data:
+        # code=0 但还没签发令牌时，等待指示也适用。成功签发则保留凭证。
+        if _retry_disabled(resp.text):
+            raise LoginRejected('服务端已停止本次扫码授权，请检查账号状态')
+        if wait := upstreamerrors.retry_seconds(resp.headers, resp.text):
+            raise LoginWait(wait)
     return data
 
 
-def _login_text(data: dict, key: str) -> str:
-    value = data.get(key.lower())
+def _login_text(data: dict, key: str, alias: str = '') -> str:
+    canonical = key.lower()
+    if alias and alias in data and canonical in data and data[alias] != data[canonical]:
+        raise _LoginReplyError('登录回执字段不一致，未保存凭证')
+    value = data.get(canonical, data.get(alias) if alias else None)
     if value is None:
         return ''
     # 昵称允许中文、表情和空格。凭证与身份头只允许可见 ASCII，拒绝换行、字典等。
@@ -329,7 +381,7 @@ def _trusted_login_url(url: str, base: str, state: str) -> bool:
         return False
 
 
-async def start_login(realm: Realm = CN, proxy_name: str = '') -> dict:
+async def start_login(realm: Realm = CN, proxy_name: str = '', *, route: dict | None = None) -> dict:
     """发起扫码登录。realm 决定用哪套端点与 Origin（默认国内版）。
 
     网络层失败统一转成 `RuntimeError`（带可执行的中文原因，见 `_login_net_hint`）：
@@ -338,8 +390,11 @@ async def start_login(realm: Realm = CN, proxy_name: str = '') -> dict:
     if routable_realm({'realm': realm}) != realm:
         raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
     base = chat_base(realm)
+    # 重登只沿用原账号已有的线路参数，不能把其他账号或凭证带进发码状态。
+    route = {k: str((route or {}).get(k) or '') for k in ('uid', 'nickname', 'proxy_session') if (route or {}).get(k)}
+    route['proxy'] = proxy_name
     try:
-        async with _account_http_client({'proxy': proxy_name}) as client:
+        async with _account_http_client(route) as client:
             resp = await client.post(
                 f'{base}/v2/plugin/auth/state',
                 params={'platform': 'CLI'},
@@ -351,12 +406,12 @@ async def start_login(realm: Realm = CN, proxy_name: str = '') -> dict:
         raise RuntimeError(_login_net_hint(proxy_name, exc)) from None
     data = _login_data(resp)
     state = _login_text(data, 'state')
-    url = _login_text(data, 'authUrl')
+    url = _login_text(data, 'authUrl', 'auth_url')
     if not state or not _trusted_login_url(url, base, state):
         raise _LoginReplyError('登录接口未返回可信的授权链接，请重新获取')
     if state in _state_cache:
         raise _LoginReplyError('授权码重复，请重新获取')
-    _state_cache[state] = (time.time(), realm, proxy_name, base)
+    _state_cache[state] = (time.time(), realm, proxy_name, base, route)
     return {'state': state, 'authUrl': url, 'realm': realm, 'proxy': proxy_name}
 
 
@@ -404,11 +459,12 @@ async def poll_login(state: str, realm: Realm | None = None) -> dict:
     realm = reg_realm
     # 两次查询必须与发码使用同一服务，配置热更新不能把令牌送到另一个端点。
     base = entry[3] if len(entry) > 3 else chat_base(realm)
+    route = entry[4] if len(entry) > 4 else {'proxy': proxy_name}
 
     # 出站失败同样翻成可执行的中文（与 start_login 同一口径）：中途线路挂掉时，
     # 前端轮询此前会拿到英文 500，用户看不出是线路的问题。
     try:
-        async with _account_http_client({'proxy': proxy_name}) as client:
+        async with _account_http_client(route) as client:
             resp = await client.get(
                 f'{base}/v2/plugin/auth/token',
                 params={'state': state},
@@ -418,20 +474,23 @@ async def poll_login(state: str, realm: Realm | None = None) -> dict:
             if stopped := invalidated():
                 return stopped
             data = _login_data(resp, state=state, polling=True)
-            access_token = _login_text(data, 'accessToken')
+            access_token = _login_text(data, 'accessToken', 'access_token')
             if not access_token:
+                if any(key in data for key in ('accesstoken', 'access_token', 'refreshtoken', 'refresh_token')):
+                    raise _LoginReplyError('登录回执未提供有效凭证，未保存凭证')
                 return {'status': 'waiting'}
             expected_uid = data.get('uid')
             if expected_uid is not None and not re.fullmatch(r'[0-9A-Za-z_-]{1,80}', _login_text(data, 'uid')):
                 raise _LoginReplyError('登录回执的账号标识异常，未保存凭证')
-            refresh_token = _login_text(data, 'refreshToken')
+            refresh_token = _login_text(data, 'refreshToken', 'refresh_token')
+            if not _valid_refresh_token(access_token) or (refresh_token and not _valid_refresh_token(refresh_token)):
+                raise _LoginReplyError('登录凭证格式异常，未保存凭证')
             domain = _login_text(data, 'domain')
-            expires_in = data.get('expiresin', 3600)
-            if isinstance(expires_in, str) and re.fullmatch(r'[0-9]{1,9}', expires_in):
-                expires_in = int(expires_in)
-            if type(expires_in) is not int or not 0 < expires_in < 10 * 365 * 86400:
-                raise _LoginReplyError('登录凭证的有效期异常，未保存凭证')
-            expires_at = int(time.time()) + expires_in
+            issued = int(time.time())
+            try:
+                expires_at = _refresh_expiry(data, issued, strict=True) or 0
+            except ValueError:
+                raise _LoginReplyError('登录凭证的有效期异常，未保存凭证') from None
 
             acct_resp = await client.get(
                 f'{base}/v2/plugin/login/account',
@@ -445,7 +504,7 @@ async def poll_login(state: str, realm: Realm | None = None) -> dict:
         raise RuntimeError(_login_net_hint(proxy_name, exc)) from None
     if stopped := invalidated():
         return stopped
-    if time.time() >= expires_at:
+    if expires_at and time.time() >= expires_at:
         raise _LoginReplyError('登录凭证已过期，请重新扫码')
     acct = _login_data(acct_resp, state=state)
     uid = _login_text(acct, 'uid')
@@ -469,13 +528,15 @@ async def poll_login(state: str, realm: Realm | None = None) -> dict:
         'status': 'ready',
         'uid': uid,
         'nickname': _login_text(acct, 'nickname'),
-        'enterprise_id': _login_text(acct, 'enterpriseId'),
+        'enterprise_id': _login_text(acct, 'enterpriseId', 'enterprise_id'),
         'access_token': access_token,
         'refresh_token': refresh_token,
         'expires_at': expires_at,
+        'refresh_succeeded_at': issued,
         'domain': domain,
         'realm': realm,
         'proxy': proxy_name,
+        'proxy_session': route.get('proxy_session', ''),
     }
 
 
@@ -484,13 +545,17 @@ class AuthFileChangedError(OSError):
 
 
 def _check_auth_snapshot(target: Path, before: os.stat_result) -> None:
-    after = target.lstat()
+    try:
+        after = target.lstat()
+    except FileNotFoundError as exc:
+        raise AuthFileChangedError('账号文件已被移除') from exc
     if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
             or before.st_size != after.st_size):
         raise AuthFileChangedError('账号文件正在被其他进程更新')
 
 
-def _atomic_write_json(target: Path, payload: dict, *, expected: os.stat_result | None = None) -> None:
+def _atomic_write_json(target: Path, payload: dict, *, expected: os.stat_result | None = None,
+                       creating: bool = False) -> None:
     """把 payload 以**原子替换**方式写到 target（临时文件 + os.replace）。
 
     为什么必须原子（不能直接 write_text）：上游 2026-09-18 起新增了 auths 目录
@@ -516,7 +581,8 @@ def _atomic_write_json(target: Path, payload: dict, *, expected: os.stat_result 
     新文件只允许属主写、属主与同组用户读。宿主面板使用 root 时，账号目录的
     属主通常是配套上游服务用户。更新已有文件保留原属主和模式。
     """
-    original = expected if expected is not None else (target.stat() if target.exists() else None)
+    original = None if creating else expected if expected is not None else (
+        target.lstat() if target.exists() else None)
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp',
                                     dir=str(target.parent))
     try:
@@ -539,12 +605,23 @@ def _atomic_write_json(target: Path, payload: dict, *, expected: os.stat_result 
             os.chmod(fd if os.name == 'posix' else tmp_name,
                      (original.st_mode & 0o777) if original is not None else 0o640)
             written = os.fstat(fd)
-        if not os.path.samestat(written, os.lstat(tmp_name)):
-            raise AuthFileChangedError('账号临时文件已被替换')
-        if expected is not None:
-            # fsync 可能耗时，最后一刻再核对一次，冲突时同样清理临时文件。
-            _check_auth_snapshot(target, expected)
-        os.replace(tmp_name, target)
+        for attempt in range(2):
+            if not os.path.samestat(written, os.lstat(tmp_name)):
+                raise AuthFileChangedError('账号临时文件已被替换')
+            if original is not None:
+                _check_auth_snapshot(target, original)
+            elif os.path.lexists(target):
+                raise AuthFileChangedError('账号文件已由其他进程创建')
+            try:
+                os.replace(tmp_name, target)
+                break
+            except OSError as exc:
+                # 短暂占用只重试本地改名，绝不重发可能已经轮换的刷新凭据。
+                if attempt or (getattr(exc, 'winerror', None) not in (32, 33) and
+                               exc.errno not in (errno.EAGAIN, errno.EBUSY, errno.EINTR,
+                                                 getattr(errno, 'ETXTBSY', -1))):
+                    raise
+                time.sleep(0.02)
     except Exception:
         # 失败时清掉临时文件，避免在 auths 目录里留垃圾（它不会被加载，但会让人困惑）
         try:
@@ -601,6 +678,12 @@ def same_refresh_snapshot(raw: dict, expected: dict) -> bool:
     from .wb2api import account_expiry
     if not same_credentials(raw, expected):
         return False
+    for key in ('proxy', 'proxy_session', 'device_token', 'domain'):
+        value = raw.get(key)
+        if key == 'domain':
+            value = (raw.get('auth') or {}).get('domain') or value
+        if key in expected and str(value or '').strip() != str(expected.get(key) or '').strip():
+            return False
     expiry = (raw.get('auth') or {}).get('expiresAt') or raw.get('expiresAt') or raw.get('expires_at')
     return all(k not in expected or account_expiry(expected[k]) == account_expiry(value)
                for k, value in (('expires_at', expiry), ('refresh_succeeded_at', raw.get('refresh_succeeded_at'))))
@@ -628,6 +711,7 @@ def update_auth_tokens(filename: str, fields: dict,
         if target.is_symlink():
             raise ValueError('账号文件不能是符号链接')
         try:
+            snapshot = target.lstat()
             raw = load_account_json(target.read_text(encoding='utf-8'))
         except FileNotFoundError:
             raise
@@ -664,7 +748,7 @@ def update_auth_tokens(filename: str, fields: dict,
             auth['realm'] = resolve_realm(raw.get('realm'),
                                           str(auth.get('domain') or ''))
 
-        _atomic_write_json(target, raw)
+        _atomic_write_json(target, raw, expected=snapshot)
 
 
 def _safe_auth_path(filename: str, auth_dir: Path | None = None) -> Path:
@@ -756,17 +840,24 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
     # 再建一份规范名的新文件（同 uid 两份文件会让上游读哪份变成文件名排序的
     # 运气问题，见 find_auth_file_for_uid 的说明）。
     target = find_auth_file_for_uid(uid, base) or (base / f'workbuddy-{uid}.json')
-    disabled_target = base / f'{target.name}.disabled'
-    if not target.exists() and disabled_target.exists():
-        target = disabled_target
+    enabled_target = base / target.name.removesuffix('.disabled')
+    disabled_target = base / f'{enabled_target.name}.disabled'
     domain = account.get('domain', '')
     resolved = resolve_realm(account.get('realm'), domain)
 
     # 读旧值 → 合并 → 原子写，整体串行：重登/导入不能把别人刚写的字段盖掉。
-    with file_lock(target):
-        if target.is_symlink():
+    with account_mutation_lock(enabled_target, disabled_target):
+        from . import wb2api
+        if enabled_target.is_symlink() or disabled_target.is_symlink():
             raise ValueError('账号文件不能是符号链接')
+        if enabled_target.exists() and disabled_target.exists():
+            raise AuthFileChangedError('启用和停用的账号文件发生冲突')
+        target = disabled_target if disabled_target.exists() else enabled_target
         existed = target.exists()
+        snapshot = target.lstat() if existed else None
+        if (bound := account.get('_login_target')) is not None and (
+                target.name, wb2api.account_revision(target)) != bound:
+            raise AuthFileChangedError('登录期间账号已变更')
         if existed and not target.is_file():
             raise ValueError('账号必须是普通文件')
         if existed and not allow_overwrite:
@@ -780,6 +871,16 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
                 raise ValueError('原账号文件无法读取，已放弃覆盖') from exc
             if not isinstance(old, dict):
                 raise ValueError('原账号文件格式异常，已放弃覆盖')
+            owner = old.get('account', old)
+            if (not isinstance(owner, dict) or str(owner.get('uid') or '') != uid
+                    or stored_realm(old) != resolved
+                    or str(owner.get('enterpriseId') or owner.get('enterprise_id') or
+                           old.get('enterprise_id') or '') != str(account.get('enterprise_id') or '')):
+                raise AuthFileChangedError('原账号身份与新凭证不一致')
+            previous = wb2api.account_expiry(old.get('refresh_succeeded_at'))
+            incoming = wb2api.account_expiry(account.get('refresh_succeeded_at'))
+            if previous and incoming and incoming < previous <= time.time():
+                raise AuthFileChangedError('原账号已有较新凭证')
 
         payload = {
             'account': {
@@ -800,6 +901,8 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         device_token = imported_device_token or str(old.get('device_token') or '')
         if device_token:
             payload['device_token'] = device_token
+        if issued := wb2api.account_expiry(account.get('refresh_succeeded_at')):
+            payload['refresh_succeeded_at'] = issued
 
         # 空串同样回退到旧值（`or old_proxy`，而不是只对「键缺失」生效的默认值）：
         # 登录流（account 里通常没有这个键）与**导入流**（`_uploaded_account` 恒带上
@@ -809,6 +912,8 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         proxy_name = str(account.get('proxy') or old.get('proxy') or '').strip()
         if proxy_name:
             payload['proxy'] = proxy_name
+        if proxy_name == str(old.get('proxy') or '').strip() and old.get('proxy_session'):
+            payload['proxy_session'] = old['proxy_session']
 
         # 手写权重同 device_token / proxy：文件没提就沿用旧值。
         # 重新登录/覆盖导入是「按响应重建整份文件」，不读旧值就会把
@@ -831,7 +936,7 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
             payload['credit_reserve'] = reserve
 
         # 原子替换的完整理由见 `_atomic_write_json`（热加载读到空文件会误判账号被删）
-        _atomic_write_json(target, payload)
+        _atomic_write_json(target, payload, expected=snapshot, creating=not existed)
     return target.name, existed
 
 
@@ -840,7 +945,7 @@ def _valid_refresh_token(token: object) -> bool:
             and bool(re.fullmatch(r'[!-~]+', token)))
 
 
-def _refresh_expiry(body: dict, now: int) -> int | None:
+def _refresh_expiry(body: dict, now: int, *, strict: bool = False) -> int | None:
     """只采纳本次响应中可信的到期时间。绝对时间已经过期时不能再用相对时长覆盖。"""
     expiry = duration = None
     maximum = 10 * 365 * 86400
@@ -867,6 +972,8 @@ def _refresh_expiry(body: dict, now: int) -> int | None:
         else:
             duration = value
     # 兼容旧接口无效的相对时长。不能据此丢失合法轮换，也不能延长旧值。
+    if strict and duration is not None and not 0 < duration < maximum:
+        raise ValueError
     if duration is not None and 0 < duration < maximum:
         end = now + duration
         if expiry is not None and abs(end - expiry) > 30:
@@ -997,71 +1104,68 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
     except httpx.TransportError:
         return False, '刷新异常，连接暂时不可用，请稍后再试', {'refresh_transient': True}
     except Exception as exc:  # noqa: BLE001
-        return False, f'刷新异常: {err_text(exc)}', {}
+        return False, f'刷新异常（{type(exc).__name__}），请稍后再试', {'refresh_transient': True}
 
     if resp.status_code == 429:
-        paused = False
-        retry_after = _refresh_retry_after(resp)
-        if '_risk_auth_dir' in auth:
-            from . import accountrisk
-            paused = await accountrisk.pause_refresh(
-                str(auth.get('uid') or ''),
-                auth['_risk_auth_dir'],
-                retry_after=retry_after,
-                detail=f'token refresh throttled (http 429, retry_after={retry_after}s)',
-            )
-        return False, ('令牌刷新接口限流（HTTP 429），不是凭证失效；'
-                       + ('已保护性暂停该账号，请查看账号预警' if paused else '请查看账号预警，暂停状态尚未确认')), {}
+        return await _refresh_throttled(auth, resp)
 
-    if resp.status_code in (407, 408) or 500 <= resp.status_code <= 599:
-        wait = upstreamerrors.retry_seconds(getattr(resp, 'headers', None))
-        return False, f'刷新失败（HTTP {resp.status_code}），请稍后再试', {
-            'refresh_transient': True, 'retry_after': wait or 0,
-        }
+    headers = getattr(resp, 'headers', None)
+    transient = {'refresh_transient': True, 'retry_after': upstreamerrors.retry_seconds(headers) or 0}
     raw = getattr(resp, 'content', None)
-    if 200 <= resp.status_code < 300:
-        response_headers = getattr(resp, 'headers', None)
-        if ((isinstance(raw, bytes) and len(raw) > 1 << 20)
-                or (isinstance(response_headers, Mapping) and response_headers.get('Age') not in (None, '0'))):
-            return False, '刷新回执过大或已被缓存，未更改本地凭证', {}
+    if ((isinstance(raw, bytes) and len(raw) > 1 << 20)
+            or (isinstance(headers, Mapping) and headers.get('Age') not in (None, '0'))):
+        return False, '刷新回执过大或已被缓存，未更改本地凭证', transient
+    if resp.status_code in (407, 408) or 500 <= resp.status_code <= 599:
+        text = getattr(resp, 'text', '')
+        if isinstance(text, str) and text.lstrip().startswith('{'):
+            transient['retry_after'] = upstreamerrors.retry_seconds(headers, text) or 0
+        return False, f'刷新失败（HTTP {resp.status_code}），请稍后再试', transient
     try:
         if not isinstance(raw, bytes):
             raw = json.dumps(resp.json())
         data = json.loads(raw, object_pairs_hook=_login_object)
     except Exception:  # noqa: BLE001
-        if 200 <= resp.status_code < 300:
-            return False, '刷新响应不是有效的 JSON 或包含重复字段', {}
+        if 200 <= resp.status_code < 300 or (isinstance(raw, bytes) and raw.lstrip().startswith(b'{')):
+            return False, '刷新响应不是有效的 JSON 或包含重复字段，已暂停重试', transient
         data = {}
 
-    # 错误信息会进入任务记录和界面，只使用已知码，不能回显响应正文或令牌。
     envelope = data if isinstance(data, dict) else {}
     code = str(envelope.get('code', '')).strip()
     signal = _response_auth_signal(resp)
     if signal == 'auth_gateway_unavailable':
-        return False, upstreamerrors.AUTH_MESSAGES[signal], {
-            'refresh_transient': True,
-            'retry_after': upstreamerrors.retry_seconds(getattr(resp, 'headers', None)) or 0,
-        }
+        return False, upstreamerrors.AUTH_MESSAGES[signal], {**transient, 'auth_signal': signal}
     if signal in ('account_restricted', 'token_revoked', 'token_expired'):
-        fields = {} if signal == 'account_restricted' else {'session_rejected': True}
+        fields = {'auth_signal': signal}
+        if signal != 'account_restricted':
+            fields['session_rejected'] = True
         return False, f'{upstreamerrors.AUTH_MESSAGES[signal]}（HTTP {resp.status_code}，{signal}）', fields
     if signal == 'session_dead' or (resp.status_code in (200, 400, 401)
                                     and envelope.get('error') == 'invalid_grant'):
         reason = ('12153' if code == '12153' else
                   'invalid_grant' if envelope.get('error') == 'invalid_grant' else 'session_dead')
         return False, (f'{upstreamerrors.AUTH_MESSAGES["session_dead"]}（HTTP {resp.status_code}，'
-                       f'{reason}），请重新扫码或登录'), {'session_rejected': True}
+                       f'{reason}），请重新扫码或登录'), {'session_rejected': True, 'auth_signal': 'session_dead'}
+
+    if resp.status_code in (200, 400, 403):
+        codes = {str(obj.get(k, '')).strip() for obj in (envelope, envelope.get('error'), envelope.get('data'))
+                 if isinstance(obj, dict) for k in ('code', 'errcode', 'error_code')}
+        if codes & {'429', '6020'}:
+            return await _refresh_throttled(auth, resp)
+        if codes & {'503', '502', '504'}:
+            transient['retry_after'] = upstreamerrors.retry_seconds(headers, json.dumps(envelope)) or 0
     if signal == 'auth_rejected':
-        return False, f'刷新请求被拒绝（HTTP {resp.status_code}），请检查账号状态；持续失败时请重新扫码或登录', {}
+        return False, f'刷新请求被拒绝（HTTP {resp.status_code}），请检查账号状态和上游服务', {
+            **transient, 'auth_signal': signal,
+        }
     if not 200 <= resp.status_code < 300:
-        return False, f'刷新失败（HTTP {resp.status_code}），请检查上游服务和网络后再试', {}
+        return False, f'刷新失败（HTTP {resp.status_code}），请检查上游服务和网络后再试', transient
     try:
         out = _refresh_fields(envelope, int(time.time()))
         if out.get('domain') and ((realm == CN and resolve_realm(None, out['domain']) == GLOBAL)
                                   or resolve_realm(auth.get('realm'), out['domain']) != realm):
             raise ValueError
     except ValueError:
-        return False, '刷新响应中的凭证或有效期异常，未更改本地凭证，请检查上游响应后再决定是否重新扫码', {}
+        return False, '刷新响应中的凭证或有效期异常，未更改本地凭证，已暂停重试', transient
 
     when = out.get('expires_at')
     if when:
@@ -1448,6 +1552,8 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         async with _account_http_client(auth) as client:
             resp = await client.post(base + resourcesummary.SUMMARY_PATH, json={}, headers=hdr, **options)
             if auth.get('_spend_check'):
+                if isinstance(guard := auth['_spend_check'], spendguard.SpendGuard):
+                    guard.observe(resp)
                 return True, spendbalance.read_balance(resp, uid=auth.get('uid')), '查询成功', []
             code, data = _credit_envelope(resp)
             if resp.status_code != 200 or code not in (0, 200):
@@ -1524,6 +1630,8 @@ async def _fetch_enterprise_credits(
                 f'{base}{path}', json={}, headers=hdr, **options
             )
         if auth.get('_spend_check'):
+            if isinstance(guard := auth['_spend_check'], spendguard.SpendGuard):
+                guard.observe(resp)
             return True, spendbalance.read_balance(resp, enterprise=True), '查询成功（企业额度）', []
         code, data = _credit_envelope(resp)
         if resp.status_code != 200 or code not in (0, 200) or not isinstance(data, dict):
@@ -1550,6 +1658,8 @@ async def _fetch_enterprise_credits(
 async def fetch_models(
     auth: dict, *, include_generation: bool = False, notes: list[str] | None = None,
     on_failure: Callable[[int, str, int | None], None] | None = None,
+    promotion_rules: dict | None = None,
+    current: Callable[[], bool] | None = None,
 ) -> tuple[bool, list | str]:
     """拉取该账号可用的 CLI 模型（含显示名、上下文、最大输出、推理档位）。
 
@@ -1560,7 +1670,7 @@ async def fetch_models(
     `notes` 传了列表时，往里追加「没让整次取数失败、但结果不完整」的说明
     （目前只有一种：`/v3/config` 那一路没取到）。
     `on_failure` 供独立账号池立即记录任一路的拒绝或等待，即使另一路仍能返回模型。
-    仅传归一化状态、认证枚举和校验后的秒数，绝不传原始响应。
+    仅传归一化状态、拒绝原因枚举和校验后的秒数，绝不传原始响应。
 
     为什么要管理端自己拉、而不是用上游的 /v1/models：上游把腾讯返回的
     `name`（显示名）和 `reasoning.supportedEfforts`（推理档位）**丢掉了**，
@@ -1621,34 +1731,36 @@ async def fetch_models(
                 for index, path in enumerate(paths):
                     if index and denied:
                         break
+                    # 两路并发和备用路径之间，账号可能已被停用、重登或改绑线路。
+                    if routable_realm(auth) != realm or (current and not current()):
+                        denied = True
+                        return None, '账号或线路已变更'
                     resp = await client.get(
                         f'{chat_base(realm)}{path}',
-                        headers=headers,
+                        headers=headers, follow_redirects=False,
                     )
                     code, body = _envelope(resp)
                     last_code = code
                     if code == 0 and isinstance(body, (dict, list)):
                         return body, ''
-                    signal = _response_auth_signal(resp)
-                    status = resp.status_code
-                    text = getattr(resp, 'text', '')
-                    if not isinstance(text, str):
-                        text = ''
-                    if 200 <= status < 300 or status == 400:
-                        # 业务错误可藏在 HTTP 200 的顶层或 error.code 内。
-                        business = str(_parse_error_body(text, code)[0]).strip()
-                        if business in ('429', '6004'):
-                            status = 429
-                        elif business == '503':
-                            status = 503
-                    if signal or status in (429, 503):
+                    if refusal := _dispatch_rejection(resp):
                         # 两个主接口并发，保留另一路已取得的目录；拒绝后不再尝试备用路径。
                         denied = True
+                        status, business, signal, wait = refusal
+                        if not signal and business in ('11128', '11-128', '11158'):
+                            signal = 'request_rejected'
+                        if not signal and business == '6020':
+                            signal = 'upstream_queue'
                         if on_failure:
-                            wait = upstreamerrors.retry_seconds(getattr(resp, 'headers', None), text)
                             on_failure(status, signal, wait)
-                        return None, upstreamerrors.AUTH_MESSAGES.get(signal, f'code={status}')
+                        return None, upstreamerrors.AUTH_MESSAGES.get(signal, f'code={business}')
             return None, f'code={last_code}'
+        except (httpx.ReadError, httpx.RemoteProtocolError):
+            # 读到一半的响应无法判定账号状态，不能自动换号重发。
+            denied = True
+            if on_failure:
+                on_failure(502, 'auth_gateway_unavailable', None)
+            return None, upstreamerrors.AUTH_MESSAGES['auth_gateway_unavailable']
         except Exception as exc:  # noqa: BLE001
             return None, f'异常: {err_text(exc)}'
 
@@ -1661,6 +1773,8 @@ async def fetch_models(
     v3_data, v3_err = v3_res
     if ent_data is None and v3_data is None:
         return False, f'模型接口返回 {ent_err}（/v3/config 亦失败：{v3_err}）'
+    if ent_data is None and notes is not None:
+        notes.append('企业模型目录未取到，本次仅显示 /v3/config 的模型')
     if v3_data is None and ent_data is not None and notes is not None:
         # 两路只要有一路成功就算成功，但这种「成功」是残缺的：生图 / 视频模型只在
         # /v3/config 的全量目录里。不说一声，界面上的表现就是「没有生图 / 视频模型」，
@@ -1687,6 +1801,16 @@ async def fetch_models(
             order.append(mid)
     for mid, item in merged.items():
         item.update(_image_capability(ent_items.get(mid), v3_items.get(mid)))
+    # 只读已有配置，不从活动声明创建模型，也不改变原始积分价格。
+    from . import modelpromotions
+    rules = modelpromotions.for_catalog(v3_data, merged)
+    if promotion_rules is not None:
+        # 缓存使用者按展示时间判断区间，避免五分钟 TTL 跨过活动起止。
+        promotion_rules.update(rules)
+    else:
+        now = time.time()
+        for mid, offers in rules.items():
+            merged[mid].update(modelpromotions.active(offers, now))
     default_video = (str(v3_data.get('defaultVideoModel') or '').strip()
                      if isinstance(v3_data, dict) else '')
     official_default = merged.get(default_video)
@@ -1869,6 +1993,9 @@ def _keep_generation_models(info: dict[str, dict], items: dict[str, dict],
             order.append(mid)
     promotions = data.get('modelPromotions') if isinstance(data, dict) else None
     for promo in promotions if isinstance(promotions, list) else []:
+        # 有目标模型列表的是活动本身，活动名和标签不能作为新的媒体模型。
+        if isinstance(promo, dict) and 'modelIds' in promo:
+            continue
         entry = _model_entry(promo, realm)
         if entry is None or entry['id'] in items or entry['disabled']:
             continue
@@ -2314,37 +2441,37 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
 
     started = _time.time()
     guard = spendguard.SpendGuard()
-    # 路径候选：/v2 优先、/console 兜底（见 realm.chat_paths 的注释）。这里逐个尝试，
-    # 触发回落的条件是**渠道校验**或 404/405：2026-10-17 上游给 /v2 加了渠道强校验，
-    # 被校验到的请求回「没通过渠道校验」，而官方客户端走的 /console 正常放行 ——
-    # 用户报告里的「连通性测试被拦、换 /console 就正常」正是这条。
+    # 仅端点确实不存在时使用兼容路径，已收到的拒绝或等待指令必须直接返回。
     try:
         paths = chat_paths(realm)
         # lane='probe'：测活是**用户正在等**的那一次请求，给它独立连接池，
         # 不被并发的批量任务（刷积分/签到）挤到 pool 超时（issue #161）。
         for idx, path in enumerate(paths):
             if not await guard.allows(auth, chat_model=model, chat_base=base):
+                if guard.refusal:
+                    status, code, signal, wait = guard.refusal
+                    if signal:
+                        return False, _probe_auth_message(signal)
+                    return False, _probe_failure(status, json.dumps({'code': code}),
+                                                 {'retry-after': str(wait)} if wait else None)
                 return False, spendguard.PROBE_MESSAGE
             async with _account_http_client(auth, lane='probe') as client:
                 async with client.stream(
                     'POST', f'{base}{path}', json=payload, headers=headers,
                     **guard.request_options,
                 ) as resp:
-                    if resp.status_code >= 400:
-                        raw = (await resp.aread()).decode('utf-8', errors='replace')
-                        signal = upstreamerrors.auth_signal(resp.status_code, raw, getattr(resp, 'headers', None))
-                        if signal:
-                            return False, _probe_auth_message(signal)
-                        code, msg = _parse_error_body(raw, resp.status_code)
-                        channel_check = _is_channel_check(code, raw)
-                        if channel_check and idx < len(paths) - 1:
-                            continue  # 换下一条路径再试，别当成账号问题
-                        if channel_check:
-                            # 两条都被拦：说清「不是账号问题」，否则用户会以为号坏了去重扫。
-                            return False, ('这次调用被上游的渠道校验拦下了（已试过 ' +
-                                           '/'.join(paths) + '）—— 账号本身没问题；'
-                                           '请先升级到最新版本，仍不行就把这句反馈给维护者')
-                        return False, _explain_code(code, msg)
+                    response_headers = getattr(resp, 'headers', None)
+                    if resp.status_code >= 300:
+                        try:
+                            raw = (await resp.aread()).decode('utf-8', errors='replace')
+                        except httpx.HTTPError:
+                            # 收到的状态仍有效，但残缺正文不能证明凭证失效或端点不存在。
+                            if resp.status_code == 401:
+                                return False, _probe_auth_message('auth_gateway_unavailable')
+                            return False, _probe_failure(resp.status_code, '', response_headers)
+                        if idx + 1 < len(paths) and _missing_chat_path(resp.status_code, raw, response_headers):
+                            continue
+                        return False, _probe_failure(resp.status_code, raw, response_headers)
                     # SSE 心跳、角色预告和 error 帧都不代表模型可用。
                     # 只在实际输出或正常完成时成功，防止错误探测清掉网关误标。
                     buffer = b''
@@ -2353,9 +2480,12 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
                         while b'\n' in buffer:
                             line, buffer = buffer.split(b'\n', 1)
                             line = line.strip()
-                            if not line.startswith(b'data:'):
+                            if line.startswith(b'{'):
+                                raw_event = line
+                            elif line.startswith(b'data:'):
+                                raw_event = line[5:].strip()
+                            else:
                                 continue
-                            raw_event = line[5:].strip()
                             if raw_event == b'[DONE]':
                                 return False, '上游流已结束，但未返回有效模型输出'
                             try:
@@ -2365,24 +2495,8 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
                             if not isinstance(event, dict):
                                 continue
                             if event.get('error') or event.get('code') not in (None, 0, 200, '0', '200'):
-                                signal = upstreamerrors.auth_signal(200, raw_event)
-                                if signal:
-                                    return False, _probe_auth_message(signal)
-                            if event.get('error'):
-                                error = event['error']
-                                if isinstance(error, dict):
-                                    message = str(error.get('message') or error.get('msg') or '')
-                                    try:
-                                        nested = json.loads(message)
-                                        if isinstance(nested, dict):
-                                            error = nested
-                                    except ValueError:
-                                        pass
-                                    return False, _explain_code(error.get('code', 500),
-                                                               str(error.get('msg') or error.get('message') or ''))
-                                return False, redact_log_text(error)
-                            if event.get('code') not in (None, 0, 200, '0', '200'):
-                                return False, _explain_code(event['code'], str(event.get('msg') or ''))
+                                return False, _probe_failure(200, raw_event.decode('utf-8', errors='replace'),
+                                                             response_headers)
                             for choice in event.get('choices') or []:
                                 delta = choice.get('delta') or choice.get('message') or {}
                                 if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')) or \
@@ -2392,10 +2506,10 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
                         if len(buffer) > 1024 * 1024:
                             return False, '探测响应格式异常'
                     # 部分服务用 HTTP 200 和单个 JSON 错误对象结束流。
-                    if buffer.lstrip().startswith(b'{'):
-                        signal = upstreamerrors.auth_signal(200, buffer)
-                        if signal:
-                            return False, _probe_auth_message(signal)
+                    if buffer.lstrip().startswith((b'{', b'data:')):
+                        raw = buffer.lstrip().removeprefix(b'data:').strip().decode('utf-8', errors='replace')
+                        if raw.startswith('{'):
+                            return False, _probe_failure(200, raw, response_headers)
                     return False, '上游未返回有效模型输出'
         return False, '所有候选路径均不可用'
     except Exception as exc:  # noqa: BLE001
@@ -2403,6 +2517,120 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
     finally:
         guard.release()
 
+
+
+def _retry_disabled(raw: str) -> bool:
+    """只信任错误信封中的布尔值，忽略响应正文、元数据和字符串形式的同名字段。"""
+    try:
+        body = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    policy = body.get('retry_policy') if isinstance(body, dict) else None
+    return isinstance(policy, dict) and policy.get('retry') is False
+
+
+def _dispatch_auth_signal(status: int, raw: str, headers, code: object) -> str:
+    """网关状态与错误信封不一致时停止请求，不据此作废凭据。"""
+    signal = upstreamerrors.auth_signal(status, raw, headers)
+    if not signal and status not in (401, 402, 403, 429, 503) and str(code).strip() in (
+            '401', '12153', 'invalid_grant', 'token_revoked', 'token_expired',
+            'session_dead', 'auth_rejected', 'account_restricted'):
+        return 'auth_gateway_unavailable'
+    return signal
+
+
+def _provider_rate_limit(code: str, message: str) -> bool:
+    """11140 同时用于访问拒绝与限流，必须检查实际错误文案。"""
+    return code == '11140' and any(marker in message.casefold() for marker in (
+        'rate limit', 'rate-limiting', 'rate-limited', 'too many requests', '请求过于频繁', '限流'))
+
+
+def _dispatch_rejection(response) -> tuple[int, str, str, int | None] | None:
+    """目录和余额预检共用。只向调用者传递固定业务码、认证原因及等待时长。"""
+    status = response.status_code
+    headers = getattr(response, 'headers', None)
+    raw = getattr(response, 'text', None)
+    if not isinstance(raw, str):
+        try:
+            raw = json.dumps(response.json(), ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            raw = ''
+    if 300 <= status < 400:
+        return status, str(status), 'auth_gateway_unavailable', upstreamerrors.retry_seconds(headers)
+    code, message = _parse_error_body(raw, status)
+    signal = _dispatch_auth_signal(status, raw, headers, code)
+    key = str(code).strip()
+    if status == 200 and key == '0' and not signal:
+        return None
+    wait = upstreamerrors.retry_seconds(headers, '' if signal == 'auth_gateway_unavailable' else raw)
+    # 503 和 429 等真实网关错误不能被正文里的认证码改判为登录失效。
+    if status in (401, 402, 429, 503):
+        if status != 429 or key not in ('6004', '6020', '14017', '14018'):
+            key = str(status)
+    elif _provider_rate_limit(key, message):
+        status, key = 429, '429'
+    elif key in ('401', '402', '403', '429', '503'):
+        status = int(key)
+    elif key in ('6004', '6020'):
+        status = 429
+    elif key == '14018':
+        status = 402
+    elif key in ('11-128', '11128', '11140', '11158', '14017'):
+        status = 403
+    elif not signal and status != 403 and not wait and not _retry_disabled(raw):
+        return None
+    else:
+        key = str(status)
+    if not signal and status not in (401, 402, 403, 429, 503):
+        status = 503
+    return status, key, signal, wait
+
+
+def _missing_chat_path(status: int, raw: str, headers) -> bool:
+    """只在纯 404/405 且上游没有明确拒绝或要求等待时切换兼容路径。"""
+    if status not in (404, 405) or _retry_disabled(raw) or upstreamerrors.retry_seconds(headers, raw):
+        return False
+    code, message = _parse_error_body(raw, status)
+    if str(code).strip() != str(status) or upstreamerrors.auth_signal(400, raw, headers):
+        return False
+    message = message.strip().casefold()
+    return not message or message in ('not found', 'method not allowed', '404 page not found',
+                                      '404 not found', '405 method not allowed', 'missing path')
+
+
+def _probe_failure(status: int, raw: str, headers) -> str:
+    if 300 <= status < 400:
+        return _probe_auth_message('auth_gateway_unavailable')
+    code, message = _parse_error_body(raw, status)
+    signal = _dispatch_auth_signal(status, raw, headers, code)
+    if signal:
+        return _probe_auth_message(signal)
+    key = str(code).strip()
+    if status == 503:
+        key = '503'
+    elif status == 402:
+        key = '402'
+    elif _provider_rate_limit(key, message) or (status == 429 and key not in ('6004', '6020', '14017', '14018')):
+        key = '429'
+    if key in ('11-128', '11128'):
+        reason = '渠道校验未通过' if _is_channel_check(code, raw) else '上游拒绝了请求内容或格式'
+        return f'上游返回 code={key}，{reason}，未重试。'
+    if key in ('429', '6004', '6020'):
+        reason = '上游正在排队' if key == '6020' else '上游限制请求频率'
+        wait = upstreamerrors.retry_seconds(headers, raw)
+        return f'上游返回 code={key}，{reason}，请' + (f'{wait} 秒后再试。' if wait else '稍后再试。')
+    if status == 403 or key in ('403', '11158', '11140', '14017'):
+        safe_code = key if key in ('11158', '11140', '14017') else '403'
+        return f'上游返回 code={safe_code}，请求被拒绝，请检查访问权限。'
+    if key in ('402', '14018'):
+        return f'上游返回 code={key}，当前可用额度不足。'
+    if status >= 500 or key == '503':
+        wait = upstreamerrors.retry_seconds(headers, raw)
+        return f'上游返回 code={status if status >= 500 else 503}，服务暂不可用，请' + (
+            f'{wait} 秒后再试。' if wait else '稍后再试。')
+    if status == 200 and key == '200' and not message:
+        return '上游未返回有效模型输出'
+    return _explain_code(code, message)
 
 
 def _probe_auth_message(signal: str) -> str:
@@ -2438,7 +2666,7 @@ def classify_probe_result(ok: bool, message: str) -> tuple[str, str | None]:
         return 'no_model', code
     if code in ('12153', '401'):
         return 'auth', code
-    if code in ('6004', '429'):
+    if code in ('6004', '6020', '429'):
         return 'rate', code
     if code in ('402', '14018'):
         return 'credit', code
@@ -2472,8 +2700,7 @@ def _is_channel_check(code: object, raw: str) -> bool:
     「内容审核拦截」，那种要按内容问题处理（不换路径）。
     码的字面量用拼接构造：它极易手抄成 1138/1128，而判据写错不会有人发现。
     """
-    text = str(code or '')
-    if '11-128' not in text and '11128' not in text:
+    if str(code or '').strip() not in ('11-128', '11128'):
         return False
     low = raw.lower()
     return ('渠道校验' in raw or 'channel verification' in low or 'official client' in low)

@@ -132,6 +132,9 @@ def verify(path: Path, asset: Path | None = None) -> None:
             subprocess.run(['go', *args], cwd=packed, env=env, check=True)
         subprocess.run([sys.executable, '-I', '-B', str(DEV / 'verify_refresh_lock.py'), str(packed)],
                        env=env, check=True, timeout=120)
+        if env.get('WB_TEST_REFRESH_INTEROP') == '1':
+            subprocess.run([sys.executable, '-I', '-B', str(DEV / 'verify_refresh_interop.py'), str(packed)],
+                           env=env, check=True, timeout=360)
         scripts = packed / 'scripts'
         if not any(scripts.glob('test_*.py')):
             raise ValueError('找不到上游脚本测试')

@@ -1858,6 +1858,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         account_expected=False, protocol='responses')
         return _failed(exc.public_message, 503, 'api_error', 'upstream_unavailable')
     url = f'{upstream["base_url"]}/v1/chat/completions'
+    backfill = gateway._uses_default_account_log(upstream)
     # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
     up_headers = gateway._upstream_headers(upstream)
     # 关联键：让上游的出站转储能精确对回这一轮（见 gateway 同名注释）
@@ -1892,7 +1893,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error, False,
-                usage=usage, effort=effort, protocol='responses', **gateway._account_fields(resp, failure),
+                usage=usage, effort=effort, protocol='responses',
+                **gateway._account_fields(resp, failure, backfill=backfill),
             )
             # 客户端视角：Responses 客户端实际收到的报文（翻译后的形态）。
             client_doc = None
@@ -1942,7 +1944,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
             gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
-                            account_expected=gateway._account_expected_after_error(exc), protocol='responses')
+                            account_expected=backfill and gateway._account_expected_after_error(exc), protocol='responses')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/responses', protocol='responses', status=502,
@@ -1962,7 +1964,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         await client.aclose()
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='responses')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='responses')
         return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
 
@@ -1974,10 +1976,10 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency, ua,
                         failure.text[:500], True, effort=effort, protocol='responses',
-                        **gateway._account_fields(resp, failure))
+                        **gateway._account_fields(resp, failure, backfill=backfill))
         return _http_error_response(failure)
 
-    account_fields = gateway._account_fields(resp)
+    account_fields = gateway._account_fields(resp, backfill=backfill)
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，拼不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
     # 回给客户端的那条流（Responses 事件）。`raw_stream` 是上游 OpenAI 形态，

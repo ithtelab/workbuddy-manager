@@ -1,13 +1,4 @@
-"""连通性测试在 /v2 被渠道校验拦下时，要换 /console 再试（2026-10-17 用户报告）。
-
-现场：上游给 `/v2/chat/completions` 加了渠道强校验，被校验到的请求回
-「没通过渠道校验，可能不是官方客户端发出的」；而官方客户端走的 `/console` 放行
-（报告方实测：换过去连通性测试与对话都恢复）。
-
-此前探测只试 `/v2`，于是**账号明明是好的**、测试却报红 —— 用户会以为凭证坏了去重扫。
-这里钉三件事：① 换路径；② 两条都被拦时说清「不是账号问题」；③ 内容审核类的
-同一业务码**不**触发换路径（那是内容问题，换路径没用）。
-"""
+"""渠道校验与内容审核都必须终止探测，不得将其归类为账号登录失效。"""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +6,8 @@ import sys
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -79,54 +72,24 @@ class _PathAwareClient:
         return _Resp()
 
 
-class _BothPathsRejected(_PathAwareClient):
-    def stream(self, method, url, **kw):
-        cls = type(self)
-        cls.seen.append(url)
-
-        class _Resp:
-            status_code = 400
-            headers = {"content-type": "application/json"}
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *exc):
-                return False
-
-            async def aread(self):
-                return cls.body
-
-        return _Resp()
-
-
 class ProbeConsoleFallbackTest(unittest.TestCase):
     def setUp(self) -> None:
         _PathAwareClient.seen = []
         _PathAwareClient.body = _channel_body()
 
-    def test_falls_back_to_console_on_channel_check(self) -> None:
+    def test_channel_check_does_not_switch_paths(self) -> None:
         with mock.patch.object(config, "http_client", _PathAwareClient):
-            ok, msg = asyncio.run(tencent.probe_account(dict(AUTH), "glm-5.2"))
-        self.assertTrue(ok, msg)
-        self.assertTrue(any("/v2/" in u for u in _PathAwareClient.seen),
-                        _PathAwareClient.seen)
-        self.assertTrue(any("/console/" in u for u in _PathAwareClient.seen),
-                        "被渠道校验拦下后必须换 /console 再试，否则账号好的也报红")
-
-    def test_both_paths_rejected_says_not_an_account_problem(self) -> None:
-        _BothPathsRejected.body = _channel_body()
-        with mock.patch.object(config, "http_client", _BothPathsRejected):
-            ok, msg = asyncio.run(tencent.probe_account(dict(AUTH), "glm-5.2"))
-        self.assertFalse(ok)
-        self.assertIn("渠道校验", msg)
-        self.assertIn("账号本身没问题", msg, "要把「不是账号问题」说出来，别让人去重扫登录")
-        self.assertEqual(len(_BothPathsRejected.seen), 2, "两条路径都应试过")
+            result = asyncio.run(tencent.probe_model(dict(AUTH), "glm-5.2"))
+        self.assertEqual((result['status'], result['code']), ('error', PLAIN))
+        self.assertIn("渠道校验", result['message'])
+        self.assertNotIn("重新登录", result['message'])
+        self.assertEqual(len(_PathAwareClient.seen), 1)
+        self.assertIn("/v2/", _PathAwareClient.seen[0])
 
     def test_content_block_does_not_switch_paths(self) -> None:
         """内容审核拦截（同一个业务码）不该触发换路径：那是内容问题，换端点没用。"""
         _PathAwareClient.body = (
-            '{"code":' + DASHED + ',"msg":"blocked by security policy"}'
+            '{"code":"' + DASHED + '","msg":"blocked by security policy"}'
         ).encode()
         with mock.patch.object(config, "http_client", _PathAwareClient):
             ok, msg = asyncio.run(tencent.probe_account(dict(AUTH), "glm-5.2"))
@@ -143,6 +106,45 @@ class ProbeConsoleFallbackTest(unittest.TestCase):
         # 没有渠道校验文案 → 不命中（内容审核那类要保持原行为）
         self.assertFalse(tencent._is_channel_check(DASHED, "blocked by security policy"))
         self.assertFalse(tencent._is_channel_check(400, "没通过渠道校验"))
+        self.assertFalse(tencent._is_channel_check(111280, "没通过渠道校验"))
+
+    def test_probe_only_falls_back_on_unambiguous_missing_paths(self):
+        for http_status, headers, raw, category, code, attempts in (
+            (404, {}, b'Not Found', 'ok', None, 2),
+            (405, {}, b'{"msg":"Method Not Allowed"}', 'ok', None, 2),
+            (404, {'Retry-After': '91'}, b'', 'error', '404', 1),
+            (405, {}, b'{"retry_policy":{"retry":false}}', 'error', '405', 1),
+            (404, {}, b'{"code":11102}', 'no_model', '11102', 1),
+            (403, {}, b'<html>WAF private-marker</html>', 'error', None, 1),
+            (302, {'Location': 'https://elsewhere.invalid/'}, b'', 'error', None, 1),
+            (429, {'Retry-After': '91'}, b'private-marker', 'rate', '429', 1),
+            (503, {'Retry-After': '91'}, b'{"code":401,"msg":"private-marker"}', 'error', '503', 1),
+            (404, {}, b'{"code":12153,"msg":"private-marker"}', 'error', None, 1),
+            (400, {}, b'{"code":11140,"msg":"rate-limiting private-marker"}', 'rate', '429', 1),
+            (401, {}, b'private-marker', 'auth', '401', 1),
+            (200, {}, b'{"code":12153,"msg":"private-marker"}\n', 'auth', '12153', 1),
+            (200, {}, b'data: {"error":{"code":6020}}', 'rate', '6020', 1),
+            (200, {}, b'data: {"code":11128,"msg":"channel verification"}\n\n', 'error', '11128', 1),
+        ):
+            with self.subTest(status=http_status, raw=raw):
+                calls = []
+
+                def reply(request):
+                    calls.append(request.url.path)
+                    if len(calls) == 1:
+                        return httpx.Response(http_status, headers=headers, content=raw)
+                    return httpx.Response(200, content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+
+                def client(*args, **kwargs):
+                    return httpx.AsyncClient(transport=httpx.MockTransport(reply), follow_redirects=True)
+
+                with mock.patch.object(config, 'http_client', side_effect=client):
+                    result = asyncio.run(tencent.probe_model(dict(AUTH), 'chat'))
+                self.assertEqual((result['status'], result['code']), (category, code), result)
+                self.assertEqual(len(calls), attempts)
+                self.assertNotIn('private-marker', result['message'])
+                if code in ('429', '503') and headers:
+                    self.assertIn('91', result['message'])
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ class FailureClassificationTest(unittest.TestCase):
         verdict = grouppool._classify_failure(
             'g', 'u', 'm', 400, '11-128',
             '{"code":"11-128","msg":"request illegal"}')
-        self.assertEqual(verdict, 'rotate')
+        self.assertEqual(verdict, 'request_rejected')
         rt = grouppool._runtime_for('g', 'u')
         self.assertFalse(rt.disabled, '渠道校验不能永久禁用账号')
         self.assertEqual(rt.err_total, 0)
@@ -36,7 +36,7 @@ class FailureClassificationTest(unittest.TestCase):
         code, message = tencent._parse_error_body(raw, 429)
         self.assertEqual((code, message), (14018, 'credit exhausted'))
         verdict = grouppool._classify_failure('g', 'u', 'm', 429, code, raw)
-        self.assertEqual(verdict, 'rotate')
+        self.assertEqual(verdict, 'credit_exhausted')
         rt = grouppool._runtime_for('g', 'u')
         self.assertIn('14018', rt.cool_reason)
         self.assertEqual(rt.model_blocks, {})

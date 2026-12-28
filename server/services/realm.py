@@ -347,18 +347,10 @@ def billing_base(realm: Realm) -> str:
 
 
 def chat_paths(realm: Realm) -> list[str]:
-    """聊天补全的候选路径，按尝试顺序：**/v2 优先，/console 兜底**。
+    """按 /v2、/console 排列兼容路径。
 
-    国际版原先是 `/console` 优先、404/405 回落 `/v2`；上游 2026-09-18（#119）改为
-    **固定 `/v2`**：`/console` 挂腾讯云 WAF 的请求体内容规则——正文里出现反引号
-    `printf` / `whoami` 这类命令执行特征会被确定性拦成 403（用户问一句 shell 命令
-    就中招）。`/v2` 是同一 base 下不挂该规则的等价端点。
-
-    2026-10-17 又把 `/console` 加回来做**兜底**：上游给 /v2 加了渠道强校验，被校验
-    到的请求回「没通过渠道校验」；而官方客户端走的 /console 正常放行（用户实测：
-    换过去连通性测试与对话都恢复）。**只在 /v2 被判渠道校验时才换 /console**
-    （见 `probe_account` 与上游 `IsChannelCheck`），所以上面那条 WAF 规则只在兜底
-    路径上才可能碰到，主路径行为零改动。
+    只有明确的路径未找到或方法不支持（404/405）才允许尝试下一个路径。
+    渠道校验、内容拒绝、账号异常与限流都应保留原始结果并停止本次请求。
     """
     return ['/v2/chat/completions', '/console/chat/completions']
 

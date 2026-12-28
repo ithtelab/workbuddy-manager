@@ -334,6 +334,18 @@ class UserAdminHttpTest(unittest.TestCase):
         r = self.c.post('/api/login', json={'username': username, 'password': password})
         return r.status_code
 
+    def test_only_panel_session_errors_request_a_browser_sign_out(self) -> None:
+        response = self.c.get('/api/me')
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.headers.get('X-WorkBuddy-Session'), 'invalid')
+        self.assertEqual(self._login('admin', 'http-admin-pw'), 200)
+        ok = self.c.get('/api/me')
+        self.assertEqual(ok.status_code, 200)
+        self.assertNotIn('X-WorkBuddy-Session', ok.headers)
+        self.c.cookies.clear()
+        self.c.cookies.set(config.COOKIE_NAME, 'invalid')
+        self.assertEqual(self.c.get('/api/me').headers.get('X-WorkBuddy-Session'), 'invalid')
+
     # ── 后门（历史攻击入口）──
 
     def test_leaked_api_key_cannot_reach_admin_api(self) -> None:

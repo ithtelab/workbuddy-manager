@@ -80,10 +80,12 @@ class RefreshErrorMessageTest(unittest.TestCase):
                             '提示断在冒号上 —— 用户看不到任何原因（issue #132 的截图）')
         self.assertIn('超时', msg)
 
-    def test_普通异常照旧带原文(self) -> None:
-        ok, msg, _ = self._refresh_with(ConnectionResetError('connection reset by peer'))
+    def test_普通异常保留类型隐藏敏感原文(self) -> None:
+        ok, msg, meta = self._refresh_with(ConnectionResetError('connection reset by peer private-fixture'))
         self.assertFalse(ok)
-        self.assertIn('connection reset by peer', msg)
+        self.assertIn('ConnectionResetError', msg)
+        self.assertNotIn('private-fixture', msg)
+        self.assertTrue(meta['refresh_transient'])
 
     def test_header_error_never_echoes_credentials(self) -> None:
         import httpx

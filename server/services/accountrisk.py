@@ -5,6 +5,7 @@ import asyncio
 from collections import Counter
 import hashlib
 import logging
+import math
 from pathlib import Path
 import re
 import threading
@@ -92,6 +93,8 @@ def initialize() -> int:
             db.execute("ALTER TABLE account_risk_events ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
         db.execute('CREATE INDEX IF NOT EXISTS idx_risk_scope_realm_ts '
                    'ON account_risk_events(scope, realm, ts DESC, id)')
+        db.execute("CREATE INDEX IF NOT EXISTS idx_refresh_pause ON account_risk_events(scope, uid, last_failure_at) "
+                   "WHERE operation='token_refresh' AND http_status=429")
         enabled = db.get_setting('account_risk_enabled_at')
         if not isinstance(enabled, int) or enabled <= 0:
             enabled = int(time.time())
@@ -146,24 +149,56 @@ def observe_pause(directory: Path | str | None, account: dict) -> None:
         return
     scope, uid = scope_of(directory), str(account['uid'])
     record(scope, account, 'token_refresh', 429, ts)
-    db.execute('''UPDATE account_risk_events SET pause_until=?,needs_review=?,failures=?,last_failure_at=?,
-        protection_active=? WHERE scope=? AND uid=? AND operation='token_refresh' ''',
-        (int(risk.get('until') or 0), int(bool(risk.get('needs_review'))), int(risk.get('failures') or 0),
-         ts, int(is_risk_pause(account)), scope, uid))
+    # 迟到的失败仍可查阅，但不能覆盖之后的保护或复核结果。
+    with db._lock:
+        if db.query_one('''SELECT 1 FROM account_risk_events WHERE scope=? AND uid=? AND
+                operation='token_refresh' AND http_status=429 AND last_failure_at>? LIMIT 1''', (scope, uid, ts)):
+            return
+        db.execute('''UPDATE account_risk_events SET pause_until=?,needs_review=?,failures=?,last_failure_at=?,
+            protection_active=? WHERE scope=? AND uid=? AND operation='token_refresh' AND http_status=429''',
+            (int(risk.get('until') or 0), int(bool(risk.get('needs_review'))), int(risk.get('failures') or 0),
+             ts, int(is_risk_pause(account)), scope, uid))
     _clear_warnings_cache()
+
+
+def _ordered_pause(account: dict, before: dict | None, current: dict | None) -> dict:
+    """网络等待期间可能发生暂停或复核。只对有冲突的账号保留更新的结果。"""
+    if current is None:
+        return account
+    risk = account.get('refresh_risk') or {}
+    incoming, last = int(risk.get('last_failure_at') or 0), current['last_failure_at']
+    if incoming > last or (before == current and (not incoming or incoming == last)):
+        return account
+    if incoming == last and current['paused'] and is_risk_pause(account):
+        # 同秒可收到不同的等待时间。无论哪个回执先到，都必须满足较长的等待和人工复核。
+        current = {**current, 'until': max(current['until'], int(risk.get('until') or 0)),
+                   'needs_review': current['needs_review'] or bool(risk.get('needs_review')),
+                   'failures': max(current['failures'], int(risk.get('failures') or 0))}
+    return {**account, 'refresh_risk': current}
+
+
+async def _remote_status(group: dict, scope: str) -> dict:
+    before = _recorded_pauses(scope)
+    status = await wb2api.get_status(base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
+    if not status.get('connected'):
+        return {**status, 'accounts': []}
+    after = _recorded_pauses(scope)
+    accounts = []
+    for account in status.get('accounts') or []:
+        uid = str(account.get('uid') or '')
+        accounts.append(_ordered_pause(account, before.get(uid), after.get(uid)))
+    return {**status, 'accounts': accounts}
 
 
 async def paused_targets(directory: Path | str | None) -> set[str]:
     initialize()
     scope = scope_of(directory)
+    group = _group(directory)
+    status = {} if group is None or upstreamsvc.uses_local_group_pool(group) else await _remote_status(group, scope)
     # Cached deadlines expire during outages too. Old protection_active flags
     # and reason prefixes cannot create permanent automatic stops.
     protected = {r['uid'] for r in db.query('''SELECT DISTINCT uid FROM account_risk_events
         WHERE scope=? AND (pause_until>? OR needs_review=1)''', (scope, int(time.time())))}
-    group = _group(directory)
-    if group is None or upstreamsvc.uses_local_group_pool(group):
-        return protected
-    status = await wb2api.get_status(base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
     if status.get('connected'):
         for account in status.get('accounts') or []:
             uid = str(account.get('uid') or '')
@@ -201,12 +236,26 @@ def paused_cached(uid: str, directory: Path | str | None) -> bool:
 def local_pauses(directory: Path | str) -> dict[str, dict]:
     """同址分组的 /status 一次读出本目录所有生效中的暂停。"""
     initialize()
-    rows = db.query('''SELECT uid,pause_until,needs_review,failures,last_failure_at
+    return _recorded_pauses(scope_of(directory), active_only=True)
+
+
+def _recorded_pauses(scope: str, *, active_only: bool = False, uid: str | None = None) -> dict[str, dict]:
+    """每个账号只取最后一次确认的暂停。复核后保留同一事件的解除状态。"""
+    now = int(time.time())
+    sql = '''SELECT uid,pause_until,needs_review,failures,last_failure_at
         FROM account_risk_events WHERE scope=? AND operation='token_refresh' AND http_status=429
-        AND ts=last_failure_at AND (pause_until>? OR needs_review=1)''',
-        (scope_of(directory), int(time.time())))
+        AND ts=last_failure_at'''
+    args = [scope]
+    if uid is not None:
+        sql += ' AND uid=?'
+        args.append(uid)
+    if active_only:
+        sql += ' AND (pause_until>? OR needs_review=1)'
+        args.append(now)
+    rows = db.query(sql, args)
     return {row['uid']: {
-        'paused': True, 'until': row['pause_until'], 'needs_review': bool(row['needs_review']),
+        'paused': bool(row['needs_review'] or row['pause_until'] > now),
+        'until': row['pause_until'], 'needs_review': bool(row['needs_review']),
         'failures': row['failures'], 'last_failure_at': row['last_failure_at'],
         'retry_after_sec': max(0, row['pause_until'] - row['last_failure_at']),
     } for row in rows}
@@ -231,7 +280,8 @@ def _pause_local(group: dict, account: dict, ident: str, ts: int, wait: int, *,
             # 只计到期后短时间内再次触发的轮次。并发收到的 429 仅延长截止时间。
             failures = failures + 1 if until and ts <= until + _REPEAT_WINDOW else 1
             review = failures >= _REVIEW_THRESHOLD
-        until = max(until, ts + wait)
+        # 与网关一致，整秒持久化时不能提前放行最后不足一秒的等待。
+        until = max(until, (ts if replay else math.ceil(time.time())) + wait)
         db.execute('''UPDATE account_risk_events SET pause_until=?,needs_review=?,failures=?,
             last_failure_at=?,protection_active=1 WHERE scope=? AND uid=?
             AND operation='token_refresh' AND http_status=429''',
@@ -260,21 +310,30 @@ async def pause_refresh(uid: str, directory: Path | str | None, *, ts: int | Non
         db.execute('UPDATE account_risk_events SET action_error=? WHERE id=?', ('group_unavailable', ident))
         return False
     wait = max(MIN_WAIT, min(MAX_WAIT, retry_after))
+    if ts is not None and (ts + wait <= time.time()
+                           or wb2api.account_expiry(account.get('refresh_succeeded_at')) > ts):
+        # 启动会重放最近两天的任务。时限已过或后续已成功刷新时只留告警，
+        # 不再从重放时刻开始新一轮等待，也不撤销任何已有的保护。
+        return paused_cached(uid, directory)
     if local_group:
         return _pause_local(group, account, ident, now, wait, replay=ts is not None, inserted=inserted)
     if ts is not None:
-        status = await wb2api.get_status(base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
+        status = await _remote_status(group, str(path))
         live = next((a for a in status.get('accounts') or [] if str(a.get('uid')) == uid), {})
         observe_pause(directory, {**account, **live})
         # Native callbacks already applied these events. Replayed logs must not
         # extend holds or undo recovery, even when a deadline has already passed.
-        if not inserted or int((live.get('refresh_risk') or {}).get('last_failure_at') or 0) >= ts:
-            return is_risk_pause(live)
+        if not inserted or ts + wait <= time.time() or wb2api.account_expiry(live.get('refresh_succeeded_at')) > ts:
+            return is_risk_pause(live) if live else paused_cached(uid, directory)
     else:
         db.execute('UPDATE account_risk_events SET acknowledged=0 WHERE id=?', (ident,))
+    before = _recorded_pauses(str(path), uid=uid).get(uid)
+    if ts is not None and before and before['last_failure_at'] >= ts:
+        return before['paused']
     ok, _, code, payload = await wb2api.set_refresh_risk(uid, wait,
         base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
     if ok and isinstance(payload.get('refresh_risk'), dict):
+        payload = _ordered_pause(payload, before, _recorded_pauses(str(path), uid=uid).get(uid))
         observe_pause(directory, {**account, **payload})
         db.execute('UPDATE account_risk_events SET action_error=? WHERE id=?', ('', ident))
         return is_risk_pause(payload)
@@ -465,8 +524,7 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
         scope = scope_of(group['auth_dir'])
         local_group = upstreamsvc.uses_local_group_pool(group)
         # 共享网关只加载默认账号目录，导入它的快照会把同 UID 的预警串到别组。
-        status = {'connected': True} if local_group else await wb2api.get_status(
-            base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
+        status = {'connected': True} if local_group else await _remote_status(group, scope)
         known = status.get('connected') is True
         if not known:
             failed_groups.append(group['name'])

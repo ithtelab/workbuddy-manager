@@ -54,6 +54,8 @@ def _validate(entry: dict) -> None:
         raise ValueError('固定接单记录损坏')
     if 'auth' in entry and entry['auth'] not in upstreamerrors.AUTH_REASONS:
         raise ValueError('固定接单认证原因异常')
+    if 'auth_until' in entry and ('auth' not in entry or not _valid_time(entry['auth_until'])):
+        raise ValueError('固定接单认证等待记录异常')
     if (('until' in entry or 'reason' in entry)
             and not (_valid_time(entry.get('until')) and _valid_reason(entry.get('reason', '')))):
         raise ValueError('固定接单等待记录异常')
@@ -84,6 +86,7 @@ class Snapshot:
 
         def protected(item: dict) -> bool:
             return (item.get('auth') in ('account_restricted', 'token_revoked')
+                    or item.get('auth_until', 0) > now
                     or item.get('until', 0) > now
                     or any(pair[0] > now for pair in item.get('models', {}).values()))
 
@@ -140,10 +143,15 @@ class Binding:
     realm: str
     record: dict
 
-    def save(self, rt, now: float) -> None:
+    def save(self, rt, now: float, *, relogin: bool = False) -> None:
         entry = {k: self.record[k] for k in ('owner', 'file', 'epoch')}
-        if rt.auth_failure in upstreamerrors.AUTH_REASONS and (rt.disabled or rt.cool_until > now):
+        if relogin:
+            # 重登可能仍返回原令牌。其余进程也须能识别此前已发出的请求。
+            entry['epoch'] = uuid.uuid4().hex
+        if rt.auth_failure in upstreamerrors.AUTH_REASONS and (rt.disabled or rt.auth_until > now):
             entry['auth'] = rt.auth_failure
+            if not rt.disabled:
+                entry['auth_until'] = rt.auth_until
         if rt.cool_until > now and _valid_reason(rt.cool_reason):
             entry.update(until=rt.cool_until, reason=rt.cool_reason)
         blocks = {m: [until, why] for m, (until, why) in rt.model_blocks.items() if until > now}

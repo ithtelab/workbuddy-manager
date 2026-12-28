@@ -1,0 +1,3097 @@
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index 19be0939a8dc5d382fc2ac193239f9b6c5efeee1..08ef38dce82865850366b5b3c8f3ff41a94ac0f4 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -63,6 +63,9 @@ type Status struct {
+ 	DisabledReason string            `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
+ 	AuthFailures   int               `json:"auth_failures,omitempty"`   // 当前连续认证失败，重登确认后清零
+ 	SessionSync    bool              `json:"session_sync,omitempty"`    // 管理端支持仅复核登录的恢复接口
++	// 当前已加载会话的成功续期时间（Unix 秒）。0 表示本次登录还没有记录，
++	// 显式返回以区别于不支持此字段的版本。
++	RefreshSucceededAt int64 `json:"refresh_succeeded_at"`
+ 	// ManualDisabled 运维手动停用（issue #138/#118）——与 disabled **并列独立**，
+ 	// 叠加态分别透出不合并（面板据此区分「系统判定坏了」与「我主动摘的」，
+ 	// 两种可用操作不同：前者可 revive，后者该 enable）。
+@@ -183,6 +186,9 @@ type entry struct {
+ 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
+ 	// 手工复活）同样落盘，重启后不残留旧计数。
+ 	sessionDeadFails int
++	// 只记当前计费归属的成功续期时间，绝不把令牌或令牌摘要带入快照。
++	// nil 表示旧快照缺少基线，0 表示已确认当时尚未记过成功续期。
++	refreshAt *int64
+ 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
+ 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
+ 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态
+@@ -392,7 +398,8 @@ type stateAccount struct {
+ 	// SessionDeadFails 连续 12153 计数（判定 session 死亡的进度）。持久化以保留
+ 	// 「重启后连续计数继续累计」——上游持续 session dead 时重启归零会重学 2 次失败。
+ 	// 零值也显式写出（运维口径，见 err_total 注释）。
+-	SessionDeadFails int `json:"session_dead_fails"`
++	SessionDeadFails int    `json:"session_dead_fails"`
++	RefreshAt        *int64 `json:"refresh_succeeded_at,omitempty"`
+ 	// ConsecutiveFails 连续失败计数（连败降权进度，见 entry.consecutiveFails）。
+ 	// 零值也显式写出（运维口径，同上）。
+ 	ConsecutiveFails int `json:"consecutive_fails"`
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index b83422e257e6eb6daa5ae816215d5821f39f4b9d..babdf8f032bf7e573081bc0df4e55d0053d713d6 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -167,6 +167,9 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
+ 		}
+ 		// （旧文件的 success_ema/error_ema 字段在 stateAccount 已删除，读取时被
+ 		// JSON 解码自然忽略——无害遗留，不反推不迁移；成功率 EMA 因子已删。）
++		if s.RefreshAt != nil && (s.BillingID == "" || *s.RefreshAt < 0 || *s.RefreshAt > now.Unix()) {
++			s.RefreshAt = nil // 旧快照没有可核实的归属，异常墙钟也不能作为回滚依据。
++		}
+ 		e := &entry{
+ 			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
+ 			fileID:           s.FileID,
+@@ -187,6 +190,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
+ 			lastSuccess:      s.LastSuccess,
+ 			softStreak:       s.SoftStreak,
+ 			sessionDeadFails: s.SessionDeadFails,
++			refreshAt:        s.RefreshAt,
+ 			consecutiveFails: s.ConsecutiveFails,
+ 			creditsExpiring:  expiring,
+ 		}
+@@ -521,6 +525,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
+ 			LastErr:          e.lastErr,
+ 			SoftStreak:       e.softStreak,
+ 			SessionDeadFails: e.sessionDeadFails,
++			RefreshAt:        e.refreshAt,
+ 			ConsecutiveFails: e.consecutiveFails,
+ 			DegradeUntil:     degradeUntil,
+ 			BreakerUntil:     breakerUntil,
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 7637f51542675205f8111134cfa0d1eddf18ddf5..1d0eee885de87336eab046617f5b9e0d054727d4 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -466,13 +466,7 @@ func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool)
+ 			if p.quarantined[uid] != nil {
+ 				continue
+ 			}
+-			p.drainLocked(e)
+-			if p.quarantined == nil {
+-				p.quarantined = make(map[string]*entry)
+-			}
+-			e.a = &auth.Auth{UID: uid}
+-			p.quarantined[uid] = e
+-			delete(p.byUID, uid)
++			p.quarantineLocked(e)
+ 			changed = true
+ 		} else if latest[uid] == nil {
+ 			p.drainLocked(e)
+@@ -502,14 +496,26 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 	e := p.byUID[a.UID]
+ 	if e == nil {
+ 		e = p.quarantined[a.UID]
+-		if e == nil {
+-			e = &entry{}
++	}
++	if e == nil {
++		e = &entry{}
++	}
++	now := time.Now()
++	if e.a != nil {
++		// 另一个进程已换发，同进程可能先在原对象上采纳了新令牌。
++		p.observeRefreshLocked(e, e.a.RefreshTiming(), now)
++		if e.a.SameLoadedFile(a) {
++			return // 无关账号文件变化不能让本账号在途的凭据复核失效
+ 		}
+-		delete(p.quarantined, a.UID)
+-		p.byUID[a.UID] = e
+-	} else if e.a.SameLoadedFile(a) {
+-		return // 无关账号文件变化不能让本账号在途的凭据复核失效
+ 	}
++	billingID := ScopeOf(a).billingID()
++	timing := a.RefreshTiming()
++	if e.billingID == billingID && e.olderRefresh(timing, now) {
++		p.quarantineRollbackLocked(e, a.FilePath)
++		return
++	}
++	delete(p.quarantined, a.UID)
++	p.byUID[a.UID] = e
+ 	if e.a != nil && (e.a.EnterpriseID != a.EnterpriseID || e.a.NativeRealm() != a.NativeRealm() ||
+ 		e.a.AccessTokenValue() != a.AccessTokenValue()) {
+ 		p.drainLocked(e)
+@@ -520,16 +526,28 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 			p.dirty.Store(true)
+ 		}
+ 	}
+-	billingID := ScopeOf(a).billingID()
+ 	if e.billingID != "" && e.billingID != billingID {
+ 		// 计费归属已经改变，不能继续展示之前的余额或使用旧的免费模型证据。
+ 		// 人工停用、明确限流、登录禁用和保护暂停均保持原状。
+ 		e.credits, e.creditsExpiring = 0, 0
+ 		e.balanceVersion++
+ 		e.modelCost = nil
++		if !e.disabled {
++			e.sessionDeadFails = 0 // 另一版本或企业不会继承尚未达阈值的凭据失败。
++		}
++		e.refreshAt = nil
+ 		p.dirty.Store(true)
+ 	}
+ 	e.billingID = billingID
++	if e.refreshAt == nil && !e.disabled && e.sessionDeadFails > 0 {
++		// 旧快照没有记录失败对应的续期时间。首次只补齐基线，留下原有
++		// 计数，下一次启动才能区分是否在进程停止期间完成了续期。
++		p.dirty.Store(true)
++	}
++	p.observeRefreshLocked(e, timing, now)
++	if e.refreshAt == nil && timing.SucceededAt == 0 {
++		e.refreshAt = new(int64)
++	}
+ 	e.a = a
+ 	fileID := authFileID(a.FilePath)
+ 	if e.fileID != "" && e.fileID != fileID {
+diff --git a/internal/pool/refresh_risk.go b/internal/pool/refresh_risk.go
+index f2e7a28b1465b7c614bee68adac641618e7c6e89..fefc9c008d7b5c183673c10d4f729a650a46b1dd 100644
+--- a/internal/pool/refresh_risk.go
++++ b/internal/pool/refresh_risk.go
+@@ -127,7 +127,12 @@ func (p *Pool) noteRefreshSuccess(uid string, selected *auth.Auth) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	e := p.selectedLocked(uid, selected)
+-	if e == nil || e.disabled || e.refreshRiskActive(time.Now()) {
++	if e == nil {
++		return
++	}
++	now := time.Now()
++	p.observeRefreshLocked(e, e.a.RefreshTiming(), now)
++	if e.disabled || e.refreshRiskActive(now) {
+ 		return
+ 	}
+ 	if e.sessionDeadFails != 0 {
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index e8110ef7ddc07e190c3eb79456f688fbf81a3da4..a5eefe31bac0c949cc8c7cb1b67fbd5139dcd21a 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -19,7 +19,7 @@ func (p *Pool) Disable(uid, reason string, scope ...ReplyScope) {
+ 
+ // DisableFor 只接受本次请求所用凭据的结果。重登后旧会话迟到的失败不作用于新会话。
+ func (p *Pool) DisableFor(a *auth.Auth, reason string, guard ...func() bool) {
+-	if a != nil {
++	if a != nil && !supersededOnDisk(a, reason) {
+ 		p.disable(a.UID, reason, a, nil, guard...)
+ 	}
+ }
+@@ -62,12 +62,17 @@ func (p *Pool) NoteAuthFailure(uid, reason string) bool {
+ 
+ // NoteAuthFailureFor 失败计数只归属当前凭据。
+ func (p *Pool) NoteAuthFailureFor(a *auth.Auth, reason string, guard ...func() bool) bool {
+-	return a != nil && p.noteAuthFailure(a.UID, reason, a, guard...)
++	return a != nil && !supersededOnDisk(a, reason) && p.noteAuthFailure(a.UID, reason, a, guard...)
+ }
+ 
+ func (p *Pool) noteAuthFailure(uid, reason string, selected *auth.Auth, guard ...func() bool) bool {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
++	// 另一进程已完成续期，本地可能在下一次目录扫描前已原地采用它。
++	// 先分隔新旧会话，再复核本次回执，防止旧结果跟着新计数一起入账。
++	if e := p.selectedLocked(uid, selected); e != nil {
++		p.observeRefreshLocked(e, e.a.RefreshTiming(), time.Now())
++	}
+ 	e := p.selectedLocked(uid, selected, guard...)
+ 	if e == nil || e.disabled {
+ 		return false
+@@ -612,14 +617,18 @@ func (p *Pool) List() []Status {
+ 	return out
+ }
+ func (p *Pool) statusOf(uid string, e *entry) Status {
++	// 只取池内此刻已加载的会话。目录可能已有更新，持久化的回滚水位也可能属于上次登录。
++	timing := e.a.RefreshTiming()
+ 	now := time.Now()
++	failures, _ := e.failuresAfterRefresh(timing, now)
+ 	// reason 过期清理：非 disabled 账号若 until 已过期/零值，reason 清空（与落盘
+ 	// 清理 cooledReasonLocked 同口径）。disabled 账号的 reason 是禁用原因，保留。
+ 	kind, reason := cooledReasonLocked(e, now)
+ 	until := e.coolingUntil()
+ 	st := Status{
+-		RefreshRisk: e.refreshRiskStatus(now),
+-		UID:         uid,
++		RefreshRisk:        e.refreshRiskStatus(now),
++		RefreshSucceededAt: timing.SucceededAt,
++		UID:                uid,
+ 		// 限额台账（issue #36）：仅「带解析时间 6004 的模型级软冷却」仍在生效时非空，
+ 		// 每模型一行（modelCooldowns 内未到期的条目），多模型同时限流全部展示。
+ 		// 到期判据 = 该模型的独立冷却 until 未过；条件满足才输出，随到期自然消失，
+@@ -638,7 +647,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
+ 		Cooling:          now.Before(until) || e.refreshRiskActive(now),
+ 		Reason:           reason,
+ 		Disabled:         e.disabled,
+-		AuthFailures:     e.sessionDeadFails,
++		AuthFailures:     failures,
+ 		ManualDisabled:   e.manualDisabled,
+ 		SuccessCount:     e.successCount,
+ 		ErrTotal:         e.errTotal,
+diff --git a/internal/pool/watch.go b/internal/pool/watch.go
+index 65bc3d542fd7c7d996b18c5c877b4dbd2b35a78a..6df6ff90801a854d1db2f7188f1a2a7742039f9f 100644
+--- a/internal/pool/watch.go
++++ b/internal/pool/watch.go
+@@ -182,6 +182,86 @@ func authFileID(path string) string {
+ 	return hex.EncodeToString(id[:])
+ }
+ 
++// quarantineLocked 保留账号的停用、冷却和调度状态，但不再提供凭证。
++func (p *Pool) quarantineLocked(e *entry) {
++	p.observeRefreshLocked(e, e.a.RefreshTiming(), time.Now())
++	p.drainLocked(e)
++	if p.quarantined == nil {
++		p.quarantined = make(map[string]*entry)
++	}
++	uid := e.a.UID
++	e.a = &auth.Auth{UID: uid}
++	p.quarantined[uid] = e
++	delete(p.byUID, uid)
++}
++
++// 不能继续用回滚的令牌，也不能绕过磁盘上的新线路设置沿用内存中的旧配置。
++// 只暂停该文件，待同一账号恢复到原来的或更新的凭据后由观察器重新核对。
++func (p *Pool) quarantineRollbackLocked(e *entry, path string) {
++	if id := authFileID(path); id != "" && id != e.fileID {
++		e.fileID = id
++		p.dirty.Store(true)
++	}
++	if p.quarantined[e.a.UID] != nil {
++		return
++	}
++	p.quarantineLocked(e)
++	p.dirty.Store(true)
++	log.Printf("WARN: [watch] 账号文件的成功续期时间早于本地记录，已暂停该账号，请核对账号目录")
++}
++
++// 账号文件可能刚被另一个进程换发，目录监听还没来得及读到。只在会话失败
++// 路径、池锁之外检查，不能把普通的文件编辑当作登录证明，也不能丢弃账号级限制。
++// 本次不使用新令牌重试，目录监听会照常核对整批账号后再加载。
++func supersededOnDisk(a *auth.Auth, reason string) bool {
++	if a.FilePath == "" || !isReauthReason(reason) {
++		return false
++	}
++	before := a.RefreshSnapshot()
++	disk, err := a.ReadStoredSession()
++	if err != nil {
++		return false
++	}
++	now := time.Now()
++	timing := disk.RefreshTiming()
++	if _, valid := timing.LastSuccess(now); !valid || timing.SucceededAt <= before.RefreshSucceededAt ||
++		(timing.ExpiresAt > 0 && timing.ExpiresAt <= now.Unix()) {
++		return false
++	}
++	return disk.AccessToken != before.AccessToken || timing.ExpiresAt > before.ExpiresAt ||
++		(timing.ExpiresAt > now.Unix() && disk.RefreshToken != "" && disk.RefreshToken != before.RefreshToken)
++}
++
++func (e *entry) olderRefresh(timing auth.RefreshTiming, now time.Time) bool {
++	return e.refreshAt != nil && timing.OlderThan(auth.RefreshTiming{SucceededAt: *e.refreshAt}, now)
++}
++
++// 读取状态与更新计数共用这个判断。原地续期完成后，池回调可能还没执行。
++// 旧快照首次见到续期时间时只建立基线，失效的回执不能清零，已生效的禁用保持不变。
++func (e *entry) failuresAfterRefresh(timing auth.RefreshTiming, now time.Time) (failures int, advanced bool) {
++	if _, valid := timing.LastSuccess(now); !valid || (e.refreshAt != nil && timing.SucceededAt <= *e.refreshAt) {
++		return e.sessionDeadFails, false
++	}
++	if e.refreshAt != nil && !e.disabled && (timing.ExpiresAt == 0 || timing.ExpiresAt > now.Unix()) {
++		return 0, true
++	}
++	return e.sessionDeadFails, true
++}
++
++// 更新基线和中断旧会话的连续失败必须在同一把池锁下完成。
++func (p *Pool) observeRefreshLocked(e *entry, timing auth.RefreshTiming, now time.Time) {
++	failures, advanced := e.failuresAfterRefresh(timing, now)
++	if !advanced {
++		return
++	}
++	if e.refreshAt != nil {
++		p.dirty.Store(true)
++	}
++	e.sessionDeadFails = failures
++	stamp := timing.SucceededAt
++	e.refreshAt = &stamp
++}
++
+ // ReviveSession 仅由管理端在已验证登录成功后显式调用。监听发现新令牌本身
+ // 并不表示通过了认证。先同步读取本账号，避免旧令牌在下一轮监听之前重新出池。
+ // ok=false 表示账号在复核中消失或发生变化，调用方应保留禁用并提示稍后重试。
+@@ -203,15 +283,21 @@ func (p *Pool) ReviveSession(uid string) (changed, ok bool) {
+ 	if e == nil || prev.NativeRealm() != current.NativeRealm() {
+ 		return false, false
+ 	}
++	now := time.Now()
++	p.observeRefreshLocked(e, prev.RefreshTiming(), now)
++	timing := current.RefreshTiming()
++	if e.olderRefresh(timing, now) || (timing.ExpiresAt > 0 && timing.ExpiresAt <= now.Unix()) {
++		return false, false
++	}
+ 	if e.disabled && !isReauthReason(e.reason) {
+ 		return false, true
+ 	}
+ 	changed = e.disabled || e.sessionDeadFails != 0
+-	if changed || !prev.SameLoadedFile(current) {
+-		// 即使同一登录被重复确认，也不能接受上一代正在结束的请求回写。
+-		p.drainLocked(e)
+-		e.a = current
+-	}
++	p.observeRefreshLocked(e, timing, now)
++	// 即使同一登录被重复确认，也不能接受上一代正在结束的请求回写。
++	// changed 仍只表示禁用或连续失败状态发生了变化。
++	p.drainLocked(e)
++	e.a = current
+ 	if changed {
+ 		if e.disabled {
+ 			e.disabled, e.reason = false, ""
+diff --git a/internal/pool/watch_generation_test.go b/internal/pool/watch_generation_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..bed98cca9d9b8c0c49c5859b8a78f96de9a50521
+--- /dev/null
++++ b/internal/pool/watch_generation_test.go
+@@ -0,0 +1,373 @@
++package pool
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func writeWatchGeneration(t *testing.T, path, access, refresh string, stamp, expires int64, weight int) {
++	t.Helper()
++	raw := fmt.Sprintf(`{"account":{"uid":"u1"},"auth":{"realm":"cn","accessToken":%q,"refreshToken":%q,"expiresAt":%d},"refresh_succeeded_at":%d,"weight":%d}`,
++		access, refresh, expires, stamp, weight)
++	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func watchedGenerationPool(t *testing.T, dir string) *Pool {
++	t.Helper()
++	p, stop, err := NewWatched(filepath.Join(dir, "state.json"), dir, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	stop()
++	t.Cleanup(p.Close)
++	return p
++}
++
++func reloadGeneration(t *testing.T, p *Pool, dir string, restart bool) *Pool {
++	t.Helper()
++	if restart {
++		p.Close()
++		return watchedGenerationPool(t, dir)
++	}
++	if _, ok := p.reloadAuthDir(dir); !ok {
++		t.Fatal("could not read test directory")
++	}
++	return p
++}
++
++func TestWatchExternalRefreshBreaksPartialFailureStreak(t *testing.T) {
++	now := time.Now().Unix()
++	for _, restart := range []bool{false, true} {
++		for _, initial := range []int64{0, now - 60} {
++			t.Run(fmt.Sprintf("restart=%v/initial=%d", restart, initial), func(t *testing.T) {
++				dir := t.TempDir()
++				path := filepath.Join(dir, "workbuddy-u1.json")
++				writeWatchGeneration(t, path, "old", "previous", initial, now+3600, 1)
++				p := watchedGenerationPool(t, dir)
++				previous := p.AuthByUID("u1")
++				for i := 1; i < SessionDeadThreshold(); i++ {
++					p.NoteAuthFailureFor(previous, sessionDeadReason)
++				}
++				p.SetManualDisabled("u1", true, "maintenance")
++				p.CooldownSoftForModel("u1", time.Hour, time.Now().Add(time.Hour), "m", "6004 model rate limit")
++				p.PauseRefreshRateLimited("u1", time.Hour)
++				writeWatchGeneration(t, path, "current", "renewed", now, now+7200, 1)
++				p = reloadGeneration(t, p, dir, restart)
++				p.NoteAuthFailureFor(previous, sessionDeadReason)
++				current := p.AuthByUID("u1")
++				if current == nil || current.AccessTokenValue() != "current" ||
++					p.NoteAuthFailureFor(current, sessionDeadReason) {
++					t.Fatal("first rejection after successful renewal inherited an old streak")
++				}
++				if e := p.byUID["u1"]; e.disabled || e.sessionDeadFails != 1 || !e.manualDisabled ||
++					!e.refreshRiskActive(time.Now()) || !e.modelCooled(time.Now(), "m") {
++					t.Fatal("incorrect streak or lost an independent protection")
++				}
++				p = reloadGeneration(t, p, dir, true)
++				if count, ok := p.sessionDeadFailsOf("u1"); !ok || count != 1 {
++					t.Fatal("the same renewal was counted a second time after restart")
++				}
++			})
++		}
++	}
++}
++
++func TestWatchRejectsRefreshRollback(t *testing.T) {
++	now := time.Now().Unix()
++	for _, restart := range []bool{false, true} {
++		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u1.json")
++			writeWatchGeneration(t, path, "current", "renewed", now-20, now+7200, 1)
++			p := watchedGenerationPool(t, dir)
++			p.NoteSessionDead("u1")
++			p.SetManualDisabled("u1", true, "maintenance")
++			p.PauseRefreshRateLimited("u1", time.Hour)
++			writeWatchGeneration(t, path, "stale", "spent", now-80, now+3600, 2)
++			writeAuthFile(t, dir, "u2", "other")
++			if _, ok := p.ReviveSession("u1"); ok {
++				t.Error("accepted an older file during session confirmation")
++			}
++			p = reloadGeneration(t, p, dir, restart)
++			if p.AuthByUID("u1") != nil || p.AuthByUID("u2") == nil {
++				t.Fatal("rolled-back credentials became active or blocked other accounts")
++			}
++			p = reloadGeneration(t, p, dir, true)
++			if p.AuthByUID("u1") != nil {
++				t.Fatal("restart admitted the same old refresh token")
++			}
++			writeWatchGeneration(t, path, "current", "renewed", now-20, now+7200, 3)
++			p = reloadGeneration(t, p, dir, false)
++			if e := p.byUID["u1"]; e == nil || e.sessionDeadFails != 1 || !e.manualDisabled ||
++				!e.refreshRiskActive(time.Now()) || e.a.AccessTokenValue() != "current" || e.a.Weight != 3 {
++				t.Fatal("repaired file did not preserve account state")
++			}
++		})
++	}
++}
++
++func TestWatchCredentialEditsDoNotProveARefresh(t *testing.T) {
++	now := time.Now().Unix()
++	for _, stamp := range []int64{0, now - 60, now + 3600} {
++		p := New("")
++		t.Cleanup(p.Close)
++		a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshSucceededAt: now - 60, ExpiresAt: now + 3600}
++		p.Add(a)
++		p.NoteSessionDead("u1")
++		p.SyncToDir([]*auth.Auth{{UID: "u1", AccessToken: "unconfirmed", RefreshSucceededAt: stamp, ExpiresAt: now + 7200}})
++		if count, ok := p.sessionDeadFailsOf("u1"); !ok || count != 1 {
++			t.Fatalf("unconfirmed change reset the streak at timestamp %d", stamp)
++		}
++	}
++}
++
++func TestWatchLateRefusalBeforePoll(t *testing.T) {
++	now := time.Now().Unix()
++	for _, cause := range []string{sessionDeadReason, "401 token revoked", "account restricted by upstream (policy restriction)"} {
++		t.Run(cause, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u1.json")
++			writeWatchGeneration(t, path, "old", "previous", now-60, now+3600, 1)
++			p := watchedGenerationPool(t, dir)
++			old := p.AuthByUID("u1")
++			guard := old.AccessUnchanged()
++			for i := 1; i < SessionDeadThreshold(); i++ {
++				p.NoteAuthFailureFor(old, sessionDeadReason, guard)
++			}
++			writeWatchGeneration(t, path, "current", "renewed", now, now+7200, 1)
++			if cause == sessionDeadReason {
++				p.NoteAuthFailureFor(old, cause, guard)
++			} else {
++				p.DisableFor(old, cause, guard)
++			}
++			p = reloadGeneration(t, p, dir, false)
++			st, ok := p.Status("u1")
++			if !ok || st.Disabled == isReauthReason(cause) {
++				t.Fatal("late rejection applied to a new session or dropped an account restriction")
++			}
++			if !st.Disabled && st.AuthFailures != 0 {
++				t.Fatal("late rejection survived the new session")
++			}
++		})
++	}
++}
++
++func TestWatchExternalRefreshKeepsTerminalDecisions(t *testing.T) {
++	now := time.Now().Unix()
++	for _, cause := range []string{sessionDeadReason, "401 token revoked", "account restricted by upstream (policy restriction)"} {
++		t.Run(cause, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u1.json")
++			writeWatchGeneration(t, path, "old", "previous", 0, now+3600, 1)
++			p := watchedGenerationPool(t, dir)
++			p.DisableFor(p.AuthByUID("u1"), cause)
++			writeWatchGeneration(t, path, "current", "renewed", now, now+7200, 1)
++			p = reloadGeneration(t, p, dir, true)
++			if st, ok := p.Status("u1"); !ok || !st.Disabled || st.DisabledReason != cause {
++				t.Fatal("credential change erased an established disablement")
++			}
++		})
++	}
++}
++
++func TestWatchExternalRefreshUnaffectedAccountScope(t *testing.T) {
++	now := time.Now().Unix()
++	for _, realm := range []bool{false, true} {
++		p := New("")
++		t.Cleanup(p.Close)
++		a := &auth.Auth{UID: "same", AccessToken: "before", RefreshSucceededAt: now - 60, ExpiresAt: now + 3600}
++		p.Add(a)
++		p.NoteSessionDead("same")
++		p.NoteSessionDead("same")
++		p.SetManualDisabled("same", true, "maintenance")
++		p.PauseRefreshRateLimited("same", time.Hour)
++		b := &auth.Auth{UID: "same", AccessToken: "after", RefreshSucceededAt: now - 120, ExpiresAt: now + 1800}
++		if realm {
++			b.Domain = "www.workbuddy.ai"
++		} else {
++			b.EnterpriseID = "different"
++		}
++		p.SyncToDir([]*auth.Auth{b})
++		e := p.byUID["same"]
++		if e == nil || e.a != b || e.sessionDeadFails != 0 || !e.manualDisabled || !p.RiskPaused("same") {
++			t.Fatal("another billing owner inherited a rejection or lost an independent pause")
++		}
++	}
++}
++
++func TestWatchAdoptedSessionHandlesFirstRejectionOnce(t *testing.T) {
++	now := time.Now().Unix()
++	p := New("")
++	t.Cleanup(p.Close)
++	a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "before", RefreshSucceededAt: now - 60, ExpiresAt: now + 3600}
++	p.Add(a)
++	guard := a.AccessUnchanged()
++	p.NoteSessionDead("u1")
++	p.NoteSessionDead("u1")
++	b := &auth.Auth{UID: "u1", AccessToken: "new", RefreshToken: "after", RefreshSucceededAt: now, ExpiresAt: now + 7200}
++	if !a.AdoptNewerTokens(b) {
++		t.Fatal("could not adopt fixture")
++	}
++	if p.NoteAuthFailureFor(a, sessionDeadReason, a.AccessUnchanged()) {
++		t.Fatal("first rejection after adoption counted against old session")
++	}
++	p.NoteAuthFailureFor(a, sessionDeadReason, guard)
++	p.SyncToDir([]*auth.Auth{b})
++	if count, ok := p.sessionDeadFailsOf("u1"); !ok || count != 1 {
++		t.Fatal("stale response counted or fresh rejection erased by next scan")
++	}
++}
++
++func TestWatchConfirmedSessionRejectsOutstandingReply(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	now := time.Now().Unix()
++	writeWatchGeneration(t, path, "same", "same-rt", now-2, now+3600, 1)
++	p := watchedGenerationPool(t, dir)
++	old := p.AuthByUID("u1")
++	done := p.Lease(old)
++	if done == nil {
++		t.Fatal("fixture lease missing")
++	}
++	defer done()
++	if changed, ok := p.ReviveSession("u1"); !ok || changed {
++		t.Fatal("healthy session confirmation should be idempotent")
++	}
++	p.DisableFor(old, "401 token revoked", old.AccessUnchanged())
++	if st, ok := p.Status("u1"); !ok || st.Disabled {
++		t.Fatal("response from before explicit verification disabled the verified login")
++	}
++	p.Disable("u1", "401 token revoked")
++	writeWatchGeneration(t, path, "expired", "expired-rt", now-1, now, 1)
++	if _, ok := p.ReviveSession("u1"); ok {
++		t.Fatal("session verification accepted an expired replacement")
++	}
++}
++
++func TestWatchUnconfirmedFileCannotSuppressRefusal(t *testing.T) {
++	now := time.Now().Unix()
++	for _, tc := range []struct {
++		name, access, refresh string
++		stamp, expiry         int64
++	}{
++		{"settings", "old", "old-rt", now - 60, now + 3600},
++		{"unknown", "changed", "other-rt", 0, now + 3600},
++		{"future", "changed", "other-rt", now + 3600, now + 7200},
++		{"expired", "changed", "other-rt", now - 2, now - 1},
++		{"invalid", "changed", "other-rt", now, now - 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u1.json")
++			writeWatchGeneration(t, path, "old", "old-rt", now-60, now+3600, 1)
++			p := watchedGenerationPool(t, dir)
++			old := p.AuthByUID("u1")
++			writeWatchGeneration(t, path, tc.access, tc.refresh, tc.stamp, tc.expiry, 2)
++			p.NoteAuthFailureFor(old, sessionDeadReason, old.AccessUnchanged())
++			p = reloadGeneration(t, p, dir, false)
++			if count, ok := p.sessionDeadFailsOf("u1"); !ok || count != 1 {
++				t.Fatal("unconfirmed file suppressed an authentication rejection")
++			}
++		})
++	}
++}
++
++func TestWatchLegacyStateDoesNotAssumeOrder(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	now := time.Now().Unix()
++	writeWatchGeneration(t, path, "first", "first-rt", now-60, now+3600, 1)
++	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"accounts":{"u1":{"session_dead_fails":2}}}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	p := watchedGenerationPool(t, dir)
++	if count, ok := p.sessionDeadFailsOf("u1"); !ok || count != 2 {
++		t.Fatal("first observation erased the streak from a legacy snapshot")
++	}
++	writeWatchGeneration(t, path, "second", "second-rt", now, now+7200, 1)
++	p = reloadGeneration(t, p, dir, true)
++	if count, ok := p.sessionDeadFailsOf("u1"); !ok || count != 0 {
++		t.Fatal("legacy snapshot did not retain the first known generation")
++	}
++}
++
++func TestWatchStatusReportsOnlyLoadedSession(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	now := time.Now().Unix()
++	writeWatchGeneration(t, path, "fixture-at-first", "fixture-rt-first", 0, now+3600, 1)
++	p := watchedGenerationPool(t, dir)
++	p.NoteSessionDead("u1")
++	writeWatchGeneration(t, path, "fixture-at-next", "fixture-rt-next", now, now+7200, 1)
++	before := p.List()
++	p = reloadGeneration(t, p, dir, false)
++	after := p.List()
++	// 新登录可以没有续期记录，旧的持久化回滚水位不能被当作它的时间。
++	writeWatchGeneration(t, path, "fixture-at-login", "fixture-rt-login", 0, now+7200, 1)
++	if _, ok := p.ReviveSession("u1"); !ok {
++		t.Fatal("could not confirm login")
++	}
++	check := func(accounts []Status, want int64, failures int) {
++		t.Helper()
++		if len(accounts) != 1 || accounts[0].AuthFailures != failures {
++			t.Fatal("wrong failure count for loaded session")
++		}
++		data, err := json.Marshal(accounts[0])
++		if err != nil {
++			t.Fatal(err)
++		}
++		var row struct {
++			Stamp *int64 `json:"refresh_succeeded_at"`
++		}
++		if json.Unmarshal(data, &row) != nil || row.Stamp == nil || *row.Stamp != want {
++			t.Errorf("expected explicit refresh timestamp %d", want)
++		}
++		for _, secret := range []string{"fixture-at-", "fixture-rt-", filepath.Base(path)} {
++			if bytes.Contains(data, []byte(secret)) {
++				t.Fatal("status exposed private session data")
++			}
++		}
++	}
++	check(before, 0, 1)
++	check(after, now, 0)
++	check(p.List(), 0, 0)
++}
++
++func TestWatchStatusDuringInPlaceRefresh(t *testing.T) {
++	now := time.Now().Unix()
++	p := New("")
++	t.Cleanup(p.Close)
++	a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "first", RefreshSucceededAt: now - 60, ExpiresAt: now + 3600}
++	p.Add(a)
++	p.NoteSessionDead("u1")
++	next := &auth.Auth{UID: "u1", AccessToken: "new", RefreshToken: "second", RefreshSucceededAt: now, ExpiresAt: now + 7200}
++	adopted := make(chan bool, 1)
++	go func() { adopted <- a.AdoptNewerTokens(next) }()
++	for i := 0; i < 100; i++ {
++		st := p.List()[0]
++		if !(st.RefreshSucceededAt == now-60 && st.AuthFailures == 1) &&
++			!(st.RefreshSucceededAt == now && st.AuthFailures == 0) {
++			t.Fatal("mixed failure count and timestamp across login generations")
++		}
++	}
++	if !<-adopted {
++		t.Fatal("could not adopt fixture")
++	}
++	// 原地采用与池回调之间，状态查询不能把旧连续失败挂在新会话上。
++	if st, ok := p.Status("u1"); !ok || st.RefreshSucceededAt != now || st.AuthFailures != 0 {
++		t.Fatal("status associated the new login with an old rejection")
++	}
++	p.NoteAuthFailureFor(a, sessionDeadReason, a.AccessUnchanged())
++	if st, ok := p.Status("u1"); !ok || st.RefreshSucceededAt != now || st.AuthFailures != 1 {
++		t.Fatal("status lost a new rejection")
++	}
++}
+diff --git a/internal/upstream/agenttool_search.go b/internal/upstream/agenttool_search.go
+index 5489d701ce32541a677d414d8b73fb04e60a151f..db052614bbab115f483db365cd6da0a8945bf366 100644
+--- a/internal/upstream/agenttool_search.go
++++ b/internal/upstream/agenttool_search.go
+@@ -149,13 +149,19 @@ func (c *Client) AgentToolSearch(ctx context.Context, a *auth.Auth, req AgentToo
+ 		}
+ 		return nil, searchTransportError()
+ 	}
+-	resp, err := client.Do(httpReq)
++	resp, err := credentialClient(client).Do(httpReq)
+ 	if err != nil {
+ 		return nil, searchTransportError()
+ 	}
+ 	defer resp.Body.Close()
++	if ue := redirectError(resp.StatusCode); ue != nil {
++		return nil, ue
++	}
+ 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+ 	if err != nil {
++		if ue := incompleteRejection(resp); ue != nil {
++			return nil, ue
++		}
+ 		return nil, searchTransportError()
+ 	}
+ 
+diff --git a/internal/upstream/auth_gateway_document_test.go b/internal/upstream/auth_gateway_document_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..03bcb3f201742898245f9ea15d849da01ffd21d2
+--- /dev/null
++++ b/internal/upstream/auth_gateway_document_test.go
+@@ -0,0 +1,95 @@
++package upstream
++
++import (
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestAuthGatewayDocuments(t *testing.T) {
++	for _, status := range []int{401, 403} {
++		for _, body := range []string{
++			"<html>Bad Gateway</html>",
++			"\ufeff \r\n<HTML lang=\"en\"><body>401 Unauthorized</body></HTML>",
++			"<!DOCTYPE html><title>Sign in</title><form method=\"post\"></form>",
++			" <!-- route -->\n<!-- edge --> <html>\nRefresh token revoked; 账号访问受限</html>",
++			"<html>offline user session not found</html>",
++			"<html><script>const e = {\"code\":12153}</script>access token expired</html>",
++		} {
++			err := HTTPError(status, http.Header{"Retry-After": {"123"}}, body)
++			if err == nil || err.Kind != ErrAuthGateway || err.Msg != authSummary(ErrAuthGateway) ||
++				IsAuthFailure(err.Kind) || !StopAuthDispatch(err.Kind) || err.RetryAfter != 123*time.Second {
++				t.Errorf("status=%d body=%q got %v, want gateway stop without credential failure", status, body, err)
++			}
++		}
++		for _, tc := range []struct {
++			header string
++			want   ErrKind
++		}{
++			{"Bearer error=\"invalid_token\", error_description=\"revoked\"", ErrTokenRevoked},
++			{"Bearer error=\"invalid_token\", error_description=\"expired\"", ErrTokenExpired},
++			{"Bearer error=\"invalid_token\"", ErrAuthRejected},
++			{"Basic error=\"invalid_token\", error_description=\"revoked\"", ErrAuthGateway},
++		} {
++			err := HTTPError(status, http.Header{"WWW-Authenticate": {tc.header}},
++				"<html>offline user session not found private-marker</html>")
++			if err == nil || err.Kind != tc.want || strings.Contains(err.Msg, "private-marker") {
++				t.Errorf("status=%d header=%q got %v, want %s", status, tc.header, err, tc.want)
++			}
++		}
++	}
++}
++
++func TestAuthDocumentBoundaries(t *testing.T) {
++	for _, tc := range []struct {
++		status int
++		body   string
++		want   ErrKind
++	}{
++		{401, "{\"message\":\"<html>Bad Gateway</html>\"}", ErrAuthRejected},
++		{401, "\"<html>Bad Gateway</html>\"", ErrAuthRejected},
++		{401, "prefix <html>Bad Gateway</html>", ErrAuthRejected},
++		{401, "<html-widget>APISIX</html-widget>", ErrAuthRejected},
++		{401, "access token revoked", ErrTokenRevoked},
++		{401, "{\"code\":12153,\"msg\":\"<html>Sign in</html>\"}", ErrSessionDead},
++		{403, "{\"code\":11140,\"msg\":\"检测到异常行为\"}", ErrAccountRestricted},
++		{403, "<html><title>403 Forbidden</title>access token revoked</html>", ErrWafBlock},
++		{403, "<html>WAF block: account banned</html>", ErrWafBlock},
++		{429, "<html>Bad Gateway</html>", ErrSoftRate},
++		{503, "<html>Bad Gateway</html>", ErrServer},
++	} {
++		err := HTTPError(tc.status, http.Header{"Content-Type": {"text/html"}}, tc.body)
++		if err == nil || err.Kind != tc.want {
++			t.Errorf("status=%d body=%q got %v, want %s", tc.status, tc.body, err, tc.want)
++		}
++	}
++	if err := HTTPError(200, nil, "<html>Bad Gateway</html>"); err != nil {
++		t.Errorf("must not reinterpret a successful body as an authentication error: %v", err)
++	}
++}
++
++func TestAuthDocumentWaitUsesOnlyHTTPHeaders(t *testing.T) {
++	when := time.Now().Add(10 * time.Minute).In(softRateResetLoc).Format(softRateTimeLayout)
++	for _, tc := range []struct {
++		status int
++		title  string
++	}{
++		{401, "Unauthorized"},
++		{403, "Sign in"},
++		{403, "403 Forbidden"},
++	} {
++		body := "<html><title>" + tc.title + "</title>private-marker reset at " + when + "</html>"
++		if _, ok := ParseRateReset(body); !ok {
++			t.Fatal("bad test fixture")
++		}
++		got := HTTPError(tc.status, nil, body)
++		if got == nil || got.RetryAfter != 0 || strings.Contains(got.Msg, "private-marker") {
++			t.Errorf("untrusted HTML influenced error summary or retry time: %+v", got)
++		}
++		got = HTTPError(tc.status, http.Header{"Retry-After": {"178"}}, body)
++		if got == nil || got.RetryAfter != 178*time.Second {
++			t.Errorf("lost server wait: %+v", got)
++		}
++	}
++}
+diff --git a/internal/upstream/channel_check_test.go b/internal/upstream/channel_check_test.go
+index 43fb550767b411f6ca8cc2bfaf7b856ae25375bc..25db8371b12ba3a5b7b7f28a7304ec0de2b2c84f 100644
+--- a/internal/upstream/channel_check_test.go
++++ b/internal/upstream/channel_check_test.go
+@@ -2,14 +2,7 @@ package upstream
+ 
+ import "testing"
+ 
+-// 渠道校验的识别与路径兜底（2026-10-17 用户报告）。
+-//
+-// 现场：上游对 /v2/chat/completions 新增渠道强校验，被校验到的请求回
+-// 「没通过渠道校验，可能不是官方客户端发出的」；而官方客户端走的 /console 端点放行。
+-// 此前这类响应要么落通用 4xx（只换号不罚、坏号留在池里次次失败），要么被封套里的
+-// `request illegal` 带进「账号被封 → 硬禁用」—— 于是面板上显示「已禁用（需重新登录）」，
+-// 用户重扫也没用（凭证从来没问题）。
+-//
++// 渠道校验属于请求级拒绝，不能仅凭 request illegal 就要求用户重新登录。
+ // 注意：下面这串业务码**一律拼接构造**，不手写整串 —— 它在手抄时极易写成 1138/1128，
+ // 而它正是判据本身，抄错会让测试「通过」一个不存在的判据（第一次写这文件就抄错了）。
+ var (
+@@ -63,14 +56,14 @@ func TestClassifyRoutesChannelCheckToAccountFault(t *testing.T) {
+ 	// 归账号级是为了让 handler 的 ErrAccountFault 分支接管（那里最先判它、只软冷却）。
+ 	// 落通用 4xx 的后果是「只换号不罚」：坏号留在池里、每次被选中都失败。
+ 	if got := Classify(400, channelBody); got != ErrAccountFault {
+-		t.Errorf("渠道校验应归 ErrAccountFault（供 handler 软冷却），got %v", got)
++		t.Errorf("渠道校验应归 ErrAccountFault，由 handler 单独处理，got %v", got)
+ 	}
+ }
+ 
+-func TestChatPathsHaveConsoleFallback(t *testing.T) {
+-	c := &Client{}
+-	paths := c.chatPaths(nil)
+-	if len(paths) != 2 || paths[0] != "/v2/chat/completions" || paths[1] != "/console/chat/completions" {
+-		t.Fatalf("路径候选应为 [/v2, /console]（/v2 优先，兜底 /console），got %v", paths)
++func TestChannelAndContentRefusalsStopReplay(t *testing.T) {
++	for _, kind := range []ErrKind{ErrAccountFault, ErrContentBlocked, ErrWafBlock, ErrAuthRejected, ErrSoftRate, ErrUpstreamQueue, ErrHardCredit} {
++		if !(&Error{Kind: kind}).StopsReplay() {
++			t.Fatalf("replay permitted for %v", kind)
++		}
+ 	}
+ }
+diff --git a/internal/upstream/checkin_status.go b/internal/upstream/checkin_status.go
+index 1d56f6cd2a369fdd7856403f840295fead64cb79..a2bfe54cd3959cdc7d32f89b1ed692853ac2cce9 100644
+--- a/internal/upstream/checkin_status.go
++++ b/internal/upstream/checkin_status.go
+@@ -66,8 +66,13 @@ func (m *checkinCache) remember(key [32]byte, result error) {
+ 	now := time.Now()
+ 	ttl, day := 30*time.Second, now.YearDay()
+ 	var ue *Error
+-	if errors.As(result, &ue) && (ue.Kind == ErrSoftRate || ue.Status == 429) {
+-		ttl, day = max(5*time.Minute, ue.RetryAfter), 0
++	if errors.As(result, &ue) {
++		if ue.Kind == ErrSoftRate || ue.Status == 429 {
++			ttl, day = max(5*time.Minute, ue.RetryAfter), 0
++		} else if ue.RetryAfter > 0 {
++			// 例如 503 也可以指明服务恢复时间，跨午夜同样须等待。
++			ttl, day = max(ttl, ue.RetryAfter), 0
++		}
+ 	}
+ 	m.items[key] = checkinMemo{now.Add(ttl), day, result}
+ }
+@@ -122,7 +127,7 @@ func (c *Client) DailyCheckinIfCurrent(a *auth.Auth, current func() bool) error
+ 		c.checkins.remember(key, errCheckedIn)
+ 	} else {
+ 		var ue *Error
+-		if errors.As(err, &ue) && (ue.Kind == ErrSoftRate || ue.Status == 429 || StopAuthDispatch(ue.Kind)) {
++		if errors.As(err, &ue) && (ue.StopsReplay() || ue.RetryAfter > 0) {
+ 			c.checkins.remember(key, fmt.Errorf("%w: %w", ErrCheckinStatus, err))
+ 		}
+ 	}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 5589aca76c06ba119cae0e13b6a9361e06b5c2c6..cf8bbd01630b1f6cfb2b1a9b489ab4920ccef1eb 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -32,7 +32,7 @@ const (
+ 	ErrSessionDead                       // 401 + 12153 offline session 失效 → 禁用
+ 	ErrNotFound                          // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
+ 	ErrServer                            // 5xx 上游故障
+-	ErrContentBlocked                    // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
++	ErrContentBlocked                    // 内容策略拦截（400 + 审核文案）→ 不罚账号，直接返回
+ 	ErrBadParams                         // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 不罚账号，仍轮转
+ 	ErrAccountFault                      // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
+ 	ErrModelBlocked                      // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
+@@ -61,7 +61,7 @@ const (
+ 	ErrAuthRejected
+ 	// ErrUpstreamQueue 上游「排队等待」（429 + 业务码 6020 / queue.waiting.title）
+ 	// 不是账号级限流：队列按账号等级全局共享，换号不会改变排队位置。账号不冷却、
+-	// 不计数、不禁用；请求仍按 MaxRotate 轮转，最终以 429 返回让客户端等待。
++	// 不计数、不禁用，直接返回 429 让客户端等待。
+ 	ErrUpstreamQueue
+ 	ErrTokenRevoked
+ 	ErrTokenExpired
+@@ -181,7 +181,9 @@ type Error struct {
+ 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封（任务书 P1-2「贴合的
+ 	// 挂载点」）：Kind 决定「罚不罚」，RetryAfter 决定「罚多久」，同为上游
+ 	// 响应的一等公民，与 Kind/Status/Msg 同居信封而非另开解析层。
+-	RetryAfter time.Duration
++	RetryAfter    time.Duration
++	retryDisabled bool // 原始信封明确禁止重试，脱敏或截断后仍需保留。
++	gatewayPage   bool // 不透传 HTML 网关页，避免回显账号或请求信息。
+ }
+ 
+ func (e *Error) Error() string {
+@@ -238,7 +240,7 @@ var softRateRule = errorRule{kind: ErrSoftRate, mode: matchFold, patterns: []str
+ // 定位：上游按逐字精确指纹审核，system 来源的模板句（如 Claude Code/Codex
+ // 注入指令）触发 HTTP 400 + 以下文案。这是「误报」（合法流量被审核误杀），
+ // 非账号问题——该账号余额健康、未限流、session 未死，故 ErrContentBlocked
+-// 在 applyErrorPolicy 中不罚账号（无冷却/熔断/NoteError），改由网关降级重试。
++// 在 applyErrorPolicy 中不罚账号（无冷却/熔断/NoteError），由网关直接返回。
+ var contentBlockedRule = errorRule{kind: ErrContentBlocked, mode: matchLower, patterns: []string{
+ 	"blocked by security policy",
+ 	"unapproved channel",
+@@ -672,10 +674,7 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
+ 		return ErrHardCredit
+ 	}
+ 	lower := strings.ToLower(body)
+-	// 渠道校验（/v2 上的新强校验，2026-10-17）：归**账号级**分类，但 applyErrorPolicy
+-	// 里最先判它、只做软冷却（绝不禁用，理由见那里的注释）。不在这里归类的话：没带
+-	// `request illegal` 字样的渠道校验会落通用 4xx「只换号不罚号」，坏号留在池里
+-	// "显示健康、每次被选中都失败" —— 与 issue #201 缺陷 2 同型。
++	// 渠道校验单独识别，防止误禁用账号，调用方收到拒绝后停止派发。
+ 	if IsChannelCheck(body) {
+ 		return ErrAccountFault
+ 	}
+@@ -752,7 +751,7 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
+ 		return ErrEmptyMessage
+ 	}
+ 	// 内容策略拦截（HTTP 400 + 审核文案）：判在通用 ErrClient 之前。
+-	// 这是误报信号，不罚账号，由网关降级重试处理（见 handler.applyErrorPolicy）。
++	// 这是请求级拒绝，不罚账号，也不修改请求后重发。
+ 	// 请求体解析失败（HTTP 400 + Unmarshal chat params failed / code 11101）：
+ 	// 这是"发给上游的 body 有问题"。网关侧截断已由 413 消灭（issue #41 commit A），
+ 	// 剩余来源是客户端 JSON 本身畸形——换了账号照样 400，不该罚号（白白冷却好号）。
+@@ -839,14 +838,6 @@ type Client struct {
+ 	refreshInFlight map[string]*refreshFlight
+ 	refreshDelays   map[[32]byte]refreshDelay // 同一凭据的临时故障退避，也由 refreshMu 保护
+ 
+-	// channelBlocked 记录被渠道校验拦过的账号 → 到期时间（issue #296）。
+-	// 命中后该账号后续请求**优先走 /console**（官方客户端路径），不必每次都先
+-	// 撞一次 /v2 的 11128 再换路径 —— 既省一次往返，也避免同一账号在一轮对话里
+-	// 反复触发风控计数。TTL 后自动回落到 /v2 主路径，防止上游策略变化后永远
+-	// 走次优路径。
+-	channelBlockedMu sync.Mutex
+-	channelBlocked   map[string]time.Time
+-
+ 	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于 ua_style 形态
+ 	// 与 billingUA 单段式）。空 = 默认官方形态：chat/refresh/FetchModels 走
+ 	// `WorkBuddy/<ver>`（global 为 `WorkBuddy AI/<ver>`）；billing/checkin 走
+@@ -1140,13 +1131,9 @@ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error
+ 	if cerr != nil {
+ 		return nil, cerr
+ 	}
++	client = credentialClient(client)
+ 	refresh := strings.HasSuffix(req.URL.Path, "/v2/plugin/auth/token/refresh")
+ 	if refresh {
+-		// Redirects can forward custom credential headers to another host.
+-		client = &http.Client{
+-			Transport: client.Transport, Timeout: client.Timeout,
+-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+-		}
+ 		req.Header.Set("Cache-Control", "no-store, no-cache")
+ 	}
+ 	resp, err := client.Do(req)
+@@ -1154,21 +1141,36 @@ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error
+ 		return nil, err
+ 	}
+ 	defer resp.Body.Close()
++	if ue := redirectError(resp.StatusCode); ue != nil {
++		if refresh {
++			return nil, errRefreshResponse
++		}
++		return nil, ue
++	}
+ 	limit := int64(1 << 20)
+ 	if refresh {
+ 		limit++ // detect a truncated response even if the prefix is valid JSON
+ 	}
+ 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+ 	if err != nil {
++		if ue := incompleteRejection(resp); ue != nil {
++			if refresh && ue.Kind == ErrSoftRate {
++				ue.RetryAfter = min(6*time.Hour, max(ue.RetryAfter, refreshRetryAfter(resp.Header, nil)))
++			}
++			return nil, ue
++		}
+ 		return nil, fmt.Errorf("read body: %w", err)
+ 	}
+ 	if refresh && resp.StatusCode < 400 && (resp.StatusCode < 200 || resp.StatusCode >= 300 ||
+ 		len(raw) > 1<<20 || (resp.Header.Get("Age") != "" && resp.Header.Get("Age") != "0")) {
+-		return nil, fmt.Errorf("refresh_failed: invalid response")
++		return nil, errRefreshResponse
+ 	}
+ 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+-		if resp.StatusCode == http.StatusTooManyRequests && refresh {
+-			ue.RetryAfter = refreshRetryAfter(resp.Header, raw)
++		if refresh && (resp.StatusCode == http.StatusTooManyRequests || ue.Kind == ErrSoftRate) {
++			// 限流既可能由 HTTP 状态给出，也可能装在 200 的业务信封内。
++			// 换证没有模型或计费维度，绝不能切换到另一账号重试。
++			ue.Kind = ErrSoftRate
++			ue.RetryAfter = min(6*time.Hour, max(ue.RetryAfter, refreshRetryAfter(resp.Header, raw)))
+ 		}
+ 		if refresh && !StopAuthDispatch(ue.Kind) {
+ 			ue.Msg = "Token refresh failed."
+@@ -1198,6 +1200,7 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
+ type refreshFlight struct {
+ 	done    chan struct{}
+ 	account *auth.Auth
++	before  *auth.Auth
+ 	err     error
+ }
+ 
+@@ -1226,6 +1229,13 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
+ // RefreshTokenWithFallback 供没有安装 OnRefreshSuccess 的独立调度器使用。
+ // 只有实际完成上游刷新及写回的请求可以清除连续失败，磁盘同步和单飞跟随者不触发。
+ func (c *Client) RefreshTokenWithFallback(a *auth.Auth, onSuccess func(*auth.Auth)) error {
++	return c.RefreshTokenIfCurrent(a, nil, onSuccess)
++}
++
++// RefreshTokenIfCurrent 让调用方在判定续期前取得的快照参与校验。排队或等待
++// 调度时前一轮可能已经结束，即使使用同一 *Auth 也不能再次提交刚换回的 RT。
++// before 只能为 a.RefreshSnapshot() 的私有结果；nil 表示直接发起刷新。
++func (c *Client) RefreshTokenIfCurrent(a, before *auth.Auth, onSuccess func(*auth.Auth)) error {
+ 	key := a.UID
+ 	if key == "" {
+ 		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
+@@ -1237,7 +1247,7 @@ func (c *Client) RefreshTokenWithFallback(a *auth.Auth, onSuccess func(*auth.Aut
+ 	}
+ 	if f, ok := c.refreshInFlight[key]; ok {
+ 		c.refreshMu.Unlock()
+-		if f.account != a {
++		if f.account != a || (before != nil && f.before != nil && !before.MatchesRefreshLocked(f.before)) {
+ 			return ErrRefreshSuperseded
+ 		}
+ 		<-f.done
+@@ -1246,14 +1256,14 @@ func (c *Client) RefreshTokenWithFallback(a *auth.Auth, onSuccess func(*auth.Aut
+ 		}
+ 		return nil
+ 	}
+-	f := &refreshFlight{done: make(chan struct{}), account: a}
++	f := &refreshFlight{done: make(chan struct{}), account: a, before: before}
+ 	c.refreshInFlight[key] = f
+ 	c.refreshMu.Unlock()
+ 
+ 	if c.OnRefreshSuccess != nil {
+ 		onSuccess = c.OnRefreshSuccess
+ 	}
+-	err := c.refreshTokenOnce(a, onSuccess)
++	err := c.refreshTokenOnce(a, before, onSuccess)
+ 
+ 	c.refreshMu.Lock()
+ 	f.err = err
+@@ -1263,7 +1273,7 @@ func (c *Client) RefreshTokenWithFallback(a *auth.Auth, onSuccess func(*auth.Aut
+ 	return err
+ }
+ 
+-func (c *Client) refreshTokenOnce(a *auth.Auth, onSuccess func(*auth.Auth)) error {
++func (c *Client) refreshTokenOnce(a, before *auth.Auth, onSuccess func(*auth.Auth)) error {
+ 	var reused bool
+ 	if a.FilePath != "" {
+ 		// Even reusing a recent disk rotation must not authorize cross-region dispatch.
+@@ -1283,28 +1293,55 @@ func (c *Client) refreshTokenOnce(a *auth.Auth, onSuccess func(*auth.Auth)) erro
+ 		}
+ 	}
+ 	hdrSnapshot := a.RefreshSnapshot()
++	if before != nil && !hdrSnapshot.MatchesRefreshLocked(before) {
++		// 仅将已确认有效、归属和线路不变的新凭据视为本次已有的结果。
++		// 未完成的换发、过期/未知有效期、旧一代文件均不允许派发或重提。
++		if before.ProxyName != hdrSnapshot.ProxyName || before.DeviceToken != hdrSnapshot.DeviceToken ||
++			hdrSnapshot.ExpiresAt <= time.Now().Unix() || !validRefreshCredential(hdrSnapshot.AccessToken) ||
++			!validRefreshCredential(hdrSnapshot.RefreshToken) || !before.CanAdoptLocked(hdrSnapshot) {
++			return ErrRefreshSuperseded
++		}
++		reused = true
++	}
+ 	key := refreshKey(hdrSnapshot)
+ 	if err := c.pendingRefresh(key, time.Now()); err != nil || reused {
+ 		return err
+ 	}
+-	err := c.refreshTokenCore(a, hdrSnapshot)
++	// 领取独占锁、复核磁盘和出站快照后再读取面板/上次启动留下的等待。
++	shared, err := readSharedRefreshWait(a.FilePath, hdrSnapshot, time.Now())
++	if err != nil {
++		return err
++	}
++	err = c.refreshTokenCore(a, hdrSnapshot, &shared)
+ 	if errors.Is(err, auth.ErrRefreshAccessExpired) {
+ 		// 只有 RT 轮换时，旧 RT 不可重放。对已经落盘的新凭据退避，
+ 		// 不能把等待留在旧凭据上，让下一次请求立即再次续期。
+-		if next := refreshKey(a.RefreshSnapshot()); next != key {
++		hdrSnapshot = a.RefreshSnapshot()
++		if next := refreshKey(hdrSnapshot); next != key {
+ 			c.finishRefresh(key, time.Now(), nil)
+ 			key = next
++			shared.previous = 0 // 新 RT 的退避从第一档算起，与面板一致。
++		}
++	}
++	now := time.Now()
++	err = c.finishRefreshAfter(key, now, err, shared.previous)
++	// 结束记录只能替换本次请求留下的 pending，不覆盖并发的恢复或重登。
++	// 清理异常不能把真实的 429 或账号限制变成普通的临时等待。
++	if saveErr := shared.finish(hdrSnapshot, now, err); saveErr != nil {
++		log.Printf("WARN: [upstream] could not finalize token refresh wait")
++		if err == nil {
++			return saveErr
+ 		}
+ 	}
+-	err = c.finishRefresh(key, time.Now(), err)
+ 	if err == nil && onSuccess != nil {
+ 		onSuccess(a)
+ 	}
+ 	var ue *Error
+-	if a.FilePath != "" && errors.As(err, &ue) && ue.Kind == ErrSessionDead {
+-		// 兼容未加锁的外部写入者。只复核当前会话，绝不拿新凭据再刷新一次。
++	if a.FilePath != "" && errors.As(err, &ue) && IsAuthFailure(ue.Kind) && ue.Kind != ErrAccountRestricted {
++		// 只为下一个独立请求采纳并发登录。收到拒绝后本次不得继续派发，
++		// 旧会话的失败也不能计入新凭据。
+ 		if reused, syncErr := syncRefreshSession(a); syncErr != nil || reused {
+-			return syncErr
++			return ErrRefreshSuperseded
+ 		}
+ 	}
+ 	return err
+@@ -1317,20 +1354,12 @@ func syncRefreshSession(a *auth.Auth) (reused bool, err error) {
+ 	if err != nil {
+ 		return false, ErrRefreshSuperseded
+ 	}
+-	now := time.Now()
+-	if a.SameRefreshSession(disk) {
+-		candidate, previous := disk.RefreshTiming(), a.RefreshTiming()
+-		if candidate.OlderThan(previous, now) {
+-			return false, ErrRefreshSuperseded
+-		}
+-		// 同一秒内其他进程可能已续期原令牌。成功时间精度不足以单独区分，
+-		// 还要核对有效期是否真的延长，避免再次提交同一份凭据。
+-		_, confirmed := candidate.LastSuccess(now)
+-		if candidate.SucceededAt <= previous.SucceededAt && (!confirmed || candidate.ExpiresAt <= previous.ExpiresAt) {
+-			return false, nil
+-		}
++	// 预检与写回使用同一基线，避免已经能确定无法落盘时仍然消耗一次性 RT。
++	// 仅补齐等价的版本标识不算切换账号。其余差异必须能证明是较新的一代。
++	if disk.MatchesRefreshLocked(a.RefreshSnapshot()) {
++		return false, nil
+ 	}
+-	if disk.ExpiresAt <= now.Unix() || !validRefreshCredential(disk.AccessToken) ||
++	if !disk.RealmAllowed() || disk.ExpiresAt <= time.Now().Unix() || !validRefreshCredential(disk.AccessToken) ||
+ 		!validRefreshCredential(disk.RefreshToken) || !a.AdoptNewerTokens(disk) {
+ 		return false, ErrRefreshSuperseded
+ 	}
+@@ -1352,7 +1381,7 @@ func validRefreshCredential(token string) bool {
+ }
+ 
+ // refreshTokenCore 一次实际刷新：读 RT 快照 → 打上游 → 校验未变后写回。
+-func (c *Client) refreshTokenCore(a, hdrSnapshot *auth.Auth) (err error) {
++func (c *Client) refreshTokenCore(a, hdrSnapshot *auth.Auth, shared *sharedRefreshWait) (err error) {
+ 	if c.RefreshPaused != nil && c.RefreshPaused(a.UID) {
+ 		return &Error{Kind: ErrSoftRate, Status: http.StatusTooManyRequests, Msg: "token refresh safety pause active"}
+ 	}
+@@ -1361,11 +1390,8 @@ func (c *Client) refreshTokenCore(a, hdrSnapshot *auth.Auth) (err error) {
+ 	// 12 位，不可逆、不会把凭证写进日志；成功轮换已有上层日志，不在这里刷屏。
+ 	defer func() {
+ 		if err != nil {
+-			a.Lock()
+-			rt := a.RefreshToken
+-			a.Unlock()
+ 			fp := "-"
+-			if rt != "" {
++			if rt := hdrSnapshot.RefreshToken; rt != "" {
+ 				sum := sha256.Sum256([]byte(rt))
+ 				fp = fmt.Sprintf("%x", sum)[:12]
+ 			}
+@@ -1394,18 +1420,21 @@ func (c *Client) refreshTokenCore(a, hdrSnapshot *auth.Auth) (err error) {
+ 		return err
+ 	}
+ 	c.RefreshHeaders(req, hdrSnapshot)
++	if err := shared.begin(hdrSnapshot); err != nil {
++		return err
++	}
+ 
+-	// 网络 I/O（锁外，30s 上限）。
++	// 仅持有账号文件锁，不持有 a.mu，网络请求有超时上限。
+ 	data, err := c.doJSON(hdrSnapshot, req)
+ 	if err != nil {
+ 		a.Lock()
+-		changed := a.AccessToken != atBefore || a.RefreshToken != rtSnapshot
++		changed := !a.MatchesRefreshLocked(hdrSnapshot)
+ 		a.Unlock()
+ 		if changed {
+ 			return ErrRefreshSuperseded
+ 		}
+ 		var upstreamErr *Error
+-		if errors.As(err, &upstreamErr) && upstreamErr.Status == 429 && c.OnRefreshRateLimit != nil {
++		if errors.As(err, &upstreamErr) && upstreamErr.Kind == ErrSoftRate && c.OnRefreshRateLimit != nil {
+ 			c.OnRefreshRateLimit(a, upstreamErr.RetryAfter)
+ 		}
+ 		return err
+@@ -1415,49 +1444,48 @@ func (c *Client) refreshTokenCore(a, hdrSnapshot *auth.Auth) (err error) {
+ 		return err
+ 	}
+ 	if tok.Domain != "" {
+-		before := hdrSnapshot.NativeRealm()
+-		hdrSnapshot.Domain = tok.Domain
+-		if before != hdrSnapshot.NativeRealm() {
++		candidate := hdrSnapshot.RefreshSnapshot()
++		candidate.Domain = tok.Domain
++		if hdrSnapshot.NativeRealm() != candidate.NativeRealm() {
+ 			return errRefreshResponse
+ 		}
+ 	}
+ 	rotated := tok.RefreshToken
++	consumedRT := rotated != "" && rotated != rtSnapshot
+ 
+ 	// 第 2 段（锁内）：校验快照一致后写回。
+ 	a.Lock()
+ 	defer a.Unlock()
+ 	// 重登和部分轮换都可能只改一枚令牌。旧请求不得覆盖新会话。
+-	if a.AccessToken != atBefore || a.RefreshToken != rtSnapshot {
++	if !a.MatchesRefreshLocked(hdrSnapshot) {
++		// 已换发的旧 RT 不能因并发编辑而再次提交。保护记录绑定发起时的
++		// RT，不会阻止用新 RT 完成的独立登录。
++		if consumedRT {
++			return errRotationUnsaved
++		}
+ 		return ErrRefreshSuperseded
+ 	}
+ 	if err := a.CommitRefreshLocked(tok.AccessToken, rotated, tok.Domain, tok.ExpiresAt); err != nil {
+ 		if errors.Is(err, auth.ErrRefreshAccessExpired) {
+ 			return err
+ 		}
++		if consumedRT {
++			return errRotationUnsaved
++		}
+ 		return fmt.Errorf("%w: could not persist refreshed credentials", ErrRefreshSuperseded)
+ 	}
+ 	return nil
+ }
+ 
+-// chat 出站路径：/v2 为主，/console 作为**兜底**（见 chatPaths）。
+-const (
+-	chatCompletionsPath = "/v2/chat/completions"
+-	chatConsolePath     = "/console/chat/completions"
+-)
++// 聊天固定使用声明的接口。收到拒绝后不尝试其它路径。
++const chatCompletionsPath = "/v2/chat/completions"
+ 
+-// IsChannelCheck 判上游的「渠道校验」拒绝（11128 / 11-128 家族，2026-10-17）。
+-//
+-// 指纹要**两条同时成立**：业务码（11128 或 11-128）**且**文案里出现渠道校验的措辞。
+-// 只认码不行 —— 同一个 11-128 还承载「内容审核拦截」（`blocked by security policy`，
+-// 见 contentBlockedRule），那种必须保持原行为（不换路径、不罚号、走降级重试）。
+-// 文案两种语言都可能出现：中文「渠道校验」与英文 displayTips 的 channel verification
+-// / official client；`request illegal` 这类历史 msg 也可能随同一封套出现，所以不能
+-// 拿 msg 当判据。
+ // IsUpstreamRestriction distinguishes an explicit policy decision from ambiguous 11140 errors.
+ func IsUpstreamRestriction(body string) bool {
+ 	return readErrorSignals(body).restricted()
+ }
+ 
++// IsChannelCheck 同时核对业务码和渠道校验措辞，避免混淆同码内容审核。
+ func IsChannelCheck(body string) bool {
+ 	lower := strings.ToLower(body)
+ 	if !codeMarker(lower, "11128") && !codeMarker(lower, "11-128") {
+@@ -1471,7 +1499,7 @@ func IsChannelCheck(body string) bool {
+ // ChatStream 发 chat 请求并返回原始 SSE body 流（调用方负责 Close）。
+ // DeptestOnly: 全库仅 upstream 包测试引用；生产全走 ChatStreamContext
+ // （handler 传 r.Context()）。迁 export_test.go 不可行——测试需要真实
+-// HTTP 回放走完整 chatPaths/monitorBody 链路，与生产共用同一实现。
++// HTTP 回放使用与生产相同的请求和响应流处理。
+ // 等价于 ChatStreamContext(context.Background(), ...)：不带调用方取消语义。
+ // 新调用方应优先用 ChatStreamContext 传入请求 ctx（客户端断连即中断在途调用、释放租约）。
+ //
+@@ -1488,7 +1516,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta Cha
+ // r.Context() 后，客户端断连/请求取消会立即中断在途上游调用、释放连接与账号在途名额，
+ // 不再空转到 IdleTimeout。ctx 为 nil 时回落 Background。
+ //
+-// 错误路径（≥400 且非 fallback 状态码）除 (status, respBody) 外还返回**已分类的**
++// 错误路径除 (status, respBody) 外还返回**已分类的**
+ // *Error（Kind 信封 + Retry-After 头解析，WAF 403 修复 P0-1/P1-2）：客户端错误
+ // 分类在此一次完成，handler 不再对 body 二次 Classify（消除「上游分类一次、
+ // 网关再分类一次」的双路径漂移面），Retry-After 也随信封流动。respBody 仍原样
+@@ -1520,9 +1548,6 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 	if c.globalOn(a) {
+ 		prepared = ensureConsoleSystem(prepared)
+ 	}
+-	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
+-	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 + 尾部
+-	// 不可达 cancel() 是潜伏 nil-panic，已删；chatPaths 恒非空由构造保证）。
+ 	chatClient, cerr := c.chatHTTPFor(a)
+ 	if cerr != nil {
+ 		// 线路配置错误：立刻失败、**不进轮转**（换多少个号都一样），也不喂熔断 ——
+@@ -1530,26 +1555,14 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 		logRouteConfigError(a, cerr)
+ 		return nil, 0, nil, cerr
+ 	}
+-	paths := c.chatPaths(a)
+-	// 请求体压缩（issue #297）：>64KB 才压；Compressed 为空表示未压缩。
+-	// 这里算一次、循环内复用：路径回落（/v2 → /console）不需要重新压。
++	chatClient = credentialClient(chatClient)
++	// 仅在确认对端不接受压缩时允许同一路径重试一次。
+ 	outBody, contentEncoding := c.outboundBody(prepared)
+-	// gzipRetried 防止「压缩版失败 → 未压缩重试」再次进入同一分支。
+-	gzipRetried := false
+-	// channelRetried 渠道校验命中且已无备用路径时，允许**原样重发一次**
+-	// （issue #296：上游报文明确写着「请求被拦截，请重新发送」，说明它期望
+-	// 客户端重试；灰度校验有概率性，同一请求重发一次常能通过）。
+-	channelRetried := false
+-	// primaryChannel* 记录 /v2 的渠道拒绝原文：/console 兜底只报 11102 时返回它，
+-	// 让调用方看到真实原因（11128），而不是备用路径缺模型。
+-	var primaryChannelRaw []byte
+-	var primaryChannelErr *Error
+-	for i := 0; i < len(paths); i++ {
++	for {
+ 		if err := c.checkAccountRealm(a); err != nil {
+ 			return nil, http.StatusServiceUnavailable, nil, err
+ 		}
+-		path := paths[i]
+-		url := c.chatBase(a) + path
++		url := c.chatBase(a) + chatCompletionsPath
+ 		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(outBody))
+ 		if err != nil {
+ 			return nil, 0, nil, err
+@@ -1574,6 +1587,11 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 			roundTripCloseIdle(chatClient.Transport)
+ 			return nil, 0, nil, err
+ 		}
++		if ue := redirectError(resp.StatusCode); ue != nil {
++			resp.Body.Close()
++			cancel()
++			return nil, resp.StatusCode, nil, ue
++		}
+ 		// Some gateways send a JSON business error with a successful transport
+ 		// status. Only buffer JSON. Never delay the first frame of an SSE response.
+ 		if resp.StatusCode >= 400 || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+@@ -1581,6 +1599,9 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 			if rerr != nil {
+ 				resp.Body.Close()
+ 				cancel()
++				if ue := incompleteRejection(resp); ue != nil {
++					return nil, resp.StatusCode, nil, ue
++				}
+ 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
+ 			}
+ 			ue := HTTPError(resp.StatusCode, resp.Header, string(raw))
+@@ -1596,97 +1617,16 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 			if StopAuthDispatch(ue.Kind) {
+ 				return nil, resp.StatusCode, []byte(ue.Msg), ue
+ 			}
+-			if SafeErrorBody(string(raw)) != string(raw) {
++			if ue.gatewayPage {
++				raw = []byte(ue.Msg)
++			} else if SafeErrorBody(string(raw)) != string(raw) {
+ 				raw = []byte(ue.RedactedBody())
+ 			}
+-			if once || resp.StatusCode < 400 {
+-				return nil, resp.StatusCode, raw, ue
+-			}
+-			if contentEncoding != "" && !gzipRetried &&
+-				gzipUnsupported(resp.StatusCode, string(raw)) {
+-				gzipRetried = true
++			if !once && !ue.StopsReplay() && contentEncoding != "" && gzipUnsupported(resp.StatusCode, string(raw)) {
+ 				contentEncoding = ""
+ 				outBody = prepared
+-				log.Printf("INFO: [upstream] chat_stream acct=%s: upstream rejected gzip body (%d)，改用未压缩重试",
+-					logfmt.Label(a.UID, a.Nickname), resp.StatusCode)
+-				i-- // 同一路径再来一次（经典索引循环，range 里改 i 无效）
+ 				continue
+ 			}
+-			kind := ue.Kind
+-			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s",
+-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind)
+-			// 回退路径上的 11102 降级（issue #245）：能走到 /console 是因为 /v2 判了渠道
+-			// 校验，而 /console 本来就可能不提供这个模型 —— 11102 只说明「这条路径没有」，
+-			// 不是「该账号缺这个模型」。照 ErrModelBlocked 处理，handler 会写 (账号,模型)
+-			// 6 小时负缓存，逐个账号轮过去就是整池 503 no_healthy_account，比不换路径更糟。
+-			// 也不按 ErrClient 处理：连败计数是账号健康信号，这里失败的是路径不是账号。
+-			if kind == ErrModelBlocked && (i > 0 || path == chatConsolePath) {
+-				log.Printf("WARN: [upstream] chat_stream acct=%s: 回退路径 %s 报 %s，按请求级处理（不写模型冷却）",
+-					logfmt.Label(a.UID, a.Nickname), path, kind)
+-				// 判据按路径而非候选序号（2026-10-28）：撞过渠道校验后 chatPaths 会把 /console
+-				// 排到首位，那时 11102 落在 i == 0，旧条件不成立，就被当成「该账号缺这个模型」写
+-				// 6 小时负缓存；逐个账号轮过去就是整池 503 no_healthy_account。
+-				// /console 报 11102 只说明这条路径没有该模型（或两端模型命名空间不同），
+-				// 所以还要换回 /v2 继续试，别把请求直接判死。
+-				if path == chatConsolePath && i < len(paths)-1 {
+-					log.Printf("WARN: [upstream] chat_stream acct=%s: %s 无此模型，换路径 %s 重试",
+-						logfmt.Label(a.UID, a.Nickname), path, paths[i+1])
+-					continue
+-				}
+-				kind = ErrFallbackModelMissing
+-				if primaryChannelErr != nil {
+-					return nil, primaryChannelErr.Status, primaryChannelRaw, primaryChannelErr
+-				}
+-			}
+-			// 路径级拒绝 → 换下一个候选路径再试，**不**把它当账号问题。
+-			//   · 渠道校验（11128/11-128）：/v2 新增强校验，/console 放行（见 chatPaths）；
+-			// 触发条件**只有渠道校验**：404/405 不回落是 #119 的刻意取舍（/console 挂
+-			// WAF 内容规则，不能因为路径写错就整批改道），契约由
+-			// TestGlobalChatNoFallbackOn404 钉着；渠道校验是另一回事 —— /v2 新加强
+-			// 校验而 /console 放行，不换就是整池被拦。只在还有候选时继续；两条都
+-			// 失败仍按下面原有逻辑返回，由 handler 决定怎么罚号 —— 那时也**不该禁用**
+-			// （见 handler 的 ErrAccountFault 分支）。
+-			if IsChannelCheck(string(raw)) {
+-				if path == chatCompletionsPath {
+-					primaryChannelRaw = raw
+-					primaryChannelErr = ue
+-				}
+-				// 压缩请求体本身就是一条「不像官方客户端」的信号（issue #303：
+-				// DSH 长上下文被 gzip 后稳定吃 11128，同一 body 不压缩即 200）。
+-				// 命中渠道校验时**先**去掉压缩重发同一条路径：gzip 只是省带宽的
+-				// 优化，不值得为它换来一整轮失败。这一步放在 markChannelBlocked
+-				// 之前 —— 去掉压缩后成功就说明账号没问题，不该给它留下「渠道受限」
+-				// 记忆（否则后续 10 分钟白走 /console）。
+-				if contentEncoding != "" && !gzipRetried {
+-					gzipRetried = true
+-					contentEncoding = ""
+-					outBody = prepared
+-					log.Printf("WARN: [upstream] chat_stream acct=%s: 渠道校验命中且请求体是压缩的，改用未压缩重试",
+-						logfmt.Label(a.UID, a.Nickname))
+-					i--
+-					continue
+-				}
+-				// 记下这个账号被渠道校验拦过：后续请求优先走 /console（issue #296），
+-				// 不必每次都先撞一次 /v2。TTL 到期自动回落，上游策略变化后不会卡在
+-				// 次优路径上。
+-				c.markChannelBlocked(a.UID)
+-				if i < len(paths)-1 {
+-					log.Printf("WARN: [upstream] chat_stream acct=%s: %s 被拒（%d），换路径 %s 重试",
+-						logfmt.Label(a.UID, a.Nickname), path, resp.StatusCode, paths[i+1])
+-					continue
+-				}
+-				// 备用路径也被拦：按上游报文的要求原样重发一次（仅一次）。
+-				// 仍然失败就走下面的错误返回 —— 这条不再重试，避免把 429/风控
+-				// 放大成多倍请求。
+-				if !channelRetried {
+-					channelRetried = true
+-					log.Printf("WARN: [upstream] chat_stream acct=%s: 渠道校验在 %s 上仍被拦，原样重发一次",
+-						logfmt.Label(a.UID, a.Nickname), path)
+-					i--
+-					continue
+-				}
+-			}
+-			ue.Kind = kind
+ 			return nil, resp.StatusCode, raw, ue
+ 		}
+ 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
+@@ -1694,7 +1634,6 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
+ 		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+ 	}
+-	panic("unreachable: chatPaths is never empty") // for range 空集时编译器仍要求兜底 return；chatPaths 恒非空（构造保证），永不触达
+ }
+ 
+ // gzipBodyThreshold chat 请求体超过这个大小才压缩（issue #297）。
+@@ -1704,10 +1643,6 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ // 只有 ~1Mbps 时首字节要等 20-30 秒 —— 压到 1/4.5 就是实打实的提速。
+ const gzipBodyThreshold = 64 << 10
+ 
+-// channelBlockTTL 渠道校验命中后「优先走 /console」的时长（issue #296）。
+-// 10 分钟覆盖一轮长对话；过短会反复撞 /v2，过长则上游策略变化后迟迟不切回。
+-const channelBlockTTL = 10 * time.Minute
+-
+ // outboundBody 按配置决定 chat 请求体是否压缩，返回最终 body 与 Content-Encoding。
+ // gzip 失败（理论上只有内存不足）时原样返回未压缩 body，不阻断请求。
+ func (c *Client) outboundBody(body []byte) ([]byte, string) {
+@@ -1758,68 +1693,6 @@ func gzipUnsupported(status int, raw string) bool {
+ 	return false
+ }
+ 
+-// markChannelBlocked / channelBlockedFor 维护「该账号被渠道校验拦过」的短期记忆。
+-func (c *Client) markChannelBlocked(uid string) {
+-	if c == nil || uid == "" {
+-		return
+-	}
+-	c.channelBlockedMu.Lock()
+-	if c.channelBlocked == nil {
+-		c.channelBlocked = make(map[string]time.Time)
+-	}
+-	// 顺手清过期项，避免 map 随账号数无限增长（账号数量级很小，够用）。
+-	now := time.Now()
+-	for key, at := range c.channelBlocked {
+-		if now.After(at) {
+-			delete(c.channelBlocked, key)
+-		}
+-	}
+-	c.channelBlocked[uid] = now.Add(channelBlockTTL)
+-	c.channelBlockedMu.Unlock()
+-}
+-
+-func (c *Client) channelBlockedFor(uid string) bool {
+-	if c == nil || uid == "" {
+-		return false
+-	}
+-	c.channelBlockedMu.Lock()
+-	defer c.channelBlockedMu.Unlock()
+-	at, ok := c.channelBlocked[uid]
+-	if !ok {
+-		return false
+-	}
+-	if time.Now().After(at) {
+-		delete(c.channelBlocked, uid)
+-		return false
+-	}
+-	return true
+-}
+-
+-// chatPaths 返回按 realm 的 chat 路径候选序列：**/v2 优先，/console 兜底**。
+-//
+-// 兜底是 2026-10-17 加的（用户报告 + 实测）：上游对 /v2/chat/completions 新增了渠道
+-// 强校验 —— 被校验到的请求回 11128 / 11-128「没通过渠道校验，可能不是官方客户端发出的」，
+-// 而官方客户端走的 /console 端点正常放行；换过去之后连通性测试与对话全部恢复。
+-//
+-// 与 #119 的关系：那时实测 /console 挂腾讯云 WAF 的 body 内容规则（反引号 printf/whoami
+-// 等命令执行特征确定性 403），所以把 /v2 定为主路径 —— 这一点没变：**只有** /v2 被判定为
+-// 渠道校验时才换 /console（见 ChatStreamContext 的 fallback 条件），主路径行为零改动。
+-// 这也正是 #119 注释里写的「若上游未来关闭 /v2，届时应重新启用 /console」。
+-func (c *Client) chatPaths(a *auth.Auth) []string {
+-	// 被渠道校验拦过的账号：优先走官方客户端路径 /console（issue #296）。
+-	// /v2 仍是主路径（#119 的 /console WAF 取舍不变），这里只调整**顺序**：
+-	// 上一次撞过 11128 的账号，下一轮不必再白跑一次 /v2。
+-	//
+-	// 仅对 global 生效：CN 的 /console 不提供 deepseek-v4.1-flash 等模型，提前换过去
+-	// 会让该账号之后 10 分钟的**所有**请求都吃 11102（model service info not found）。
+-	// 一个账号被 11128 拦一次就把整池打成 503，比原问题更严重；CN 保持 /v2 优先，
+-	// 11128 由调用方按请求级处理。
+-	if a != nil && a.Realm() != "cn" && c.channelBlockedFor(a.UID) {
+-		return []string{chatConsolePath, chatCompletionsPath}
+-	}
+-	return []string{chatCompletionsPath, chatConsolePath}
+-}
+-
+ // ModelInfo 动态模型信息（含 maxInputTokens/maxOutputTokens + 上游模型对象全字段）。
+ // CN /console 与 global /v2 的模型对象同构（2026-09-15 global 真实账号 /v2 探测
+ // 实证，字段集与任务书 hy3 样本一致），故共用此结构；上游省略的字段保持零值，
+diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
+index 420aeea3668e5dedfdb38dea168a4213eee44215..7afd4f177283e9ff66bf83b85003ae817e1b7d06 100644
+--- a/internal/upstream/client_test.go
++++ b/internal/upstream/client_test.go
+@@ -93,7 +93,7 @@ func TestClassify(t *testing.T) {
+ 		// 达阈值才禁用。空体与 HTML 是 APISIX 401 的真实形态，一并锁住。
+ 		{401, `{"code":9999,"msg":"bad token"}`, ErrAuthRejected},
+ 		{401, ``, ErrAuthRejected},
+-		{401, `<html><body>401 Unauthorized</body></html>`, ErrAuthRejected},
++		{401, `<html><body>401 Unauthorized</body></html>`, ErrAuthGateway},
+ 		{500, `boom`, ErrServer},
+ 		{503, `unavailable`, ErrServer},
+ 		{200, ``, ErrNone},
+@@ -1173,28 +1173,23 @@ func TestRefreshTokenExpiresInWithinCapApplied(t *testing.T) {
+ 	}
+ }
+ 
+-// issue #296 后续：/console 优先只能用于 global。
+-//
+-// CN 的 /console 不提供 deepseek-v4.1-flash 等模型，账号一旦在 /v2 撞过 11128，
+-// 提前换到 /console 会让它之后 10 分钟的每个请求都吃 11102，一个号被拦一次就能
+-// 把整池打成 503。
+-func TestChatPathsConsoleFirstOnlyForGlobal(t *testing.T) {
+-	c := &Client{}
+-	cn := &auth.Auth{UID: "cn1", Domain: "www.codebuddy.cn"}
+-	global := &auth.Auth{UID: "g1", Domain: "www.workbuddy.ai"}
+-
+-	c.markChannelBlocked(cn.UID)
+-	if got := c.chatPaths(cn); len(got) != 2 || got[0] != chatCompletionsPath {
+-		t.Fatalf("CN 账号撞过渠道校验后仍应 /v2 优先，got %v", got)
+-	}
+-
+-	c.markChannelBlocked(global.UID)
+-	if got := c.chatPaths(global); len(got) != 2 || got[0] != chatConsolePath {
+-		t.Fatalf("global 账号撞过渠道校验后应 /console 优先（issue #296），got %v", got)
+-	}
+-
+-	fresh := &auth.Auth{UID: "new1", Domain: "www.workbuddy.ai"}
+-	if got := c.chatPaths(fresh); got[0] != chatCompletionsPath {
+-		t.Fatalf("未撞过渠道校验的账号应 /v2 优先，got %v", got)
++func TestChannelRefusalDoesNotRedirectLaterChats(t *testing.T) {
++	for _, domain := range []string{"www.codebuddy.cn", "www.workbuddy.ai"} {
++		calls := 0
++		c := testClient(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if r.URL.Path != chatCompletionsPath {
++				t.Fatal("changed endpoint after channel rejection")
++			}
++			return jsonResp(400, channelBody), nil
++		})
++		c.GlobalEnabled = true
++		acct := &auth.Auth{UID: "id", Domain: domain, AccessToken: "fixture"}
++		for i := 1; i <= 2; i++ {
++			_, status, raw, err := c.ChatStream(acct, []byte(`{"model":"m","messages":[]}`), "", ChatMeta{})
++			if err == nil || status != 400 || string(raw) != channelBody || calls != i {
++				t.Fatalf("domain=%s calls=%d status=%d error=%v", domain, calls, status, err)
++			}
++		}
+ 	}
+ }
+diff --git a/internal/upstream/console_first_model_missing_test.go b/internal/upstream/console_first_model_missing_test.go
+index dab62abb8de1312c975afa3f5120c3fe9f4105e2..5764fc40f2002a43d3538c2ee522db252a1dcfff 100644
+--- a/internal/upstream/console_first_model_missing_test.go
++++ b/internal/upstream/console_first_model_missing_test.go
+@@ -9,17 +9,8 @@ import (
+ 	"workbuddy2api/internal/auth"
+ )
+ 
+-// 复现 2026-10-28 整池负缓存事故的真实触发顺序。
+-//
+-// 现场：/v2 撞 11128（渠道校验）后 markChannelBlocked 记 10 分钟，之后 chatPaths 把
+-// /console 排到首位。这时 /console 报 11102 落在 i == 0，旧判据
+-// `if i > 0 && kind == ErrModelBlocked` 不成立，11102 被当成「该账号缺这个模型」，
+-// handler 写 6 小时负缓存；十几个号轮一圈就是整池 503 no_healthy_account。
+-//
+-// 修复后的判据按路径走：/console 自己报 11102 一律降级，且还有候选时换回 /v2 继续试。
+-// 所以这条用例在修复前必须失败（err 非空且 Kind == ErrModelBlocked、只走了一条路径），
+-// 修复后必须成功返回 200。
+-func TestChannelBlockedConsoleFirstModelMissingFallsBack(t *testing.T) {
++// 一次拒绝不得影响后续独立请求的路径或把替代路径的模型缺失误记到账号上。
++func TestGlobalChatDoesNotRememberAlternativeEndpoint(t *testing.T) {
+ 	var paths []string
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		paths = append(paths, r.URL.Path)
+@@ -29,7 +20,11 @@ func TestChannelBlockedConsoleFirstModelMissingFallsBack(t *testing.T) {
+ 			_, _ = w.Write([]byte(`{"code":11102,"msg":"model [deepseek-v4.1-flash] service info not found"}`))
+ 			return
+ 		}
+-		// /v2 正常放行：修复后应当换回来并成功。
++		if len(paths) == 1 {
++			w.WriteHeader(http.StatusBadRequest)
++			_, _ = w.Write([]byte(channelBody))
++			return
++		}
+ 		w.Header().Set("Content-Type", "text/event-stream")
+ 		w.WriteHeader(http.StatusOK)
+ 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"))
+@@ -39,13 +34,11 @@ func TestChannelBlockedConsoleFirstModelMissingFallsBack(t *testing.T) {
+ 	c := New()
+ 	c.GlobalEnabled = true
+ 	c.ChatBaseGlobal = srv.URL
+-	// 用 global 账号：只有 global 会因渠道校验把 /console 提前（CN 保持 /v2 优先，
+-	// 见 0032-console-first-global-only）。分类判定本身与 realm 无关，这里覆盖的是
+-	// 「/console 排首位时 11102 不能被升级成 model_blocked」，所以仍要能构造出该顺序。
+ 	acct := &auth.Auth{UID: "g1", AccessToken: "at", ExpiresAt: 9999999999,
+ 		Domain: "www.workbuddy.ai"}
+-	// 关键前置：模拟「撞过 11128」，chatPaths 因此返回 [/console, /v2]。
+-	c.markChannelBlocked("g1")
++	if _, status, raw, err := c.ChatStream(acct, []byte(`{"model":"m","messages":[]}`), "", ChatMeta{}); err == nil || status != 400 || string(raw) != channelBody {
++		t.Fatalf("unexpected first response: status=%d err=%v", status, err)
++	}
+ 
+ 	body, status, raw, err := c.ChatStream(acct,
+ 		[]byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`), "", ChatMeta{})
+@@ -59,7 +52,7 @@ func TestChannelBlockedConsoleFirstModelMissingFallsBack(t *testing.T) {
+ 	if body != nil {
+ 		body.Close()
+ 	}
+-	if len(paths) != 2 || !strings.Contains(paths[0], "/console/") || !strings.Contains(paths[1], "/v2/") {
+-		t.Fatalf("应当先走 /console 再换回 /v2，实际路径=%v", paths)
++	if len(paths) != 2 || paths[0] != chatCompletionsPath || paths[1] != chatCompletionsPath {
++		t.Fatalf("unexpected fallback: %v", paths)
+ 	}
+ }
+diff --git a/internal/upstream/credit_reserve.go b/internal/upstream/credit_reserve.go
+index a149d35a8176bb93905c7a3c2b77a59ef6ac857e..7fcad39716e296d2a9fa1c08ad7063e9d616dd1f 100644
+--- a/internal/upstream/credit_reserve.go
++++ b/internal/upstream/credit_reserve.go
+@@ -48,6 +48,7 @@ func (c *Client) CheckCreditReserve(ctx context.Context, a *auth.Auth, floor int
+ 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+ 	defer cancel()
+ 
++	unchanged := a.AccessUnchanged()
+ 	token, domain, realm := a.AccessTokenValue(), a.DomainValue(), a.Realm()
+ 	uid, enterpriseID := a.UID, a.EnterpriseID
+ 	enterprise := enterpriseID != ""
+@@ -67,10 +68,15 @@ func (c *Client) CheckCreditReserve(ctx context.Context, a *auth.Auth, floor int
+ 	}
+ 	// 保活可能在两个请求之间刷新 token / domain。决策不得跨凭据或跨域。
+ 	current := func() bool {
+-		return a.UID == uid && a.EnterpriseID == enterpriseID &&
++		return unchanged() && a.UID == uid && a.EnterpriseID == enterpriseID &&
+ 			a.AccessTokenValue() == token && a.DomainValue() == domain && a.Realm() == realm
+ 	}
+ 	defer func() {
++		var ue *Error
++		if errors.As(err, &ue) && ue.StopsReplay() {
++			ok = false // 即便检查期间凭据更新，也不得对另一账号重放已拒绝的请求。
++			return
++		}
+ 		if ctx.Err() != nil {
+ 			ok, err = false, ctx.Err()
+ 		} else if !current() {
+@@ -82,10 +88,7 @@ func (c *Client) CheckCreditReserve(ctx context.Context, a *auth.Auth, floor int
+ 	if err != nil {
+ 		return false, errReserveUnknown
+ 	}
+-	client := &http.Client{
+-		Transport: base.Transport, Timeout: base.Timeout,
+-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+-	}
++	client := credentialClient(base)
+ 	path, scale := resourceSummaryPath, int64(reserveSummaryScale)
+ 	if enterprise {
+ 		path, scale = reserveEnterprisePath, reserveScale
+@@ -164,19 +167,31 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
+ 		return nil, errReserveUnknown
+ 	}
+ 	defer resp.Body.Close()
++	if ue := redirectError(resp.StatusCode); ue != nil {
++		return nil, ue
++	}
+ 	if age := resp.Header.Values("Age"); len(age) > 1 || len(age) == 1 && age[0] != "0" {
++		if ue := incompleteRejection(resp); ue != nil {
++			return nil, ue
++		}
+ 		return nil, errReserveUnknown
+ 	}
+ 	raw, err := io.ReadAll(io.LimitReader(resp.Body, reserveMaxBody+1))
+ 	if err != nil || len(raw) > reserveMaxBody || req.Context().Err() != nil || !utf8.Valid(raw) {
++		if ue := incompleteRejection(resp); ue != nil {
++			return nil, ue
++		}
+ 		return nil, errReserveUnknown
+ 	}
+-	// Preserve only safe authentication evidence. Every other failure is
+-	// opaque and can never authorize a request or disclose the balance body.
++	// 保留明确拒绝及等待指示，绝不透传原始账单。
+ 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+ 		if StopAuthDispatch(ue.Kind) {
+ 			return nil, ue
+ 		}
++		if ue.StopsReplay() {
++			ue.Msg = "Credit reserve check was rejected."
++			return nil, ue
++		}
+ 		return nil, errReserveUnknown
+ 	}
+ 	if resp.StatusCode != http.StatusOK {
+diff --git a/internal/upstream/dispatch_policy.go b/internal/upstream/dispatch_policy.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc9a29c1f085cc1f0f020940c73bdf2787a260e1
+--- /dev/null
++++ b/internal/upstream/dispatch_policy.go
+@@ -0,0 +1,51 @@
++package upstream
++
++import "net/http"
++
++// StopsReplay 表示服务端已经明确拒绝、限流或要求等待。此时不能对原请求
++// 自动切换账号、路径、压缩方式或内容重试。认证错误仍由 StopAuthDispatch 记账。
++func (e *Error) StopsReplay() bool {
++	if e == nil {
++		return false
++	}
++	if e.retryDisabled || e.RetryAfter > 0 || e.Code == "11158" || StopAuthDispatch(e.Kind) {
++		return true
++	}
++	switch e.Kind {
++	case ErrSoftRate, ErrUpstreamQueue, ErrHardCredit, ErrWafBlock, ErrAccountFault, ErrContentBlocked:
++		return true
++	}
++	switch e.Status {
++	case http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired, http.StatusTooManyRequests:
++		return true
++	}
++	return false
++}
++
++// Authorization 之外的账号标识也不能被重定向转发。保留原线路和超时，
++// 不修改共享客户端，也不将上下游会话 Cookie 混用。
++func credentialClient(client *http.Client) *http.Client {
++	return &http.Client{
++		Transport: client.Transport, Timeout: client.Timeout,
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++}
++
++func redirectError(status int) *Error {
++	if status >= 300 && status < 400 {
++		return &Error{Status: status, Kind: ErrAuthGateway, Msg: authSummary(ErrAuthGateway)}
++	}
++	return nil
++}
++
++// 连接在错误正文读完前断开时，保留已经收到的拒绝状态。不要将残缺正文作为
++// 凭据失效证据，也不能按可换号重试的传输错误处理。
++func incompleteRejection(resp *http.Response) *Error {
++	if resp.StatusCode == http.StatusUnauthorized {
++		return &Error{Status: resp.StatusCode, Kind: ErrAuthGateway, Msg: authSummary(ErrAuthGateway)}
++	}
++	if ue := HTTPError(resp.StatusCode, resp.Header, ""); ue.StopsReplay() {
++		return ue
++	}
++	return nil
++}
+diff --git a/internal/upstream/fallback_model_missing_test.go b/internal/upstream/fallback_model_missing_test.go
+index a3f518b2615899274cbae992acda3d94e37c044e..2c886f7699884c54c6d1a5e56b69beb1450973a2 100644
+--- a/internal/upstream/fallback_model_missing_test.go
++++ b/internal/upstream/fallback_model_missing_test.go
+@@ -9,15 +9,8 @@ import (
+ 	"workbuddy2api/internal/auth"
+ )
+ 
+-// issue #245：/v2 判渠道校验、回退 /console 之后拿到的 11102 不能升级成 model_blocked。
+-//
+-// 现场：15 个号跑几小时后全部软冷却、所有请求 503，日志里 11-128 与 11102 混在一起。
+-// 11102 走 BlockModelBackoff（TTL 6 小时起），于是「换接口重试」这一步的净效果变成
+-// 「把账号锁 6 小时」——几个号轮转过去，整池就红了。
+-//
+-// 回退路径上的 11102 只说明「这条路径没有这个模型」：我们是因为 /v2 判了渠道校验才
+-// 换过去的，/console 本来就可能不提供这个模型，这不构成「该账号缺这个模型」的证据。
+-func TestConsoleFallbackModelMissingIsRequestLevel(t *testing.T) {
++// 首次拒绝后不再探测可能缺少该模型的其它路径。
++func TestChannelRefusalDoesNotProbeAnAlternativeModelPath(t *testing.T) {
+ 	var paths []string
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		paths = append(paths, r.URL.Path)
+@@ -46,8 +39,8 @@ func TestConsoleFallbackModelMissingIsRequestLevel(t *testing.T) {
+ 	if ue.Kind != ErrAccountFault || string(raw) != channelBody {
+ 		t.Fatalf("应保留主路径的渠道拒绝，不让备用路径缺模型覆盖原始原因，got %v raw=%s", ue.Kind, raw)
+ 	}
+-	if len(paths) != 2 || !strings.Contains(paths[0], "/v2/") || !strings.Contains(paths[1], "/console/") {
+-		t.Fatalf("应当先在 /v2 被拒再换 /console，实际路径=%v", paths)
++	if len(paths) != 1 || paths[0] != chatCompletionsPath {
++		t.Fatalf("unexpected retry: %v", paths)
+ 	}
+ }
+ 
+diff --git a/internal/upstream/gzip_body_test.go b/internal/upstream/gzip_body_test.go
+index cd4d12ab453701a00c1bb2a29a1f77475b27f40b..20ca1180ec5fa7715d2368636766c07985c04340 100644
+--- a/internal/upstream/gzip_body_test.go
++++ b/internal/upstream/gzip_body_test.go
+@@ -8,7 +8,6 @@ import (
+ 	"net/http/httptest"
+ 	"strings"
+ 	"testing"
+-	"time"
+ 
+ 	"workbuddy2api/internal/auth"
+ )
+@@ -72,48 +71,6 @@ func TestGzipUnsupported(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChannelBlockedReordersPaths 渠道校验记忆只对 global 提前 /console（#296 / #308）。
+-//
+-// CN 的 /console 不提供 deepseek-v4.1-flash 等模型：一旦把 /console 排到首位，
+-// 该账号之后 10 分钟的**每个**请求都会先吃一次必然失败的 11102，进而把整池写成
+-// 模型冷却。所以 CN 保持 /v2 优先，11128 由调用方按请求级处理。
+-func TestChannelBlockedReordersPaths(t *testing.T) {
+-	c := &Client{}
+-	cn := &auth.Auth{UID: "u1"}
+-	if got := c.chatPaths(cn); got[0] != chatCompletionsPath {
+-		t.Fatalf("默认应 /v2 优先，got %v", got)
+-	}
+-	c.markChannelBlocked("u1")
+-	if got := c.chatPaths(cn); got[0] != chatCompletionsPath {
+-		t.Fatalf("CN 账号即使命中渠道校验也应保持 /v2 优先，got %v", got)
+-	}
+-	// global 命中后提前 /console（#296 的行为保留）
+-	gl := &auth.Auth{UID: "g1", Domain: "www.workbuddy.ai"}
+-	c.markChannelBlocked("g1")
+-	if got := c.chatPaths(gl); got[0] != chatConsolePath || got[1] != chatCompletionsPath {
+-		t.Fatalf("global 命中渠道校验后应 /console 优先，got %v", got)
+-	}
+-	// 未命中的其他账号不受影响
+-	if other := c.chatPaths(&auth.Auth{UID: "u2"}); other[0] != chatCompletionsPath {
+-		t.Fatalf("其他账号应保持 /v2 优先，got %v", other)
+-	}
+-}
+-
+-// TestChannelBlockExpires TTL 到期后回落 /v2 主路径。
+-func TestChannelBlockExpires(t *testing.T) {
+-	c := &Client{}
+-	c.markChannelBlocked("u1")
+-	c.channelBlockedMu.Lock()
+-	c.channelBlocked["u1"] = time.Now().Add(-time.Minute) // 已过期
+-	c.channelBlockedMu.Unlock()
+-	if c.channelBlockedFor("u1") {
+-		t.Fatal("过期后不该再判为命中")
+-	}
+-	if got := c.chatPaths(&auth.Auth{UID: "u1"}); got[0] != chatCompletionsPath {
+-		t.Fatalf("过期后应回落 /v2，got %v", got)
+-	}
+-}
+-
+ // TestIsChannelCheckMatchesPlain11128 issue #296 的现场报文（code 11128）。
+ func TestIsChannelCheckMatchesPlain11128(t *testing.T) {
+ 	body := `{"code":11128,"msg":"request illegal","requestId":"x",` +
+@@ -126,9 +83,7 @@ func TestIsChannelCheckMatchesPlain11128(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChannelCheckResendsOnceOnBothPaths 两条路径都被渠道校验拦时，原样重发一次
+-// （issue #296：上游报文自己写着「请求被拦截，请重新发送」），仍失败才返回错误。
+-func TestChannelCheckResendsOnceOnBothPaths(t *testing.T) {
++func TestChannelCheckStopsAfterFirstAttempt(t *testing.T) {
+ 	channel := `{"code":11128,"msg":"request illegal","displayTips":{"en":"This channel verification failed"}}`
+ 	var calls int
+ 	c := testClient(func(r *http.Request) (*http.Response, error) {
+@@ -137,27 +92,20 @@ func TestChannelCheckResendsOnceOnBothPaths(t *testing.T) {
+ 	})
+ 	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+ 	_, _, _, err := c.ChatStream(a, []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`), "", ChatMeta{})
+-	if err == nil {
+-		t.Fatal("两条路径 + 重发都被拦时应返回错误")
+-	}
+-	// /v2 + /console + 重发 1 次 = 3 次
+-	if calls != 3 {
+-		t.Fatalf("calls=%d want 3（/v2、/console、重发一次）", calls)
++	if err == nil || calls != 1 {
++		t.Fatalf("calls=%d want 1 with a rejection, err=%v", calls, err)
+ 	}
+ }
+ 
+-// TestChannelCheckFallsBackToUncompressed 压缩请求体命中渠道校验时，先去压缩重试
+-// 同一条路径（issue #303：DSH 长上下文 gzip 后稳定 11128，不压缩即 200）。
+-func TestChannelCheckFallsBackToUncompressed(t *testing.T) {
+-	channel := `{"code":11128,"msg":"request illegal","displayTips":{"en":"This channel verification failed"}}`
++func TestGzipCompatibilityOnlyForUnsupportedEncoding(t *testing.T) {
+ 	var gotEncoding []string
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		enc := r.Header.Get("Content-Encoding")
+ 		gotEncoding = append(gotEncoding, enc)
+ 		if enc == "gzip" {
+ 			w.Header().Set("Content-Type", "application/json")
+-			w.WriteHeader(http.StatusBadRequest)
+-			_, _ = w.Write([]byte(channel))
++			w.WriteHeader(http.StatusUnsupportedMediaType)
++			_, _ = w.Write([]byte("unsupported content encoding"))
+ 			return
+ 		}
+ 		w.Header().Set("Content-Type", "text/event-stream")
+@@ -185,7 +133,31 @@ func TestChannelCheckFallsBackToUncompressed(t *testing.T) {
+ 	if len(gotEncoding) != 2 || gotEncoding[0] != "gzip" || gotEncoding[1] != "" {
+ 		t.Fatalf("应当先发压缩、再去压缩重试，实际 Content-Encoding 序列=%v", gotEncoding)
+ 	}
+-	if c.channelBlockedFor("u1") {
+-		t.Fatal("压缩重试成功的请求不该把账号标记成渠道受限")
++}
++
++func TestGzipNotRetriedOnPolicyOrRateLimit(t *testing.T) {
++	for _, tc := range []struct {
++		status int
++		body   string
++	}{
++		{400, channelBody},
++		{400, `{"code":11128,"msg":"channel verification refused gzip"}`},
++		{400, `{"code":11140,"msg":"invalid json","retry_policy":{"retry":false}}`},
++		{403, ""}, {429, ""},
++	} {
++		calls := 0
++		c := testClient(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if r.Header.Get("Content-Encoding") != "gzip" {
++				t.Fatal("unexpected uncompressed retry")
++			}
++			return jsonResp(tc.status, tc.body), nil
++		})
++		c.GzipBody = true
++		big := `{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("a", gzipBodyThreshold) + `"}]}`
++		_, _, _, err := c.ChatStream(&auth.Auth{UID: "u1", AccessToken: "at"}, []byte(big), "", ChatMeta{})
++		if err == nil || calls != 1 {
++			t.Fatalf("HTTP %d calls=%d err=%v", tc.status, calls, err)
++		}
+ 	}
+ }
+diff --git a/internal/upstream/http_error.go b/internal/upstream/http_error.go
+index 5c3851cb700058bec562b74c7d9ed2dfd7f5e152..04fd132ddd92f4f1e2aa906621150525ca113909 100644
+--- a/internal/upstream/http_error.go
++++ b/internal/upstream/http_error.go
+@@ -52,6 +52,8 @@ var (
+ 	tokenRevoked        = regexp.MustCompile(`(?i)\brevoked\b|撤销|吊销|撤銷|吊銷`)
+ 	tokenExpired        = regexp.MustCompile(`(?i)\bexpired\b|过期|過期`)
+ 	tokenContext        = regexp.MustCompile(`(?i)\b(?:(?:access|refresh|invalid|bearer)[ _-]?token|credentials?|token (?:has been |was |has |is )?(?:revoked|expired))\b|令牌|凭证|憑證`)
++	htmlDocument        = regexp.MustCompile(`(?i)^<(?:html|!doctype\s+html)(?:\s+[^<>]*)?>`)
++	wafDocument         = regexp.MustCompile(`(?i)\b(?:403\s+forbidden|waf|web application firewall)\b`)
+ )
+ 
+ // RedactedBody reconstructs a minimal public error from trusted fields, even
+@@ -96,24 +98,45 @@ type errorSignals struct {
+ 	text    string
+ 	named   ErrKind
+ 	revoked bool
+-	gateway bool
++	page    ErrKind
+ }
+ 
+ func readErrorSignals(body string) errorSignals {
+ 	return responseSignals(0, body)
+ }
+ 
++// Only inspect the beginning of the document. Do not react to tags in an
++// error envelope or echoed prompt, or to the HTML of a quoted JSON value.
++func authDocument(status int, body string) ErrKind {
++	if (status != http.StatusUnauthorized && status != http.StatusForbidden) || !strings.HasPrefix(body, "<") {
++		return ErrNone
++	}
++	prefix := body[:min(len(body), 4096)]
++	for strings.HasPrefix(prefix, "<!--") {
++		_, rest, ok := strings.Cut(prefix[4:], "-->")
++		if !ok {
++			return ErrNone
++		}
++		prefix = strings.TrimSpace(rest)
++	}
++	if !htmlDocument.MatchString(prefix) {
++		return ErrNone
++	}
++	// Preserve the existing soft cooldown for explicit WAF denial pages.
++	if status == http.StatusForbidden && wafDocument.MatchString(prefix) {
++		return ErrWafBlock
++	}
++	return ErrAuthGateway
++}
++
+ func responseSignals(status int, body string) errorSignals {
+ 	var s errorSignals
+ 	var root map[string]json.RawMessage
+ 	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
+ 	if !strings.HasPrefix(trimmed, "{") {
+-		s.text = strings.ToLower(trimmed)
+-		if status == http.StatusUnauthorized && (strings.HasPrefix(s.text, "<html") || strings.HasPrefix(s.text, "<!doctype html")) &&
+-			strings.Contains(s.text, "<html") && (strings.Contains(s.text, "openresty") ||
+-			strings.Contains(s.text, "apisix") || strings.Contains(s.text, "authorization required")) {
+-			// HTML can echo arbitrary words. Only a Bearer challenge is evidence here.
+-			s.gateway, s.text = true, ""
++		s.page = authDocument(status, trimmed)
++		if s.page == ErrNone && !strings.HasPrefix(trimmed, "[") && !strings.HasPrefix(trimmed, "\"") {
++			s.text = strings.ToLower(trimmed)
+ 		}
+ 		return s
+ 	}
+@@ -253,7 +276,7 @@ func (s errorSignals) authKind(status int, headers http.Header) ErrKind {
+ 		return ErrAccountRestricted
+ 	}
+ 	var headerKind ErrKind
+-	if status == http.StatusUnauthorized {
++	if status == http.StatusUnauthorized || s.page != ErrNone {
+ 		for name, values := range headers {
+ 			if !strings.EqualFold(name, "WWW-Authenticate") {
+ 				continue
+@@ -263,7 +286,7 @@ func (s errorSignals) authKind(status int, headers http.Header) ErrKind {
+ 				if kind == ErrTokenRevoked {
+ 					return kind
+ 				}
+-				if kind != ErrNone {
++				if kind == ErrTokenExpired || headerKind == ErrNone {
+ 					headerKind = kind
+ 				}
+ 			}
+@@ -279,8 +302,11 @@ func (s errorSignals) authKind(status int, headers http.Header) ErrKind {
+ 	if s.named == ErrTokenExpired || headerKind == ErrTokenExpired || evidence == ErrTokenExpired {
+ 		return ErrTokenExpired
+ 	}
+-	if s.gateway {
+-		return ErrAuthGateway
++	if s.page != ErrNone {
++		if headerKind == ErrAuthRejected {
++			return headerKind
++		}
++		return s.page
+ 	}
+ 	if status == http.StatusUnauthorized || s.named == ErrAuthRejected || s.code == "401" {
+ 		return ErrAuthRejected
+@@ -299,6 +325,8 @@ func bearerFailure(field string) ErrKind {
+ 		if bearer && invalid {
+ 			if k := tokenEvidence(strings.ToLower(desc), true); k != ErrNone && result != ErrTokenRevoked {
+ 				result = k
++			} else if result == ErrNone {
++				result = ErrAuthRejected
+ 			}
+ 		}
+ 	}
+@@ -374,9 +402,18 @@ func HTTPError(status int, header http.Header, body string) *Error {
+ 	if kind == ErrNone {
+ 		kind = ErrClient
+ 	}
++	if signals.page != ErrNone {
++		// Do not read reset times or error details from echoed HTML. A trusted
++		// Retry-After header is still handled by retryWait.
++		body = ""
++	}
+ 	e := &Error{Kind: kind, Status: status, Code: signals.code, RetryAfter: retryWait(header, body)}
++	e.retryDisabled = RetryDisabled([]byte(body))
++	e.gatewayPage = signals.page != ErrNone
+ 	if StopAuthDispatch(kind) {
+ 		e.Msg = authSummary(kind)
++	} else if signals.page == ErrWafBlock {
++		e.Msg = "The upstream gateway blocked this request."
+ 	} else if SafeErrorBody(body) != body {
+ 		e.Msg = e.RedactedBody()
+ 	} else {
+diff --git a/internal/upstream/http_error_test.go b/internal/upstream/http_error_test.go
+index bf066574a89fdf17b0ca760fefd46c2a5dc00c41..328814d733d643f75ec536f745df1663115eb239 100644
+--- a/internal/upstream/http_error_test.go
++++ b/internal/upstream/http_error_test.go
+@@ -24,7 +24,7 @@ func TestAuthenticationEvidence(t *testing.T) {
+ 		kind            ErrKind
+ 	}{
+ 		{"bare", 401, "", "", ErrAuthRejected},
+-		{"gateway HTML", 401, "", "<html>Unauthorized</html>", ErrAuthRejected},
++		{"gateway HTML", 401, "", "<html>Unauthorized</html>", ErrAuthGateway},
+ 		{"invalid alone", 401, `Bearer error="invalid_token"`, "", ErrAuthRejected},
+ 		{"revoked", 401, revoked, "", ErrTokenRevoked},
+ 		{"multi", 401, `Basic realm="test", bEaReR realm="x,y", error = "invalid_token", error_description = "expired"`, "", ErrTokenExpired},
+diff --git a/internal/upstream/json_redirect_test.go b/internal/upstream/json_redirect_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..45951522ee2db3ebfee62110808787f12e8cb3c1
+--- /dev/null
++++ b/internal/upstream/json_redirect_test.go
+@@ -0,0 +1,42 @@
++package upstream
++
++import (
++	"net/http"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestCredentialJSONDoesNotFollowRedirects(t *testing.T) {
++	for _, method := range []string{http.MethodGet, http.MethodPost} {
++		for _, status := range []int{301, 302, 303, 307, 308} {
++			for _, location := range []string{"/other", "https://redirect.invalid/auth"} {
++				for _, endpoint := range []string{"growth", "billing"} {
++					calls := 0
++					c := testClient(func(r *http.Request) (*http.Response, error) {
++						calls++
++						if calls > 1 {
++							return jsonResp(200, `{"code":0,"data":{}}`), nil
++						}
++						if r.Header.Get("Authorization") == "" && r.Header.Get("X-User-Id") == "" {
++							t.Fatal("test request must carry account headers")
++						}
++						resp := jsonResp(status, "")
++						resp.Header.Set("Location", location)
++						return resp, nil
++					})
++					a := &auth.Auth{UID: "fixture", AccessToken: "test-only"}
++					var err error
++					if endpoint == "growth" {
++						_, err = c.growthJSON(a, method, "/fixture", map[string]any{"k": "v"})
++					} else {
++						_, err = c.billingJSON(a, method, "/fixture", map[string]any{"k": "v"})
++					}
++					if err == nil || calls != 1 || c.HTTP.CheckRedirect != nil {
++						t.Fatalf("%s %s %d redirect: calls=%d err=%v", endpoint, method, status, calls, err)
++					}
++				}
++			}
++		}
++	}
++}
+diff --git a/internal/upstream/refresh_backoff.go b/internal/upstream/refresh_backoff.go
+index 2588650d1da0ed9bbaef8a6d9178420cdb17c2e3..329ea78c27e789778ca62ddb21f28cf72d369ea7 100644
+--- a/internal/upstream/refresh_backoff.go
++++ b/internal/upstream/refresh_backoff.go
+@@ -44,6 +44,7 @@ type refreshDelay struct {
+ type delayedRefreshError struct {
+ 	cause  error
+ 	wait   time.Duration
++	step   time.Duration
+ 	cached bool
+ }
+ 
+@@ -74,16 +75,20 @@ func (c *Client) pendingRefresh(key refreshIdentity, now time.Time) error {
+ 	if !now.Before(d.until) {
+ 		return nil
+ 	}
+-	wait := d.until.Sub(now)
++	return cachedRefreshWait(d.until.Sub(now), d.gateway)
++}
++
++func cachedRefreshWait(wait time.Duration, gateway bool) error {
+ 	ue := &Error{Kind: ErrServer, Status: http.StatusServiceUnavailable, Msg: "Token refresh temporarily unavailable.", RetryAfter: wait}
+-	if d.gateway {
++	if gateway {
+ 		ue.Kind, ue.Msg = ErrAuthGateway, authSummary(ErrAuthGateway)
+ 	}
+ 	return &delayedRefreshError{cause: ue, wait: wait, cached: true}
+ }
+ 
+ func temporaryRefreshFailure(err error) (temporary, gateway bool, retryAfter time.Duration) {
+-	if errors.Is(err, auth.ErrRefreshAccessExpired) {
++	if errors.Is(err, auth.ErrRefreshAccessExpired) || errors.Is(err, errRefreshResponse) {
++		// 2xx 也可能是不完整的换发或网关页，不能将它当作撤销或补发请求。
+ 		return true, false, 0
+ 	}
+ 	var ue *Error
+@@ -92,15 +97,20 @@ func temporaryRefreshFailure(err error) (temporary, gateway bool, retryAfter tim
+ 			return false, false, 0
+ 		}
+ 		gateway = ue.Kind == ErrAuthGateway
+-		return gateway || ue.Status >= 500 && ue.Status < 600, gateway, ue.RetryAfter
++		return gateway || ue.Status == http.StatusRequestTimeout || ue.Status >= 500 && ue.Status < 600, gateway, ue.RetryAfter
+ 	}
+ 	var network net.Error
+-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) ||
+-		errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &network) && network.Timeout(), false, 0
++	return !errors.Is(err, context.Canceled) && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) ||
++		errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &network)), false, 0
+ }
+ 
+ // 单飞的发起者只记录一次。真实成功、明确拒绝或登录变更终止上一个故障序列。
+ func (c *Client) finishRefresh(key refreshIdentity, now time.Time, err error) error {
++	return c.finishRefreshAfter(key, now, err, 0)
++}
++
++// 共享等待到期后恢复指数退避的进度；Retry-After 要求的更长等待不计入步长。
++func (c *Client) finishRefreshAfter(key refreshIdentity, now time.Time, err error, previous time.Duration) error {
+ 	temporary, gateway, retryAfter := temporaryRefreshFailure(err)
+ 	c.refreshMu.Lock()
+ 	defer c.refreshMu.Unlock()
+@@ -125,9 +135,9 @@ func (c *Client) finishRefresh(key refreshIdentity, now time.Time, err error) er
+ 		}
+ 		delete(c.refreshDelays, oldest)
+ 	}
+-	step := min(refreshBackoffMax, max(refreshBackoffBase, 2*d.step))
++	step := min(refreshBackoffMax, max(refreshBackoffBase, 2*max(d.step, previous)))
+ 	// 指数上限仅约束本地等待，更长的有效 Retry-After 仍须遵守。
+ 	wait := max(step, min(retryAfter, MaxRetryAfter))
+ 	c.refreshDelays[key.owner] = refreshDelay{session: key.session, until: now.Add(wait), step: step, gateway: gateway}
+-	return &delayedRefreshError{cause: err, wait: wait}
++	return &delayedRefreshError{cause: err, wait: wait, step: step}
+ }
+diff --git a/internal/upstream/refresh_decision_test.go b/internal/upstream/refresh_decision_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a56e779bdf2145b82b4a8dd2ecec532e2986d03
+--- /dev/null
++++ b/internal/upstream/refresh_decision_test.go
+@@ -0,0 +1,211 @@
++package upstream
++
++import (
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestRefreshDecisionLateArrivalReusesOneGeneration(t *testing.T) {
++	for _, change := range []struct {
++		name, body  string
++		expectReuse bool
++	}{
++		{"both", `{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":600}`, true},
++		{"only-refresh", `{"accessToken":"old-at","refreshToken":"new-rt","expiresIn":600}`, true},
++		{"only-expiry", `{"accessToken":"old-at","expiresIn":600}`, true},
++		{"unknown-expiry", `{"accessToken":"new-at","refreshToken":"new-rt"}`, false},
++	} {
++		t.Run(change.name, func(t *testing.T) {
++			a, _ := refreshFileFixture(t)
++			first, queued := a.RefreshSnapshot(), a.RefreshSnapshot()
++			if !first.NeedsRefresh(time.Minute) || !queued.NeedsRefresh(time.Minute) {
++				t.Fatal("fixture must require refresh in both callers")
++			}
++			calls, successes := 0, 0
++			c := testClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if calls != 1 || r.Header.Get("X-Refresh-Token") != "old-rt" {
++					t.Fatal("a queued decision replayed the newly issued credential")
++				}
++				return jsonResp(200, change.body), nil
++			})
++			callback := func(*auth.Auth) { successes++ }
++			if err := c.RefreshTokenIfCurrent(a, first, callback); err != nil {
++				t.Fatal(err)
++			}
++			// The queued caller observed a due token before the leader started,
++			// but reached singleflight after the leader and all waiters left.
++			err := c.RefreshTokenIfCurrent(a, queued, callback)
++			if (change.expectReuse && err != nil) || (!change.expectReuse && !errors.Is(err, ErrRefreshSuperseded)) || calls != 1 || successes != 1 {
++				t.Fatalf("stale decision: err=%v calls=%d success=%d", err, calls, successes)
++			}
++		})
++	}
++}
++
++func TestRefreshDecisionRejectsReplacementAndLateResponses(t *testing.T) {
++	for _, mutate := range []func(*auth.Auth){
++		func(a *auth.Auth) { a.ProxyName = "changed" },
++		func(a *auth.Auth) { a.EnterpriseID = "other" },
++		func(a *auth.Auth) { a.DeviceToken = "changed" },
++		func(a *auth.Auth) { a.RefreshToken = "changed" },
++	} {
++		a := &auth.Auth{UID: "id", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 1}
++		before := a.RefreshSnapshot()
++		mutate(a)
++		if err := refreshMustNotSend(t).RefreshTokenIfCurrent(a, before, nil); !errors.Is(err, ErrRefreshSuperseded) {
++			t.Fatalf("stale decision accepted: %v", err)
++		}
++	}
++	for _, status := range []int{200, 401, 429, 503} {
++		a := &auth.Auth{UID: "id", AccessToken: "old-at", RefreshToken: "old-rt", ExpiresAt: 1}
++		extended := time.Now().Unix() + 3600
++		c := testClient(func(*http.Request) (*http.Response, error) {
++			a.Lock()
++			a.ExpiresAt, a.RefreshSucceededAt = extended, time.Now().Unix()
++			a.Unlock()
++			return jsonResp(status, `{"accessToken":"unexpected","expiresIn":20}`), nil
++		})
++		c.OnRefreshRateLimit = func(*auth.Auth, time.Duration) { t.Fatal("late rate callback") }
++		c.OnRefreshSuccess = func(*auth.Auth) { t.Fatal("late commit") }
++		if err := c.RefreshToken(a); !errors.Is(err, ErrRefreshSuperseded) || a.AccessToken != "old-at" || a.ExpiresAt != extended || len(c.refreshDelays) != 0 {
++			t.Fatalf("HTTP %d old decision affected the current generation: %v", status, err)
++		}
++	}
++}
++
++func TestRefreshLateRejectionFromExternalGeneration(t *testing.T) {
++	for _, code := range []string{"token_revoked", "token_expired", "401"} {
++		a, _ := refreshFileFixture(t)
++		sent := 0
++		c := testClient(func(*http.Request) (*http.Response, error) {
++			sent++
++			raw := []byte(fmt.Sprintf(`{"uid":"u1","accessToken":"login-at","refreshToken":"login-rt","expiresAt":%d}`, time.Now().Unix()+600))
++			if err := os.WriteFile(a.FilePath, raw, 0600); err != nil {
++				t.Fatal(err)
++			}
++			return jsonResp(401, fmt.Sprintf(`{"code":%q}`, code)), nil
++		})
++		if err := c.RefreshToken(a); !errors.Is(err, ErrRefreshSuperseded) || a.AccessToken != "login-at" || sent != 1 {
++			t.Fatalf("rejection from prior login leaked into replacement: %s err=%v", code, err)
++		}
++	}
++}
++
++func TestRefreshBrokenRepliesBackOff(t *testing.T) {
++	for _, tc := range []struct {
++		status    int
++		body, age string
++		fault     error
++	}{
++		{200, "", "", nil}, {200, "<html>private-marker</html>", "", nil}, {200, `{"data":{}`, "", nil},
++		{200, `{"accessToken":"from-cache"}`, "5", nil}, {302, "", "", nil}, {408, "", "", nil},
++		{0, "", "", errors.New("connection reset private-marker")},
++	} {
++		a := &auth.Auth{UID: "fixture", AccessToken: "old-at", RefreshToken: "old-rt"}
++		calls := 0
++		c := testClient(func(*http.Request) (*http.Response, error) {
++			calls++
++			if tc.fault != nil {
++				return nil, tc.fault
++			}
++			resp := jsonResp(tc.status, tc.body)
++			resp.Header.Set("Age", tc.age)
++			return resp, nil
++		})
++		for i := 0; i < 3; i++ {
++			err := c.RefreshToken(a)
++			wait, cached := RefreshBackoff(err)
++			if wait <= 0 || cached != (i > 0) || calls != 1 || a.AccessToken != "old-at" || a.RefreshToken != "old-rt" || strings.Contains(err.Error(), "private-marker") {
++				t.Fatalf("status=%d i=%d err=%v wait=%v calls=%d", tc.status, i, err, wait, calls)
++			}
++		}
++	}
++}
++
++func TestRefreshWriteRejectsChangedDiskGeneration(t *testing.T) {
++	for _, edit := range []string{
++		`"refresh_succeeded_at":1`, `"proxy":"new-route"`, `"device_token":"new-device"`,
++	} {
++		a, _ := refreshFileFixture(t)
++		raw := []byte(`{"uid":"u1","accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,` + edit + `}`)
++		calls := 0
++		c := testClient(func(*http.Request) (*http.Response, error) {
++			calls++
++			if err := os.WriteFile(a.FilePath, raw, 0600); err != nil {
++				t.Fatal(err)
++			}
++			return jsonResp(200, `{"accessToken":"new","refreshToken":"rotated","expiresIn":900}`), nil
++		})
++		for i := 0; i < 2; i++ {
++			if err := c.RefreshToken(a); !errors.Is(err, ErrRefreshSuperseded) || calls != 1 || a.AccessToken != "old-at" {
++				t.Fatalf("stale response overwritten or replayed: %s calls=%d err=%v", edit, calls, err)
++			}
++		}
++		after, err := os.ReadFile(a.FilePath)
++		if err != nil || string(after) != string(raw) {
++			t.Fatal("newer account file was overwritten")
++		}
++	}
++}
++
++func TestRefreshWritePreservesUnrelatedPolicyChanges(t *testing.T) {
++	a, _ := refreshFileFixture(t)
++	c := testClient(func(*http.Request) (*http.Response, error) {
++		raw := []byte(`{"uid":"u1","accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"weight":42}`)
++		if err := os.WriteFile(a.FilePath, raw, 0600); err != nil {
++			t.Fatal(err)
++		}
++		return jsonResp(200, `{"accessToken":"new","refreshToken":"rotated","expiresIn":900}`), nil
++	})
++	if err := c.RefreshToken(a); err != nil {
++		t.Fatal(err)
++	}
++	disk, err := a.ReadRefreshSession()
++	if err != nil || disk.RefreshToken != "rotated" || disk.Weight != 42 {
++		t.Fatalf("could not merge unrelated policy edit: %v", err)
++	}
++}
++
++func TestRefreshReaderCanCommitAfterPeerBackfillsRealm(t *testing.T) {
++	owner, reader := refreshFileFixture(t)
++	calls := 0
++	client := testClient(func(req *http.Request) (*http.Response, error) {
++		calls++
++		if got := req.Header.Get("X-Refresh-Token"); (calls == 1 && got != "old-rt") || (calls == 2 && got != "rt-1") {
++			t.Fatal("wrong refresh generation submitted")
++		}
++		return jsonResp(200, fmt.Sprintf(`{"accessToken":"at-%d","refreshToken":"rt-%d","expiresIn":600}`, calls, calls)), nil
++	})
++	if err := client.RefreshToken(owner); err != nil {
++		t.Fatal(err)
++	}
++	if err := refreshMustNotSend(t).RefreshToken(reader); err != nil || reader.RefreshToken != "rt-1" {
++		t.Fatalf("could not adopt rotation from another process: %v", err)
++	}
++	if err := client.RefreshToken(reader); err != nil || calls != 2 || reader.RefreshToken != "rt-2" {
++		t.Fatalf("next refresh could not save after implicit realm was backfilled: calls=%d err=%v", calls, err)
++	}
++}
++
++func TestRefreshCrossProcessDriftStopsBeforeSubmission(t *testing.T) {
++	for _, raw := range []string{
++		`{"uid":"u1","accessToken":"old-at","refreshToken":"old-rt","expiresAt":9}`,
++		`{"uid":"u1","accessToken":"old-at","refreshToken":"old-rt","expiresAt":1,"domain":"www.workbuddy.cn"}`,
++	} {
++		a, _ := refreshFileFixture(t)
++		if err := os.WriteFile(a.FilePath, []byte(raw), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if err := refreshMustNotSend(t).RefreshToken(a); !errors.Is(err, ErrRefreshSuperseded) {
++			t.Fatalf("unexpected result for changed file: %v", err)
++		}
++	}
++}
+diff --git a/internal/upstream/refresh_generation_test.go b/internal/upstream/refresh_generation_test.go
+index 6daec8b07a2c9b77c57151aefdbf1d776c322449..ae86c900616be7d55f9031f2214f5feb738c9967 100644
+--- a/internal/upstream/refresh_generation_test.go
++++ b/internal/upstream/refresh_generation_test.go
+@@ -66,12 +66,13 @@ func TestRefreshExpiredEchoBacksOffWithCommittedToken(t *testing.T) {
+ 				!errors.As(retry, &cause) || cause.Kind != ErrServer {
+ 				t.Fatalf("reload escaped backoff: wait=%v cached=%v sent=%d", wait, cached, sent)
+ 			}
+-			// Advance only the cached deadline. The next successful request must use
++			// Advance both cached deadlines. The next successful request must use
+ 			// the saved RT and honor the shorter lifetime of the returned AT.
+ 			key := refreshKey(reloaded)
+ 			delay := c.refreshDelays[key.owner]
+ 			delay.until = time.Now().Add(-time.Second)
+ 			c.refreshDelays[key.owner] = delay
++			expireSharedRefreshWait(t, reloaded)
+ 			if err := c.RefreshToken(reloaded); err != nil || sent != 2 || successes != 1 ||
+ 				reloaded.NeedsRefresh(10*time.Minute) || len(c.refreshDelays) != 0 {
+ 				t.Fatalf("no recovery after waiting: err=%v sent=%d successes=%d", err, sent, successes)
+diff --git a/internal/upstream/refresh_lock_test.go b/internal/upstream/refresh_lock_test.go
+index 9a7b9e395ba52da596e63282560552ece9afd382..abfef68f8b6aae3360866a81eb0619bcfa641576 100644
+--- a/internal/upstream/refresh_lock_test.go
++++ b/internal/upstream/refresh_lock_test.go
+@@ -159,8 +159,8 @@ func TestRefreshNoReplayAfterSessionRejection(t *testing.T) {
+ 			t.Fatal("request replayed or fabricated a refresh success")
+ 		}
+ 		if replaced {
+-			if err != nil || a.AccessToken != "at2" || a.RefreshToken != "rt2" {
+-				t.Fatalf("did not reuse external rotation: %v", err)
++			if !errors.Is(err, ErrRefreshSuperseded) || a.AccessToken != "at2" || a.RefreshToken != "rt2" {
++				t.Fatalf("must adopt external credentials without treating the refusal as success: %v", err)
+ 			}
+ 		} else if !errors.As(err, &ue) || ue.Kind != ErrSessionDead {
+ 			t.Fatalf("real session failure lost: %v", err)
+diff --git a/internal/upstream/refresh_wait.go b/internal/upstream/refresh_wait.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..17e2f5fb9e3a61fa5a89dc945493e11fcbfba933
+--- /dev/null
++++ b/internal/upstream/refresh_wait.go
+@@ -0,0 +1,172 @@
++package upstream
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/binary"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"time"
++	"unicode/utf8"
++
++	"workbuddy2api/internal/auth"
++)
++
++// 与面板共享的只有摘要、等待类型和时间。处理中及写回失败按 RT 保护，
++// 仅更换 AT 并不能说明这枚 RT 仍可重放。普通退避则只匹配完整会话。
++type refreshWaitRecord struct {
++	Version int    `json:"v"`
++	Key     string `json:"key"`
++	State   string `json:"state"`
++	Until   int64  `json:"until"`
++	Step    int64  `json:"step"`
++}
++
++var (
++	errRefreshWaitUnsafe = fmt.Errorf("%w: cannot verify refresh wait", ErrRefreshSuperseded)
++	errRotationUnsaved   = fmt.Errorf("%w: could not persist rotated credentials", ErrRefreshSuperseded)
++)
++
++func refreshWaitKey(snapshot *auth.Auth, onlyRT bool) string {
++	parts := []string{snapshot.UID, snapshot.EnterpriseID, snapshot.NativeRealm(), snapshot.RefreshToken}
++	if !onlyRT {
++		parts = append(parts, snapshot.AccessToken)
++	}
++	h := sha256.New()
++	var n [4]byte
++	for _, part := range parts {
++		binary.BigEndian.PutUint32(n[:], uint32(len(part)))
++		h.Write(n[:])
++		h.Write([]byte(part))
++	}
++	return hex.EncodeToString(h.Sum(nil))
++}
++
++// 不接受重复字段、大小写别名、缺失字段、null 或隐式数值转换。
++func parseRefreshWait(raw []byte, now time.Time) (refreshWaitRecord, bool) {
++	var r refreshWaitRecord
++	if !utf8.Valid(raw) || !json.Valid(raw) {
++		return r, false
++	}
++	d := json.NewDecoder(bytes.NewReader(raw))
++	if token, err := d.Token(); err != nil || token != json.Delim('{') {
++		return r, false
++	}
++	fields := map[string]any{"v": &r.Version, "key": &r.Key, "state": &r.State, "until": &r.Until, "step": &r.Step}
++	for d.More() {
++		token, err := d.Token()
++		name, ok := token.(string)
++		dst := fields[name]
++		var value json.RawMessage
++		if err != nil || !ok || dst == nil || d.Decode(&value) != nil || bytes.Equal(value, []byte("null")) || json.Unmarshal(value, dst) != nil {
++			return r, false
++		}
++		delete(fields, name)
++	}
++	if len(fields) != 0 || r.Version != 1 || len(r.Key) != 64 || r.Until < 0 || r.Until > now.Add(MaxRetryAfter+time.Second).UnixMilli() {
++		return r, false
++	}
++	for _, c := range r.Key {
++		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
++			return r, false
++		}
++	}
++	switch r.State {
++	case "pending":
++		return r, r.Until > 0 && r.Step == 0
++	case "unsaved":
++		return r, r.Until == 0 && r.Step == 0
++	case "wait", "gateway":
++		switch r.Step {
++		case 60, 120, 240, 480, 960, 1800:
++			return r, r.Until > 0
++		}
++	}
++	return r, false
++}
++
++type sharedRefreshWait struct {
++	file     *auth.RefreshWaitFile
++	previous time.Duration
++	pending  bool
++}
++
++func readSharedRefreshWait(path string, snapshot *auth.Auth, now time.Time) (sharedRefreshWait, error) {
++	var w sharedRefreshWait
++	if path == "" {
++		return w, nil
++	}
++	f, err := auth.OpenRefreshWait(path)
++	if err != nil {
++		return w, errRefreshWaitUnsafe
++	}
++	w.file = f
++	raw := f.Bytes()
++	if raw == nil {
++		return w, nil
++	}
++	r, ok := parseRefreshWait(raw, now)
++	if !ok {
++		return w, errRefreshWaitUnsafe
++	}
++	if r.Key != refreshWaitKey(snapshot, r.State == "pending" || r.State == "unsaved") {
++		return w, nil
++	}
++	if r.State == "unsaved" {
++		return w, errRotationUnsaved
++	}
++	wait := time.UnixMilli(r.Until).Sub(now)
++	if wait > 0 {
++		return w, cachedRefreshWait(wait, r.State == "gateway")
++	}
++	if -wait <= refreshBackoffMax {
++		w.previous = time.Duration(r.Step) * time.Second
++	}
++	return w, nil
++}
++
++func (w *sharedRefreshWait) write(snapshot *auth.Auth, state string, until int64, step time.Duration) error {
++	r := refreshWaitRecord{Version: 1, Key: refreshWaitKey(snapshot, state == "pending" || state == "unsaved"), State: state, Until: until, Step: int64(step / time.Second)}
++	raw, err := json.Marshal(r)
++	if err != nil || w.file.Replace(raw) != nil {
++		return errRefreshWaitUnsafe
++	}
++	return nil
++}
++
++// 发请求前先持久记录，避免进程退出或事后才发现目录无法写入时另一端立即补发。
++func (w *sharedRefreshWait) begin(snapshot *auth.Auth) error {
++	if w.file == nil {
++		return nil
++	}
++	if err := w.write(snapshot, "pending", time.Now().Add(refreshBackoffMax+time.Millisecond-1).UnixMilli(), 0); err != nil {
++		return err
++	}
++	w.pending = true
++	return nil
++}
++
++func (w *sharedRefreshWait) finish(snapshot *auth.Auth, now time.Time, result error) error {
++	if !w.pending {
++		return nil
++	}
++	if errors.Is(result, errRotationUnsaved) {
++		return w.write(snapshot, "unsaved", 0, 0)
++	}
++	var delay *delayedRefreshError
++	if errors.As(result, &delay) && !delay.cached {
++		state := "wait"
++		var ue *Error
++		if errors.As(result, &ue) && ue.Kind == ErrAuthGateway {
++			state = "gateway"
++		}
++		// 向上取整至毫秒，不能提前结束 Retry-After。
++		return w.write(snapshot, state, now.Add(delay.wait+time.Millisecond-1).UnixMilli(), delay.step)
++	}
++	if w.file.Replace(nil) != nil {
++		return errRefreshWaitUnsafe
++	}
++	return nil
++}
+diff --git a/internal/upstream/refresh_wait_test.go b/internal/upstream/refresh_wait_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..33ebdcc09d2e3227b03bb29332319b658757d8c3
+--- /dev/null
++++ b/internal/upstream/refresh_wait_test.go
+@@ -0,0 +1,394 @@
++package upstream
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestRefreshWaitKeyVectors(t *testing.T) {
++	a := &auth.Auth{UID: "account", EnterpriseID: "org", AccessToken: "old-at", RefreshToken: "old-rt"}
++	if refreshWaitKey(a, false) != "9e262bc16d55bf41d0a5f7e3c71eb3cc14142c2b22e05a20a2d1e2cb83e73505" ||
++		refreshWaitKey(a, true) != "84ea943f3f505f3afe08733a2dc9445a9bda35662c8148fc47f9d235f95dd498" {
++		t.Fatal("incompatible panel refresh wait key")
++	}
++}
++
++func readWaitFixture(t *testing.T, a *auth.Auth) (*auth.RefreshWaitFile, refreshWaitRecord) {
++	t.Helper()
++	f, err := auth.OpenRefreshWait(a.FilePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	r, ok := parseRefreshWait(f.Bytes(), time.Now())
++	if !ok {
++		t.Fatal("missing or invalid shared wait")
++	}
++	return f, r
++}
++
++func expireSharedRefreshWait(t *testing.T, a *auth.Auth) {
++	t.Helper()
++	unlock, err := auth.TryRefreshLock(a.FilePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer unlock()
++	f, r := readWaitFixture(t, a)
++	r.Until = time.Now().Add(-time.Second).UnixMilli()
++	body, err := json.Marshal(r)
++	if err != nil || f.Replace(body) != nil {
++		t.Fatal("could not advance shared deadline")
++	}
++}
++
++func TestSharedRefreshWaitCrashLease(t *testing.T) {
++	a, b := refreshFileFixture(t)
++	unlock, err := auth.TryRefreshLock(a.FilePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		if unlock != nil {
++			unlock()
++		}
++	}()
++	shared, err := readSharedRefreshWait(a.FilePath, a, time.Now())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := shared.begin(a); err != nil {
++		t.Fatal(err)
++	}
++	// Simulate the process exiting between the request and the response.
++	unlock()
++	unlock = nil
++	if wait, hit := RefreshBackoff(refreshMustNotSend(t).RefreshToken(b)); !hit || wait < 29*time.Minute {
++		t.Fatalf("lost crash lease: %v hit=%v", wait, hit)
++	}
++	expireSharedRefreshWait(t, b)
++	c := testClient(func(*http.Request) (*http.Response, error) { return jsonResp(503, "{}"), nil })
++	if wait, hit := RefreshBackoff(c.RefreshToken(b)); hit || wait != time.Minute {
++		t.Fatalf("expired lease counted as previous failure: %v hit=%v", wait, hit)
++	}
++}
++
++func TestSharedRefreshWaitRejectsMalformedOrUnsafeFiles(t *testing.T) {
++	a, _ := refreshFileFixture(t)
++	unlock, err := auth.TryRefreshLock(a.FilePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	unlock()
++	p := refreshWaitPathForTest(t, a)
++	valid := fmt.Sprintf(`{"v":1,"state":"wait","key":"%s","step":60,"until":1}`, refreshWaitKey(a, false))
++	for i, data := range []string{
++		"", valid + strings.Repeat(" ", 513-len(valid)), valid + "{}", valid[:len(valid)-1] + `,"step":60}`,
++		valid[:len(valid)-1] + `,"other":"ignored"}`, strings.Replace(valid, `"v":1`, `"v":true`, 1),
++		strings.Replace(valid, `"step":60,`, "", 1), strings.Replace(valid, "step", "Step", 1),
++		strings.Replace(valid, "60,", "null,", 1), strings.Replace(valid, "60,", "61,", 1),
++		strings.Replace(valid, "wait", "pending", 1), strings.Replace(valid, "wait", "unsaved", 1),
++		strings.Replace(valid, "wait", "unknown", 1), strings.Replace(valid, `"key":"`, `"key":"XYZ`, 1),
++		strings.Replace(valid, `"until":1`, `"until":9999999999999`, 1),
++	} {
++		if err := os.WriteFile(p, []byte(data), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if err := refreshMustNotSend(t).RefreshToken(a); !errors.Is(err, errRefreshWaitUnsafe) {
++			t.Fatalf("fixture %d: %v", i, err)
++		}
++	}
++	if err := os.Remove(p); err != nil {
++		t.Fatal(err)
++	}
++	source := p + ".original"
++	if err := os.WriteFile(source, []byte(valid), 0600); err != nil {
++		t.Fatal(err)
++	}
++	for name, link := range map[string]func(string, string) error{"symlink": os.Symlink, "hardlink": os.Link} {
++		t.Run(name, func(t *testing.T) {
++			if err := link(source, p); err != nil {
++				t.Skipf("filesystem does not support %s: %v", name, err)
++			}
++			defer os.Remove(p)
++			if err := refreshMustNotSend(t).RefreshToken(a); !errors.Is(err, errRefreshWaitUnsafe) {
++				t.Fatalf("unsafe wait accepted: %v", err)
++			}
++			if body, err := os.ReadFile(source); err != nil || string(body) != valid {
++				t.Fatal("modified linked file")
++			}
++		})
++	}
++}
++
++func TestSharedRefreshWaitDoesNotClobberNewGeneration(t *testing.T) {
++	for _, status := range []int{401, 503} {
++		t.Run(fmt.Sprint(status), func(t *testing.T) {
++			a, _ := refreshFileFixture(t)
++			var replacement string
++			c := testClient(func(*http.Request) (*http.Response, error) {
++				next := &auth.Auth{UID: "u1", AccessToken: "next-at", RefreshToken: "next-rt"}
++				replacement = fmt.Sprintf(`{"v":1,"state":"unsaved","key":"%s","step":0,"until":0}`, refreshWaitKey(next, true))
++				if err := os.WriteFile(refreshWaitPathForTest(t, a), []byte(replacement), 0600); err != nil {
++					t.Fatal(err)
++				}
++				return jsonResp(status, "{}"), nil
++			})
++			if err := c.RefreshToken(a); err == nil {
++				t.Fatal("missing upstream error")
++			}
++			if got, err := os.ReadFile(refreshWaitPathForTest(t, a)); err != nil || replacement == "" || string(got) != replacement {
++				t.Fatal("late response cleared or replaced newer marker")
++			}
++		})
++	}
++}
++
++func TestSharedRefreshWaitAfterPartialRotation(t *testing.T) {
++	a, _ := refreshFileFixture(t)
++	prior := testClient(func(*http.Request) (*http.Response, error) { return jsonResp(503, "{}"), nil })
++	if err := prior.RefreshToken(a); err == nil {
++		t.Fatal("missing prior service error")
++	}
++	expireSharedRefreshWait(t, a)
++	c := testClient(func(*http.Request) (*http.Response, error) {
++		return jsonResp(200, `{"accessToken":"old-at","refreshToken":"next-rt"}`), nil
++	})
++	if err := c.RefreshToken(a); !errors.Is(err, auth.ErrRefreshAccessExpired) {
++		t.Fatalf("partial rotation: %v", err)
++	}
++	raw, err := auth.ReadAuthFile(a.FilePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	next, err := auth.Parse(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	next.FilePath = a.FilePath
++	_, r := readWaitFixture(t, next)
++	if r.Key != refreshWaitKey(next, false) || next.RefreshToken != "next-rt" || r.Step != 60 {
++		t.Fatal("delay stayed on exhausted credential")
++	}
++	if wait, hit := RefreshBackoff(refreshMustNotSend(t).RefreshToken(next)); !hit || wait <= 0 {
++		t.Fatal("restart lost delay for new RT")
++	}
++}
++
++func refreshWaitPathForTest(t *testing.T, a *auth.Auth) string {
++	t.Helper()
++	paths, err := filepath.Glob(filepath.Join(filepath.Dir(a.FilePath), ".wb-refresh-*.lock"))
++	if err != nil || len(paths) != 1 {
++		t.Fatal("expected one side lock")
++	}
++	return strings.TrimSuffix(paths[0], ".lock") + ".wait"
++}
++
++func TestSharedRefreshWaitRestoresDelay(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		status int
++		body   string
++		kind   ErrKind
++		state  string
++	}{
++		{"gateway", 401, "<html>APISIX Bad Gateway</html>", ErrAuthGateway, "gateway"},
++		{"unavailable", 503, `{"code":503}`, ErrServer, "wait"},
++		{"unconfirmed", 200, `{"code":0,"data":{}}`, ErrServer, "wait"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a, b := refreshFileFixture(t)
++			c := testClient(func(*http.Request) (*http.Response, error) {
++				_, r := readWaitFixture(t, a)
++				if r.State != "pending" || r.Key != refreshWaitKey(a, true) || time.Until(time.UnixMilli(r.Until)) < 29*time.Minute {
++					t.Fatal("request sent without a pending lease")
++				}
++				resp := jsonResp(tc.status, tc.body)
++				if tc.status == 503 {
++					resp.Header = http.Header{"Retry-After": {"3600"}}
++				}
++				return resp, nil
++			})
++			first := c.RefreshToken(a)
++			want := time.Minute
++			if tc.status == 503 {
++				want = time.Hour
++			}
++			if wait, hit := RefreshBackoff(first); wait != want || hit {
++				t.Fatalf("initial wait=%s hit=%v", wait, hit)
++			}
++			f, r := readWaitFixture(t, a)
++			if r.State != tc.state || r.Step != 60 || r.Key != refreshWaitKey(a, false) ||
++				strings.Contains(string(f.Bytes()), "old-") || strings.Contains(string(f.Bytes()), "Bad Gateway") {
++				t.Fatal("wrong shared wait or exposed sensitive data")
++			}
++			if info, err := os.Stat(refreshWaitPathForTest(t, a)); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
++				t.Fatal("missing or public wait file")
++			}
++			retry := refreshMustNotSend(t).RefreshToken(b)
++			var ue *Error
++			if wait, hit := RefreshBackoff(retry); !hit || wait < want-5*time.Second || wait > want+time.Millisecond ||
++				!errors.As(retry, &ue) || ue.Kind != tc.kind {
++				t.Fatalf("restart lost wait: %s hit=%v err=%v", wait, hit, retry)
++			}
++			expireSharedRefreshWait(t, b)
++			next := testClient(func(*http.Request) (*http.Response, error) { return jsonResp(503, "{}"), nil })
++			if wait, hit := RefreshBackoff(next.RefreshToken(b)); hit || wait != 2*time.Minute {
++				t.Fatalf("restart skipped second step: %s hit=%v", wait, hit)
++			}
++			expireSharedRefreshWait(t, b)
++			success := testClient(func(*http.Request) (*http.Response, error) {
++				return jsonResp(200, `{"accessToken":"valid","refreshToken":"rotated","expiresIn":3600}`), nil
++			})
++			if err := success.RefreshToken(b); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := os.Lstat(refreshWaitPathForTest(t, b)); !os.IsNotExist(err) {
++				t.Fatal("success left an active lease")
++			}
++		})
++	}
++}
++
++func TestSharedRefreshWaitDoesNotOwnRefusals(t *testing.T) {
++	for _, status := range []int{401, 403, 429} {
++		t.Run(fmt.Sprint(status), func(t *testing.T) {
++			a, _ := refreshFileFixture(t)
++			paused := time.Duration(0)
++			c := testClient(func(*http.Request) (*http.Response, error) {
++				resp := jsonResp(status, fmt.Sprintf(`{"code":%d}`, status))
++				if status == 429 {
++					resp.Header = http.Header{"Retry-After": {"1200"}}
++				}
++				return resp, nil
++			})
++			c.OnRefreshRateLimit = func(_ *auth.Auth, d time.Duration) { paused = d }
++			err := c.RefreshToken(a)
++			var ue *Error
++			if !errors.As(err, &ue) || ue.Status != status || (status == 429 && paused != 20*time.Minute) {
++				t.Fatalf("lost refusal: err=%v pause=%v", err, paused)
++			}
++			if wait, hit := RefreshBackoff(err); wait > 0 || hit {
++				t.Fatal("policy response became a transient wait")
++			}
++			if _, err := os.Lstat(refreshWaitPathForTest(t, a)); !os.IsNotExist(err) {
++				t.Fatal("policy response left pending lease")
++			}
++		})
++	}
++}
++
++func TestSharedRefreshWaitConcurrentChangeDoesNotReleaseOldRT(t *testing.T) {
++	for _, change := range []struct{ label, fields string }{
++		{"access", `"accessToken":"new-at","expiresAt":1`},
++		{"expiry", `"accessToken":"old-at","expiresAt":120`},
++		{"proxy", `"accessToken":"old-at","expiresAt":1,"proxy":"another-route"`},
++	} {
++		for _, loaded := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s/loaded=%v", change.label, loaded), func(t *testing.T) {
++				a, _ := refreshFileFixture(t)
++				raw := []byte(`{"uid":"u1","refreshToken":"old-rt",` + change.fields + `}`)
++				peer, err := auth.Parse(raw)
++				if err != nil {
++					t.Fatal(err)
++				}
++				peer.FilePath = a.FilePath
++				c := testClient(func(*http.Request) (*http.Response, error) {
++					if err := os.WriteFile(a.FilePath, raw, 0600); err != nil {
++						t.Fatal(err)
++					}
++					if loaded {
++						// 模拟同一轮外部更新也已进入内存。旧回执不能覆盖它，更不能释放已消费的 RT。
++						a.Lock()
++						a.AccessToken, a.ExpiresAt, a.ProxyName = peer.AccessToken, peer.ExpiresAt, peer.ProxyName
++						a.Unlock()
++					}
++					return jsonResp(200, `{"accessToken":"issued-at","refreshToken":"rotated","expiresIn":3600}`), nil
++				})
++				if err := c.RefreshToken(a); !errors.Is(err, errRotationUnsaved) {
++					t.Fatalf("lost consumed RT after concurrent update: %v", err)
++				}
++				_, r := readWaitFixture(t, peer)
++				if r.State != "unsaved" || r.Key != refreshWaitKey(peer, true) {
++					t.Fatal("missing persistent hold")
++				}
++				if err := refreshMustNotSend(t).RefreshToken(peer); !errors.Is(err, errRotationUnsaved) {
++					t.Fatalf("reloaded client lost old RT hold: %v", err)
++				}
++				got, err := os.ReadFile(peer.FilePath)
++				if err != nil || string(got) != string(raw) {
++					t.Fatal("concurrent edit was overwritten")
++				}
++			})
++		}
++	}
++}
++
++func TestSharedRefreshWaitUnsavedRotationSurvivesReload(t *testing.T) {
++	for _, rotated := range []bool{true, false} {
++		t.Run(fmt.Sprint(rotated), func(t *testing.T) {
++			a, b := refreshFileFixture(t)
++			disabled := a.FilePath + ".disabled"
++			c := testClient(func(*http.Request) (*http.Response, error) {
++				if err := os.Rename(a.FilePath, disabled); err != nil {
++					t.Fatal(err)
++				}
++				if rotated {
++					return jsonResp(200, `{"accessToken":"valid","refreshToken":"rotated","expiresIn":3600}`), nil
++				}
++				return jsonResp(200, `{"accessToken":"valid","refreshToken":"old-rt","expiresIn":3600}`), nil
++			})
++			if err := c.RefreshToken(a); !errors.Is(err, ErrRefreshSuperseded) || errors.Is(err, errRotationUnsaved) != rotated {
++				t.Fatalf("wrong save failure: %v", err)
++			}
++			if err := os.Rename(disabled, a.FilePath); err != nil {
++				t.Fatal(err)
++			}
++			if !rotated {
++				if _, err := os.Lstat(refreshWaitPathForTest(t, b)); !os.IsNotExist(err) {
++					t.Fatal("unchanged RT incorrectly marked unsaved")
++				}
++				return
++			}
++			_, r := readWaitFixture(t, b)
++			if r.State != "unsaved" || r.Key != refreshWaitKey(b, true) {
++				t.Fatal("missing consumed RT indicator")
++			}
++			if err := refreshMustNotSend(t).RefreshToken(b); !errors.Is(err, errRotationUnsaved) {
++				t.Fatalf("reload lost consumed RT protection: %v", err)
++			}
++			for _, rt := range []string{"old-rt", "new-login-rt"} {
++				raw := []byte(fmt.Sprintf(`{"uid":"u1","accessToken":"other-at","refreshToken":%q,"expiresAt":1}`, rt))
++				if err := os.WriteFile(b.FilePath, raw, 0600); err != nil {
++					t.Fatal(err)
++				}
++				login, err := auth.Parse(raw)
++				if err != nil {
++					t.Fatal(err)
++				}
++				login.FilePath = b.FilePath
++				if rt == "old-rt" {
++					if err := refreshMustNotSend(t).RefreshToken(login); !errors.Is(err, errRotationUnsaved) {
++						t.Fatal("AT change released old RT")
++					}
++					continue
++				}
++				renew := testClient(func(*http.Request) (*http.Response, error) {
++					return jsonResp(200, `{"accessToken":"valid","expiresIn":3600}`), nil
++				})
++				if err := renew.RefreshToken(login); err != nil {
++					t.Fatalf("new login inherited hold: %v", err)
++				}
++			}
++		})
++	}
++}

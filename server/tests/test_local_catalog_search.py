@@ -115,6 +115,45 @@ class LocalCatalogSearchTest(SingleGroupFixture, unittest.IsolatedAsyncioTestCas
         self.assertEqual(result.json()['data'][0]['id'], 'global:available')
         self.assertEqual(self.calls, ['world-uid'] * 3)
 
+    async def test_catalog_refusal_keeps_only_the_two_independent_primary_queries(self):
+        self.group = upstreamsvc.update_upstream(self.group['id'], {'local_single_account': False})
+        self.client = grouppool.GroupPoolClient(self.group)
+        self.put('world-a', zone='global')
+        self.put('world-b', zone='global')
+        for status, headers, payload, expected in (
+            (404, {'Retry-After': '150'}, {}, 'no_healthy_account'),
+            (502, {}, {'retry_policy': {'retry': False}}, 'no_healthy_account'),
+            (200, {}, {'code': 11158}, 'request_rejected'),
+            (404, {}, {'code': 12153}, 'auth_gateway_unavailable'),
+            (400, {}, {'code': 11140, 'msg': 'provider rate-limiting'}, 'rate_limit_exceeded'),
+            (200, {}, {'code': '11-128', 'msg': 'private-data'}, 'request_rejected'),
+            (200, {}, {'error': {'code': 6020, 'retry_after': 150}}, 'upstream_queue'),
+            (302, {'Location': 'https://elsewhere.invalid/'}, {}, 'auth_gateway_unavailable'),
+        ):
+            with self.subTest(status=status, payload=payload):
+                paths = []
+                self.calls.clear()
+                grouppool.reset_state()
+
+                def reply(request):
+                    paths.append(request.url.path)
+                    self.calls.append(request.headers.get('authorization'))
+                    return httpx.Response(status, headers=headers, json=payload)
+
+                def client(*args, **kwargs):
+                    return httpx.AsyncClient(transport=httpx.MockTransport(reply), follow_redirects=True)
+
+                with mock.patch.object(tencent, '_account_http_client', side_effect=client):
+                    response = await self.catalog('global')
+                self.assertEqual(response.json()['error']['code'], expected, response.text)
+                self.assertNotIn('private-data', response.text)
+                self.assertCountEqual(paths, ['/v2/enterprises/personal/models', '/v3/config'])
+                self.assertEqual(len(set(self.calls)), 1)
+                if expected == 'upstream_queue' or 'Retry-After' in headers:
+                    self.assert_wait(response, 429 if expected == 'upstream_queue' else 503, 150)
+                if expected in ('upstream_queue', 'request_rejected'):
+                    self.assertEqual(self.status()['healthy'], 4)
+
     async def test_catalog_late_error_does_not_disable_new_login(self):
         async def reply(request):
             grouppool.clear_local_relogin(self.group, 'aaa-long-uid')
@@ -161,6 +200,15 @@ class LocalCatalogSearchTest(SingleGroupFixture, unittest.IsolatedAsyncioTestCas
     async def test_search_string_quota(self):
         error = await self._check_search_wait({'code': '15001', 'msg': 'private-data'})
         self.assertEqual(error['code'], 'quota_web_search')
+
+    async def test_failed_search_propagates_the_server_wait_without_replay(self):
+        async def reply(request):
+            return httpx.Response(502, headers={'Retry-After': '210'}, json={'msg': 'private-data'})
+
+        self.behavior = reply
+        self.assert_wait(await self.search(), 503, 210)
+        self.assert_wait(await self.chat(), 503, 210)
+        self.assertEqual(self.calls, ['aaa-long-uid'])
 
     async def test_search_result_fields_are_not_business_errors(self):
         data = {'code': 0, 'data': [{'code': 429, 'message': 'token revoked'}]}

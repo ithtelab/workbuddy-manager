@@ -1,62 +1,36 @@
 # Web 搜索透传（/v1/tools/search）
 
-> 配套上游网关补丁：`dev/upstream-patches/0057-web-search-tool.patch`
-> （wb2api-go 侧的 agenttool 搜索透传，账号池轮转 + 15001 配额冷却）。
-
 ## 这是什么
 
-把下游客户端的 `web_search` 请求**原样转发**到上游网关的 agenttool 搜索端点
-（`https://www.workbuddy.cn/agenttool/v1/search`）。manager 在这里只做代理：
+下游客户端可用同一把面板密钥调用聊天和搜索。面板负责鉴权、分组和版本校验，将请求转给相应的搜索服务，并把结果记入请求日志。
 
-```
-下游（DSH / 任意 OpenAI 兼容客户端，wbk_ 密钥）
-   │  POST {manager}:7864/v1/tools/search
-   ▼
-manager  ← 鉴权（_authorize）→ 按密钥解析上游（_upstream_for）→ 换上游 api_key 转发
-   │  POST {wb2api-go}:7863/v1/tools/search
-   ▼
-wb2api-go  ← 账号池轮转（无粘性）→ 15001 配额软冷却换号 → 官方指纹头组发上游
-   ▼
-workbuddy.cn/agenttool/v1/search
-```
-
-价值：**一把密钥走全部数据面**——下游用同一把 wbk_ 密钥既调模型
-（`/v1/chat/completions`）又调搜索，不用为搜索另立凭证；搜索调用自动进
-面板的调用日志、轨迹抓包、密钥配额与多分组隔离体系。
+搜索有独立的服务端配额。收到搜索配额耗尽、登录拒绝或限流时，本次请求到此结束。请遵守响应中的 `Retry-After`，不要连续重发。
 
 ## 协议
 
 ### 请求
 
-```json
+```http
 POST /v1/tools/search
 Authorization: Bearer <wbk_ 密钥>
 Content-Type: application/json
 
 {
-  "query": "搜索词（必填）",
-  "type": "text2text",                    // 可选，固定值；上游 agenttool 请求类型
-  "max_results": 5,                       // 可选，默认 5，1..20
-  "allowed_domains": ["go.dev"],          // 可选，字符串数组；只返回这些域
-  "blocked_domains": ["reddit.com"],      // 可选，字符串数组；网关拼成 " -site:x" 进 query
-  "freshness": "d1"                       // 可选：d1 | m1 | y1（一天 / 一月 / 一年内）
+  "query": "Go release notes",
+  "max_results": 5,
+  "allowed_domains": ["go.dev"],
+  "freshness": "m1"
 }
 ```
 
-> manager 对请求体的处理是**校验 + 原样转发**：`query` 非空、`type` 只能为
-> `text2text`、`max_results` 为 1..20 整数、两个域名参数为字符串数组、
-> `freshness` 属于 `d1|m1|y1`（空串等同不传）。非法参数在 manager 返回
-> `400 invalid_search_params`，不消耗账号池搜索配额；合法 body 逐字段原样
-> 转发（不重命名、不删字段），未知字段也放行以兼容后续 agenttool 扩展。
-> `max_results` 的默认/兜底与 `blocked_domains` 的 `-site:` 拼接都在 0057
-> 网关完成，manager 不改写 body（见调用日志与轨迹抓包：入站/出站同体）。
->
-> 这道入站校验是**可选纵深护栏**：配套插件 `dsh-web-search-workbuddy` 已
-> 在客户端侧完成参数构造与主校验（枚举、1..20 钳制、域名归一化、非法值
-> 不发请求），路由从首版起就是 `json=body` 全量透传，单一可信插件链路
-> 原本已足够；manager 侧校验主要面向绕过插件直连本端点的调用方。
+只有 `query` 必填，参数名用小写。若指定 `type`，只能填 `text2text`。
 
-### 响应（上游信封原样透传，不翻译）
+- `max_results` 默认为 5，取值为 1 至 20 的整数。
+- `allowed_domains` 和 `blocked_domains` 都是域名字符串数组。后者会在搜索词中追加 `-site:` 条件。
+- `freshness` 可填 `d1`、`m1` 或 `y1`，分别表示一天、一月或一年内。
+- `realm` 可填 `cn` 或 `global`，须与密钥的版本限制一致。
+
+### 成功响应示例
 
 ```json
 {
@@ -73,47 +47,17 @@ Content-Type: application/json
 
 | HTTP | 场景 | body 形态 |
 |---|---|---|
-| 400 | query 为空 / 非字符串 / body 非 JSON / 任一可选参数非法（type、max_results、allowed_domains、blocked_domains、freshness）→ `invalid_search_params` | OpenAI error 信封 |
-| 401/403/429 | 密钥无效 / IP 拦截 / 频控（与 chat 同管线） | OpenAI error 信封 |
-| 429 | **全池搜索配额耗尽**（上游 15001） | `{"error":"...quota...","code":"quota_web_search","tried":N}` |
-| 200 + code≠0 | 上游其他业务码 | 上游信封原样（`code`/`msg` 字段，客户端自行路由） |
-| 502 | 上游不可达 | OpenAI error 信封 + gateway_hint |
-| 503 | 密钥绑定的上游分组不可用 | OpenAI error 信封 |
+| 400 | 无效的 JSON、缺少搜索词或参数不合法 | `invalid_body`、`empty_query` 或 `invalid_search_params` |
+| 401/403/429 | 密钥无效、IP 规则拦截或触发频控 | OpenAI 错误格式 |
+| 429 | 上游搜索配额耗尽 | `15001` 或 `quota_web_search`，取决于处理请求的分组 |
+| 502 | 上游不可达，或配套网关收到其他非零搜索业务码 | 查看错误信息和业务码 |
+| 503 | 分组或账号暂不可用，或旧版网关不支持限定版本的搜索 | 查看错误原因及等待时间 |
 
-> 协议是「透传」不是「翻译」：非 15001 的业务码也原样透传（与 chat 的
-> error-passthrough 同哲学）。结果的内容过滤（CLI 侧 `filterUnsafeResults`）
-> **不在 manager 做**，由调用方决定。
+## 鉴权与版本
 
-## 鉴权口径
+搜索不带模型名，独立搜索端点不按模型白名单筛选。密钥的有效期、启停、IP 规则、频控、分组及版本限制仍然生效。限定版本时，面板会把版本传给对应分组。旧网关不支持时，请同时更新面板和网关，不会退回不限定版本的请求。
 
-搜索没有模型维度，走与 `/v1/models` 相同的 `is_model_list=True` 鉴权：
-**限定版本的密钥**（realm）与**启用模型白名单的密钥**在这种不带 model 的
-数据面调用上不拦——真正的版本隔离由上游网关的账号池把关（realm 由账号侧
-决定）。密钥停用 / 过期 / IP 规则 / 频控照常生效。
-
-## 上游前置条件
-
-manager 的这条路由只代理，**上游网关必须已应用 0057 补丁**（否则 404）。
-给 wb2api-go 打补丁：
-
-```bash
-# 1. 取随发布包分发的源码快照（或现有部署树）
-# 2. 应用补丁（补丁基于 upstream-id 801cebba / 0056 基线生成）
-cd workbuddy2api && git apply dev/upstream-patches/0057-web-search-tool.patch
-# 3. 更新补丁清单 .wb2a-patches.json（新增一行 sha256，见补丁包附带的值）
-# 4. 重建镜像 docker compose build workbuddy2api && docker compose up -d workbuddy2api
-```
-
-补丁内容（3 新文件 + 2 小改动）：
-
-- `internal/upstream/agenttool_search.go` — agenttool 搜索的官方指纹头组调用
-  （`CommonHeaders` + `injectAttribution` + Bearer token + 请求级随机会话头族），
-  20s 超时对齐官方 CLI；
-- `internal/server/tool_search.go` — `POST /v1/tools/search` handler：
-  纯轮换选号（不走会话粘性，避免单号 15001 配额被打穿）、在途租约 CAS、
-  15001 → 固定 10 分钟软冷却 + 换号、全池耗尽 429、global realm 跳过不试错；
-- `internal/server/tool_search_test.go` — 8 例（鉴权/校验/轮转/冷却/透传）；
-- 路由注册 + `AgentToolBaseOverride` 字段（各 3-5 行）。
+配套网关收到 `15001` 时，会采用服务端给出的等待时间。未给出时默认冷却 10 分钟。此信号针对本次请求使用的账号，不能据此判定整个分组都已耗尽配额。
 
 ## 下游接入示例（DeepSeek Harness）
 

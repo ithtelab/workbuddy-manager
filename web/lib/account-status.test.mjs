@@ -79,6 +79,19 @@ const group = (id, name, authDir) => ({
 });
 
 console.log('mergePoolStatus / availabilityOf：上游状态取不到时**不能**判成「不在池里」');
+for (const stamp of [90, 110]) {
+  const row = mergePoolStatus([acct('a.json', 'u1', {refresh_succeeded_at: 100})], {
+    connected: true,
+    accounts: [{uid: 'u1', refresh_succeeded_at: stamp, disabled: true, disabled_reason: '登录已失效'}],
+  })[0];
+  check('两端登录时间不一致时忽略旧状态 ' + stamp,
+    [availabilityOf(row), row.poolUnknown, Boolean(row.disabled), Boolean(row.disabled_reason)],
+    ['unknown', true, false, false]);
+}
+check('相同登录时间可正常合并状态', mergePoolStatus(
+  [acct('a.json', 'u1', {refresh_succeeded_at: 100})],
+  {connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 100, healthy: true}]},
+)[0].healthy, true);
 check(
   '上游连不上（connected: false）→ 标 poolUnknown',
   mergePoolStatus([acct('a.json', 'u1')], {connected: false})[0].poolUnknown,

@@ -19,6 +19,7 @@ import {PageHeader} from '@/components/common/layout/PageHeader';
 import {PageSectionTabs} from '@/components/common/layout/PageSectionTabs';
 import {EmptyState} from '@/components/common/layout/EmptyState';
 import {StatCard} from '@/components/common/layout/StatCard';
+import {aliasSource, ModelAlias, ModelPromotion} from '@/components/common/models/ModelPromotion';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {Button} from '@/components/ui/button';
@@ -240,6 +241,7 @@ export default function ModelsPage() {
       if (!kw) return true;
       return (
         m.id.toLowerCase().includes(kw) ||
+        aliasSource(m).toLowerCase().includes(kw) ||
         (m.name || '').toLowerCase().includes(kw) ||
         m.series.toLowerCase().includes(kw)
       );
@@ -489,20 +491,23 @@ export default function ModelsPage() {
               <Table className="wb-table-left">
                 <TableHeader>
                   <TableRow className="border-b border-border/60 hover:bg-transparent">
-                    <TableHead className="pl-4 text-[11px] text-muted-foreground">{t('models.colModel')}</TableHead>
+                    <TableHead className="pl-4 text-left text-[11px] text-muted-foreground">{t('models.colModel')}</TableHead>
                     <TableHead className="text-[11px] text-muted-foreground">{t('models.colContext')}</TableHead>
                     <TableHead className="text-[11px] text-muted-foreground">{t('models.colMaxOutput')}</TableHead>
-                    <TableHead className="text-[11px] text-muted-foreground">{t('models.colEfforts')}</TableHead>
-                    <TableHead className="pr-4 text-[11px] text-muted-foreground">{t('models.series')}</TableHead>
+                    <TableHead className="text-left text-[11px] text-muted-foreground">{t('models.colEfforts')}</TableHead>
+                    <TableHead className="pr-4 text-right text-[11px] text-muted-foreground">{t('models.series')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {filtered.map((m: CatalogModel) => (
                     <TableRow key={m.id} className="border-b border-border/40">
-                      <TableCell className="pl-4">
+                      <TableCell className="pl-4 text-left">
                         {/* 模型描述（腾讯的 descriptionZh）挂在名称上做悬浮提示：
                             它通常是一两句话，铺在表格里会把行高撑开 */}
-                        <div className="flex flex-col gap-0.5 py-0.5" title={m.description || undefined}>
+                        <div
+                          className="flex min-w-40 max-w-[min(28rem,64vw)] flex-col gap-0.5 whitespace-normal py-0.5 [overflow-wrap:anywhere]"
+                          title={m.description || undefined}
+                        >
                           <div className="flex flex-wrap items-center gap-1.5">
                             {m.name ? (
                               <span className="text-xs font-medium">{m.name}</span>
@@ -510,10 +515,12 @@ export default function ModelsPage() {
                               <span className="font-mono text-xs font-medium">{m.id}</span>
                             )}
                             <ModelKindBadge kind={modelKind(m)} modelId={m.id} />
+                            <ModelPromotion model={m} />
                           </div>
                           {m.name && (
                             <span className="font-mono text-[11px] text-muted-foreground">{m.id}</span>
                           )}
+                          <ModelAlias model={m} />
                         </div>
                       </TableCell>
                       <TableCell className="text-xs tabular-nums text-muted-foreground">
@@ -522,7 +529,7 @@ export default function ModelsPage() {
                       <TableCell className="text-xs tabular-nums text-muted-foreground">
                         {fmtCtx(m.max_output_tokens)}
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="text-left">
                         {m.efforts.length ? (
                           <div className="flex flex-wrap items-center gap-1">
                             {m.efforts.map((e) => (

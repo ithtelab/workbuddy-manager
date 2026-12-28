@@ -1,0 +1,3022 @@
+diff --git a/internal/scheduler/realm_isolation_test.go b/internal/scheduler/realm_isolation_test.go
+index fdea368091fd7a82b09c34a8452d2a854cc9d4ff..bbb47ac37a229b3e3b14f77504ef09d9010aaa12 100644
+--- a/internal/scheduler/realm_isolation_test.go
++++ b/internal/scheduler/realm_isolation_test.go
+@@ -44,8 +44,8 @@ func TestRegionToggleIsolatesScheduledRequests(t *testing.T) {
+ 	if g.AccessTokenValue() != "new" || globalCalls.Load() != 1 || cnCalls.Load() != 0 {
+ 		t.Fatal("reenabled international account did not refresh in its own region")
+ 	}
+-	p.Add(&auth.Auth{UID: "cn", FilePath: "workbuddy-cn.json"})
+-	p.Add(&auth.Auth{UID: "other", Domain: "www.workbuddy.ai", FilePath: "workbuddy-global.json"})
++	p.Add(&auth.Auth{UID: "cn", AccessToken: "cn-session", FilePath: "workbuddy-cn.json"})
++	p.Add(&auth.Auth{UID: "other", AccessToken: "global-session", Domain: "www.workbuddy.ai", FilePath: "workbuddy-global.json"})
+ 	for _, enabled := range []bool{true, false} {
+ 		auth.SetGlobalEnabled(enabled)
+ 		if files := s.taskAccountFiles(); len(files) != 1 || files[0] != "workbuddy-cn.json" {
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index 8b7badcf8f8f1dbccc870b5450d11f79132eb485..5aa7ce9ca2d89c4f041e5ba93b1ee4f918c733b0 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -64,9 +64,11 @@ type Scheduler struct {
+ 	cfg Config
+ 
+ 	// 旅行巡检互斥。服务端要求等待时只暂停该账号的旅行任务。
+-	travelMu   sync.Mutex
+-	travelWait map[string]time.Time
+-	mu         sync.Mutex
++	travelMu     sync.Mutex
++	travelWait   map[string]time.Time
++	activityMu   sync.Mutex
++	activityWait map[pool.ReplyScope]time.Time
++	mu           sync.Mutex
+ 
+ 	// rewardClaimed 连登奖励按自然日（CST）领取标记：uid → 当日日期。已领/已尝试的账号
+ 	// 当日不再重打 redeem（领取类写操作按天幂等，避免对上游重复写请求）；自然日 00:00
+@@ -102,7 +104,7 @@ func New(cfg Config) *Scheduler {
+ 	if cfg.ActivityReportCount <= 0 {
+ 		cfg.ActivityReportCount = 1
+ 	}
+-	return &Scheduler{cfg: cfg, travelWait: make(map[string]time.Time), rewardClaimed: make(map[string]string)}
++	return &Scheduler{cfg: cfg, travelWait: make(map[string]time.Time), activityWait: make(map[pool.ReplyScope]time.Time), rewardClaimed: make(map[string]string)}
+ }
+ 
+ // checkinRefreshSkew 签到前判定"token 是否临近过期"的时间窗口（10 分钟）。
+@@ -443,41 +445,47 @@ var checkinAccountDelay = 5 * time.Second
+ 
+ // checkinRetryDelays 签到遇到上游瞬时拒绝时的退避序列（issue #256）。
+ //
+-// 只对 HTTP 5xx 与业务码 10001 生效；"今天已签到"（同样是 10001）在判定前已按
+-// 幂等成功处理，不会走到这里。重试次数 = len(checkinRetryDelays)，全部失败才
+-// 记 fail_checkin。测试可置空。
++// 只对未携带等待要求或业务拒绝的 5xx 生效。测试可置空。
+ var checkinRetryDelays = []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second}
+ 
+-// checkinRetryable 报告签到错误是否属于明确的服务端故障（HTTP 5xx）。
+-// 2026-12-17 风控复盘：业务码 10001 的「签到失败，请稍后重试」是歧义的软拒绝，
+-// 也可能是风控在礼貌劝退；以前把 HTTP 400 + 10001 也自动重试 3 次（5/15/60s），
+-// 会把一次可疑请求放大成四次。现在只对明确的 5xx 重试，10001 一律如实报失败，
+-// 由用户稍后手动重试或等下一轮定时。HTTP 5xx 即使响应体夹带 10001 仍是服务端故障。
+-func checkinRetryable(err error) bool {
+-	if errors.Is(err, upstream.ErrCheckinStatus) {
+-		return false
+-	}
++// 任务是否可以继续和账号是否应被禁用是两个判断。网关的 5xx 有时带有
++// 业务拒绝码；停止本轮任务，不以此判定当前凭据永久失效。
++func taskRefused(err error) bool {
+ 	var ue *upstream.Error
+ 	if !errors.As(err, &ue) {
+ 		return false
+ 	}
+-	if ue.Status >= 500 && ue.Status <= 599 {
++	if ue.StopsReplay() || ue.RetryAfter > 0 {
++		return true
++	}
++	switch ue.Code {
++	case "401", "403", "429", "6020", "11140", "12153", "14017", "14018":
+ 		return true
+ 	}
+ 	return false
+ }
+ 
++func stopCheckin(err error) bool {
++	var ue *upstream.Error
++	return errors.Is(err, upstream.ErrCheckinStatus) || taskRefused(err) ||
++		(errors.As(err, &ue) && ue.Code == "10001")
++}
++
++func checkinRetryable(err error) bool {
++	var ue *upstream.Error
++	return !stopCheckin(err) && errors.As(err, &ue) && ue.Status >= 500 && ue.Status <= 599
++}
++
+ // dailyCheckinWithRetry 执行签到，仅遇到 HTTP 5xx 按 checkinRetryDelays 退避重试；
+ // ctx 取消立即返回最后一次错误。业务码 10001 的软拒绝不追打。
+-func (s *Scheduler) dailyCheckinWithRetry(ctx context.Context, a *auth.Auth, label string) error {
+-	current := func() bool { return ctx.Err() == nil && s.cfg.Pool.TaskCurrent(a) }
++func (s *Scheduler) dailyCheckinWithRetry(ctx context.Context, a *auth.Auth, label string, current func() bool) error {
+ 	err := s.cfg.Upstream.DailyCheckinIfCurrent(a, current)
+ 	for i, delay := range checkinRetryDelays {
+-		if err == nil || upstream.IsAlreadyCheckin(err) || !checkinRetryable(err) {
++		if err == nil || upstream.IsAlreadyCheckin(err) || !checkinRetryable(err) || !current() {
+ 			return err
+ 		}
+ 		log.Printf("checkin %s: %v — %s 后重试(%d/%d)", label, err, delay, i+1, len(checkinRetryDelays))
+-		if !sleepCtx(ctx, delay) || !s.cfg.Pool.TaskCurrent(a) {
++		if !sleepCtx(ctx, delay) || !current() {
+ 			return err
+ 		}
+ 		err = s.cfg.Upstream.DailyCheckinIfCurrent(a, current)
+@@ -497,25 +505,22 @@ func (s *Scheduler) CheckinAll() ([]CheckinOutcome, error) {
+ 
+ // Only the owner of the refresh updates a streak. A single shared response
+ // otherwise counts once per waiting chat, check-in and keepalive.
+-func (s *Scheduler) noteAuthFailure(a *auth.Auth, err error, refresh bool, current func() bool, scope pool.ReplyScope) bool {
++func (s *Scheduler) noteAuthFailure(a *auth.Auth, err error, refresh bool, current func() bool, scope pool.ReplyScope) {
+ 	var ue *upstream.Error
+-	if !errors.As(err, &ue) || !upstream.IsAuthFailure(ue.Kind) {
+-		return false
+-	}
+-	if upstream.SharedRefreshFailure(err) {
+-		return true
++	if !errors.As(err, &ue) || !upstream.IsAuthFailure(ue.Kind) || upstream.SharedRefreshFailure(err) {
++		return
+ 	}
+ 	reason := upstream.AuthFailureReason(ue.Kind)
+ 	if ue.Kind == upstream.ErrAccountRestricted {
+ 		// 账号策略覆盖同一归属的凭据轮换或设置更新，但不能跨企业、跨版本回写。
+ 		s.cfg.Pool.Disable(a.UID, reason, scope)
+-		return true
++		return
+ 	}
+ 	if upstream.ImmediateAuthFailure(ue.Kind, refresh) {
+ 		s.cfg.Pool.DisableFor(a, reason, current)
+-		return true
++		return
+ 	}
+-	return s.cfg.Pool.NoteAuthFailureFor(a, reason, current)
++	s.cfg.Pool.NoteAuthFailureFor(a, reason, current)
+ }
+ 
+ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+@@ -587,10 +592,10 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			continue
+ 		}
+ 		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
+-		if a.NeedsRefresh(checkinRefreshSkew) {
++		if before := a.RefreshSnapshot(); before.NeedsRefresh(checkinRefreshSkew) {
+ 			current := a.AccessUnchanged()
+ 			scope := pool.ScopeOf(a)
+-			if err := s.cfg.Upstream.RefreshTokenWithFallback(a, s.cfg.Pool.NoteRefreshSuccessFor); err != nil {
++			if err := s.cfg.Upstream.RefreshTokenIfCurrent(a, before, s.cfg.Pool.NoteRefreshSuccessFor); err != nil {
+ 				if _, waiting := upstream.RefreshBackoff(err); waiting {
+ 					oc.Status, oc.Detail = CheckinSkipped, "waiting before retrying token refresh"
+ 					skipN++
+@@ -603,9 +608,8 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 				}
+ 				log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
+ 				// 临时刷新失败且访问令牌仍有效时保留原签到行为。明确拒绝和暂停立即停止。
+-				var ue *upstream.Error
+-				if s.noteAuthFailure(a, err, true, current, scope) || a.NeedsRefresh(0) || !current() ||
+-					(errors.As(err, &ue) && (ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrAuthGateway || ue.Kind == upstream.ErrAuthRealm)) {
++				s.noteAuthFailure(a, err, true, current, scope)
++				if taskRefused(err) || a.NeedsRefresh(0) || !current() {
+ 					oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
+ 					failCheckinN++
+ 					out = append(out, oc)
+@@ -617,21 +621,29 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			skipChanged(oc)
+ 			continue
+ 		}
+-		// 普通签到错误（含"今天已签到"）也继续查余额。认证失败则停止同一轮的后续请求。
+-		// 瞬时失败（HTTP 5xx / 10001）先在原地退避重试，避免错过当天签到。
++		// 状态查询、签到和余额读取绑定同一会话。重试不能跨越凭据轮换。
+ 		current := a.AccessUnchanged()
+ 		scope := pool.ScopeOf(a)
+-		if err := s.dailyCheckinWithRetry(ctx, a, logfmt.Label(st.UID, st.Nickname)); err != nil {
++		active := func() bool {
++			return ctx.Err() == nil && current() && scope.Matches(a) && s.taskAccessReady(a)
++		}
++		// 旧凭据的失败既不能累计，也不能让面板误报新会话掉线。只有账号级
++		// 限制须按发起请求时的归属继续处理，由池校验适用范围。
++		staleReply := func(err error) bool {
++			var ue *upstream.Error
++			return !active() && !(errors.As(err, &ue) && ue.Kind == upstream.ErrAccountRestricted)
++		}
++		if err := s.dailyCheckinWithRetry(ctx, a, logfmt.Label(st.UID, st.Nickname), active); err != nil {
++			if staleReply(err) {
++				skipChanged(oc)
++				continue
++			}
+ 			if errors.Is(err, upstream.ErrCheckinInactive) {
+ 				oc.Status, oc.Detail = CheckinSkipped, upstream.ErrCheckinInactive.Error()
+ 				skipN++
+ 				out = append(out, oc)
+ 				continue
+ 			}
+-			if err == upstream.ErrCheckinStatus && (!current() || !s.cfg.Pool.TaskCurrent(a)) {
+-				skipChanged(oc)
+-				continue
+-			}
+ 			if upstream.IsAlreadyCheckin(err) {
+ 				// "今天已签到"是幂等成功，不是错误：不填 detail，免得回执里
+ 				// 出现一整段 400 报文、被误读成签到失败。
+@@ -640,9 +652,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 				oc.Status = CheckinFail
+ 				oc.Detail = err.Error()
+ 				log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+-				var ue *upstream.Error
+-				if errors.Is(err, upstream.ErrCheckinStatus) ||
+-					errors.As(err, &ue) && (upstream.StopAuthDispatch(ue.Kind) || ue.Kind == upstream.ErrSoftRate || ue.Status == 429) {
++				if stopCheckin(err) {
+ 					s.noteAuthFailure(a, err, false, current, scope)
+ 					failCheckinN++
+ 					out = append(out, oc)
+@@ -655,12 +665,10 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 		// 分桶查余额：快过期窗口内的积分单独标记，pool 优先消耗（issue:积分过期）。
+ 		// ExpiringSoonWindow<=0 时退化为纯总量（与引入前一致）。
+ 		balance, ok := s.cfg.Pool.BeginBalanceFor(a)
+-		if !ok {
++		if !ok || !active() {
+ 			skipChanged(oc)
+ 			continue
+ 		}
+-		current = a.AccessUnchanged()
+-		scope = pool.ScopeOf(a)
+ 		remain, buckets, err := s.cfg.Upstream.UserResourceDetailed(a, s.cfg.ExpiringSoonWindow)
+ 		switch {
+ 		case errors.Is(err, upstream.ErrUnlimitedEnterprise):
+@@ -670,10 +678,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 				continue
+ 			}
+ 		case err != nil:
+-			// 余额接口在凭据变化时会提前终止后续明细查询。此时无需上报账单故障，
+-			// 但真实的上游错误仍须按原计费归属处理，尤其是账号限制回执。
+-			var ue *upstream.Error
+-			if !errors.As(err, &ue) && (!current() || !s.cfg.Pool.TaskCurrent(a)) {
++			if staleReply(err) {
+ 				skipChanged(oc)
+ 				continue
+ 			}
+@@ -715,6 +720,36 @@ func joinDetail(existing, add string) string {
+ 	return existing + "; " + add
+ }
+ 
++// taskAccessReady 用于不执行续期的步骤。未知时间沿用旧账号语义，
++// 已明确过期或自动停用的凭据不能再发往活动接口。
++func (s *Scheduler) taskAccessReady(a *auth.Auth) bool {
++	if a == nil || a.SkipTasks || a.AccessTokenValue() == "" || !s.cfg.Pool.TaskCurrent(a) {
++		return false
++	}
++	exp := a.RefreshTiming().ExpiresAt
++	return exp <= 0 || exp > time.Now().Unix()
++}
++
++// 一次活动跨多个 HTTP 调用。任一步被拒绝、取消、重登、停用或到期后，
++// 原流程不能再往下走。这里的错误只暂停活动，不累计通用登录失败。
++func (s *Scheduler) activityGuard(ctx context.Context, a *auth.Auth) func(error) bool {
++	unchanged, scope, day := a.AccessUnchanged(), pool.ScopeOf(a), travelDay(time.Now())
++	stopped := time.Now().Before(s.activityWait[scope])
++	return func(err error) bool {
++		if err != nil {
++			var ue *upstream.Error
++			if !errors.As(err, &ue) || ue.Status >= 500 || taskRefused(err) {
++				stopped = true
++			}
++			if ue != nil && (ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0) {
++				s.activityWait[scope] = time.Now().Add(max(5*time.Minute, ue.RetryAfter))
++			}
++		}
++		return !stopped && ctx.Err() == nil && unchanged() && scope.Matches(a) &&
++			day == travelDay(time.Now()) && s.taskAccessReady(a)
++	}
++}
++
+ // RunActivityNow 立即对池内所有可用账号执行对话活跃上报。
+ // 禁用账号跳过；无 AccessToken 的跳过；账号间限速 activityAccountDelay。
+ // CN 与 global 账号**都上报**（PR #45 实测国际版 /v2/report 可用）；单账号失败
+@@ -729,6 +764,15 @@ func (s *Scheduler) RunActivityNow() {
+ 
+ // runActivity 活跃上报遍历，随 ctx 取消立即退出。
+ func (s *Scheduler) runActivity(ctx context.Context) {
++	if !s.activityMu.TryLock() {
++		return
++	}
++	defer s.activityMu.Unlock()
++	for scope, until := range s.activityWait {
++		if !time.Now().Before(until) {
++			delete(s.activityWait, scope)
++		}
++	}
+ 	count := s.cfg.ActivityReportCount
+ 	first := true
+ 	for _, st := range s.cfg.Pool.List() {
+@@ -736,11 +780,12 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 			continue
+ 		}
+ 		a := s.cfg.Pool.AuthByUID(st.UID)
+-		if a == nil || a.AccessTokenValue() == "" {
++		if !s.taskAccessReady(a) {
+ 			continue
+ 		}
+-		if a.SkipTasks {
+-			continue // 账号级「只转发、不跑任务」（issue #437）
++		active := s.activityGuard(ctx, a)
++		if !active(nil) {
++			continue
+ 		}
+ 		// global 账号同样上报（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上 code=0 OK，
+ 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切。
+@@ -755,11 +800,12 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
+ 		ok := 0
+ 		for i := 1; i <= count; i++ {
+-			if !s.cfg.Pool.TaskCurrent(a) {
++			if !active(nil) {
+ 				break
+ 			}
+ 			rid := fmt.Sprintf("%s-r%d", cid, i)
+ 			if err := s.cfg.Upstream.ReportChatActivity(a, cid, rid); err != nil {
++				active(err)
+ 				log.Printf("activity %s: report %d/%d: %v", logfmt.Label(a.UID, a.Nickname), i, count, err)
+ 				break // 本号上报失败：不再续发，streak 自检无意义
+ 			}
+@@ -772,24 +818,24 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 				}
+ 			}
+ 		}
+-		if ok < count || !s.cfg.Pool.TaskCurrent(a) {
++		if ok < count || !active(nil) || s.readActivityStreak(a, active) {
+ 			continue // 上报未完成，跳过本账号后续任务
+ 		}
+-		s.checkActivityStreak(a) // N 条全发满 → 回读 streak 自检（只留结论行）
+-		s.claimGrowthRewards(a)  // 连登奖励 + 抽奖：点亮连登后按天领取（finally 语义：失败不拖累上报）
++		s.runGrowthRewards(a, active)
+ 	}
+ }
+ 
+-// checkActivityStreak 上报成功后回读连登天数（只读 oracle，发现静默失败）。
++// readActivityStreak 上报成功后回读连登天数。无法确认结果时停止后续操作。
+ // 背景：REPORT-active-map.md §2 实测「上报 200 但静默丢弃」（缺 userId 时 progress 不动），
+ // 上报 200 ≠ streak 计分——需要回读验证闭环。
+ // 异常检测口径：days==0 → warn（report OK but streak.days=0 (silent drop?)）；
+-// GET 失败 → warn 但不影响主流程（上报本身已成功，按天幂等，不做重试）。
++// GET 失败 → warn，不做重试。
+ // 日志每号一行、一眼可 grep：`activity %s: streak days=%d`（成功也打，方便对账）。
+ // 返回 true 表示「上报 OK 但 streak 可疑」（days==0 或回读失败），供测试断言。
+-func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
++func (s *Scheduler) readActivityStreak(a *auth.Auth, active func(error) bool) bool {
+ 	days, err := s.cfg.Upstream.GrowthStreak(a)
+ 	if err != nil {
++		active(err)
+ 		log.Printf("WARN: activity %s: streak check failed (report OK): %v", logfmt.Label(a.UID, a.Nickname), err)
+ 		return true
+ 	}
+@@ -801,7 +847,7 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
+ 	return false
+ }
+ 
+-// claimGrowthRewards 领取连登奖励（里程碑兑换）+ 执行连登抽奖。
++// runGrowthRewards 领取连登奖励（里程碑兑换）+ 执行连登抽奖。
+ // 在 runActivity 上报成功 + streak 自检之后调用：连登达标（days>=某档）才能领奖，
+ // 领奖送的 chances 才是抽奖次数来源，故先领奖后抽奖。
+ //
+@@ -819,8 +865,8 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
+ //     无卡/无漏签不写。
+ //
+ // 日志每号一行可 grep：`activity %s: redeem tier=%s ...` / `activity %s: lottery ...`。
+-func (s *Scheduler) claimGrowthRewards(a *auth.Auth) {
+-	if a == nil || a.AccessTokenValue() == "" {
++func (s *Scheduler) runGrowthRewards(a *auth.Auth, active func(error) bool) {
++	if !active(nil) {
+ 		return
+ 	}
+ 	// global 门控：连登奖励/抽奖链只服务 CN。国际版 /activity/growth/* 端点虽同构存在
+@@ -836,20 +882,30 @@ func (s *Scheduler) claimGrowthRewards(a *auth.Auth) {
+ 	}
+ 	// 0. 礼包/补偿领取（panel 连登管家口径）：每号一次 / 有则领的幂等写，
+ 	// 业务错误静默跳过（不刷 WARN），先于 redeem——到账积分不依赖连登状态。
+-	s.claimGrowthBonus(a)
++	if !s.claimGrowthBonus(a, active) {
++		return
++	}
+ 	state, err := s.cfg.Upstream.GrowthRewardState(a)
+ 	if err != nil {
++		active(err)
+ 		log.Printf("WARN: activity %s: reward-state: %v", logfmt.Label(a.UID, a.Nickname), err)
+ 		return
+ 	}
+ 	// 0.5 补签保连登（panel makeupYesterday 口径）：昨日漏签（heatmap score==0）且
+ 	// 有补签卡 → 补昨日。放在 reward-state 之后：若补签把 streak 恢复到新档位，
+ 	// 重读 state 让本日 redeem 直接吃到恢复后的天数（补签是保 7d/14d/28d 里程碑的关键）。
+-	if s.makeupYesterday(a) {
+-		if st2, err2 := s.cfg.Upstream.GrowthRewardState(a); err2 == nil {
+-			state = st2 // 补签成功 → 用恢复后的天数挑档
++	if !active(nil) {
++		return
++	}
++	if s.makeupYesterday(a, active) {
++		state, err = s.cfg.Upstream.GrowthRewardState(a)
++		if !active(err) || err != nil {
++			return
+ 		}
+ 	}
++	if !active(nil) {
++		return
++	}
+ 	days := state.Days()
+ 	tier := growthEligibleTier(days, &state.Redemption)
+ 	if tier == "" {
+@@ -869,7 +925,9 @@ func (s *Scheduler) claimGrowthRewards(a *auth.Auth) {
+ 	// 标记当日已处理（无论 redeem 是否成功都记一次：领取类各状态当日不再重试，
+ 	// 避免对上游重复写；成功→无需再领，失败→当日不轰炸，次日自然日重置/上游幂等兜底）。
+ 	s.markRewardClaimed(a.UID)
+-	s.claimGrowthLottery(a)
++	if active(err) && err == nil {
++		s.claimGrowthLottery(a, active)
++	}
+ }
+ 
+ // growthEligibleTier 按当前连登天数挑选「尚未领取且达标」的最高档位。
+@@ -892,13 +950,19 @@ func growthEligibleTier(days int, rs *upstream.GrowthRedemptionStatus) string {
+ // 两者都是幂等写：礼包每号一次（已领业务错误静默）、补偿有则领（无则业务错误静默）。
+ // 只在成功到账时打日志（每号一生一次的事件，不值得每日刷行）；失败静默——
+ // 业务错误是常态（绝大多数号早已领过），无法与真错误可靠区分，不刷 WARN。
+-func (s *Scheduler) claimGrowthBonus(a *auth.Auth) {
+-	if credit, err := s.cfg.Upstream.ClaimGift(a); err == nil && credit > 0 {
++func (s *Scheduler) claimGrowthBonus(a *auth.Auth, active func(error) bool) bool {
++	credit, err := s.cfg.Upstream.ClaimGift(a)
++	if !active(err) {
++		return false
++	}
++	if err == nil && credit > 0 {
+ 		log.Printf("activity %s: gift ok (+%d credit)", logfmt.Label(a.UID, a.Nickname), credit)
+ 	}
+-	if credit, err := s.cfg.Upstream.ClaimCompensation(a); err == nil && credit > 0 {
++	credit, err = s.cfg.Upstream.ClaimCompensation(a)
++	if err == nil && credit > 0 {
+ 		log.Printf("activity %s: compensation ok (+%d credit)", logfmt.Label(a.UID, a.Nickname), credit)
+ 	}
++	return active(err)
+ }
+ 
+ // makeupYesterday 昨日漏签且有补签卡时自动补签（保住连登连续天数，panel 口径）。
+@@ -907,9 +971,9 @@ func (s *Scheduler) claimGrowthBonus(a *auth.Auth) {
+ // → POST makeup-cards/use {"target_date":昨日}。
+ // 无卡 / 无漏签 / 无该日格 / 查询失败均静默返回 false（不影响主流程）；
+ // 补签成功打一行日志并返回 true（调用方重读 streak 天数挑档）。
+-func (s *Scheduler) makeupYesterday(a *auth.Auth) bool {
++func (s *Scheduler) makeupYesterday(a *auth.Auth, active func(error) bool) bool {
+ 	cells, err := s.cfg.Upstream.GrowthHeatmap(a)
+-	if err != nil {
++	if !active(err) || err != nil {
+ 		return false // 只读判据失败：静默（每日重试，无写风险）
+ 	}
+ 	yesterday := upstream.GrowthYesterdayDate(time.Now())
+@@ -919,31 +983,38 @@ func (s *Scheduler) makeupYesterday(a *auth.Auth) bool {
+ 	}
+ 	// 有漏签 → 查补签卡余额（streak 端点同一响应体）。
+ 	st, err := s.cfg.Upstream.GrowthStreakWithCards(a)
+-	if err != nil || st.MakeupCards.Balance <= 0 {
++	if !active(err) || err != nil || st.MakeupCards.Balance <= 0 {
+ 		return false // 无卡或查询失败：静默（次日再判）
+ 	}
+-	if err := s.cfg.Upstream.UseMakeupCard(a, yesterday); err != nil {
++	err = s.cfg.Upstream.UseMakeupCard(a, yesterday)
++	if err != nil {
++		active(err)
+ 		log.Printf("activity %s: makeup %s: %v", logfmt.Label(a.UID, a.Nickname), yesterday, err)
+ 		return false
+ 	}
+ 	log.Printf("activity %s: makeup ok %s (+streak kept)", logfmt.Label(a.UID, a.Nickname), yesterday)
+-	return true
++	return active(nil)
+ }
+ 
+ // claimGrowthLottery 消耗连登奖励赠与的抽奖次数。仅抽 balance>0 的次数；无次数跳过
+ // （400 insufficient 正常态静默）；抽奖未开启（400 lottery disabled）静默。
+ // client_token 每次 draw 必须新键（security-relevant，见 upstream.GrowthLotteryDraw）。
+-func (s *Scheduler) claimGrowthLottery(a *auth.Auth) {
++func (s *Scheduler) claimGrowthLottery(a *auth.Auth, active func(error) bool) {
+ 	chances, err := s.cfg.Upstream.GrowthLotteryChances(a)
+ 	if err != nil {
++		active(err)
+ 		log.Printf("WARN: activity %s: lottery-chances: %v", logfmt.Label(a.UID, a.Nickname), err)
+ 		return
+ 	}
++	if !active(nil) {
++		return
++	}
+ 	if chances <= 0 {
+ 		log.Printf("activity %s: lottery skip (no chances)", logfmt.Label(a.UID, a.Nickname))
+ 		return
+ 	}
+ 	res, err := s.cfg.Upstream.GrowthLotteryDraw(a, "") // 每次自动新 client_token
++	active(err)
+ 	switch {
+ 	case err == nil:
+ 		log.Printf("activity %s: lottery drawn prize=%s (%s)", logfmt.Label(a.UID, a.Nickname), res.PrizeName, res.PrizeType)
+@@ -1058,8 +1129,11 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
+ 			skipped++
+ 			continue
+ 		}
+-		// 按需刷新：临近到期 / 到期未知且久未刷 / 久未轮换（见 keepaliveRefreshDue）。
+-		if !keepaliveRefreshDue(a, time.Now()) {
++		// 判断到期和提交使用同一份凭据。排队期间别的任务可能已续期。
++		current := a.AccessUnchanged()
++		before := a.RefreshSnapshot()
++		before.FilePath = a.FilePath // 旧账号可能只有文件时间可供判断
++		if !keepaliveRefreshDue(before, time.Now()) {
+ 			skipped++
+ 			continue
+ 		}
+@@ -1070,14 +1144,13 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
+ 			return
+ 		}
+ 		first = false
+-		if !s.cfg.Pool.TaskCurrent(a) {
++		if !current() || !s.cfg.Pool.TaskCurrent(a) {
+ 			skipped++
+ 			continue
+ 		}
+ 		checked++
+-		current := a.AccessUnchanged()
+ 		scope := pool.ScopeOf(a)
+-		if err := s.cfg.Upstream.RefreshTokenWithFallback(a, s.cfg.Pool.NoteRefreshSuccessFor); err != nil {
++		if err := s.cfg.Upstream.RefreshTokenIfCurrent(a, before, s.cfg.Pool.NoteRefreshSuccessFor); err != nil {
+ 			if _, waiting := upstream.RefreshBackoff(err); waiting {
+ 				skipped++
+ 				continue
+diff --git a/internal/scheduler/scheduler_test.go b/internal/scheduler/scheduler_test.go
+index 170c9cfd4bd96d18d8981ec426c4ec02e4e76255..0d0456b023009ad4989cd7540a6a26729d82364d 100644
+--- a/internal/scheduler/scheduler_test.go
++++ b/internal/scheduler/scheduler_test.go
+@@ -407,11 +407,12 @@ func TestCheckinErrorDoesNotCrash(t *testing.T) {
+ // checkinStub 配置化的签到上游：可控制签到响应（ok/already/fail）、刷新是否失败、
+ // 余额返回值。各分支命中后 atomic 计数，便于并发安全断言。
+ type checkinStub struct {
+-	checkinBody    string // /daily-checkin 返回的完整 body（含 code/msg）
+-	checkinStatus  int    // /daily-checkin HTTP 状态码（0=200）
+-	refreshFail    bool   // /token/refresh 是否失败（返回 12153 session dead）
+-	refreshCalls   atomic.Int32
+-	resourceRemain int64
++	checkinBody        string // /daily-checkin 返回的完整 body（含 code/msg）
++	checkinStatus      int    // /daily-checkin HTTP 状态码（0=200）
++	refreshFail        bool   // /token/refresh 是否失败（返回 12153 session dead）
++	refreshUnavailable bool   // 临时网关故障，不含认证或等待信号
++	refreshCalls       atomic.Int32
++	resourceRemain     int64
+ }
+ 
+ func (s *checkinStub) server() *httptest.Server {
+@@ -430,6 +431,10 @@ func (s *checkinStub) server() *httptest.Server {
+ 				jsonI64(s.resourceRemain) + `,"CycleCapacityUsed":0}]}}}}`))
+ 		case strings.HasSuffix(r.URL.Path, "/token/refresh"):
+ 			s.refreshCalls.Add(1)
++			if s.refreshUnavailable {
++				w.WriteHeader(http.StatusBadGateway)
++				return
++			}
+ 			if s.refreshFail {
+ 				w.WriteHeader(401)
+ 				w.Write([]byte(`{"code":12153,"msg":"Offline user session not found"}`))
+@@ -508,9 +513,8 @@ func TestCheckinAllFail(t *testing.T) {
+ 	}
+ }
+ 
+-// TestCheckinRetryTransient10001 issue #256：上游 500 + code 10001"签到失败，
+-// 请稍后重试"属于短时限流，退避重试后成功，不应直接记 fail 等下一轮定时。
+-func TestCheckinRetryTransient10001(t *testing.T) {
++// 仅无等待或拒绝信号的服务故障可以重新查询状态，10001 另测。
++func TestCheckinRetryTransientGateway(t *testing.T) {
+ 	var calls atomic.Int32
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		switch {
+@@ -518,8 +522,7 @@ func TestCheckinRetryTransient10001(t *testing.T) {
+ 			w.Write([]byte(openCheckinActivity))
+ 		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+ 			if calls.Add(1) < 3 {
+-				w.WriteHeader(500)
+-				w.Write([]byte(`{"code":10001,"msg":"签到失败，请稍后重试","requestId":"x"}`))
++				w.WriteHeader(http.StatusBadGateway)
+ 				return
+ 			}
+ 			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
+@@ -545,7 +548,7 @@ func TestCheckinRetryTransient10001(t *testing.T) {
+ 		t.Fatalf("err=%v", err)
+ 	}
+ 	if got := calls.Load(); got != 3 {
+-		t.Errorf("daily-checkin calls=%d want 3（前两次 10001 退避重试）", got)
++		t.Errorf("daily-checkin calls=%d want 3（前两次 502 退避重试）", got)
+ 	}
+ 	if out[0].Status != CheckinOK {
+ 		t.Errorf("status=%q want ok（重试后成功）", out[0].Status)
+@@ -618,7 +621,7 @@ func TestCheckinRetryableClassification(t *testing.T) {
+ 		err  error
+ 		want bool
+ 	}{
+-		{"http500", &upstream.Error{Kind: upstream.ErrServer, Status: 500, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, true},
++		{"http500", &upstream.Error{Kind: upstream.ErrServer, Status: 500, Code: "10001"}, false},
+ 		{"http502-empty", &upstream.Error{Kind: upstream.ErrServer, Status: 502, Msg: ``}, true},
+ 		{"code10001", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10001,"msg":"签到失败，请稍后重试"}`}, false},
+ 		{"code10000", &upstream.Error{Kind: upstream.ErrClient, Status: 400, Msg: `{"code":10000,"msg":"参数错误"}`}, false},
+@@ -701,15 +704,15 @@ func TestCheckinAllRefreshBeforeExpiry(t *testing.T) {
+ // TestCheckinAllRefreshFlakyContinues 刷新抖动失败但 token 未真过期 → 继续签到（不阻断）。
+ func TestCheckinAllRefreshFlakyContinues(t *testing.T) {
+ 	stub := &checkinStub{
+-		checkinBody:    `{"code":0,"msg":"ok","data":{}}`,
+-		refreshFail:    true,
+-		resourceRemain: 100,
++		checkinBody:        `{"code":0,"msg":"ok","data":{}}`,
++		refreshUnavailable: true,
++		resourceRemain:     100,
+ 	}
+ 	srv := stub.server()
+ 	defer srv.Close()
+ 	p := pool.New("")
+ 	// token 5 分钟后过期（在窗口内 → 尝试刷新），但 NeedsRefresh(0) 仍 false（未真过期）。
+-	// 刷新返回 12153 但不是真 session dead 的终态——token 仍有效，继续签到。
++	// 502 不包含认证失败或等待要求，原令牌仍有效，继续签到。
+ 	a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt",
+ 		ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}
+ 	p.Add(a)
+diff --git a/internal/scheduler/school.go b/internal/scheduler/school.go
+index bb6db9f3531e424d08b6e292eada4bd43046f689..83c0d4beddde8d01f5ef6b7a5ae9c68fc825c8b1 100644
+--- a/internal/scheduler/school.go
++++ b/internal/scheduler/school.go
+@@ -109,9 +109,8 @@ func runScriptContext(ctx context.Context, name, root string, commands [][]strin
+ // 两个脚本的 load_auth 都接受 `workbuddy*.json` 文件名，因此过滤逻辑只存在于
+ // 一处，也不需要改脚本本身。
+ //
+-// 取号池**全量**（含冷却 / 自动禁用）而不是 healthy 子集：脚本此前的覆盖范围是
+-// 「auths 目录里的每个账号」，换实现不能顺手把冷却中的号排除掉 —— 那会让
+-// 「不参与任务」这个开关悄悄改变其它语义。
++// 保留普通调度冷却及手动摘除的既有语义。自动禁用、已到期和安全暂停
++// 不交给脚本，避免后台继续使用已被拒绝的会话。
+ //
+ // Pool 为空（仅测试构造）时返回 nil，调用方保持原来的 ALL 行为。
+ func (s *Scheduler) taskAccountFiles() []string {
+@@ -122,7 +121,7 @@ func (s *Scheduler) taskAccountFiles() []string {
+ 	for _, st := range s.cfg.Pool.List() {
+ 		a := s.cfg.Pool.AuthByUID(st.UID)
+ 		// 两个脚本只接入国内版接口，传参时即按凭据归属隔离。
+-		if a == nil || a.SkipTasks || !a.RealmAllowed() || a.NativeRealm() != "cn" {
++		if !s.taskAccessReady(a) || a.NativeRealm() != "cn" {
+ 			continue
+ 		}
+ 		name := strings.TrimSpace(a.FilePath)
+diff --git a/internal/scheduler/task_session_guard_test.go b/internal/scheduler/task_session_guard_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdd616801669903468246d01d6909f245181011c
+--- /dev/null
++++ b/internal/scheduler/task_session_guard_test.go
+@@ -0,0 +1,269 @@
++package scheduler
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/upstream"
++)
++
++// Existing unit tests invoke the individual operations without a dispatch context.
++func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
++	return s.readActivityStreak(a, s.activityGuard(context.Background(), a))
++}
++
++func (s *Scheduler) claimGrowthRewards(a *auth.Auth) {
++	s.runGrowthRewards(a, s.activityGuard(context.Background(), a))
++}
++
++// 在 sleepCtx 开始等待的时刻模拟面板完成了第二个账号的续期。
++type renewDuringGap struct {
++	context.Context
++	once  sync.Once
++	renew func()
++}
++
++func (c *renewDuringGap) Done() <-chan struct{} {
++	c.once.Do(c.renew)
++	return c.Context.Done()
++}
++
++func TestQueuedKeepaliveDoesNotRefreshNewGeneration(t *testing.T) {
++	srv, calls := newRefreshRecorder(t, http.StatusOK, `{"code":0,"data":{"accessToken":"firstRenewed","refreshToken":"firstNext","expiresIn":3600}}`)
++	a := &auth.Auth{UID: "a", AccessToken: "old-a", RefreshToken: "rt-a", ExpiresAt: 1}
++	b := &auth.Auth{UID: "b", AccessToken: "old-b", RefreshToken: "rt-b", ExpiresAt: 1}
++	s := newKeepaliveScheduler(t, srv, a, b)
++	ctx := &renewDuringGap{Context: context.Background(), renew: func() {
++		b.Lock()
++		defer b.Unlock()
++		b.AccessToken, b.RefreshToken = "fresh-b", "rt-new-b"
++		b.RefreshSucceededAt = time.Now().Unix()
++		b.ExpiresAt = b.RefreshSucceededAt + 3600
++	}}
++	s.runKeepalive(ctx)
++	if calls.Load() != 1 || b.AccessTokenValue() != "fresh-b" {
++		t.Fatalf("queued renewal repeated: calls=%d", calls.Load())
++	}
++}
++
++// A confirmation threshold controls disabling an account, not permission to
++// continue submitting scheduled requests with a rejected session.
++func TestScheduledRefreshRejectionStopsCheckin(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		status   int
++		body     string
++		failures int
++	}{
++		{"rejected", 401, `{"code":401,"message":"unauthorized"}`, 1},
++		{"session", 401, `{"code":12153,"msg":"Offline user session not found"}`, 1},
++		{"forbidden", 403, `{"code":403,"msg":"forbidden"}`, 0},
++		{"gateway", 401, "<html>APISIX Bad Gateway</html>", 0},
++		{"wait", 503, `{"msg":"wait"}`, 0},
++		{"no-retry", 503, `{"code":503,"retry_policy":{"retry":false}}`, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var calls atomic.Int32
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++					if tc.name == "wait" {
++						w.Header().Set("Retry-After", "120")
++					}
++					w.WriteHeader(tc.status)
++					fmt.Fprint(w, tc.body)
++					return
++				}
++				fmt.Fprint(w, openCheckinActivity)
++			}))
++			defer srv.Close()
++			a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: time.Now().Add(5 * time.Minute).Unix()}
++			s := newKeepaliveScheduler(t, srv, a)
++			out, err := s.CheckinAll()
++			if err != nil || len(out) != 1 || out[0].Status != CheckinFail || calls.Load() != 1 {
++				t.Fatalf("after refresh refusal: calls=%d out=%+v err=%v", calls.Load(), out, err)
++			}
++			st, _ := s.cfg.Pool.Status(a.UID)
++			if st.Disabled || int(st.AuthFailures) != tc.failures {
++				t.Fatalf("status=%+v", st)
++			}
++		})
++	}
++}
++
++func TestCheckinDoesNotRetryAfterRejectionOrRotation(t *testing.T) {
++	old := checkinRetryDelays
++	checkinRetryDelays = []time.Duration{time.Millisecond}
++	t.Cleanup(func() { checkinRetryDelays = old })
++	for _, tc := range []struct {
++		name   string
++		status int
++		body   string
++	}{
++		{"forbidden", 403, `{"code":403}`},
++		{"wait", 503, `{"code":503}`},
++		{"no-retry", 500, `{"code":500,"retry_policy":{"retry":false}}`},
++		{"payment", 402, `{"code":402}`},
++		{"soft", 500, `{"code":10001}`},
++		{"session", 500, `{"code":12153}`},
++		{"rotation", 502, `{"code":502}`},
++		{"rt-rotation", 401, `{"code":12153}`},
++		{"balance-rotation", 401, `{"code":12153}`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 9999999999}
++			var calls atomic.Int32
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				if strings.HasSuffix(r.URL.Path, "/checkin-activity-status") {
++					fmt.Fprint(w, openCheckinActivity)
++					return
++				}
++				if tc.name == "rotation" {
++					a.Lock()
++					a.AccessToken = "new"
++					a.Unlock()
++				}
++				if tc.name == "balance-rotation" && strings.HasSuffix(r.URL.Path, "/daily-checkin") {
++					fmt.Fprint(w, `{"code":0,"data":{}}`)
++					return
++				}
++				if tc.name == "rt-rotation" || tc.name == "balance-rotation" {
++					a.Lock()
++					a.RefreshToken = "new-rt"
++					a.Unlock()
++				}
++				if tc.name == "wait" {
++					w.Header().Set("Retry-After", "300")
++				}
++				w.WriteHeader(tc.status)
++				fmt.Fprint(w, tc.body)
++			}))
++			defer srv.Close()
++			s := newKeepaliveScheduler(t, srv, a)
++			out, err := s.CheckinAll()
++			want := int32(2)
++			if tc.name == "balance-rotation" {
++				want++
++			}
++			if err != nil || len(out) != 1 || calls.Load() != want {
++				t.Fatalf("calls=%d out=%+v err=%v", calls.Load(), out, err)
++			}
++			if tc.name == "wait" || tc.name == "no-retry" || tc.name == "payment" {
++				_, err = s.CheckinAll()
++				if err != nil || calls.Load() != 2 {
++					t.Fatalf("ignored active wait: calls=%d err=%v", calls.Load(), err)
++				}
++			}
++			if strings.HasSuffix(tc.name, "rotation") && out[0].Status != CheckinSkipped {
++				t.Fatalf("stale reply recorded: %+v", out)
++			}
++			st, _ := s.cfg.Pool.Status(a.UID)
++			if st.Disabled || st.AuthFailures != 0 {
++				t.Fatalf("misclassified rejection: %+v", st)
++			}
++		})
++	}
++}
++
++func TestScriptAndActivitySkipExpiredOrDisabledSessions(t *testing.T) {
++	var calls atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		w.WriteHeader(401)
++	}))
++	defer srv.Close()
++	disabled, _ := writeAuthFile(t, "revoked", 9999999999, time.Now())
++	expired, _ := writeAuthFile(t, "expired", 1, time.Now())
++	s := newKeepaliveScheduler(t, srv, disabled, expired)
++	s.cfg.Pool.Disable(disabled.UID, upstream.AuthFailureReason(upstream.ErrTokenRevoked))
++	if files := s.taskAccountFiles(); len(files) != 0 {
++		t.Errorf("scheduled invalid files: %v", files)
++	}
++	s.runActivity(context.Background())
++	if calls.Load() != 0 {
++		t.Fatalf("activity used expired session %d times", calls.Load())
++	}
++}
++
++func TestActivityStopsOnUnconfirmedStatusOrSessionChange(t *testing.T) {
++	for _, tc := range []string{"expired", "rotated", "disabled", "canceled", "rate-limit", "unknown", "gift-refused", "gift-no-retry", "redeem-refused", "concurrent"} {
++		t.Run(tc, func(t *testing.T) {
++			a := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: 9999999999}
++			var s *Scheduler
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			var refused, after atomic.Bool
++			base := newBonusChainStub().handler()
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if refused.Load() {
++					after.Store(true)
++					w.WriteHeader(403)
++					return
++				}
++				if r.URL.Path == "/activity/growth/streak" {
++					switch tc {
++					case "expired":
++						a.Lock()
++						a.ExpiresAt = 1
++						a.Unlock()
++					case "rotated":
++						a.Lock()
++						a.AccessToken = "new"
++						a.Unlock()
++					case "disabled":
++						s.cfg.Pool.Disable(a.UID, "token revoked")
++					case "canceled":
++						cancel()
++					case "concurrent":
++						refused.Store(true)
++						s.runActivity(ctx)
++						cancel()
++					case "rate-limit":
++						refused.Store(true)
++						w.Header().Set("Retry-After", "120")
++						w.WriteHeader(429)
++						return
++					case "unknown":
++						refused.Store(true)
++						w.WriteHeader(502)
++						return
++					default:
++						base.ServeHTTP(w, r)
++						return
++					}
++					refused.Store(true)
++				}
++				if tc == "gift-no-retry" && strings.HasSuffix(r.URL.Path, "/claim-gift") {
++					refused.Store(true)
++					w.WriteHeader(400)
++					fmt.Fprint(w, `{"code":400,"retry_policy":{"retry":false}}`)
++					return
++				}
++				if (tc == "gift-refused" && strings.HasSuffix(r.URL.Path, "/claim-gift")) || (tc == "redeem-refused" && strings.HasSuffix(r.URL.Path, "/redeem")) {
++					refused.Store(true)
++					w.WriteHeader(401)
++					return
++				}
++				base.ServeHTTP(w, r)
++			}))
++			defer srv.Close()
++			s = newKeepaliveScheduler(t, srv, a)
++			s.runActivity(ctx)
++			if tc == "rate-limit" {
++				s.runActivity(ctx)
++			}
++			if !refused.Load() || after.Load() {
++				t.Fatalf("reached guard=%v sent afterwards=%v", refused.Load(), after.Load())
++			}
++		})
++	}
++}
+diff --git a/internal/server/auth_document_test.go b/internal/server/auth_document_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..18596f3549236679fa04399778dd72272ddac40a
+--- /dev/null
++++ b/internal/server/auth_document_test.go
+@@ -0,0 +1,45 @@
++package server
++
++import (
++	"net/http"
++	"strings"
++	"sync/atomic"
++	"testing"
++)
++
++func TestForbiddenLoginPageStopsDispatchWithoutInvalidatingCredentials(t *testing.T) {
++	for _, api := range []struct{ path, body string }{
++		{policyChat, reserveChatBody},
++		{policySearch, reserveSearchBody},
++		{policyImage, policyImageBody},
++		{policyVideo, policyVideoBody},
++	} {
++		t.Run(api.path, func(t *testing.T) {
++			var calls atomic.Int32
++			client := policyClient(func(*http.Request) *http.Response {
++				calls.Add(1)
++				// A login page can display an expired session message about the
++				// browser, without rejecting the API caller's credential.
++				const page = `<!doctype html><html><title>Sign in</title><form>session expired private-marker</form></html>`
++				resp := policyReply(http.StatusForbidden, page, "")
++				resp.Header.Set("Content-Type", "text/html; charset=utf-8")
++				return resp
++			})
++			a, b := reserveAuth("primary", 0), reserveAuth("other", 0)
++			h := newSearchHandler(client, a, b)
++			h.cfg.Pool.SetCredits(a.UID, 5000)
++			res := postWithReserve(h, api.path, api.body)
++			body := res.Body.String()
++			if calls.Load() != 1 || res.Code != http.StatusServiceUnavailable ||
++				!strings.Contains(body, `"code":"auth_gateway_unavailable"`) || strings.Contains(body, "private-marker") {
++				t.Fatalf("calls=%d status=%d body=%s", calls.Load(), res.Code, body)
++			}
++			for _, uid := range []string{a.UID, b.UID} {
++				st, _ := h.cfg.Pool.Status(uid)
++				if st.Disabled || st.AuthFailures != 0 || st.InFlight != 0 {
++					t.Fatalf("login page changed account state: %+v", st)
++				}
++			}
++		})
++	}
++}
+diff --git a/internal/server/channel_check_test.go b/internal/server/channel_check_test.go
+index 8bdbc89e96d90706902cd52058c0f1ce3b84947d..7ef56a78065f3c668939b5515d0e5a93f9d2e3e7 100644
+--- a/internal/server/channel_check_test.go
++++ b/internal/server/channel_check_test.go
+@@ -13,12 +13,7 @@ import (
+ 	"workbuddy2api/internal/upstream"
+ )
+ 
+-// 渠道校验的处置：**换路径兜底 + 绝不禁用**（2026-10-17 用户报告）。
+-//
+-// 现场：上游对 /v2/chat/completions 新增渠道强校验，被校验到的号在面板上显示
+-// 「已禁用（需重新登录）」—— 用户以为凭证坏了去重扫，扫完还是被禁。实际是凭封套里
+-// 那句历史遗留的 `request illegal` 落进了「账号被封 → 硬禁用」，而账号本身是好的。
+-// 官方客户端走的 /console 端点并未加强校验（报告方实测：换过去就通了）。
++// 渠道拒绝直接返回原始分类，不换接口，也不当作账号失效。
+ 
+ // channelCheckBody 一次渠道校验的封套。业务码拼接构造，避免手抄整串出错。
+ func channelCheckBody() string {
+@@ -40,7 +35,7 @@ func sseResponse(status int, body string) *http.Response {
+ 	}
+ }
+ 
+-func TestChatFallsBackToConsoleOnChannelCheck(t *testing.T) {
++func TestChatChannelCheckStopsAtPrimaryPath(t *testing.T) {
+ 	var paths []string
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+@@ -59,28 +54,15 @@ func TestChatFallsBackToConsoleOnChannelCheck(t *testing.T) {
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+ 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("应经 /console 兜底成功，got code=%d body=%s", rec.Code, rec.Body.String())
++	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "channel_check_rejected") || len(paths) != 1 || paths[0] != "/v2/chat/completions" {
++		t.Fatalf("unexpected retry: status=%d paths=%v", rec.Code, paths)
+ 	}
+-	var sawV2, sawConsole bool
+-	for _, p := range paths {
+-		sawV2 = sawV2 || strings.Contains(p, "/v2/chat/completions")
+-		sawConsole = sawConsole || strings.Contains(p, "/console/chat/completions")
+-	}
+-	if !sawV2 || !sawConsole {
+-		t.Fatalf("应先在 /v2 被拒再换 /console，实际路径=%v", paths)
+-	}
+-	st, _ := p.Status("u1")
+-	if st.Disabled {
+-		t.Error("换路径已经成功，账号不该被禁用")
+-	}
+-	if st.Cooling {
+-		t.Error("换路径已经成功，账号不该被冷却")
++	if st, _ := p.Status("u1"); st.Disabled || st.Cooling {
++		t.Fatal("channel rejection should not impair account availability")
+ 	}
+ }
+ 
+ func TestChatChannelCheckNeverDisables(t *testing.T) {
+-	// 两条路径都被拒时透传本次请求错误，不冷却或禁用整个账号。
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+ 			return sseResponse(400, channelCheckBody()), nil
+@@ -103,11 +85,7 @@ func TestChatChannelCheckNeverDisables(t *testing.T) {
+ 	}
+ }
+ 
+-// issue #245：回退到 /console 拿到的 11102 不得写 (账号,模型) 负缓存。
+-//
+-// 现场：15 个号跑几小时后全部软冷却、所有请求 503。原因是回退路径的 11102 被当成
+-// 「该账号缺这个模型」，写了 6 小时模型级冷却，逐个账号轮过去就把整池打穿。
+-func TestConsoleFallbackModelMissingDoesNotBlockModel(t *testing.T) {
++func TestChannelRejectionDoesNotBlockModel(t *testing.T) {
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+ 			if strings.Contains(r.URL.Path, "/console/chat/completions") {
+@@ -124,8 +102,8 @@ func TestConsoleFallbackModelMissingDoesNotBlockModel(t *testing.T) {
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+ 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+-	if rec.Code == 200 {
+-		t.Fatalf("上游两条路径都失败，不该返回 200：%s", rec.Body.String())
++	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "11128") {
++		t.Fatalf("missing original rejection: %s", rec.Body)
+ 	}
+ 
+ 	st, _ := p.Status("u1")
+@@ -140,11 +118,7 @@ func TestConsoleFallbackModelMissingDoesNotBlockModel(t *testing.T) {
+ 	}
+ }
+ 
+-// 11128 按 system 内容判定：合法系统提示词不该把账号拖下水。
+-//
+-// 同一请求体先被渠道校验拦下（/v2 与 /console 都拒），handler 把 system 文本
+-// 搬进首条 user 后重试成功；账号不冷却、不禁用。
+-func TestChatChannelCheckMovesSystemIntoUserAndRetries(t *testing.T) {
++func TestChatChannelCheckKeepsSystemMessageAndStops(t *testing.T) {
+ 	var bodies []string
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+@@ -166,18 +140,8 @@ func TestChatChannelCheckMovesSystemIntoUserAndRetries(t *testing.T) {
+ 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[`+
+ 			`{"role":"system","content":"PERSONA-SAFE"},`+
+ 			`{"role":"user","content":"hi"}]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("system 文本搬进 user 后应成功，got code=%d body=%s", rec.Code, rec.Body.String())
+-	}
+-	if len(bodies) < 2 {
+-		t.Fatalf("应至少重试一次，实际上游请求 %d 次", len(bodies))
+-	}
+-	last := bodies[len(bodies)-1]
+-	if systemHasPersona([]byte(last)) {
+-		t.Fatalf("重试请求仍是原始 system，未搬迁: %s", last)
+-	}
+-	if !strings.Contains(last, "PERSONA-SAFE") {
+-		t.Fatalf("重试请求丢了 system 文本: %s", last)
++	if rec.Code != 400 || len(bodies) != 1 || !systemHasPersona([]byte(bodies[0])) {
++		t.Fatalf("channel rejection must preserve system message and stop: code=%d requests=%d", rec.Code, len(bodies))
+ 	}
+ 	st, _ := p.Status("u1")
+ 	if st.Cooling || st.Disabled {
+diff --git a/internal/server/channel_request_scope_test.go b/internal/server/channel_request_scope_test.go
+index 15b79d16b8aa40fe8952b6229e2442ce62f99279..7bafb6ea5b886f118b9641ca252d3f69ca6b7215 100644
+--- a/internal/server/channel_request_scope_test.go
++++ b/internal/server/channel_request_scope_test.go
+@@ -32,7 +32,7 @@ func TestChannelRejectionIsRequestScoped(t *testing.T) {
+ 			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "11128") {
+ 				t.Fatalf("must expose original channel rejection: status=%d body=%s", rec.Code, rec.Body.String())
+ 			}
+-			if len(accounts) != 1 || calls > 3 {
++			if len(accounts) != 1 || calls != 1 {
+ 				t.Fatalf("must not rotate the rejected request across accounts: accounts=%v calls=%d", accounts, calls)
+ 			}
+ 			for _, st := range p.List() {
+diff --git a/internal/server/credit_reserve.go b/internal/server/credit_reserve.go
+index 7b624513fec147ddb3a40b775165d31d623f0615..5137931b973d37bc3fcc75bd7e11e5c3229681f8 100644
+--- a/internal/server/credit_reserve.go
++++ b/internal/server/credit_reserve.go
+@@ -20,7 +20,7 @@ import (
+ type creditChecks struct {
+ 	denied                      int
+ 	elapsed                     time.Duration
+-	authErr                     *upstream.Error
++	refusal                     *upstream.Error
+ 	authUID, authNick, authLine string
+ }
+ 
+@@ -30,7 +30,7 @@ const (
+ )
+ 
+ func (c *creditChecks) more(ctx context.Context) bool {
+-	return c.authErr == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
++	return c.refusal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
+ }
+ 
+ func (c *creditChecks) reject() bool {
+@@ -102,9 +102,13 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
+ 	// A rejected credential is not a local balance decision. Stop this
+ 	// request here, before any paid work or another account's preflight.
+ 	var ue *upstream.Error
+-	if errors.As(err, &ue) && upstream.StopAuthDispatch(ue.Kind) {
+-		h.noteAuthFailure(a, ue.Kind, false, origin)
+-		c.authErr = ue
++	if errors.As(err, &ue) && ue.StopsReplay() {
++		c.refusal = ue
++		if upstream.StopAuthDispatch(ue.Kind) {
++			h.noteAuthFailure(a, ue.Kind, false, origin)
++		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrWafBlock || ue.Kind == upstream.ErrHardCredit {
++			h.applyErrorPolicy(a.UID, ue.Kind, "", "", ue, origin.scope)
++		}
+ 		c.authUID, c.authNick, c.authLine = a.UID, a.Nickname, a.ProxyName
+ 		return false
+ 	}
+@@ -135,13 +139,27 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
+ 	return true
+ }
+ 
+-func (c *creditChecks) reportAuthFailure(w http.ResponseWriter, st *chatStat) bool {
+-	if c.authErr == nil {
++func (c *creditChecks) refusalStatus(w http.ResponseWriter) int {
++	ue := c.refusal
++	setRetryAfter(w, ue.RetryAfter)
++	if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue || ue.Status == http.StatusTooManyRequests {
++		return http.StatusTooManyRequests
++	}
++	return http.StatusServiceUnavailable
++}
++
++func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatStat) bool {
++	if c.refusal == nil {
+ 		return false
+ 	}
+ 	st.uid, st.nick, st.line = c.authUID, c.authNick, c.authLine
+-	st.status = http.StatusServiceUnavailable
+-	writeAuthFailure(w, c.authErr)
++	if upstream.StopAuthDispatch(c.refusal.Kind) {
++		st.status = http.StatusServiceUnavailable
++		writeAuthFailure(w, c.refusal)
++	} else {
++		st.status = c.refusalStatus(w)
++		writeOpenAIError(w, st.status, "credit_check_rejected", "The upstream service rejected the credit check. Please wait before retrying.")
++	}
+ 	return true
+ }
+ 
+diff --git a/internal/server/degrade.go b/internal/server/degrade.go
+deleted file mode 100644
+index 1b45b4090f9a8c3af1398b81dc4bca9ad4d32e7b..0000000000000000000000000000000000000000
+--- a/internal/server/degrade.go
++++ /dev/null
+@@ -1,55 +0,0 @@
+-package server
+-
+-import (
+-	"sync"
+-	"time"
+-)
+-
+-// degradeGate 降级状态机：passthrough 模式下请求被上游内容策略拦截时，
+-// 切换到 Degraded 中性提示词直到次日 00:00 CST 重置。
+-//
+-// 定位：误报处理（与 internal/upstream/sanitize.go 同哲学）——内容拦截多为
+-// system 来源的指纹误报，换最小中性提示词即可绕开；不是对抗框架。
+-//
+-// 状态机：进程内存、重启清零（可接受：重启极少触发，且 custom 模式根本
+-// 不进降级路径）。降级期内的请求直达 Degraded，不再先撞 400。
+-type degradeGate struct {
+-	mu    sync.Mutex
+-	until time.Time
+-}
+-
+-// Active 当前是否处于降级期（now < until）。
+-func (g *degradeGate) Active() bool {
+-	g.mu.Lock()
+-	defer g.mu.Unlock()
+-	return time.Now().Before(g.until)
+-}
+-
+-// Trigger 触发降级，直到次日 00:00 CST（Asia/Shanghai）。
+-// 已在降级期内则不续期（保持最早触发点的 00:00 重置语义）。
+-func (g *degradeGate) Trigger() {
+-	g.mu.Lock()
+-	defer g.mu.Unlock()
+-	if !time.Now().Before(g.until) {
+-		// 已过期/未触发 → 设新的 until；未过期则保持原 until（不续期）。
+-		g.until = nextMidnightCST(time.Now())
+-	}
+-}
+-
+-// nextMidnightCST 返回 now 之后最近的 Asia/Shanghai 00:00 时刻（纯函数，方便单测）。
+-//
+-// 边界语义：
+-//   - 23:59 → 次日 00:00（几秒后）
+-//   - 00:00 → 次日 00:00（刚过 00:00，下个零点是次日）
+-//
+-// 用固定 +08:00 偏移计算，避免依赖系统时区配置（容器/宿主机时区不确定）。
+-func nextMidnightCST(now time.Time) time.Time {
+-	cst := time.FixedZone("CST", 8*60*60)
+-	// 把 now 转到 CST 视角取当天 00:00，再加一天；若该 00:00 <= now 则再加一天。
+-	y, m, d := now.In(cst).Date()
+-	midnight := time.Date(y, m, d, 0, 0, 0, 0, cst)
+-	for !midnight.After(now) {
+-		midnight = midnight.Add(24 * time.Hour)
+-	}
+-	return midnight
+-}
+diff --git a/internal/server/degrade_test.go b/internal/server/degrade_test.go
+deleted file mode 100644
+index 1939f4e0acac094e7aa500a38798910af2ddc58a..0000000000000000000000000000000000000000
+--- a/internal/server/degrade_test.go
++++ /dev/null
+@@ -1,78 +0,0 @@
+-package server
+-
+-import (
+-	"testing"
+-	"time"
+-)
+-
+-// TestNextMidnightCSTBoundaries 边界：CST 视角下当日 00:00 之后 → 次日 00:00，
+-// 23:59 → 次日 00:00，正午 → 次日 00:00。用固定 +08:00 偏移计算，不依赖系统时区。
+-func TestNextMidnightCSTBoundaries(t *testing.T) {
+-	cst := time.FixedZone("CST", 8*60*60)
+-	cases := []struct {
+-		name string
+-		now  time.Time
+-		// 期望 until 的 CST 时分秒恒为 00:00:00，且 strictly after now。
+-	}{
+-		{"23:59 -> next 00:00", time.Date(2026, 9, 11, 23, 59, 0, 0, cst)},
+-		{"00:00:01 -> next 00:00", time.Date(2026, 9, 11, 0, 0, 1, 0, cst)},
+-		{"12:00 -> next 00:00", time.Date(2026, 9, 11, 12, 0, 0, 0, cst)},
+-		{"00:00:00 exact -> next 00:00", time.Date(2026, 9, 11, 0, 0, 0, 0, cst)},
+-	}
+-	for _, tc := range cases {
+-		t.Run(tc.name, func(t *testing.T) {
+-			got := nextMidnightCST(tc.now)
+-			if !got.After(tc.now) {
+-				t.Fatalf("until %v not after now %v", got, tc.now)
+-			}
+-			// CST 视角下必须落在 00:00:00。
+-			if g := got.In(cst); g.Hour() != 0 || g.Minute() != 0 || g.Second() != 0 {
+-				t.Errorf("until CST = %02d:%02d:%02d, want 00:00:00", g.Hour(), g.Minute(), g.Second())
+-			}
+-		})
+-	}
+-}
+-
+-// TestNextMidnightCSTCrossMonth 跨月：月末 23:59 → 次月 1 日 00:00。
+-func TestNextMidnightCSTCrossMonth(t *testing.T) {
+-	cst := time.FixedZone("CST", 8*60*60)
+-	now := time.Date(2026, 1, 31, 23, 59, 0, 0, cst)
+-	got := nextMidnightCST(now)
+-	want := time.Date(2026, 2, 1, 0, 0, 0, 0, cst)
+-	if !got.Equal(want) {
+-		t.Fatalf("got %v want %v", got, want)
+-	}
+-}
+-
+-// TestDegradeGateActiveTriggered Active() 在 Trigger 后为 true，过期后为 false。
+-func TestDegradeGateActiveTriggered(t *testing.T) {
+-	var g degradeGate
+-	if g.Active() {
+-		t.Error("fresh gate should not be active")
+-	}
+-	g.Trigger()
+-	if !g.Active() {
+-		t.Error("after Trigger should be active")
+-	}
+-}
+-
+-// TestDegradeGateTriggerNoRenewal 降级期内再次 Trigger 不续期（保持最早触发点的 00:00 重置）。
+-func TestDegradeGateTriggerNoRenewal(t *testing.T) {
+-	var g degradeGate
+-	g.Trigger()
+-	first := func() time.Time {
+-		g.mu.Lock()
+-		defer g.mu.Unlock()
+-		return g.until
+-	}()
+-	// 再次 Trigger：仍在降级期内，until 不应改变。
+-	g.Trigger()
+-	second := func() time.Time {
+-		g.mu.Lock()
+-		defer g.mu.Unlock()
+-		return g.until
+-	}()
+-	if !first.Equal(second) {
+-		t.Errorf("Trigger during active should not renew: first=%v second=%v", first, second)
+-	}
+-}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 864f6380b9512a7e878d572ae74eeb2e5c06f972..17c95f76ad06ec90832e661c4d0cade99c724fa7 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -54,9 +54,9 @@ type Config struct {
+ 	SoftCooldown time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
+ 	RefreshSkew  time.Duration // token 提前刷新窗口，默认 10m
+ 
+-	// PromptMode "passthrough"（默认，透传客户端原始 system）/ "custom"（网关替换）。
++	// PromptMode 可选 passthrough（默认透传）、custom（替换）、append（追加）。
+ 	PromptMode string
+-	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
++	// PromptText 为 custom / append 模式的系统提示词。
+ 	PromptText string
+ 	ModelRules *prompt.ModelRules
+ 	// PromptReload 仅在已启动配置文件监听时为真。运行状态只公开能力和失败标记。
+@@ -112,11 +112,9 @@ const dumpReqMinBytes = 4 << 20
+ 
+ // Handler 主路由。
+ type Handler struct {
+-	cfg     Config
+-	mux     *http.ServeMux
+-	degrade degradeGate
+-	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
+-	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
++	cfg Config
++	mux *http.ServeMux
++	// wafIP 只汇总独立请求的 WAF 403，用于区分账号和出口网络故障。
+ 	wafIP wafIPGate
+ 
+ 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
+@@ -795,12 +793,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	tried := map[string]bool{}
+ 	var lastErr error
+ 	var lastTransportFailure bool
+-	// 多号同时限流时，整池恢复时刻是**最早**那个重置墙钟（issue #403）。记录
+-	// 最早的一条 6004 原文，末端若整体仍以限流收场就用它，而不是最后轮到的号
+-	// 的（会更晚，让客户端白等一整个周期）。
+-	var earliestRateBody string
+-	var earliestRateAt time.Time
+-
+ 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
+ 	// 按模型解析：同一个会话可能换模型，绑定号若在当前模型上被 6004 限额（对其他模型
+ 	// 仍可用），必须重分配——否则会被钉在这个号上反复失败。
+@@ -865,26 +857,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}
+ 
+-	// 系统提示词改写（出站前、轮转前；每个请求一次）。
+-	//   - custom：用自有提示词替换客户端 system/developer（从源头消灭 system 指纹误报）。
+-	//   - append：开头连续 system/developer 块后插自有提示词，既有消息逐字不动
+-	//     （客户端项目规范/工具约定与网关提示词并用，issue #129）。
+-	//   - passthrough + 降级期：换 Degraded 中性提示词直达，不再先撞 400。
+-	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
+-	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
+-	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
++	// 只按用户配置在派发前处理一次提示词。服务端拒绝不改变本次或后续请求内容。
+ 	promptMode, promptText := h.cfg.ModelRules.Resolve(peek.Model, bareModel, h.cfg.PromptMode, h.cfg.PromptText)
+-	degradedApplied := false
+-	// 11128 请求级抢救：把 system 文本搬进首条 user 只做一次（搬两次没有意义，
+-	// 第二次仍被拦说明触发词在 user 侧或请求其它部分）。
+-	systemMoved := false
+ 	if promptMode == "custom" && promptText != "" {
+ 		body = prompt.Rewrite(body, promptText)
+-	} else if promptMode == "append" && promptText != "" && !h.degrade.Active() {
++	} else if promptMode == "append" && promptText != "" {
+ 		body = prompt.Append(body, promptText)
+-	} else if (promptMode == "passthrough" || promptMode == "append") && h.degrade.Active() {
+-		body = prompt.Rewrite(body, prompt.Degraded)
+-		degradedApplied = true
+ 	}
+ 
+ 	// outbound model 名重写为 bareModel（D6）：realm 前缀是网关侧路由协议，
+@@ -1027,11 +1005,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			continue // 最后一个名额被并发抢走 → 换号
+ 		}
+ 
+-		// token 临近过期 → 先 refresh（失败冷却换号）
+-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
++		// 令牌临近过期，先按本次决策的凭据续期。失败时停止原请求，不换号重发。
++		if before := acct.RefreshSnapshot(); before.NeedsRefresh(h.cfg.RefreshSkew) {
+ 			origin := captureIdentity(acct)
+-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
+-				lastErr, lastTransportFailure = err, false
++			if err := h.cfg.Upstream.RefreshTokenIfCurrent(acct, before, nil); err != nil {
++				st.uid, st.nick = acct.UID, acct.Nickname
+ 				if wait, _ := upstream.RefreshBackoff(err); wait > 0 {
+ 					releaseHeld()
+ 					st.status = http.StatusServiceUnavailable
+@@ -1058,23 +1036,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				}
+ 				shared := upstream.SharedRefreshFailure(err)
+ 				var ue *upstream.Error
++				if errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate {
++					releaseHeld()
++					st.status = http.StatusTooManyRequests
++					setRetryAfter(w, ue.RetryAfter)
++					writeOpenAIError(w, st.status, "refresh_rate_limited", "Token refresh is rate limited. Please wait before retrying.")
++					return
++				}
+ 				if errors.As(err, &ue) && upstream.StopAuthDispatch(ue.Kind) {
+ 					if !shared {
+ 						h.noteAuthFailure(acct, ue.Kind, true, origin)
+ 					}
+-					st.uid, st.nick, st.status = acct.UID, acct.Nickname, http.StatusServiceUnavailable
++					st.status = http.StatusServiceUnavailable
+ 					fail(acct.UID)
+ 					writeAuthFailure(w, ue)
+ 					return
+ 				}
+-				if !shared {
+-					h.cfg.Pool.NoteError(acct.UID, origin.scope)
+-				}
+-				fail(acct.UID)
+-				if single || !rotateBackoff(i, r.Context()) {
+-					break // ctx 取消：终止轮转（refresh 失败换号退避，WAF P0-2）
+-				}
+-				continue
++				releaseHeld()
++				st.status = http.StatusServiceUnavailable
++				writeOpenAIError(w, st.status, "refresh_unavailable", "Token refresh did not complete. Check the account status before retrying.")
++				return
+ 			}
+ 			if h.cfg.Pool.AuthByUID(acct.UID) != acct {
+ 				fail(acct.UID)
+@@ -1169,42 +1150,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				status = http.StatusBadGateway
+ 			}
+ 			st.status = status
+-			// 渠道校验是本次请求被拒，不能据此给整个账号写冷却。先做一次
+-			// 请求级抢救（system 文本搬进首条 user），仍被拦就透传原始拒绝并
+-			// 停止换号，避免同一报文连坐整个账号池。
++			// 拒绝只属于本次请求。不改变角色、内容、线路或账号重发。
+ 			if upstream.IsChannelCheck(string(respBody)) {
+-				if !single && uerr.Status >= 400 && kind == upstream.ErrAccountFault && !systemMoved &&
+-					(promptMode == "passthrough" || promptMode == "append") {
+-					if moved, ok := prompt.MoveSystemToUser(body); ok {
+-						body = moved
+-						systemMoved = true
+-						// 单账号池也能拿到重试机会（重试占一次轮换名额，与原账号解绑）。
+-						delete(tried, acct.UID)
+-						releaseHeld()
+-						log.Printf("WARN: [server] channel-check (system content) -> moved system into user, retry")
+-						continue
+-					}
+-				}
+ 				fail(acct.UID)
+ 				st.status = status
+ 				writeOpenAIErrorHint(w, status, "channel_check_rejected", string(respBody),
+ 					"upstream channel verification rejected this request; account availability is unchanged")
+ 				return
+ 			}
+-			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
+-			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
+-			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
+-			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
+-			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
+-			if !single && uerr.Status >= 400 && kind == upstream.ErrContentBlocked && (promptMode == "passthrough" || promptMode == "append") && !degradedApplied {
+-				h.degrade.Trigger()
+-				body = prompt.Rewrite(body, prompt.Degraded)
+-				degradedApplied = true
+-				delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）
+-				releaseHeld()
+-				log.Printf("WARN: [server] content-blocked (likely fingerprint false positive) -> degraded prompt retry")
+-				continue
+-			}
+ 			if kind == upstream.ErrContentBlocked {
+ 				// 内容命中网关内容防火墙：立即回客户端，**不轮转**——换任何账号都会撞同一
+ 				// 审核，轮转纯属浪费时间。不罚账号（ErrContentBlocked 分支无冷却/熔断/NoteError）。
+@@ -1324,10 +1277,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				return
+ 			}
+ 			if kind == upstream.ErrSoftRate {
+-				if at := rateReset(string(respBody), uerr); !at.IsZero() &&
+-					(earliestRateAt.IsZero() || at.Before(earliestRateAt)) {
+-					earliestRateAt = at
+-					earliestRateBody = string(respBody)
++				// 即使池里另有可用账号，也要向客户端保留当前请求的等待指示。
++				if at := rateReset(string(respBody), uerr); !at.IsZero() {
++					uerr.RetryAfter = time.Until(at)
+ 				}
+ 			}
+ 			// 非认证业务错误保留经上游层脱敏的完整响应，不丢失分类或等待依据。
+@@ -1337,15 +1289,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			lastErr = uerr
+ 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr, origin.scope)
+ 			fail(acct.UID)
+-			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义，
+-			// 任务书设计纪律）：该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，
+-			// IP 被拦而非账号）则立即终止轮转——继续换号只会把请求放大 MaxRotate 倍
+-			// 打同一出口 IP，加重风控。账号级软冷却已在上方 applyErrorPolicy 照常记账
+-			// （单号偶发 403 仍冷却），IP 级状态只改变「是否继续轮转」——协同不叠加。
+-			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
++			// 网关已拒绝这次请求，保留软冷却和跨请求诊断，不再换账号重发。
++			if kind == upstream.ErrWafBlock {
++				h.wafIP.noteWaf(acct.UID)
+ 				break
+ 			}
+-			if single || uerr.Status < 400 || !rotateBackoff(i, r.Context()) {
++			if single || uerr.StopsReplay() || uerr.Status < 400 || !rotateBackoff(i, r.Context()) {
+ 				break // ctx 取消：终止轮转（分类错误换号退避，WAF P0-2）
+ 			}
+ 			continue
+@@ -1458,7 +1407,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		fillStatFromUsage(st, resp)
+ 		return
+ 	}
+-	if guard.reportAuthFailure(w, st) {
++	if guard.reportPreflightFailure(w, st) {
+ 		return
+ 	}
+ 	if guard.denied > 0 && lastErr == nil {
+@@ -1483,13 +1432,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		case upstream.ErrSoftRate:
+ 			status = http.StatusTooManyRequests
+ 			code = "rate_limit_exceeded"
+-			msg = "rate limited: all accounts are cooling down, please wait a moment and try again"
++			msg = "The upstream service is rate limited. Please wait before retrying."
+ 		case upstream.ErrUpstreamQueue:
+ 			// 排队是全局队列，不是账号问题；仍返回 429 让客户端等待。
+ 			status = http.StatusTooManyRequests
+ 			code = "rate_limit_exceeded"
+ 			msg = "upstream model is queueing: peak-hour wait list, please retry later"
+ 		case upstream.ErrWafBlock:
++			code = "waf_blocked"
++			msg = "Upstream firewall rejected the request. Please wait before retrying."
+ 			if h.wafIP.active() {
+ 				// IP 级拦截措辞（fail-fast 终止路径）：空 body 时给出明确可读文案——
+ 				// 网关出口 IP 被 WAF 拦截、轮转已止损、窗口 X 秒后自动解除。客户端
+@@ -1502,12 +1453,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
+ 			msg = s
+ 		}
+-		// 限流收场：用**最早**恢复的那个号的上游原文（issue #403）。「更晚」的
+-		// 那条会让客户端按错误的时间等待，而池子在更早就已能服务。
+-		if ue.Kind == upstream.ErrSoftRate && strings.TrimSpace(earliestRateBody) != "" {
+-			msg = strings.TrimSpace(earliestRateBody)
+-			hint = h.hintOf(ue.Kind, earliestRateBody, bareModel, reqHasImage, ue)
+-		}
+ 	}
+ 	if single && ue != nil && ue.Kind == upstream.ErrSoftRate {
+ 		msg = "The active account is rate limited. Please wait before retrying."
+@@ -1565,8 +1510,7 @@ func rotateBackoff(i int, ctx context.Context) bool {
+ //     抖动（复用 backoff.go 单一抖动来源，防多账号同相位冷却到期再聚团）。
+ //   - ErrNotFound → Cooldown(CoolSoft, notFoundCooldown 固定 60s)：短冷却防雪崩，不随 soft_rate 退避。
+ //   - 认证失败由 noteAuthFailure 在调用前按发出请求时的凭据记录。
+-//   - ErrContentBlocked → 不罚账号（无冷却/熔断/NoteError）；passthrough 首遇触发
+-//     降级重试，最终仍拦则回 400 content_blocked（防火墙文案，不含账号/错误码）。
++//   - ErrContentBlocked → 不罚账号，直接回 400 content_blocked，不改写或重发。
+ //   - ErrBadParams → 不罚账号（无冷却/熔断/NoteError，同 ErrContentBlocked 待遇），但仍轮转。
+ //   - ErrPromptTooLong → 11115「prompt is too long」：请求的问题不是账号的问题
+ //     （同一 body 换任何号都超限）。零动作（不冷却/不熔断/不 NoteError、不喂连败，
+@@ -1581,8 +1525,7 @@ func rotateBackoff(i int, ctx context.Context) bool {
+ //     达到 breakerThreshold 触发熔断（指数退避）。
+ //   - ErrModelBlocked → BlockModelBackoff：(账号, 模型) 11102 负缓存避让（复用 modelCooldowns
+ //     机制，Until=指数退避 TTL，选号侧 healthyForModel 避开，切模型即可用）。
+-//   - ErrFallbackModelMissing → 回退路径上的 11102（issue #245）：零动作（不冷却/不熔断/
+-//     不 NoteError），仍然轮转 —— 失败的是路径不是账号，写成模型级冷却会把整池打穿。
++//   - ErrFallbackModelMissing → 兼容历史分类，不罚账号。
+ //   - 其他（default：ErrClient/ErrNone）→ 只换号不罚（防雪崩），不喂熔断；ErrClient
+ //     额外喂连败计数（NoteFailures，issue #114）：未知 4xx 连败 N 次临时出池——
+ //     「不知道原因的兜底」，与冷却「知道原因的惩罚」并存取更长者不叠加（health
+@@ -1617,7 +1560,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 	switch kind {
+ 	case upstream.ErrHardCredit:
+ 		// 402 + 余额关键词即积分耗尽：同步冷却到次日 04:00（签到任务 09/21 点恢复），
+-		// 不需要异步核查（冗余）。立即换号。
++		// 不需要异步核查，不再重发本次请求。
+ 		h.cfg.Pool.CooldownUntilTomorrow4AM(uid, "余额不足", scope...)
+ 	case upstream.ErrSoftRate:
+ 		// 统一对齐上游重置时间（重构核心）：只要 body 带「将在 … 重置」，无论业务
+@@ -1649,8 +1592,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 		}
+ 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block", scope...)
+ 	case upstream.ErrUpstreamQueue:
+-		// 排队是全局队列，与账号无关：不冷却、不计数、不禁用。本次请求仍由调用方
+-		// 继续轮转（MaxRotate 兜住总次数），最终映射为 429 让客户端等待。
++		// 排队是全局队列，不冷却、不计数、不禁用。返回 429 让客户端等待。
+ 	case upstream.ErrNotFound:
+ 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
+ 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
+@@ -1668,7 +1610,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 		//     否则它留在池里"显示健康、每次被选中都失败"（issue #201 缺陷 2）。
+ 		//   - 14017（trial not activated）→ register 未完成，补完 register 后可能自愈，
+ 		//     **保持软冷却**（禁用会让用户补完 register 后仍无法用）。
+-		// 三条路径对坏号都立刻换号（同一请求轮转出池），只是后续可恢复性不同。
++		// 这些拒绝都终止当前请求，按错误类型分别记录账号状态。
+ 		// 大小写不敏感（与 Classify 的 marker 匹配同口径）。
+ 		lowerBody := strings.ToLower(body)
+ 		// **渠道校验必须判在「request illegal」之前**（用户报告 2026-10-17）：同一次
+@@ -1676,8 +1618,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 		// / 中文「没通过渠道校验」），而按 msg 分野时 `request illegal` 那条会**硬禁用**
+ 		// 账号 —— 于是被校验到的号在面板上显示「已禁用（需重新登录）」，用户以为凭证
+ 		// 坏了去重扫，扫完还是被禁（凭证从来没问题）。账号本身是好的，禁用是误判。
+-		// 上游层已先做过换路径兜底（/v2 → /console，见 upstream.chatPaths）；两条都被
+-		// 拒才走到这里：软冷却让它退出轮换（别被反复选中），但**不清凭证、不标禁用**。
++		// 渠道校验属于本次请求，不清凭证、不标禁用。
+ 		if upstream.IsChannelCheck(body) {
+ 			// chatCompletions 已直接透传；防御调用同样不罚账号。
+ 			return
+@@ -1715,8 +1656,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 		h.cfg.Pool.NoteError(uid, scope...)
+ 	case upstream.ErrContentBlocked:
+ 		// 内容策略拦截：内容问题非账号问题，不罚账号（无冷却/熔断/NoteError）。
+-		// passthrough 首遇由 chatCompletions 内降级重试处理；最终仍拦则回 400
+-		// content_blocked（防火墙文案），不再轮转、不暴露账号/冷却/错误码。
++		// chatCompletions 直接返回 400 content_blocked，不修改内容、不重发。
+ 	case upstream.ErrEmptyMessage:
+ 		// 11151 空消息：请求的问题（同 body 换号结果不变），零动作 —— 不冷却/不熔断/
+ 		// 不 NoteError，由 chatCompletions 的 fail-fast 分支直接 400 透传（issue #203）。
+@@ -1737,10 +1677,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 		// 不罚账号（无冷却/熔断/NoteError，同 ErrContentBlocked 待遇）；但**仍然轮转**
+ 		// ——不同账号可能有不同的模型权限，值得换号再试一次。
+ 	case upstream.ErrFallbackModelMissing:
+-		// 回退路径（/console）报的 11102（issue #245）：只说明「这条路径没有这个模型」，
+-		// 不是「该账号缺这个模型」。零动作（不冷却/不熔断/不 NoteError），仍然轮转 ——
+-		// 换个号可能压根不需要回退（渠道校验与账号灰度有关），而写成模型级冷却会让
+-		// 十几个号轮一圈就把整池打满，对外变成 503 no_healthy_account。
++		// 保留旧错误码兼容性，当前聊天请求只走已声明的接口。
+ 	case upstream.ErrModelBlocked:
+ 		// 11102 表示此后端找不到模型。只记录该账号与模型的负缓存，
+ 		// 到期时间由账号池的退避参数决定，不修改 6004 的独立重置时间。
+diff --git a/internal/server/handler_cost_test.go b/internal/server/handler_cost_test.go
+index 86ca4be407e03af83c0d2874eef6b7f34bbd0a33..af2de88d36e691ecd550826643a831362c961421 100644
+--- a/internal/server/handler_cost_test.go
++++ b/internal/server/handler_cost_test.go
+@@ -173,7 +173,7 @@ func TestUsageCreditTotal(t *testing.T) {
+ func TestRotationPreservesFullContext(t *testing.T) {
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+ 		if authz == "Bearer at-bad" {
+-			return 429, `{"code":6004,"msg":"使用量已超出频率限制，将在 2026-09-12 18:08:12 UTC+8 重置"}`, false
++			return 503, `{"msg":"service temporarily unavailable"}`, false
+ 		}
+ 		return 200, sseOK, true
+ 	})
+diff --git a/internal/server/handler_ids_test.go b/internal/server/handler_ids_test.go
+index a231d95a7ea87e26e280baeb82003b1dd42ba0ba..01fdb295b05b07f4cb10523059ed3ffdf4159510 100644
+--- a/internal/server/handler_ids_test.go
++++ b/internal/server/handler_ids_test.go
+@@ -11,7 +11,7 @@ import (
+ 	"workbuddy2api/internal/upstream"
+ )
+ 
+-// TestChatRotationReusesConversationRequestID 轮转失败（全部账号 402）场景：
++// TestChatRotationReusesConversationRequestID 临时服务故障（全部 503）场景。
+ // 所有出站请求（3 号各打一次）的 X-Conversation-Request-ID 必须相同（后台聚合
+ // 主键），X-Conversation-ID 透传客户端原值，X-Root-Request-ID 跟随
+ // conversationRequestID，消息级 ID 每次出站不同，链路族合法。
+@@ -20,19 +20,19 @@ func TestChatRotationReusesConversationRequestID(t *testing.T) {
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+ 			reqs = append(reqs, r.Header.Clone())
+-			// 全部 402 余额不足 → 每号冷却换号，轮转后 503。
++			// 临时服务故障仍保留原有的重试预算。
+ 			return &http.Response{
+-				StatusCode: 402,
++				StatusCode: 503,
+ 				Header:     http.Header{"Content-Type": []string{"application/json"}},
+-				Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"余额不足"}`)),
++				Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"service temporarily unavailable"}`)),
+ 			}, nil
+ 		})},
+ 		ChatHTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+ 			reqs = append(reqs, r.Header.Clone())
+ 			return &http.Response{
+-				StatusCode: 402,
++				StatusCode: 503,
+ 				Header:     http.Header{"Content-Type": []string{"application/json"}},
+-				Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"余额不足"}`)),
++				Body:       io.NopCloser(strings.NewReader(`{"code":1,"msg":"service temporarily unavailable"}`)),
+ 			}, nil
+ 		})},
+ 		ChatBaseCN:    "https://fake.example",
+diff --git a/internal/server/handler_test.go b/internal/server/handler_test.go
+index a9268071ce6e9c5f8c68913cb252e9f32f4b9e62..7d55cb5949cc1f7ed3e14bf7c515f7b9956c5357 100644
+--- a/internal/server/handler_test.go
++++ b/internal/server/handler_test.go
+@@ -421,7 +421,7 @@ func TestChatStreamPassthrough(t *testing.T) {
+ 	}
+ }
+ 
+-func TestChatRotatesOnHardCredit(t *testing.T) {
++func TestChatStopsOnHardCredit(t *testing.T) {
+ 	calls := map[string]int{}
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+ 		calls[authz]++
+@@ -441,11 +441,8 @@ func TestChatRotatesOnHardCredit(t *testing.T) {
+ 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, req)
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+-	}
+-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
+-		t.Errorf("calls=%v", calls)
++	if rec.Code != 503 || calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
++		t.Fatalf("refusal must stop dispatch: status=%d calls=%v", rec.Code, calls)
+ 	}
+ 	st, _ := p.Status("bad")
+ 	if !st.Cooling || st.Reason == "" {
+@@ -478,11 +475,8 @@ func TestChatSoftCoolsOnRateLimitBody(t *testing.T) {
+ 
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+-	}
+-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
+-		t.Errorf("calls=%v want bad/good 各 1 次", calls)
++	if rec.Code != 429 || calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
++		t.Fatalf("refusal must stop dispatch: status=%d calls=%v", rec.Code, calls)
+ 	}
+ 	st, _ := p.Status("bad")
+ 	if !st.Cooling || st.CoolKind != "soft_rate" {
+@@ -505,12 +499,7 @@ func TestChatSoftCoolsOnRateLimitBody(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChatAccountFault11140Disables 账号级授权封禁（11140 request illegal，实测为
+-// global 账号 auth_forbidden 风控）：软冷却到期也不会自动恢复（需重新 OAuth 登录），
+-// 到期后重新选号只会再撞 403 浪费轮换——故**硬禁用**（不在池中参与选号），同一请求
+-// 轮换到下一个号、后续请求直接跳过。
+-// 修复前 Classify 对 403+request illegal 归 ErrClient → applyErrorPolicy 走 default
+-// 只换号不罚，坏号留在可用池反复被选中刷风控；软冷却列后来只是临时止血，到期复发。
++// 明确请求非法时处理当前账号，不把同一请求再发给另一个账号。
+ func TestChatAccountFault11140Disables(t *testing.T) {
+ 	calls := map[string]int{}
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+@@ -532,12 +521,8 @@ func TestChatAccountFault11140Disables(t *testing.T) {
+ 
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+-	}
+-	// 坏号只打一次即被禁用并轮换到 good：无无限重试。
+-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
+-		t.Errorf("calls=%v want bad/good 各 1 次", calls)
++	if rec.Code != 503 || calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
++		t.Fatalf("refusal must stop dispatch: status=%d calls=%v", rec.Code, calls)
+ 	}
+ 	st, _ := p.Status("bad")
+ 	if !st.Disabled {
+@@ -565,11 +550,8 @@ func TestChatAccountFault11140Disables(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChatAccountFault14017Rotates 配额未激活（14017 trial not activated，实测 global
+-// 新账号 register 未完成）同样纳入轮换：坏号冷却、轮换到下一号、不再被重复选中。
+-// 与 11140（硬禁用）区分的关键：14017 属于 register 未完成，完善 register 后可能
+-// 自动恢复——所以**保持软冷却**，不禁用（禁用会让用户补完 register 后仍无法用）。
+-func TestChatAccountFault14017Rotates(t *testing.T) {
++// 14017 配额未激活，保留软冷却，不禁用或重发本次请求。
++func TestChatAccountFault14017StopsDispatch(t *testing.T) {
+ 	calls := map[string]int{}
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+ 		calls[authz]++
+@@ -589,11 +571,8 @@ func TestChatAccountFault14017Rotates(t *testing.T) {
+ 
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+-	}
+-	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
+-		t.Errorf("calls=%v want bad/good 各 1 次", calls)
++	if rec.Code != 503 || calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
++		t.Fatalf("refusal must stop dispatch: status=%d calls=%v", rec.Code, calls)
+ 	}
+ 
+ 	// 14017 保持软冷却（软 45s），不得硬禁用——register 完善后自动恢复（区别于 11140）。
+@@ -832,7 +811,7 @@ func TestNewHandlerSoftCooldownDefault(t *testing.T) {
+ 
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != 200 {
++	if rec.Code != 429 {
+ 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+ 	}
+ 	st, _ := p.Status("bad")
+@@ -965,7 +944,7 @@ func TestChatHardCreditCooldownUntilNextDay4AM(t *testing.T) {
+ 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, req)
+-	if rec.Code != 200 {
++	if rec.Code != 503 {
+ 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+ 	}
+ 	st, ok := p.Status("bad")
+@@ -983,7 +962,7 @@ func TestChatHardCreditCooldownUntilNextDay4AM(t *testing.T) {
+ 	if d := time.Until(st.Until); d <= 0 || d > 28*time.Hour {
+ 		t.Errorf("until %v not within (0,28h]: %v", st.Until, d)
+ 	}
+-	// 立即换号成功：good 被选中。
++	// 未派发的账号保持原状态。
+ 	stGood, _ := p.Status("good")
+ 	if stGood.Cooling || stGood.Disabled {
+ 		t.Errorf("good should stay healthy: %+v", stGood)
+@@ -1006,7 +985,7 @@ func TestChat429Code14018UsesHardCreditCooldown(t *testing.T) {
+ 	h := NewHandler(Config{Pool: p, Upstream: up, SoftCooldown: time.Minute})
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != http.StatusOK {
++	if rec.Code != 503 {
+ 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+ 	}
+ 	st, ok := p.Status("bad")
+@@ -1048,8 +1027,8 @@ func TestChat6004ModelResetCoolsToParsedTime(t *testing.T) {
+ 		strings.NewReader(`{"model":"glm-5.3","messages":[]}`))
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, req)
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s (want 200 after rotate to good)", rec.Code, rec.Body)
++	if rec.Code != 429 || calls != 1 {
++		t.Fatalf("rate limit must stop dispatch: status=%d calls=%d", rec.Code, calls)
+ 	}
+ 	// bad 已进入 6004 模型级冷却：模型级台账含 glm-5.3 + 该模型独立截止 ≈ reset。
+ 	st, _ := p.Status("bad")
+@@ -1077,17 +1056,17 @@ func TestChat6004ModelResetCoolsToParsedTime(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChat429ReportsEarliestReset 多号同时限流时返回**最早**恢复的那条原文（issue #403）。
+-//
+-// 整池在最早那个号重置时就能服务；用最后轮到的号的时间会让客户端白等一整个周期。
+-func TestChat429ReportsEarliestReset(t *testing.T) {
++// 429 应保留本次请求的等待依据，不能探测其他账号推测恢复时间。
++func TestChat429ReportsOriginalReset(t *testing.T) {
+ 	early := time.Now().Add(5 * time.Minute)
+ 	late := time.Now().Add(2 * time.Hour)
+ 	fmtTS := func(at time.Time) string {
+ 		return at.In(upstream.SoftRateResetLoc()).Format("2006-01-02 15:04:05")
+ 	}
+ 	earlyTS, lateTS := fmtTS(early), fmtTS(late)
++	calls := 0
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
++		calls++
+ 		if authz == "Bearer at-a" {
+ 			return 429, `{"code":6004,"msg":"将在 ` + earlyTS + ` UTC+8 重置","requestId":"a"}`, false
+ 		}
+@@ -1097,13 +1076,15 @@ func TestChat429ReportsEarliestReset(t *testing.T) {
+ 		&auth.Auth{UID: "a", AccessToken: "at-a", ExpiresAt: 9999999999},
+ 		&auth.Auth{UID: "b", AccessToken: "at-b", ExpiresAt: 9999999999},
+ 	)
++	p.SetCredits("a", 2000)
++	p.SetCredits("b", 1000)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+ 	req := httptest.NewRequest("POST", "/v1/chat/completions",
+ 		strings.NewReader(`{"model":"glm-5.3","messages":[]}`))
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, req)
+-	if rec.Code != http.StatusTooManyRequests {
+-		t.Fatalf("code=%d body=%s (want 429)", rec.Code, rec.Body)
++	if rec.Code != 429 || calls != 1 || rec.Header().Get("Retry-After") == "" {
++		t.Fatalf("status=%d calls=%d retry=%q", rec.Code, calls, rec.Header().Get("Retry-After"))
+ 	}
+ 	body := rec.Body.String()
+ 	if !strings.Contains(body, earlyTS) {
+@@ -1135,8 +1116,8 @@ func TestChat6004WithoutResetFallsBackToBackoff(t *testing.T) {
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+ 		strings.NewReader(`{"model":"glm-5.3","messages":[]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
++	if rec.Code != 429 || calls != 1 {
++		t.Fatalf("rate limit must stop dispatch: status=%d calls=%d", rec.Code, calls)
+ 	}
+ 	st, _ := p.Status("bad")
+ 	if !st.Cooling || st.CoolKind != "soft_rate" {
+@@ -1795,12 +1776,8 @@ func TestStatusRateLimitedModelsLedger(t *testing.T) {
+ 	// 未命中测试账号（u2 也被限流）也会带台账——但只断言 u1（被选中的号）即验证端到端。
+ }
+ 
+-// TestChatAllRateLimitedPassesThroughUpstream 端到端（error-passthrough）：全部账号都命中
+-// 上游限流（400 + 速限文案，非 429 状态码）时，末端错误映射为 OpenAI 风格
+-// 429 rate_limit_exceeded（限流语义保持），但 error.message **透传上游 body 原文**——
+-// code/msg/requestId 原样保留，客户端必须能看到真实上游错误以便排查，不再规范化成
+-// 固定文案（任务书：上游错误码/账号语义允许泄露给客户端）。
+-func TestChatAllRateLimitedPassesThroughUpstream(t *testing.T) {
++// 业务限流透传原始错误，只冷却实际被拒绝的账号。
++func TestChatRateLimitedPassesThroughUpstream(t *testing.T) {
+ 	const raw = `{"code":11140,"msg":"The model provider is rate-limiting requests. Please wait a moment and try again.","requestId":"req-abc-123"}`
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+ 		return 400, raw, false
+@@ -1835,12 +1812,15 @@ func TestChatAllRateLimitedPassesThroughUpstream(t *testing.T) {
+ 	if !strings.Contains(e.Error.Message, "req-abc-123") {
+ 		t.Errorf("requestId must be preserved in message: %s", e.Error.Message)
+ 	}
+-	// 两个号都被限流冷却（换号过程完整跑完仍无健康号）。
+-	for _, uid := range []string{"u1", "u2"} {
+-		if st, _ := p.Status(uid); !st.Cooling || st.CoolKind != "soft_rate" {
+-			t.Errorf("%s should be soft_rate cooling: %+v", uid, st)
++	cooling := 0
++	for _, st := range p.List() {
++		if st.Cooling && st.CoolKind == "soft_rate" {
++			cooling++
+ 		}
+ 	}
++	if cooling != 1 {
++		t.Fatalf("soft-cooled %d accounts, want 1", cooling)
++	}
+ }
+ 
+ // TestHealthzEmptyPool 空池（healthy=0）→ 503，表示暂不可服务。
+@@ -2025,78 +2005,33 @@ func TestStatusRequiresAuth(t *testing.T) {
+ 	}
+ }
+ 
+-// TestContentBlockedTriggersDegradedRetry passthrough 模式下首请求 400（11128 文案）
+-// → 降级重试（Degraded）→ 200，客户端无感。验证第二次出站 body 为 Degraded。
+-func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
+-	// 记录每次出站请求体，断言第二次为 Degraded 文本。
+-	var bodies [][]byte
+-	up := &upstream.Client{
+-		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+-			raw, _ := io.ReadAll(r.Body)
+-			bodies = append(bodies, raw)
+-			// 首次（body 含原始 system）返回 400 内容拦截；后续返回 200。
+-			if len(bodies) == 1 {
+-				return &http.Response{
+-					StatusCode: 400,
+-					Header:     http.Header{"Content-Type": []string{"application/json"}},
+-					Body:       io.NopCloser(strings.NewReader(`{"code":11128,"msg":"blocked by security policy"}`)),
+-				}, nil
++// 拒绝不触发本次重发，也不会重写之后其它请求的提示词。
++func TestContentBlockedDoesNotRewriteSubsequentRequests(t *testing.T) {
++	for _, mode := range []string{"passthrough", "append", "custom"} {
++		t.Run(mode, func(t *testing.T) {
++			var bodies [][]byte
++			up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
++				if call == 1 {
++					return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
++				}
++				return 200, sseOK, true
++			})
++			p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999})
++			h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: mode, PromptText: "policy-test-prompt"})
++			for i, expected := range []int{400, 200} {
++				rec := httptest.NewRecorder()
++				h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
++					strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"client-test-prompt"},{"role":"user","content":"hi"}]}`)))
++				if rec.Code != expected || len(bodies) != i+1 {
++					t.Fatalf("request %d: status=%d calls=%d", i, rec.Code, len(bodies))
++				}
++				body := string(bodies[i])
++				if strings.Contains(body, "client-test-prompt") != (mode != "custom") ||
++					strings.Contains(body, "policy-test-prompt") != (mode != "passthrough") {
++					t.Fatalf("changed prompt semantics for request %d: %s", i, body)
++				}
+ 			}
+-			return &http.Response{
+-				StatusCode: 200,
+-				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+-				Body:       io.NopCloser(strings.NewReader(sseOK)),
+-			}, nil
+-		})},
+-		ChatBaseCN: "https://fake.example",
+-	}
+-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
+-
+-	req := httptest.NewRequest("POST", "/v1/chat/completions",
+-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"原始指纹"},{"role":"user","content":"hi"}]}`))
+-	rec := httptest.NewRecorder()
+-	h.ServeHTTP(rec, req)
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s (want 200 after degraded retry)", rec.Code, rec.Body)
+-	}
+-	if len(bodies) != 2 {
+-		t.Fatalf("want 2 upstream calls (first 400 + retry), got %d", len(bodies))
+-	}
+-	// 第二次出站 body 的 messages 头部 system 内容应为 Degraded 文本。
+-	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
+-		t.Errorf("second body should contain Degraded prompt: %s", bodies[1])
+-	}
+-	if strings.Contains(string(bodies[1]), "原始指纹") {
+-		t.Errorf("second body should not contain original system: %s", bodies[1])
+-	}
+-}
+-
+-// TestContentBlockedStickyDegraded 降级后新请求直达 Degraded（不再先撞 400）。
+-func TestContentBlockedStickyDegraded(t *testing.T) {
+-	var firstCall bool
+-	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+-		if !firstCall {
+-			firstCall = true
+-			return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
+-		}
+-		return 200, sseOK, true
+-	})
+-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
+-
+-	// 首请求触发降级 → 200。
+-	rec := httptest.NewRecorder()
+-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"x"},{"role":"user","content":"hi"}]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("first req code=%d", rec.Code)
+-	}
+-	// 降级粘性：新请求 Active()=true，body 已被 Rewrite(Degraded)，上游首字节即 200。
+-	// 但 fake 上游只对 firstCall 返回 400，之后都 200，无法区分"直达"与"重试"。
+-	// 用 degrade.Active() 直接断言粘性生效。
+-	if !h.degrade.Active() {
+-		t.Fatal("degrade should be active after trigger")
++		})
+ 	}
+ }
+ 
+@@ -2124,13 +2059,10 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
+ 	if !strings.Contains(body, "blocked by security policy") || !strings.Contains(body, "11128") {
+ 		t.Errorf("want upstream raw body passthrough in message: %s", body)
+ 	}
+-	if h.degrade.Active() {
+-		t.Error("degrade should NOT be active in custom mode")
+-	}
+ }
+ 
+ // TestContentBlockedDoesNotPenalizeAccount ErrContentBlocked 不罚账号（无冷却/熔断/NoteError），
+-// 且 passthrough 降级重试后第二次仍拦 → 立即 400 content_blocked（不轮转），
++// 直接回 400 content_blocked，
+ // message 透传上游 code/msg 原文（error-passthrough）。
+ func TestContentBlockedDoesNotPenalizeAccount(t *testing.T) {
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+@@ -2159,9 +2091,7 @@ func TestContentBlockedDoesNotPenalizeAccount(t *testing.T) {
+ 	}
+ }
+ 
+-// TestContentBlockedSecondHitReturns400 passthrough 首遇降级重试、第二次仍拦 → 立即 400
+-// content_blocked：**不轮转**（多账号池也只打一次）、**不罚账号**、防火墙文案不含账号/错误码。
+-func TestContentBlockedSecondHitReturns400(t *testing.T) {
++func TestContentBlockedFirstHitReturns400(t *testing.T) {
+ 	calls := 0
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+@@ -2184,12 +2114,11 @@ func TestContentBlockedSecondHitReturns400(t *testing.T) {
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+ 		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"system","content":"原始指纹"},{"role":"user","content":"hi"}]}`)))
+ 
+-	// passthrough 首遇（body 含原始 system）→ 降级重试一次；第二次仍拦 → 立即 400，不轮转。
+ 	if rec.Code != 400 {
+ 		t.Fatalf("code=%d want 400 body=%s", rec.Code, rec.Body)
+ 	}
+-	if calls != 2 {
+-		t.Errorf("want exactly 2 upstream calls (first 400 + one degraded retry, then stop), got %d", calls)
++	if calls != 1 {
++		t.Fatalf("want 1 upstream call, got %d", calls)
+ 	}
+ 	body := rec.Body.String()
+ 	if !assertJSONErrorCode(t, body, "content_blocked") {
+@@ -2498,21 +2427,12 @@ func TestNewHandlerPromptDefaultPassthrough(t *testing.T) {
+ 	}
+ }
+ 
+-// TestContentBlockedCustomIgnoresActiveDegrade 显式 custom 模式在降级期仍走自有提示词、
+-// 不参与降级：先人为触发 degrade.Active()（模拟 passthrough 首遇后进入降级期），
+-// 再发 custom 请求 → 出站 body 为自有提示词而非 Degraded，且仍不经降级重试。
+-//
+-// 相交矩阵关键格：degrade gate 是 Handler 级全局状态（handler.go:69），passthrough
+-// 请求可能在不经意间把整实例带入降级期。守卫在 handler.go:450-455 的 if/elseif 结构：
+-// custom 分支恒优先，Active() 只在 passthrough 分支才被求值 → custom 请求永远
+-// 命不中降级分支。此测试把该行为锁死，防未来重构把两分支合并后 custom 被降级期带偏。
+-func TestContentBlockedCustomIgnoresActiveDegrade(t *testing.T) {
++func TestContentBlockedCustomModeUsesConfiguredSystem(t *testing.T) {
+ 	var sentBodies [][]byte
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+ 			raw, _ := io.ReadAll(r.Body)
+ 			sentBodies = append(sentBodies, raw)
+-			// 全部返回 200：本测试只论「custom 请求在降级期内的出站体」，不涉及重试。
+ 			return &http.Response{
+ 				StatusCode: 200,
+ 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+@@ -2525,12 +2445,6 @@ func TestContentBlockedCustomIgnoresActiveDegrade(t *testing.T) {
+ 	const customSys = "我是网关自有提示词"
+ 	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "custom", PromptText: customSys})
+ 
+-	// 人为把降级门拨到激活态（模拟 passthrough 首遇 400 后进入降级期）。
+-	h.degrade.Trigger()
+-	if !h.degrade.Active() {
+-		t.Fatal("precondition: degrade gate should be active after Trigger")
+-	}
+-
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+ 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+@@ -2676,43 +2590,7 @@ func TestHandlerAppendEndToEnd(t *testing.T) {
+ 	}
+ }
+ 
+-// TestHandlerAppendDegradedActiveReplaces C2：降级期 append 退化为 replace(Degraded)——
+-// 原始 system 不在场、Degraded 在场（降级矩阵第三行）。
+-func TestHandlerAppendDegradedActiveReplaces(t *testing.T) {
+-	var bodies [][]byte
+-	up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
+-		return 200, sseOK, true
+-	})
+-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "append", PromptText: "网关人格"})
+-	h.degrade.Trigger() // 预置降级期（模拟 append 首遇后进入降级窗口）
+-
+-	rec := httptest.NewRecorder()
+-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[
+-			{"role":"system","content":"原始指纹"},
+-			{"role":"user","content":"hi"}]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+-	}
+-	if len(bodies) != 1 {
+-		t.Fatalf("want 1 upstream call (direct to Degraded), got %d", len(bodies))
+-	}
+-	out := string(bodies[0])
+-	if !strings.Contains(out, prompt.Degraded) {
+-		t.Errorf("body should contain Degraded: %s", out)
+-	}
+-	if strings.Contains(out, "原始指纹") {
+-		t.Errorf("original system must be REMOVED in degraded append (replace fallback): %s", out)
+-	}
+-	if strings.Contains(out, "网关人格") {
+-		t.Errorf("append PromptText should NOT be used in degraded window: %s", out)
+-	}
+-}
+-
+-// TestHandlerAppendContentBlockedTriggersDegrade C3：首遇 400 content-blocked
+-// → Trigger + 同请求以 Degraded-replace 重试成功；degradeGate.Active()。
+-func TestHandlerAppendContentBlockedTriggersDegrade(t *testing.T) {
++func TestHandlerAppendContentBlockedStopsDispatch(t *testing.T) {
+ 	var bodies [][]byte
+ 	up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
+ 		if call == 1 {
+@@ -2728,31 +2606,16 @@ func TestHandlerAppendContentBlockedTriggersDegrade(t *testing.T) {
+ 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[
+ 			{"role":"system","content":"原始指纹"},
+ 			{"role":"user","content":"hi"}]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s (want 200 after degraded retry)", rec.Code, rec.Body)
+-	}
+-	if len(bodies) != 2 {
+-		t.Fatalf("want 2 upstream calls, got %d", len(bodies))
++	if rec.Code != 400 || len(bodies) != 1 {
++		t.Fatalf("want one refusal: status=%d calls=%d", rec.Code, len(bodies))
+ 	}
+ 	// 首次出站是 append 语义（原始 system 在场 + GW 在场）。
+ 	if !strings.Contains(string(bodies[0]), "原始指纹") || !strings.Contains(string(bodies[0]), "网关人格") {
+ 		t.Errorf("first body should be append semantics: %s", bodies[0])
+ 	}
+-	// 重试出站是 replace(Degraded)（原始 system 移除）。
+-	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
+-		t.Errorf("retry body should contain Degraded: %s", bodies[1])
+-	}
+-	if strings.Contains(string(bodies[1]), "原始指纹") {
+-		t.Errorf("retry body should not contain original system: %s", bodies[1])
+-	}
+-	if !h.degrade.Active() {
+-		t.Error("degrade should be active after content-blocked trigger in append mode")
+-	}
+ }
+ 
+-// TestHandlerAppendContentBlockedSecondFailPassthrough C4：两次 content-blocked
+-// → 客户端收 400 + 上游原文（既有透传路径复用）。
+-func TestHandlerAppendContentBlockedSecondFailPassthrough(t *testing.T) {
++func TestHandlerAppendContentBlockedPassthrough(t *testing.T) {
+ 	var bodies [][]byte
+ 	up := newBodyCaptureUpstream(t, &bodies, func(call int, body string) (int, string, bool) {
+ 		return 400, `{"code":11128,"msg":"blocked by security policy"}`, false
+@@ -2766,7 +2629,7 @@ func TestHandlerAppendContentBlockedSecondFailPassthrough(t *testing.T) {
+ 			{"role":"system","content":"x"},
+ 			{"role":"user","content":"hi"}]}`)))
+ 	if rec.Code != 400 {
+-		t.Fatalf("code=%d want 400 (second content-blocked passthrough)", rec.Code)
++		t.Fatalf("code=%d want 400", rec.Code)
+ 	}
+ 	body := rec.Body.String()
+ 	if !strings.Contains(body, `"code":"content_blocked"`) {
+@@ -2776,8 +2639,8 @@ func TestHandlerAppendContentBlockedSecondFailPassthrough(t *testing.T) {
+ 	if !strings.Contains(body, "blocked by security policy") || !strings.Contains(body, "11128") {
+ 		t.Errorf("want upstream raw body passthrough: %s", body)
+ 	}
+-	if len(bodies) != 2 {
+-		t.Errorf("want 2 upstream calls (first + one degraded retry), got %d", len(bodies))
++	if len(bodies) != 1 {
++		t.Errorf("want one upstream call, got %d", len(bodies))
+ 	}
+ }
+ 
+diff --git a/internal/server/images.go b/internal/server/images.go
+index 993985035e4f5fe9245e8c1efd8b4ca8bc146f24..7eaa1e6fb9edb2252229bb81e87188c60aae420f 100644
+--- a/internal/server/images.go
++++ b/internal/server/images.go
+@@ -134,7 +134,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 		return
+ 	}
+ 
+-	if guard.reportAuthFailure(w, st) {
++	if guard.reportPreflightFailure(w, st) {
+ 		return
+ 	}
+ 	if guard.denied > 0 && lastErr == nil {
+@@ -209,20 +209,16 @@ func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model
+ 		writeAuthFailure(w, ue)
+ 		return http.StatusServiceUnavailable
+ 	}
+-	if explicitCreditRefusal(ue) {
++	if ue.Code == "11158" || upstream.CodeOf(ue.Msg) == "11158" {
++		h.cfg.Pool.BlockModelBackoff(a.UID, model, "11158 model not allowed for account type", origin.scope)
++		writeOpenAIError(w, http.StatusForbidden, "model_access_denied", "The upstream service denied access to this model.")
++		return http.StatusForbidden
++	}
++	if ue.StopsReplay() && !requestLevelFailFastKind(ue.Kind) {
+ 		h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+ 		return h.writeMediaFailure(w, a.NativeRealm(), model, ue)
+ 	}
+-	if ue.Status == http.StatusBadRequest || ue.Status == http.StatusNotFound {
+-		if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue {
+-			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+-			return h.writeMediaFailure(w, a.NativeRealm(), model, ue)
+-		}
+-		if ue.Code == "11158" || upstream.CodeOf(ue.Msg) == "11158" {
+-			h.cfg.Pool.BlockModelBackoff(a.UID, model, "11158 model not allowed for account type", origin.scope)
+-			return 0
+-		}
+-	} else if !requestLevelFailFastKind(ue.Kind) {
++	if ue.Status != http.StatusBadRequest && ue.Status != http.StatusNotFound && !requestLevelFailFastKind(ue.Kind) {
+ 		h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+ 		return 0
+ 	}
+@@ -242,6 +238,7 @@ func (h *Handler) writeMediaFailure(w http.ResponseWriter, realm, model string,
+ 		status, code = http.StatusServiceUnavailable, "no_account"
+ 		msg = "No account is available for this media request."
+ 	case errors.As(err, &ue):
++		setRetryAfter(w, ue.RetryAfter)
+ 		if explicitCreditRefusal(ue) {
+ 			status = http.StatusServiceUnavailable
+ 		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue {
+diff --git a/internal/server/images_access_test.go b/internal/server/images_access_test.go
+index e981caefa6daa0f00e2fd483bb419d737e96a9ff..2fc48c5c4eaf7ffcf294f774a14014700209c0a6 100644
+--- a/internal/server/images_access_test.go
++++ b/internal/server/images_access_test.go
+@@ -148,7 +148,7 @@ func TestImagesBodyLimitIncludesMultipart(t *testing.T) {
+ 	}
+ }
+ 
+-func TestImagesModelBlockedRotatesAccount(t *testing.T) {
++func TestImagesModelAccessDeniedStopsDispatch(t *testing.T) {
+ 	calls := 0
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+@@ -168,11 +168,8 @@ func TestImagesModelBlockedRotatesAccount(t *testing.T) {
+ 	)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+ 	rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`)
+-	if rec.Code != 200 || calls != 2 {
+-		t.Fatalf("11158 应轮转到有权限账号：code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
+-	}
+-	if requestLevelFailFastKind(upstream.ErrModelBlocked) {
+-		t.Fatal("11158 不能作为请求级 fail-fast")
++	if rec.Code != 403 || calls != 1 || !strings.Contains(rec.Body.String(), "model_access_denied") {
++		t.Fatalf("11158 应停止派发：code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
+ 	}
+ 	bad, _ := p.Status("bad")
+ 	if len(bad.RateLimitedModels) != 1 {
+diff --git a/internal/server/images_test.go b/internal/server/images_test.go
+index 085296d6149629f212e2a333fba97502bf52a5b7..ba0cd243aedb2eeaedddcf9705a5ac284e1d774a 100644
+--- a/internal/server/images_test.go
++++ b/internal/server/images_test.go
+@@ -224,7 +224,7 @@ func TestImagesEdits(t *testing.T) {
+ 	}
+ }
+ 
+-func TestImagesRetryRotatesAccount(t *testing.T) {
++func TestImagesRateLimitStopsDispatch(t *testing.T) {
+ 	calls := 0
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+@@ -244,8 +244,8 @@ func TestImagesRetryRotatesAccount(t *testing.T) {
+ 	)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+ 	rec := postImage(t, h, `{"model":"cn:hunyuan-image-alpha","prompt":"一只猫"}`)
+-	if rec.Code != 200 || calls != 2 {
+-		t.Fatalf("应换号成功：code=%d calls=%d body=%s", rec.Code, calls, rec.Body.String())
++	if rec.Code != 429 || calls != 1 {
++		t.Fatalf("图片限流后不得重发：code=%d calls=%d body=%s", rec.Code, calls, rec.Body.String())
+ 	}
+ 	bad, _ := p.Status("bad")
+ 	if !bad.Cooling {
+diff --git a/internal/server/refresh_dispatch_test.go b/internal/server/refresh_dispatch_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..edaf3982cbbd8729f54e600a17d098375d4deec5
+--- /dev/null
++++ b/internal/server/refresh_dispatch_test.go
+@@ -0,0 +1,107 @@
++package server
++
++import (
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/session"
++)
++
++func TestRefreshAmbiguousOrLimitedNeverDispatchesAnotherAccount(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		status int
++		body   string
++		rate   bool
++	}{
++		{"http-limit", 429, `{"retry_after":901}`, true},
++		{"business-limit", 200, `{"code":429,"data":{"retry_after":901}}`, true},
++		{"gateway", 200, "<html>temporary gateway outage</html>", false},
++		{"missing-fields", 200, `{"code":0,"data":{}}`, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a, b := reserveAuth("primary", 0), reserveAuth("second", 0)
++			a.ExpiresAt, a.RefreshToken = 1, "test-refresh"
++			calls := 0
++			client := policyClient(func(r *http.Request) *http.Response {
++				calls++
++				if !strings.HasSuffix(r.URL.Path, "/token/refresh") || r.Header.Get("X-Refresh-Token") != "test-refresh" {
++					t.Fatal("renewal failure produced a second request")
++				}
++				return policyReply(tc.status, tc.body, "")
++			})
++			p := testPoolWith(a, b)
++			client.OnRefreshRateLimit = p.PauseRefreshRateLimitedFor
++			store := newBindStore()
++			sess := session.New(session.Config{TTL: time.Minute, Store: store, Available: func() []string { return []string{a.UID, b.UID} }})
++			h := NewHandler(Config{Pool: p, Session: sess, Upstream: client, MaxRotate: 3})
++			sess.Bind("conv-1", a.UID)
++			res := postWithReserve(h, policyChat, reserveChatBody)
++			want, wait := 503, "60"
++			if tc.rate {
++				want, wait = 429, "901"
++			}
++			if res.Code != want || calls != 1 || res.Header().Get("Retry-After") != wait || p.RiskPaused(a.UID) != tc.rate || p.RiskPaused(b.UID) {
++				t.Fatalf("status=%d calls=%d retry=%q paused=%t body=%s", res.Code, calls, res.Header().Get("Retry-After"), p.RiskPaused(a.UID), res.Body)
++			}
++			if uid, ok := store.lastUID("conv-1"); !ok || uid != a.UID {
++				t.Fatal("temporary refresh issue changed the existing binding")
++			}
++			for _, uid := range []string{a.UID, b.UID} {
++				st, _ := p.Status(uid)
++				held := tc.rate && uid == a.UID
++				if st.InFlight != 0 || st.AuthFailures != 0 || st.ErrTotal != 0 || st.BreakerFails != 0 || st.Disabled ||
++					st.Cooling != held || (held && (st.CoolKind != "refresh_risk" || st.RefreshRisk == nil || st.RefreshRisk.Failures != 1)) {
++					t.Fatalf("temporary issue penalized account: %+v", st)
++				}
++			}
++		})
++	}
++}
++
++func TestRefreshConcurrentLoginDoesNotResumeRejectedRequest(t *testing.T) {
++	raw := []byte(`{"uid":"one","accessToken":"previous","refreshToken":"previous-rt","expiresAt":1}`)
++	a, err := auth.Parse(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a.FilePath = filepath.Join(t.TempDir(), "workbuddy-test.json")
++	if err := os.WriteFile(a.FilePath, raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++	calls := 0
++	client := policyClient(func(r *http.Request) *http.Response {
++		calls++
++		if calls == 1 {
++			if !strings.HasSuffix(r.URL.Path, "/token/refresh") {
++				t.Fatal("expected refresh first")
++			}
++			login := []byte(`{"uid":"one","accessToken":"signed-in","refreshToken":"next-rt","expiresAt":4102444800}`)
++			if err := os.WriteFile(a.FilePath, login, 0600); err != nil {
++				t.Fatal(err)
++			}
++			return policyReply(401, `{"code":12153,"msg":"session expired"}`, "")
++		}
++		if r.Header.Get("Authorization") != "Bearer signed-in" || !strings.HasSuffix(r.URL.Path, "/chat/completions") {
++			t.Fatal("unexpected replay or credential after external login")
++		}
++		return sseResponse(200, sseOK)
++	})
++	h := newSearchHandler(client, a)
++	first := postWithReserve(h, policyChat, reserveChatBody)
++	if first.Code != 503 || calls != 1 || a.AccessToken != "signed-in" {
++		t.Fatalf("rejection resumed dispatch: code=%d calls=%d", first.Code, calls)
++	}
++	if st, _ := h.cfg.Pool.Status(a.UID); st.Disabled || st.AuthFailures != 0 || st.InFlight != 0 {
++		t.Fatalf("superseded rejection affected new credentials: %+v", st)
++	}
++	next := postWithReserve(h, policyChat, reserveChatBody)
++	if next.Code != 200 || calls != 2 {
++		t.Fatalf("new request did not use current login: status=%d calls=%d", next.Code, calls)
++	}
++}
+diff --git a/internal/server/rejection_dispatch_test.go b/internal/server/rejection_dispatch_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..47bdeeac7c1c8f52f940608db268649cb7b7ac92
+--- /dev/null
++++ b/internal/server/rejection_dispatch_test.go
+@@ -0,0 +1,111 @@
++package server
++
++import (
++	"fmt"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++)
++
++func TestRefusalStopsSingleAndPooledDispatch(t *testing.T) {
++	for _, api := range []struct{ path, body string }{
++		{policyChat, reserveChatBody}, {policySearch, reserveSearchBody},
++		{policyImage, policyImageBody}, {policyVideo, policyVideoBody},
++	} {
++		for _, single := range []bool{false, true} {
++			for _, floor := range []int64{0, 10} {
++				for _, tc := range []struct {
++					name      string
++					status    int
++					body      string
++					truncated bool
++				}{
++					{"unauthorized", 401, "", false},
++					{"access-policy", 403, `{"code":11140,"msg":"account access restricted by security policy"}`, false},
++					{"waf", 403, "", false},
++					{"waf-html", 403, "<html><title>403 Forbidden</title>private-marker</html>", false},
++					{"rate-limit", 429, "", false},
++					{"queue", 429, `{"code":6020,"msg":"queue.waiting"}`, false},
++					{"business-rate", 200, `{"code":429,"msg":"rate limit"}`, false},
++					{"session", 200, `{"code":12153,"msg":"session expired"}`, false},
++					{"no-retry", 503, `{"code":503,"retry_policy":{"retry":false},"password":"private-marker"}`, false},
++					{"explicit-wait", 503, "", false},
++					{"redirect", 307, "", false},
++					{"broken-401", 401, "", true},
++					{"broken-403", 403, "", true},
++					{"broken-429", 429, "", true},
++				} {
++					t.Run(fmt.Sprintf("%s/single-%t/reserve-%d/%s", api.path, single, floor, tc.name), func(t *testing.T) {
++						calls := 0
++						var uid string
++						client := policyClient(func(r *http.Request) *http.Response {
++							calls++
++							if calls > 1 {
++								t.Fatal("denied request replayed or a second account was probed")
++							}
++							uid = r.Header.Get("X-User-Id")
++							if isCheck := strings.Contains(r.URL.Path, "resource-summary"); isCheck != (floor != 0) {
++								t.Fatalf("unexpected endpoint %s", r.URL.Path)
++							}
++							res := policyReply(tc.status, tc.body, "")
++							if tc.truncated {
++								res.Body = io.NopCloser(errReader{io.ErrUnexpectedEOF})
++							}
++							if tc.status == 307 {
++								res.Header.Set("Location", "https://redirect.invalid/ignored")
++							}
++							if tc.status == 429 || tc.name == "business-rate" || tc.name == "explicit-wait" {
++								res.Header.Set("Retry-After", "91")
++							}
++							return res
++						})
++						a, b := reserveAuth("one", floor), reserveAuth("two", floor)
++						h := newSearchHandler(client, a, b)
++						h.cfg.Pool.SetSingleAccount(single)
++						res := postWithReserve(h, api.path, api.body)
++						if calls != 1 || uid == "" || res.Code < 400 || strings.Contains(res.Body.String(), "private-marker") {
++							t.Fatalf("status=%d calls=%d uid=%q body=%s", res.Code, calls, uid, res.Body)
++						}
++						if (tc.status == 429 || tc.name == "business-rate") && (res.Code != 429 || res.Header().Get("Retry-After") == "") {
++							t.Fatalf("lost retry information: status=%d retry=%q", res.Code, res.Header().Get("Retry-After"))
++						}
++						if tc.name == "explicit-wait" && (res.Code != 503 || res.Header().Get("Retry-After") != "91") {
++							t.Fatalf("explicit wait ignored: status=%d retry=%q", res.Code, res.Header().Get("Retry-After"))
++						}
++						for _, st := range h.cfg.Pool.List() {
++							if st.SuccessCount != 0 || st.InFlight != 0 || (st.UID != uid && (st.Disabled || st.Cooling || st.AuthFailures != 0 || st.ErrTotal != 0)) {
++								t.Fatalf("unrelated account changed, success counted, or lease leaked: %+v", st)
++							}
++						}
++					})
++				}
++			}
++		}
++	}
++}
++
++func TestRefusalAfterFirstFrameDoesNotRestart(t *testing.T) {
++	for _, stream := range []bool{false, true} {
++		for _, code := range []int{429, 6020, 12153} {
++			t.Run(fmt.Sprintf("stream-%t/%d", stream, code), func(t *testing.T) {
++				calls := 0
++				client := policyClient(func(*http.Request) *http.Response {
++					calls++
++					return sseResponse(200, "data: "+`{"choices":[{"index":0,"delta":{"content":"started"}}]}`+"\n\n"+
++						fmt.Sprintf("data: "+`{"error":{"code":%d,"message":"request rejected"}}`+"\n\ndata: [DONE]\n\n", code))
++				})
++				h := newSearchHandler(client, reserveAuth("one", 0), reserveAuth("two", 0))
++				res := postWithReserve(h, policyChat, fmt.Sprintf(`{"model":"glm-5.2","messages":[],"stream":%t}`, stream))
++				if calls != 1 || (stream && (res.Code != 200 || strings.Count(res.Body.String(), "[DONE]") != 1 || !strings.Contains(res.Body.String(), `"error"`))) || (!stream && res.Code < 400) {
++					t.Fatalf("calls=%d status=%d body=%s", calls, res.Code, res.Body)
++				}
++				for _, st := range h.cfg.Pool.List() {
++					if st.InFlight != 0 || st.SuccessCount != 0 {
++						t.Fatal("stream failure counted as success or leaked lease")
++					}
++				}
++			})
++		}
++	}
++}
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+index a85c45be4fde88c7f0d2aed03ec3ec9c1392961b..9d0afa7e44e066aad86dce475a9dda4611a7dc08 100644
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -15,7 +15,7 @@ import (
+ )
+ 
+ // ---------------------------------------------------------------------------
+-// /v1/tools/search —— agenttool web search 透传（账号池轮转 + 15001 配额冷却）
++// /v1/tools/search —— 搜索前选择可用账号，收到配额或登录拒绝后直接返回。
+ // ---------------------------------------------------------------------------
+ 
+ // toolSearchRequest /v1/tools/search 入站请求体。
+@@ -112,7 +112,6 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 	var lastBody string
+ 	var lastStatus int
+ 	var lastErr *upstream.Error
+-	quotaExhausted := 0 // 15001 计数：全部号配额耗尽时末端语义化
+ 
+ 	for i := 0; i < h.cfg.MaxRotate; i++ {
+ 		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", req.Realm)
+@@ -154,8 +153,8 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Insufficient upstream credits.", "reason": reason})
+ 				return
+ 			}
+-			// A scoped client must see provider throttling and credential failures.
+-			if single || h.cfg.Pool.SingleAccountEnabled() || (uerr.Status >= 200 && uerr.Status < 300) {
++			// 任何模式都保留上游的等待或拒绝，不重新提交搜索。
++			if single || h.cfg.Pool.SingleAccountEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
+ 				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
+ 				status := uerr.Status
+ 				if uerr.Kind == upstream.ErrSoftRate || uerr.Kind == upstream.ErrUpstreamQueue {
+@@ -164,6 +163,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 					status = http.StatusBadGateway
+ 				}
+ 				response := map[string]any{"error": "search request was rejected"}
++				setRetryAfter(w, uerr.RetryAfter)
+ 				if status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests {
+ 					if reason := h.availability(w, req.Realm, "", uerr); reason != "" {
+ 						response["reason"] = reason
+@@ -177,19 +177,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 			if uerr.Status == 0 {
+ 				lastBody = "Search service unavailable."
+ 			}
+-			if uerr.Kind == upstream.ErrSoftRate {
+-				lastStatus = http.StatusTooManyRequests
+-			}
+ 			switch uerr.Kind {
+-			case upstream.ErrSoftRate, upstream.ErrAccountFault, upstream.ErrWafBlock,
+-				upstream.ErrServer, upstream.ErrNotFound:
+-				// 账号级可轮转故障：走既有错误策略（冷却/计数）+ 换号。
++			case upstream.ErrServer, upstream.ErrNotFound:
+ 				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
+ 				continue
+-			case upstream.ErrUpstreamQueue:
+-				setRetryAfter(w, uerr.RetryAfter)
+-				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search is queued"})
+-				return
+ 			default:
+ 				// ErrClient / ErrBadParams / 其他：请求问题，不罚号不轮转，透传。
+ 				writeJSON(w, http.StatusBadRequest, map[string]any{
+@@ -209,11 +200,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 
+ 		// 上游 200 但业务码非 0（搜索域的业务信封，如 15001）。
+ 		if resp.Code != 0 {
+-			lastBody = upstream.SafeErrorBody(resp.Msg)
+-			lastErr = nil
+-			lastStatus = http.StatusTooManyRequests
+ 			if resp.IsQuotaExhausted() {
+-				quotaExhausted++
+ 				// 上游为搜索日配额提供了明确的等待时间时，沿用它的截止时间。
+ 				// 没有明确指示时保留原有 10 分钟软冷却。
+ 				if resp.RetryAfter > 0 {
+@@ -221,15 +208,16 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 				} else {
+ 					h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, toolSearchQuotaCooldown, "15001 web search quota", origin.scope)
+ 				}
++				if h.availability(w, req.Realm, "", nil) == "" {
++					setRetryAfter(w, resp.RetryAfter)
++				}
+ 				if single || h.cfg.Pool.SingleAccountEnabled() {
+-					if h.availability(w, req.Realm, "", nil) == "" {
+-						setRetryAfter(w, resp.RetryAfter)
+-					}
+ 					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
+-					return
++				} else {
++					// 保留旧版多账号调用方使用的字符串错误码。
++					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": "quota_web_search", "tried": 1})
+ 				}
+-				log.Printf("INFO: [server] search quota exhausted acct=%s, rotating", logfmt.Label(acct.UID, acct.Nickname))
+-				continue
++				return
+ 			}
+ 			// HTTP 200 携带非零业务码不属于成功，不返回部分结果。
+ 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "web search failed", "code": resp.Code})
+@@ -245,27 +233,19 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	if guard.authErr != nil {
++	if guard.refusal != nil {
+ 		setSearchAccount(w, r, guard.authUID)
+-		writeSearchAuthFailure(w, guard.authErr)
++		if upstream.StopAuthDispatch(guard.refusal.Kind) {
++			writeSearchAuthFailure(w, guard.refusal)
++		} else {
++			writeJSON(w, guard.refusalStatus(w), map[string]string{"error": "credit check was rejected"})
++		}
+ 		return
+ 	}
+-	if guard.denied > 0 && quotaExhausted == 0 && lastStatus == 0 && lastBody == "" {
++	if guard.denied > 0 && lastStatus == 0 && lastBody == "" {
+ 		reserveUnavailable(w)
+ 		return
+ 	}
+-	// 轮转结束仍无成功。
+-	if quotaExhausted > 0 {
+-		h.availability(w, req.Realm, "", lastErr)
+-		// 全池搜索配额耗尽：429 + 语义化提示（DSH 插件按此提示用户）。
+-		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+-			"error":  "web search quota exhausted on all available accounts (upstream code 15001); quota resets daily",
+-			"code":   "quota_web_search",
+-			"tried":  quotaExhausted,
+-			"detail": lastBody,
+-		})
+-		return
+-	}
+ 	status := http.StatusServiceUnavailable
+ 	if lastStatus >= 400 {
+ 		status = lastStatus
+diff --git a/internal/server/tool_search_test.go b/internal/server/tool_search_test.go
+index 6fead91d6141beba260a5b2b5c1991079dcd3d1c..c53517f4eece41971b1659798453ff50ee64d446 100644
+--- a/internal/server/tool_search_test.go
++++ b/internal/server/tool_search_test.go
+@@ -131,7 +131,7 @@ func TestToolSearchBlockedDomainsAppended(t *testing.T) {
+ 	}
+ }
+ 
+-func TestToolSearchRotatesOnQuota15001(t *testing.T) {
++func TestToolSearchStopsOnQuota15001(t *testing.T) {
+ 	rec := &searchRecorder{}
+ 	up := newSearchUpstream(t, rec,
+ 		`{"code":15001,"msg":"quota_web_search"}`,
+@@ -141,27 +141,15 @@ func TestToolSearchRotatesOnQuota15001(t *testing.T) {
+ 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999})
+ 	res := httptest.NewRecorder()
+ 	h.ServeHTTP(res, searchReq(`{"query":"q"}`))
+-	if res.Code != http.StatusOK {
+-		t.Fatalf("want 200 after rotate, got %d body=%s", res.Code, res.Body.String())
+-	}
+-	if rec.callCount() != 2 {
+-		t.Fatalf("want 2 upstream calls (rotate), got %d", rec.callCount())
+-	}
+-	var out struct {
+-		Code    int `json:"code"`
+-		Results []struct {
+-			URL string `json:"url"`
+-		} `json:"results"`
+-	}
+-	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+-		t.Fatal(err)
++	if res.Code != http.StatusTooManyRequests || rec.callCount() != 1 || !strings.Contains(res.Body.String(), "quota_web_search") {
++		t.Fatalf("quota refusal was replayed: status=%d calls=%d body=%s", res.Code, rec.callCount(), res.Body)
+ 	}
+-	if out.Code != 0 || len(out.Results) != 1 {
+-		t.Fatalf("want code=0 with 1 result, got %+v", out)
++	if n := len(h.cfg.Pool.AvailableUIDsForRealm("")); n != 1 {
++		t.Fatalf("unrelated account affected: %d available", n)
+ 	}
+ }
+ 
+-func TestToolSearchQuotaAllExhausted429(t *testing.T) {
++func TestToolSearchQuotaErrorShape(t *testing.T) {
+ 	rec := &searchRecorder{}
+ 	up := newSearchUpstream(t, rec, `{"code":15001,"msg":"quota_web_search"}`)
+ 	h := newSearchHandler(up,
+@@ -179,9 +167,8 @@ func TestToolSearchQuotaAllExhausted429(t *testing.T) {
+ 	if out["code"] != "quota_web_search" {
+ 		t.Fatalf("want quota_web_search, got %v", out["code"])
+ 	}
+-	// MaxRotate=3：两个号都冷却后第三轮 pick nil 提前终止 → 上游最多 2 次调用。
+-	if rec.callCount() != 2 {
+-		t.Fatalf("want 2 upstream calls, got %d", rec.callCount())
++	if rec.callCount() != 1 || out["tried"] != float64(1) {
++		t.Fatalf("want one dispatch and one reported attempt: calls=%d body=%s", rec.callCount(), res.Body)
+ 	}
+ }
+ 
+diff --git a/internal/server/videos.go b/internal/server/videos.go
+index d711dfb76938a85461106aa7244b506ca8e39069..2a9540bfe7422852ae5d0bda19923a68f5692776 100644
+--- a/internal/server/videos.go
++++ b/internal/server/videos.go
+@@ -516,7 +516,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	if guard.reportAuthFailure(w, st) {
++	if guard.reportPreflightFailure(w, st) {
+ 		return
+ 	}
+ 	if guard.denied > 0 && lastErr == nil {
+diff --git a/internal/server/waf_test.go b/internal/server/waf_test.go
+index 6c14c8e2a6ed86a72beae45b1180b34abe3c21d1..af32d463140a3822ad8ee141ea7c125bd54fc7c3 100644
+--- a/internal/server/waf_test.go
++++ b/internal/server/waf_test.go
+@@ -46,7 +46,9 @@ func newFakeUpstreamHeaders(t *testing.T, behavior func(authz string) (status in
+ // 抖动后界 [45s,75s]），**不 Disable**、不喂熔断（ErrServer 才喂 NoteError）。
+ // 修复前该形态落 ErrClient → applyErrorPolicy default 只换号不罚。
+ func TestChatWaf403SoftCoolsWithoutDisable(t *testing.T) {
++	calls := 0
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
++		calls++
+ 		if authz == "Bearer at-bad" {
+ 			return 403, "", false // WAF 拦截：空 body
+ 		}
+@@ -61,8 +63,8 @@ func TestChatWaf403SoftCoolsWithoutDisable(t *testing.T) {
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+ 	rec := httptest.NewRecorder()
+ 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s (want 200 after rotate to good)", rec.Code, rec.Body)
++	if rec.Code != 503 || calls != 1 || !strings.Contains(rec.Body.String(), "waf_blocked") {
++		t.Fatalf("WAF denial must stop dispatch: code=%d calls=%d body=%s", rec.Code, calls, rec.Body)
+ 	}
+ 	st, _ := p.Status("bad")
+ 	if !st.Cooling || st.CoolKind != "soft_rate" {
+@@ -269,13 +271,13 @@ func TestChatWafProbeNoEscalation(t *testing.T) {
+ }
+ 
+ // TestRotateBackoffRealDelay 轮转退避真实生效（任务书 P0-2 验收点）：
+-// 首个号 WAF 403 后，换 good 号前有可观测的退避间隔（测试态 base=0 被恢复为
++// 首次上游 503 后，下一次请求前有可观测的退避间隔（测试态 base=0 被恢复为
+ // 短基数 30ms，抖动界 [22.5ms, 37.5ms]，断言总耗时 ≥ 20ms 且不超界太多）。
+ func TestRotateBackoffRealDelay(t *testing.T) {
+ 	withRotateBackoff(t, 30*time.Millisecond)
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+ 		if authz == "Bearer at-bad" {
+-			return 403, "", false
++			return 503, "", false
+ 		}
+ 		return 200, sseOK, true
+ 	})
+@@ -311,7 +313,7 @@ func TestRotateBackoffContextCancel(t *testing.T) {
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+ 		calls++
+ 		if authz == "Bearer at-bad" {
+-			return 403, "", false
++			return 503, "", false
+ 		}
+ 		return 200, sseOK, true
+ 	})
+@@ -327,7 +329,7 @@ func TestRotateBackoffContextCancel(t *testing.T) {
+ 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+ 	req = req.WithContext(ctx)
+ 	go func() {
+-		time.Sleep(50 * time.Millisecond) // 首号 403 后、退避睡满前取消
++		time.Sleep(50 * time.Millisecond) // 首次 503 后、退避睡满前取消
+ 		cancel()
+ 	}()
+ 	start := time.Now()
+diff --git a/internal/server/wafip.go b/internal/server/wafip.go
+index 7cdfbc4b834067757c100487a10e3d265ad58255..1112eb02e7a7d1fa1d7759f922ed055cee01c698 100644
+--- a/internal/server/wafip.go
++++ b/internal/server/wafip.go
+@@ -1,20 +1,5 @@
+-// wafip.go WAF IP 级拦截 fail-fast 状态机（任务书 waf-ip-failfast）。
+-//
+-// 背景（fork-scan-absorb T-1 / BulidH 实测）：WAF 403 拦的是网关出口 IP 而非
+-// 账号——3 个账号 1 秒内全 403。既有 ErrWafBlock 账号级软冷却（wafCooldownBase
+-// 起的有界退避）在 IP 级拦截时不够：轮转会把一次客户端请求放大 MaxRotate 倍，
+-// 同一出口 IP 继续打上游只会加重风控。
+-//
+-// 判定：ErrWafBlock 基础上的短窗多号计数——wafIPWindow（60s 滑动窗）内
+-// ≥ wafIPThreshold 个**不同** UID 接连命中 WAF 403 → 判定 IP 级拦截，激活至
+-// now+wafIPWindow。单号反复 403（账号级偶发）永不触发：只数不同号。
+-// 激活期内新命中不续期（保守：不做主动探测，窗口自然解除）。
+-//
+-// 归属层评估：放 server（Handler 局部）而非 pool——IP 级状态唯一消费者是
+-// chatCompletions 轮转循环（是否继续轮转），pool 是账号级记账层，跨 UID 语义
+-// 不属于任何账号；server 已有进程级状态先例 degradeGate（mu+until 同风格）。
+-// 账号级软冷却照常记账（applyErrorPolicy 不变），IP 级状态只改变「是否继续
+-// 轮转」——协同不叠加。进程内状态、重启清零（窗口 60s，重建成本极低）。
++// 各次请求独立处理，首次 WAF 拒绝立即停止。这里仅汇总短时间内不同账号的
++// 拒绝记录，提示可能的共同出口故障，不触发探测、重试或追加冷却。
+ package server
+ 
+ import (
+@@ -28,10 +13,7 @@ import (
+ // 任务书「如 60s 滑动窗」口径）。
+ var wafIPWindow = 60 * time.Second
+ 
+-// wafIPThreshold 判定阈值：窗内不同 UID 数达到该值激活。取 2——「多号」的最小
+-// 定义：单号反复 403 永不触发（账号级偶发归软冷却管），两个不同号在 60s 内接连
+-// 被拦（同一出口 IP）已是 IP 级证据（BulidH 实测 3 号 1s 全拦，阈值 2 更早止损，
+-// 少放大一次轮转）。
++// 窗口内至少两个不同账号收到 WAF 403 才提示出口级故障。
+ const wafIPThreshold = 2
+ 
+ // wafIPGate WAF IP 级拦截状态机（Handler 内嵌，零值可用）。
+@@ -41,8 +23,7 @@ type wafIPGate struct {
+ 	until time.Time            // IP 级拦截激活截止；零值 = 未激活
+ }
+ 
+-// noteWaf 记一次某账号的 WAF 403，返回记账后 IP 级拦截是否激活（调用方据此
+-// fail-fast 终止轮转，优先于 rotateBackoff 退避）。
++// noteWaf 记录一次拒绝，返回当前 IP 级诊断是否已激活。
+ //   - 已激活（now < until）：不续期、不记账（窗口期内不重置——保守自然解除）→ true；
+ //   - 未激活：记 hits[uid]=now（同号重复命中覆盖不累计，判定口径是「不同号数」），
+ //     剪掉窗外的过期命中；不同 UID 数达 wafIPThreshold → 激活到 now+wafIPWindow
+@@ -65,7 +46,7 @@ func (g *wafIPGate) noteWaf(uid string) bool {
+ 	}
+ 	if len(g.hits) >= wafIPThreshold {
+ 		g.until = now.Add(wafIPWindow)
+-		log.Printf("WARN: [server] waf ip-level block: %d accounts hit waf 403 within %s, rotate fail-fast until %s", len(g.hits), wafIPWindow, g.until.Format(time.RFC3339))
++		log.Printf("WARN: [server] waf ip-level block: %d accounts hit waf 403 within %s, diagnostic active until %s", len(g.hits), wafIPWindow, g.until.Format(time.RFC3339))
+ 		g.hits = map[string]time.Time{}
+ 		return true
+ 	}
+diff --git a/internal/server/wafip_test.go b/internal/server/wafip_test.go
+index 59b315de7c2fe96025223c31b3bcbb3c4bf435f9..a2722d2bc11e96cede0243d9476683ca83c9065d 100644
+--- a/internal/server/wafip_test.go
++++ b/internal/server/wafip_test.go
+@@ -33,8 +33,7 @@ func TestWafIPGateMultiAccountTriggers(t *testing.T) {
+ 	if g.active() {
+ 		t.Fatal("single account must not activate")
+ 	}
+-	// 第二个不同号进入窗内 → 本 call 即达阈值激活并返回 true（轮转在该次
+-	// 403 后立即终止——fail-fast 生效点就是阈值命中的那次请求）。
++	// 第二个不同号进入窗内即达阈值。
+ 	if !g.noteWaf("u2") {
+ 		t.Fatalf("threshold crossing call must activate and return true")
+ 	}
+@@ -76,10 +75,13 @@ func TestWafIPGateWindowExpiry(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChatWafIPFailFastStopsRotation 端到端验收（任务书第 2 条）：
+-// 3 个账号全部 WAF 403 → 第二个号命中即激活 IP 级状态 → 第三个号不再被调用
+-// （放大倍数=1：本请求上游调用=2，远小于 MaxRotate=3 轮全打）。同时验证末端
+-// 透传语义：空 body → 本地 waf_ip_blocked 可读文案（5755fe3 兜底分支）。
++func wafRequest(h *Handler) *httptest.ResponseRecorder {
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
++	return rec
++}
++
++// 两个独立请求各遭一次拦截后才提示 IP 级故障。每个请求只允许一次派发。
+ func TestChatWafIPFailFastStopsRotation(t *testing.T) {
+ 	withWafIPWindow(t, time.Minute)
+ 	var calls atomic.Int64
+@@ -92,13 +94,17 @@ func TestChatWafIPFailFastStopsRotation(t *testing.T) {
+ 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
+ 		&auth.Auth{UID: "u3", AccessToken: "at3", ExpiresAt: 9999999999},
+ 	)
++	p.SetCredits("u1", 3000)
++	p.SetCredits("u2", 2000)
++	p.SetCredits("u3", 1000)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+-	rec := httptest.NewRecorder()
+-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	// 上游调用必须止步于 2（第二个号触发 IP 级判定即 break；u3 零调用）。
+-	// MaxRotate 默认 3：非 fail-fast 路径会打满 3 次（放大倍数=3）。
++	first := wafRequest(h)
++	if first.Code != 503 || calls.Load() != 1 || h.wafIP.active() {
++		t.Fatalf("first request: code=%d calls=%d ip=%t", first.Code, calls.Load(), h.wafIP.active())
++	}
++	rec := wafRequest(h)
+ 	if n := calls.Load(); n != 2 {
+-		t.Fatalf("upstream calls=%d want 2 (fail-fast stops rotation at threshold, u3 must not be hit)", n)
++		t.Fatalf("upstream calls=%d want 2 for two requests", n)
+ 	}
+ 	if rec.Code != 503 {
+ 		t.Fatalf("code=%d want 503", rec.Code)
+@@ -132,17 +138,15 @@ func TestChatWafIPBodyPassthroughWhenActive(t *testing.T) {
+ 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
+ 	)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+-	rec := httptest.NewRecorder()
+-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if !strings.Contains(rec.Body.String(), "Forbidden: request blocked by WAF") {
++	wafRequest(h)
++	rec := wafRequest(h)
++	if !h.wafIP.active() || !strings.Contains(rec.Body.String(), "Forbidden: request blocked by WAF") {
+ 		t.Errorf("upstream body must passthrough even when IP-gate active: %s", rec.Body)
+ 	}
+ }
+ 
+-// TestChatWafSingleAccountStillRotates 单号 WAF 403 不触发 IP 级（窗口内只有
+-// 一个号被拦）：轮转继续换到健康号成功——既有行为零回归（IP fail-fast 只在
+-// 多号短窗时才接管）。
+-func TestChatWafSingleAccountStillRotates(t *testing.T) {
++// 即使尚未确认 IP 拦截，首次 WAF 403 也必须停止本次请求。
++func TestChatWafSingleRefusalStopsRequest(t *testing.T) {
+ 	withWafIPWindow(t, time.Minute)
+ 	var calls atomic.Int64
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+@@ -156,14 +160,15 @@ func TestChatWafSingleAccountStillRotates(t *testing.T) {
+ 		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+ 		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
+ 	)
++	p.SetCredits("bad", 2000)
++	p.SetCredits("good", 1000)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+-	rec := httptest.NewRecorder()
+-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != 200 {
+-		t.Fatalf("code=%d body=%s (want 200: single-account WAF must still rotate to healthy)", rec.Code, rec.Body)
++	rec := wafRequest(h)
++	if rec.Code != 503 || h.wafIP.active() {
++		t.Fatalf("code=%d body=%s want single-account WAF refusal", rec.Code, rec.Body)
+ 	}
+-	if n := calls.Load(); n != 2 {
+-		t.Errorf("calls=%d want 2 (bad once + good once)", n)
++	if n := calls.Load(); n != 1 {
++		t.Errorf("calls=%d want 1 (do not resend)", n)
+ 	}
+ 	// bad 号软冷却不受 IP 级状态影响（未触发）。
+ 	st, _ := p.Status("bad")
+@@ -172,10 +177,8 @@ func TestChatWafSingleAccountStillRotates(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChatWafIPGateClearsAfterExpiryThenRotates 窗口过期解除端到端：
+-// 多号短窗触发激活 → 窗口过期（200ms 注入窗）→ 后续单号 WAF 403 不再
+-// fail-fast，轮转继续（IP 级状态自然解除，恢复既有轮转行为）。
+-func TestChatWafIPGateClearsAfterExpiryThenRotates(t *testing.T) {
++// 窗口过期后再遭单号拦截，不再提示 IP 故障，仍然禁止重发。
++func TestChatWafIPGateClearsAfterExpiry(t *testing.T) {
+ 	withWafIPWindow(t, 150*time.Millisecond)
+ 	// 阶段一：两个号全 403 → 激活（此时两个号已软冷却）。
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+@@ -186,34 +189,24 @@ func TestChatWafIPGateClearsAfterExpiryThenRotates(t *testing.T) {
+ 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
+ 	)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+-	rec := httptest.NewRecorder()
+-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != 503 {
+-		t.Fatalf("stage1 code=%d want 503", rec.Code)
++	wafRequest(h)
++	if rec := wafRequest(h); rec.Code != 503 || !h.wafIP.active() {
++		t.Fatalf("stage1 code=%d want 503 with IP diagnostic", rec.Code)
+ 	}
+ 	// 等两个维度过期：IP 窗（150ms）+ 账号软冷却（wafCooldownBase 抖动下界 45s
+ 	// 太长——直接 Cooldown 0 强制解除，聚焦 IP 窗语义）。
+ 	time.Sleep(200 * time.Millisecond)
+ 	p.Cooldown("u1", pool.CoolSoft, 0, "force expiry")
+ 	p.Cooldown("u2", pool.CoolSoft, 0, "force expiry")
+-	// 阶段二：窗口过期后单号 403（u1 bad / u2 good）→ 不 fail-fast，换到 u2 成功。
+-	up2 := newFakeUpstream(t, func(authz string) (int, string, bool) {
+-		if authz == "Bearer at1" {
+-			return 403, "", false
+-		}
+-		return 200, sseOK, true
+-	})
+-	h.cfg.Upstream = up2 // 复用同一 Handler/IP 状态机（验证过期解除而非新实例）
+-	rec2 := httptest.NewRecorder()
+-	h.ServeHTTP(rec2, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec2.Code != 200 {
+-		t.Fatalf("stage2 code=%d body=%s (want 200: expired IP gate must not fail-fast)", rec2.Code, rec2.Body)
++	rec2 := wafRequest(h)
++	if rec2.Code != 503 || h.wafIP.active() || !strings.Contains(rec2.Body.String(), "waf_blocked") {
++		t.Fatalf("stage2 code=%d body=%s want 503 without IP diagnostic", rec2.Code, rec2.Body)
+ 	}
+ }
+ 
+ // TestChatWafIPSoftCooldownUnaffected 软冷却语义不受 IP 级状态影响的隔离回归：
+ // IP 级激活存在时，账号软冷却的时长/reason/softStreak 口径与既有 P0-1 完全一致
+-// （IP 状态只改变轮转决策，不叠加冷却时长——两号均按 wafCooldownBase 抖动界
++// （IP 状态不叠加冷却时长——两号均按 wafCooldownBase 抖动界
+ // [45s,75s] 冷却，无额外延长）。
+ func TestChatWafIPSoftCooldownUnaffected(t *testing.T) {
+ 	withWafIPWindow(t, time.Minute)
+@@ -225,9 +218,9 @@ func TestChatWafIPSoftCooldownUnaffected(t *testing.T) {
+ 		&auth.Auth{UID: "u2", AccessToken: "at2", ExpiresAt: 9999999999},
+ 	)
+ 	h := NewHandler(Config{Pool: p, Upstream: up})
+-	rec := httptest.NewRecorder()
+-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+-	if rec.Code != 503 {
++	wafRequest(h)
++	rec := wafRequest(h)
++	if rec.Code != 503 || !h.wafIP.active() {
+ 		t.Fatalf("code=%d want 503", rec.Code)
+ 	}
+ 	for _, uid := range []string{"u1", "u2"} {

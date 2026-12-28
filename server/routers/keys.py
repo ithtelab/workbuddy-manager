@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import ipaddress
+import time
+from urllib.parse import unquote
 
+from anyio import from_thread
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .. import config, db, keysvc, security, upstreamsvc
-from ..services import keyexport, keyimport, modelcatalog, modelmap
 from ..iputil import client_ip
+from ..services import keyexport, keyimport, modelcatalog, modelmap, tencent
+from ..services.realm import global_enabled
 
 router = APIRouter(prefix='/api/keys', tags=['keys'])
 
@@ -311,9 +315,10 @@ def delete_key(key_id: int, request: Request,
 
 
 class ExportIn(BaseModel):
-    """导出请求。`token` 必须是**创建时返回的明文**（见 /export 的说明）。"""
+    """客户端主动提交密钥原文。可选版本只能收窄密钥权限。"""
     client: str = Field(max_length=16)
     token: str = Field(min_length=1)
+    realm: str = Field(default='', max_length=16)
     # cc-switch 还要指定应用；ZCode 忽略该字段
     app: str = Field(default='', max_length=16)
     # 面板对外地址（可选）。留空则按本次请求推导。
@@ -358,46 +363,111 @@ def _empty_models_detail(realm: str, result: dict | None) -> str:
             f'请稍后重试，或在这把密钥里填写模型白名单。')
 
 
-def _export_models(body: ExportIn, realm: str) -> list[str]:
-    """决定这份配置里写哪些模型。
+async def _bound_chat_models(group: dict, realm: str) -> list[str]:
+    """只向这把密钥绑定的组查询一次。远端只接收其自己的服务密钥。"""
+    from ..services import grouppool
+    from .gateway import _upstream_headers
 
-    优先级（都在**网关口径**下产出，keyexport 负责补前缀）：
+    local = upstreamsvc.uses_local_group_pool(group)
+    options = {'realm': realm} if local else {'follow_redirects': False}
+    headers = {} if local else _upstream_headers(group)
+    async with grouppool.upstream_client(group, 30, connect=3) as client:
+        response = await client.get(f'{group["base_url"]}/v1/models', headers=headers, **options)
+    if response.status_code != 200:
+        return []
+    payload = response.json()
+    if (not isinstance(payload, dict) or payload.get('error') or payload.get('success') is False
+            or payload.get('code') not in (None, 0, '0', 200, '200')
+            or not isinstance(payload.get('data'), list)):
+        return []
+    return [item['id'] for item in payload['data']
+            if isinstance(item, dict) and not item.get('disabled')
+            and isinstance(item.get('id'), str) and item['id'].strip()
+            and modelcatalog._belongs(item, realm) and not modelcatalog._generation_kind(item)]
 
-      1. 调用方显式传入的 `models`（前端可带密钥白名单，最准）；
-      2. 目录缓存里该版本的清单（`cached_ids` 只读缓存，不发网络）；
-      3. 缓存**为空**时实时拉一次；仍为空则报 409 并说清该做什么。
 
-    第 3 步为什么要发网络：模型清单缓存是**进程内内存**，面板一重启就空了，而
-    只有打开「模型中心」页才会去拉。于是「重启 → 建密钥 → 点导出」这条最普通的
-    路径必然失败，且报出的原因与密钥毫无关系、用户无法自查（实测：面板重启后
-    导出连续 400「模型清单为空且未指定默认模型」，用户反复重建密钥也没用）。
-    导出是**一次性交互**，点一次多等一两秒，比直接报错好得多；最坏是腾讯接口
-    超时（`WB_TENCENT_TIMEOUT`，默认 15 秒），期间前端已有等待态。
+def _export_models(body: ExportIn, realm: str, key: dict) -> list[str]:
+    """显式模型与密钥白名单无需访问目录。仅缺省时按密钥分组读取模型。"""
+    group = None
+    if key.get('upstream_id'):
+        try:
+            group = upstreamsvc.resolve_for_key(key)
+        except upstreamsvc.UpstreamUnavailable as exc:
+            raise HTTPException(status_code=409, detail=exc.public_message) from None
 
-    **不要**把这个"取不到就拉一次"挪到「保存密钥时校验模型名」那条路
-    （见 `check_models`）：它挂在输入框失焦上，一次上游慢响应就会把交互拖住，
-    那边必须保持只读缓存。
-    """
-    if body.models:
-        return list(body.models)
-    cached = modelcatalog.cached_ids(realm)
+    # 国际版开关只控制本机账号。独立远端的启停由它自己的网关决定。
+    if (realm == 'global' and not global_enabled()
+            and (not group or upstreamsvc._same_base(group['base_url'], config.WB2API_BASE))):
+        raise HTTPException(status_code=409, detail='国际版已停用，请先检查上游版本设置')
+    requested = body.models or key.get('models') or []
+    if requested:
+        return list(requested)
+    if body.default_model.strip():
+        return [body.default_model]
+
+    if group:
+        try:
+            # 同步路由运行在 AnyIO 工作线程里。回到主循环，复用本地组的并发保护。
+            models = from_thread.run(_bound_chat_models, group, realm)
+        except Exception:
+            # 代理和上游错误可能包含凭据，不返回原文。
+            models = []
+        if models:
+            return models
+        raise HTTPException(status_code=409, detail='取不到绑定分组的聊天模型，请检查分组或填写密钥模型白名单')
+
+    cached = modelcatalog.cached_ids(realm, chat_only=True)
+    result = None
+    if cached is None:
+        result = modelcatalog.fetch_ids_blocking(realm)
+        cached = modelcatalog.cached_ids(realm, chat_only=True)
     if cached:
         return sorted(cached)
-    result = modelcatalog.fetch_ids_blocking(realm)
-    cached = modelcatalog.cached_ids(realm)
-    if cached:
-        return sorted(cached)
-    # 409 而不是 400：这不是"请求写错了"，而是"当前状态取不到模型"——
-    # 去加个账号或稍后重试就能成功，可重试性正是 409 该表达的（同 _REFUSAL_STATUS）。
-    raise HTTPException(status_code=409,
-                        detail=_empty_models_detail(realm, result))
+    if (result or {}).get('models'):
+        raise HTTPException(status_code=409, detail='当前版本没有可用的聊天模型')
+    raise HTTPException(status_code=409, detail=_empty_models_detail(realm, result))
 
 
-def _normalise_client(raw: str) -> str:
+def _scoped_models(body: ExportIn, key: dict, realm: str, aliases: set[str],
+                   mapping: dict, *, scoped: bool) -> list[str]:
+    """白名单按客户端请求名判，版本与模型类型按实际路由目标判，和网关一致。"""
+    picked: dict[str, str] = {}
+    # 手填白名单没有目录标签。还需排除已知的短名视频模型（如 kling-v3-t2v）。
+    media_ids = {m['id'] for m in modelcatalog.builtin_media_models(realm)}
+    for raw in _export_models(body, realm, key):
+        name = raw.strip() if isinstance(raw, str) else ''
+        if not name or not name.isprintable() or keysvc._strip_realm_prefix(name) == '*':
+            continue
+        wire = keyexport.gateway_model_id(name, realm, aliases=aliases)
+        if not keysvc.model_allowed(key, wire):
+            if body.models:
+                raise HTTPException(status_code=400, detail='所选模型不在密钥白名单内')
+            continue
+        target = modelmap.target_for(mapping, wire)
+        actual = db.realm_of_model(target)
+        if scoped and actual != realm:
+            continue
+        if (tencent.generation_kind_of(target, [])
+                or (actual == realm and keysvc._strip_realm_prefix(target) in media_ids)):
+            continue
+        picked.setdefault(wire, name)
+
+    if not picked:
+        raise HTTPException(status_code=409, detail='密钥在所选版本没有可用的聊天模型，请检查白名单和模型映射')
+    if body.default_model.strip():
+        chosen = keyexport.gateway_model_id(body.default_model, realm, aliases=aliases)
+        if chosen not in picked:
+            raise HTTPException(status_code=400, detail='默认模型必须来自当前允许的聊天模型')
+        return [picked.pop(chosen), *picked.values()]
+    return list(picked.values())
+
+
+def _normalise_client(raw: str, *, local: bool = False) -> str:
     client = str(raw or '').strip().lower()
-    if client not in keyexport.CLIENTS:
+    supported = keyimport.CLIENTS if local else keyexport.CLIENTS
+    if client not in supported:
         raise HTTPException(status_code=400,
-                            detail=f'client 必须是 {keyexport.CLIENTS} 之一')
+                            detail=f'client 必须是 {supported} 之一')
     return client
 
 
@@ -421,58 +491,72 @@ def _config_context(body: ExportIn, request: Request) -> dict:
     的模块说明）在复制粘贴中最容易走样，只留一份就不存在走样。
     """
     resolved = keysvc.resolve(body.token)
-    realm = str((resolved or {}).get('realm') or '').strip() or 'cn'
-    if realm not in ('cn', 'global'):
-        realm = 'cn'
+    native = body.client.strip().lower() in keyexport.NATIVE_FILES
+    # 原有 cc-switch/ZCode 支持管理员手工转换外部令牌。新目标只导出可用的面板密钥。
+    if native and (not resolved or not resolved.get('id')):
+        raise HTTPException(status_code=403, detail='找不到可导出的面板密钥')
+    key = resolved or {}
+    if not key.get('enabled', True) or (key.get('expires_at') and key['expires_at'] <= time.time()):
+        raise HTTPException(status_code=403, detail='密钥已停用或过期，无法导出配置')
+    bound = keysvc._norm_realm(key.get('realm'))
+    selected = body.realm.strip().lower()
+    if selected and selected not in keyexport.REALM_PREFIX:
+        raise HTTPException(status_code=400, detail='请选择国内版或国际版')
+    if bound and selected and bound != selected:
+        raise HTTPException(status_code=400, detail='所选版本与密钥限定的版本不一致')
+    realm = selected or bound or 'cn'
+    mapping = modelmap.load(db.get_setting('model_map', {}))
+    aliases = set(mapping) - {modelmap.FALLBACK_KEY}
+    try:
+        base_url = keyexport.gateway_base_url(_derive_base_url(request, body.base_url))
+        name = body.provider_name.strip() or f"WorkBuddy {key.get('name') or 'key'}"
+        if not name.isprintable() or body.token in unquote(base_url):
+            raise ValueError('供应商名称或面板地址无效')
+        models = _scoped_models(body, key, realm, aliases, mapping, scoped=bool(native or selected or bound))
+        if native and any(body.token in value for value in (name, *models)):
+            raise ValueError('供应商或模型名称中不能包含密钥')
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     return {
-        'resolved': resolved,
-        'realm': realm,
-        # 这里给的是 **OpenAI 口径**（带 /v1）。claude 要的根地址由
-        # keyexport.anthropic_base_url 在生成时去掉，别在这里分流。
-        'base_url': keyexport.gateway_base_url(_derive_base_url(request, body.base_url)),
-        'name': body.provider_name.strip()
-                or f"WorkBuddy {((resolved or {}).get('name') or 'key')}",
-        'models': _export_models(body, realm),
-        'default_model': body.default_model.strip() or None,
-        'prefix': str((resolved or {}).get('prefix') or 'manual'),
+        'resolved': resolved, 'realm': realm, 'base_url': base_url, 'name': name,
+        'models': models, 'aliases': aliases, 'prefix': str(key.get('prefix') or 'manual'),
     }
 
 
 def _client_settings(*, client: str, app: str, token: str, ctx: dict,
                      provider_id: str) -> dict:
-    """产出该客户端的配置（cc-switch 的 settings_config / ZCode 的片段）。"""
+    """本机导入与只读导出共用同一份版本、模型与别名选择。"""
+    if client == 'opencode':
+        return keyexport.to_opencode(
+            token=token, base_url=ctx['base_url'], name=ctx['name'], provider_id=provider_id,
+            models=ctx['models'], realm=ctx['realm'], aliases=ctx['aliases'])
+    if client == 'claude-code':
+        return keyexport.to_claude_code(token=token, base_url=ctx['base_url'], model=_main_model(ctx))
     if client == 'ccswitch':
         return keyexport.to_ccswitch(
             token=token, base_url=ctx['base_url'], app=app, name=ctx['name'],
-            models=ctx['models'], realm=ctx['realm'],
-            default_model=ctx['default_model'])
+            models=ctx['models'], realm=ctx['realm'], aliases=ctx['aliases'])
+    if client != 'zcode':
+        raise ValueError('不支持的客户端')
     return keyexport.to_zcode(
         token=token, base_url=ctx['base_url'], name=ctx['name'],
         # 用密钥前缀做 providerId：同一把密钥重复导入时能对上同一个供应商
         # （upsert 而非追加），前缀本身就是公开信息。
         provider_id=provider_id, models=ctx['models'], realm=ctx['realm'],
-        default_model=ctx['default_model'])
+        aliases=ctx['aliases'])
 
 
 @router.post('/export')
 def export_key(body: ExportIn, request: Request,
                user: dict = Depends(security.require_admin)) -> dict:
-    """把一把密钥导出为 cc-switch / ZCode 的配置片段（**只读、无副作用**）。
-
-    **为什么要传明文 token 而不是 key_id**：面板只存哈希，库里拿不回明文；
-    只有创建密钥的响应里那一次有。所以本端点不查库、不接受 key_id——
-    调用方（前端）把刚拿到的明文传进来，服务端只做格式转换。
-
-    为什么不写客户端文件：写盘/入库属「一键导入」，涉及客户端竞态与部署形态
-    （面板可能在服务器上）。导出**无副作用**，所以先合入、默认可用；
-    导入是 `POST /import-local`，默认关闭（见下方的三重门）。
-
-    404 语义：本端点不按 id 查库，故不存在 404 分支；参数非法一律 400。
-    """
+    """导出客户端 JSON 片段。只接受调用方提交的密钥，不读取或写入客户端文件。"""
     client = _normalise_client(body.client)
     app = _normalise_app(client, body.app)
     ctx = _config_context(body, request)
     provider_id = f"workbuddy-{ctx['prefix']}"
+    if client == 'opencode':
+        # 不把密钥放入主模型标识。不同密钥与版本的配置可独立合并。
+        provider_id = f"workbuddy-{ctx['realm']}-{ctx['resolved']['id']}"
 
     try:
         settings = _client_settings(client=client, app=app, token=body.token,
@@ -480,12 +564,16 @@ def export_key(body: ExportIn, request: Request,
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
-    payload = ({'app_type': app, 'name': ctx['name'], 'settings_config': settings}
-               if client == 'ccswitch'
-               else {'name': ctx['name'], 'provider': settings})
+    if client in keyexport.NATIVE_FILES:
+        payload = {'settings_config': settings, 'filename': keyexport.NATIVE_FILES[client]}
+    elif client == 'ccswitch':
+        payload = {'app_type': app, 'settings_config': settings}
+    else:
+        payload = {'provider': settings}
 
     # 导出会把明文密钥交给客户端，属敏感操作：留痕（不记密钥本身）
-    security.audit(user, 'export_key', ctx['prefix'],
+    audit_id = str(ctx['resolved']['id']) if client in keyexport.NATIVE_FILES else ctx['prefix']
+    security.audit(user, 'export_key', audit_id,
                    f'client={client}；模型 {len(ctx["models"]) or 1} 个；'
                    f'来源 {client_ip(request)}')
     return {'client': client, 'base_url': ctx['base_url'], 'realm': ctx['realm'],
@@ -576,7 +664,7 @@ def import_local_detect(request: Request, client: str = 'ccswitch',
     只读文件系统与注册表，不写用户的任何配置——写盘只发生在 `/import-local`。
     """
     _require_local_caller(request)
-    return keyimport.detect(_normalise_client(client), deep=bool(deep))
+    return keyimport.detect(_normalise_client(client, local=True), deep=bool(deep))
 
 
 @router.post('/import-local')
@@ -607,7 +695,7 @@ def import_local(body: ImportIn, request: Request,
     if mode not in IMPORT_MODES:
         raise HTTPException(status_code=400,
                             detail=f'mode 必须是 {IMPORT_MODES} 之一，收到 {mode!r}')
-    client = _normalise_client(body.client)
+    client = _normalise_client(body.client, local=True)
     app = _normalise_app(client, body.app)
     ctx = _config_context(body, request)
     provider_id = (f"workbuddy-{ctx['prefix']}" if client == 'zcode'
@@ -674,7 +762,6 @@ def import_local(body: ImportIn, request: Request,
 def _main_model(ctx: dict) -> str:
     """这次配置实际用的主模型（走深链时要把它塞进 URL，口径必须和配置里一致）。"""
     try:
-        return keyexport.first_model(ctx['models'], ctx['realm'],
-                                     ctx.get('default_model'))
+        return keyexport.first_model(ctx['models'], ctx['realm'], aliases=ctx['aliases'])
     except ValueError:
         return ''
