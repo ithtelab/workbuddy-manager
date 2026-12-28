@@ -2265,6 +2265,11 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if val and val != '0' and not _DURATION_RE.match(val):
                 raise ValueError('cost_explore_interval 时长格式有误，应为 30m / 1h；0 = 关停')
             out[key] = val
+        elif section == 'pool' and key.casefold() == 'single_account':
+            # Go 对 JSON 字段名忽略大小写，不能让别名绕过布尔校验。
+            if key != 'single_account' or not isinstance(raw, bool):
+                raise ValueError('pool.single_account 必须是 true 或 false，请使用小写字段名')
+            out[key] = raw
         elif section == 'pool' and key == 'cross_realm':
             val = str(raw or '').strip().lower() or 'off'
             if val not in ('off', 'merge', 'cn_first'):
@@ -2393,6 +2398,17 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
     return out
 
 
+class UpstreamConfigConflict(ValueError):
+    """管理员读取设置后，另一个写入者已修改同一开关。"""
+
+
+def _settings_except_single_account(cfg: dict) -> str:
+    """高级编辑器会提交整段配置。比较实际变动，区分布尔值与数字。"""
+    pool = dict(cfg.get('pool', {}))
+    pool.pop('single_account', None)
+    return json.dumps({**cfg, 'pool': pool}, sort_keys=True)
+
+
 @upstream_config_lock()
 def save_upstream_config(patch: dict) -> dict:
     """仅允许改写 schedule / pool / cooldown / features / upstash 等非敏感段。
@@ -2409,6 +2425,22 @@ def save_upstream_config(patch: dict) -> dict:
         raise ValueError(f'上游配置文件解析失败，已取消保存: {exc}') from exc
     if not isinstance(cfg, dict):
         raise ValueError('上游配置文件不是合法的 JSON 对象，已取消保存')
+
+    pool = patch.get('pool', {})
+    if not isinstance(pool, dict) or ('pool' in patch and not isinstance(cfg.get('pool', {}), dict)):
+        raise ValueError('pool 必须是 JSON 对象')
+    if 'expected_single_account' in patch:
+        expected = patch['expected_single_account']
+        if 'single_account' not in pool or not isinstance(expected, bool):
+            raise ValueError('expected_single_account 必须是与 pool.single_account 一起提交的布尔值')
+        if cfg.get('pool', {}).get('single_account', False) is not expected:
+            raise UpstreamConfigConflict('单账号设置已被其他操作修改，请刷新页面后重试')
+    previous = None
+    if 'single_account' in pool:
+        if any(k.casefold() == 'single_account' and k != 'single_account'
+               for k in cfg.get('pool', {})):
+            raise ValueError('上游配置中的 pool.single_account 字段名必须小写，请先检查配置文件')
+        previous = _settings_except_single_account(cfg)
 
     for field in _EDITABLE_SECTIONS:
         if field in patch and isinstance(patch[field], dict):
@@ -2488,7 +2520,10 @@ def save_upstream_config(patch: dict) -> dict:
     # 保存后立即让 realm 的配置缓存失效：否则 global.enabled / 两个 base 的改动
     # 最长要 10 秒后才生效，用户会以为没保存成功
     _realm.invalidate()
-    return load_upstream_config()
+    result = load_upstream_config()
+    if previous is not None and previous == _settings_except_single_account(cfg):
+        result['_single_account_only'] = True
+    return result
 
 
 # ── Upstash 连通性检测 ───────────────────────────────────

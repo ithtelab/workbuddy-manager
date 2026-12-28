@@ -1905,6 +1905,34 @@
     "adminOnly": "Only administrators can view monitoring settings.",
     "loadFailed": "Failed to load monitoring settings"
   },
+  "singleAccount": {
+    "behavior": "After manual deactivation, a standby can take over once active requests finish. If a local or private network connection fails before a chat request is sent, one standby on a different configured route can take over.",
+    "scope": "Applies to this upstream only. Groups at the same address with separate account directories are excluded. Turn off to restore normal routing. Check-ins, keepalives and in-flight requests stay unchanged.",
+    "saveToEnable": "Save to apply this setting.",
+    "saveToDisable": "Save to restore normal routing. Current status is shown below.",
+    "checking": "Checking upstream status…",
+    "waiting": "Saved. Waiting for the upstream to apply the setting. Check the reload status if it takes too long.",
+    "unsupported": "The upstream did not report single-account status. Check that it is running the matching release.",
+    "offline": "Cannot confirm the current status. Retrying automatically.",
+    "idle": "Unassigned",
+    "ready": "Ready",
+    "busy": "At capacity",
+    "cooling": "Cooling down",
+    "reauth": "Sign in again",
+    "paused": "Paused",
+    "unavailable": "No account available",
+    "until": "until {time}",
+    "booleanRequired": "Use true or false for pool.single_account.",
+    "readbackFailed": "Could not confirm the saved account setting. Refresh the configuration and try again.",
+    "details": "When can a standby take over?",
+    "protection": "Rate limits pause requests. Sign in again if authorization expires. Reaching the credit reserve keeps the same account.",
+    "realmHint": "Shared model names prefer the China edition in this mode. Requests stay in one edition. Use cn: or global: to specify one.",
+    "mode": {
+      "off": "Off",
+      "merge": "Combined pool",
+      "cn_first": "China first"
+    }
+  },
   "settings": {
     "title": "Settings",
     "description": "Upstream proxy configuration, model alias mapping and console users",
@@ -2152,6 +2180,8 @@
     "proxyWeightDown": "Decrease weight"
   },
   "phrases": {
+    "单账号接单": "One active account per realm",
+    "国内版和国际版各选一个账号。同一版本的新请求共用该账号，切换会话或模型也不变。": "CN and Global each use one account for new requests, even across sessions and models.",
     "请填写企业微信群机器人的完整 Webhook 地址": "Enter the full webhook URL for the WeCom group bot.",
     "企微提醒设置无效": "Invalid WeCom alert settings.",
     "图片预算需要安装 Pillow 13 或更新版本并重启管理端": "All images currently pass through unchanged. To enable this feature, install Pillow 13 or later with PNG and JPEG support on the manager and restart it.",

@@ -282,6 +282,13 @@ export interface PoolCounts {
   in_flight_full: number;
 }
 
+/** 工作中的单账号接单状态，由上游按版本返回，uid 只含短标识。 */
+export interface SingleAccountSlot {
+  uid?: string;
+  state: 'idle' | 'ready' | 'busy' | 'cooling' | 'reauth' | 'paused' | 'unavailable';
+  until?: string;
+}
+
 export interface UpstreamStatus {
   connected: boolean;
   accounts?: Record<string, unknown>[];
@@ -297,6 +304,12 @@ export interface UpstreamStatus {
    * 注意 healthy 是**汇总层**字段，账号明细里没有它（曾因此在界面上恒显示 0）。
    */
   realm_totals?: Record<string, PoolCounts>;
+  /** 旧上游不返回此字段。运行值可能暂时与配置文件中的 pool.single_account 不同。 */
+  single_account?: {
+    enabled: boolean;
+    cn: SingleAccountSlot;
+    global: SingleAccountSlot;
+  };
   redis_mode?: string;
   sticky_sessions?: number;
   error?: string;
@@ -1055,8 +1068,8 @@ export interface StatsRealtime {
   per_account_limit?: number;
   /** 国际版账号的单账号在途上限（`pool.max_in_flight_global`，不是全池上限） */
   per_account_limit_global?: number;
-  /** 全池同时在途上限 = 各账号按 realm 取上限后求和 */
-  /** 总在途上限；`null` = 不限（上游 `pool.max_in_flight` 为 0）。缺失 = 上游不可达。 */
+  /** 总在途上限按版本和账号合计。开启单账号接单时，每个有账号的版本只计一个账号的上限。
+   * `null` 表示不限，缺失表示上游不可达。 */
   capacity?: number | null;
   full_accounts?: number;
   healthy?: number;

@@ -18,9 +18,38 @@ router = APIRouter(prefix='/api', tags=['settings'])
 
 
 # ── 上游配置 ─────────────────────────────────────────────
+def _settings_view(result: dict) -> dict:
+    """旧版未配置该开关时按关闭回显，读取不改写配置文件。"""
+    if result.get('available') and isinstance(result.get('pool', {}), dict):
+        pool = result.setdefault('pool', {})
+        pool.setdefault('single_account', False)
+    return result
+
+
+async def _single_account_reload() -> dict:
+    """只改单账号设置时，配套上游会监听文件。Docker 单文件挂载需重新挂载。"""
+    try:
+        status = await asyncio.wait_for(wb2api.get_status(), timeout=3)
+    except asyncio.TimeoutError:
+        status = {}
+    if not status.get('connected'):
+        return {'reload_scheduled': False, 'reload_hint': '配置已保存，暂时无法连接上游。请在恢复后核对单账号状态。'}
+    state = status.get('single_account')
+    if not isinstance(state, dict) or not isinstance(state.get('enabled'), bool):
+        return {'reload_scheduled': False, 'reload_hint': '配置已保存，当前上游未提供单账号状态。请升级配套上游。'}
+
+    # 线路表和该开关共用同一个配置文件，原子替换时的挂载要求相同。
+    result = await reload.proxy_routes_changed()
+    if result.get('reload_hint') == 'manual':
+        result['reload_hint'] = '配置已保存，单文件挂载需要在宿主机重启上游容器才能读取新配置。'
+    elif result.get('reload_hint') == 'unknown':
+        result['reload_hint'] = '配置已保存，无法确认挂载方式。若单账号状态未更新，请检查挂载并重启上游容器。'
+    return result
+
+
 @router.get('/settings/upstream')
 def get_upstream(user: dict = Depends(security.current_user)) -> dict:
-    return wb2api.load_upstream_config()
+    return _settings_view(wb2api.load_upstream_config())
 
 
 @router.post('/settings/upstream')
@@ -30,7 +59,7 @@ async def save_upstream(body: dict, request: Request,
     # 无法调度后台重载任务（request_restart 将拿不到 running loop）。
     try:
         result = await asyncio.to_thread(wb2api.save_upstream_config, body)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, wb2api.UpstreamConfigConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -41,11 +70,16 @@ async def save_upstream(body: dict, request: Request,
     # 审计保留开关的值，不将未识别的标量（例如误填的连接凭据）复制进日志。
     top_keys = ','.join(sorted(
         f'{k}={v}' if isinstance(v, bool) else k
-        for k, v in body.items() if not isinstance(v, dict) and k != 'listen'
+        for k, v in body.items() if not isinstance(v, dict) and k not in ('listen', 'expected_single_account')
     ))
+    single = body.get('pool', {}).get('single_account')
     security.audit(user, 'update_upstream', '',
                    f'段={sections}' + (f'；顶层={top_keys}' if top_keys else '')
+                   + (f'；pool.single_account={single}' if isinstance(single, bool) else '')
                    + f'；来源 {client_ip(request)}')
+    if result.pop('_single_account_only', False):
+        result.update(await _single_account_reload())
+        return _settings_view(result)
     # 只有 Docker 路径才依赖容器控制权限。原生脚本和 systemd 有各自的重启入口。
     if config.WB2API_MODE == 'docker' and not await asyncio.to_thread(updater.can_control_docker):
         result['reload_scheduled'] = False
@@ -57,7 +91,7 @@ async def save_upstream(body: dict, request: Request,
         result['reload_scheduled'] = reload.request_restart()
         if not result['reload_scheduled']:
             result['reload_hint'] = '配置已写入，未能安排自动重载，请手动重启上游服务。'
-    return result
+    return _settings_view(result)
 
 
 @router.get('/upstream/reload-state')

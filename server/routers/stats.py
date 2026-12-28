@@ -1215,6 +1215,10 @@ async def realtime(days: int | None = None,
 
     accounts = status.get('accounts') or []
     limits = _per_account_limit()
+    # 配置刚保存时可能还没生效。仅在上游确认开启后按每个版本一个账号计容量。
+    single = status.get('single_account')
+    one_per_realm = isinstance(single, dict) and single.get('enabled') is True
+    counted_realms: set[str] = set()
     upstream = 0
     busy = 0
     # 上限按 realm 算：国际版账号走 `max_in_flight_global`，国内版走 `max_in_flight`。
@@ -1231,9 +1235,14 @@ async def realtime(days: int | None = None,
         upstream += n
         if n > 0:
             busy += 1
-        realm = str(account.get('realm') or 'cn')
-        limit = limits.get(realm, limits['cn'])
-        if realm != 'global' and limit <= 0:
+        # 切换模式之前已开始的请求仍在运行，只有上限需要按版本去重。
+        realm = 'global' if account.get('realm') == 'global' else 'cn'
+        if one_per_realm:
+            if realm in counted_realms:
+                continue
+            counted_realms.add(realm)
+        limit = limits[realm]
+        if realm == 'cn' and limit <= 0:
             unbounded = True
         capacity += limit
     out.update({

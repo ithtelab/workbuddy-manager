@@ -65,6 +65,7 @@ import {WatchdogPanel} from '@/components/common/settings/WatchdogPanel';
 import {WeComPanel} from '@/components/common/settings/WeComPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
+import {SingleAccountField} from '@/components/common/settings/SingleAccountField';
 import {RELOAD_SCHEDULED_EVENT} from '@/lib/reload-state';
 import {CopyButton} from '@/components/ui/copy-button';
 import {Button} from '@/components/ui/button';
@@ -231,6 +232,13 @@ const COOLDOWN_FIELDS: Field[] = [
 ];
 
 const POOL_FIELDS: Field[] = [
+  {
+    key: 'single_account',
+    kind: 'bool',
+    label: '单账号接单',
+    desc: '国内版和国际版各选一个账号。同一版本的新请求共用该账号，切换会话或模型也不变。',
+    def: false,
+  },
   {
     key: 'cross_realm',
     kind: 'select',
@@ -873,7 +881,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }, []);
 
   /** 配置：null = 还没取到（首屏加载中，或它自己失败了）。**不要**用假默认值兜底 */
-  const cfg: UpstreamConfig | null = values.cfg ?? null;
+  // 保存接口会回读配置。若随后刷新失败，保留已确认的开关值，避免继续按旧值轮询。
+  const [poolReadback, setPoolReadback] = useState<{before?: UpstreamConfig; after: UpstreamConfig} | null>(null);
+  const cfg: UpstreamConfig | null =
+    poolReadback && poolReadback.before === values.cfg ? poolReadback.after : values.cfg ?? null;
   const users: UserItem[] = values.users ?? [];
   /**
    * 用户列表**从未**取到（首屏那次就失败了，所以 values 里始终没有它）。
@@ -1081,6 +1092,29 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     return Object.keys(cur).some((k) => cur[k] !== org[k]);
   }
 
+  /** 表单和高级 JSON 共用校验及原值检查，防止覆盖其他页面刚改过的开关。 */
+  async function saveSection(body: Record<string, unknown>) {
+    const pool = body.pool;
+    const single = pool && typeof pool === 'object' && 'single_account' in pool
+      ? pool.single_account
+      : undefined;
+    if (single !== undefined) {
+      if (typeof single !== 'boolean') {
+        notify.err(t('singleAccount.booleanRequired'));
+        return;
+      }
+      body.expected_single_account = original.current.pool.single_account === true;
+    }
+    const saved = await settingsApi.saveUpstream(body);
+    if (single !== undefined && saved?.pool?.single_account !== single) {
+      notify.err(t('singleAccount.readbackFailed'));
+    } else {
+      if (single !== undefined) setPoolReadback({before: values.cfg, after: saved});
+      reportSaved(saved, t('settings.saved'));
+    }
+    await reload();
+  }
+
   /** 只提交改动过的字段，避免覆盖其他未展示的配置项 */
   async function saveGroup(group: Group) {
     const cur = form[group];
@@ -1109,9 +1143,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       const body: Record<string, unknown> = {...topPatch};
       // 段内有改动时才带该段：只改顶层键时不要顺手回写整段
       if (Object.keys(patch).length) body[def?.section ?? group] = patch;
-      const saved = await settingsApi.saveUpstream(body);
-      reportSaved(saved, t('settings.saved'));
-      await reload();
+      await saveSection(body);
     } catch (e) {
       notify.err(errText(e));
     } finally {
@@ -1138,9 +1170,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     }
     setBusy(true);
     try {
-      const saved = await settingsApi.saveUpstream({[field]: parsed});
-      reportSaved(saved, t('settings.saved'));
-      await reload();
+      await saveSection({[field]: parsed});
     } catch (e) {
       notify.err(errText(e));
     } finally {
@@ -1452,18 +1482,31 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                 {/* 宽屏两列：开关与它对应的时刻/数值字段天然成对，行数减半 */}
                 <div className="grid grid-cols-1 gap-1.5 xl:grid-cols-2">
                   {g.fields.map((f) => {
+                    if (g.id === 'pool' && f.key === 'single_account') {
+                      return (
+                        <SingleAccountField
+                          key={f.key}
+                          label={tp(f.label)}
+                          description={tp(f.desc)}
+                          checked={form.pool.single_account === true}
+                          saved={upstreamReady && cfg.pool?.single_account === true}
+                          disabled={!isAdmin || busy || !upstreamReady}
+                          onCheckedChange={(v) => setField('pool', f.key, v)}
+                        />
+                      );
+                    }
                     const err = fieldError(f, form[g.id][f.key]);
                     const caution = 'caution' in f ? f.caution : undefined;
                     return (
                       <div
                         key={f.key}
-                        className="flex items-center justify-between gap-3 rounded-2xl bg-background/60 px-3 py-2"
+                        className={`flex min-w-0 justify-between gap-3 rounded-2xl bg-background/60 px-3 py-2 ${f.kind === 'select' ? 'flex-col sm:flex-row sm:items-center' : 'items-center'}`}
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-medium">{tp(f.label)}</div>
                           <RichText
                             className="mt-0.5 block text-[11px] leading-4 text-muted-foreground"
-                            text={tp(f.desc)}
+                            text={f.key === 'cross_realm' && form.pool.single_account ? t('singleAccount.realmHint') : tp(f.desc)}
                           />
                           {f.kind !== 'bool' && err && (
                             <div className="mt-0.5 text-[10px] leading-3 text-destructive">{err}</div>
@@ -1505,12 +1548,14 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                             disabled={!isAdmin || !upstreamReady}
                             onValueChange={(v) => setField(g.id, f.key, v)}
                           >
-                            <SelectTrigger className="h-8 w-[168px] shrink-0 bg-background text-xs" aria-label={tp(f.label)}>
-                              <SelectValue />
+                            <SelectTrigger className="h-8 w-full shrink-0 bg-background text-xs sm:w-44" aria-label={tp(f.label)}>
+                              <SelectValue>
+                                {f.key === 'cross_realm' ? t(`singleAccount.mode.${String(form[g.id][f.key] ?? f.def)}`) : undefined}
+                              </SelectValue>
                             </SelectTrigger>
-                            <SelectContent>
+                            <SelectContent className="max-w-[calc(100vw-1rem)] sm:max-w-sm">
                               {f.options.map((o) => (
-                                <SelectItem key={o.value} value={o.value} className="text-xs">
+                                <SelectItem key={o.value} value={o.value} className="whitespace-normal break-words text-xs">
                                   {tp(o.label)}
                                 </SelectItem>
                               ))}

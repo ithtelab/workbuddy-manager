@@ -1,0 +1,1640 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index 036be4c057429331a30b8769f343b9f9be1dae58..182fba41178baa99fa59516bf94b9554ddebfde7 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -180,6 +180,7 @@ type Config struct {
+ 		LargeRequestBudget int `json:"large_request_budget"`
+ 		// LargeRequestBudgetWindow 预算的滑动窗口，默认 "120s"。
+ 		LargeRequestBudgetWindow string `json:"large_request_budget_window"`
++		SingleAccount            bool   `json:"single_account"`       // 每个版本固定一个接单账号，默认关，支持热加载
+ 		CrossRealm               string `json:"cross_realm"`          // 跨域负载均衡："off"（默认）/ "merge" / "cn_first"
+ 		CreditFloor              int64  `json:"credit_floor"`         // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
+ 		MaxInFlight              int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
+@@ -287,15 +288,26 @@ func Default() *Config {
+ 
+ // Load 从文件读，再用 WB2A_* env 覆盖。
+ func Load(path string) (*Config, error) {
++	if path == "" {
++		return decodeConfig(nil)
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return nil, fmt.Errorf("read config: %w", err)
++	}
++	return decodeConfig(raw)
++}
++
++// decodeConfig 让启动和热加载验证同一份文件内容。nil 表示纯默认值加环境变量。
++func decodeConfig(raw []byte) (*Config, error) {
+ 	c := Default()
+-	if path != "" {
+-		raw, err := os.ReadFile(path)
+-		if err != nil {
+-			return nil, fmt.Errorf("read config: %w", err)
+-		}
++	if raw != nil {
+ 		if err := json.Unmarshal(raw, c); err != nil {
+ 			return nil, fmt.Errorf("parse config: %w", err)
+ 		}
++		if err := validateSingleAccount(raw); err != nil {
++			return nil, err
++		}
+ 	}
+ 	applyEnv(c)
+ 	if err := c.normalize(); err != nil {
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 8430dd9c01dc63701401eff466c02cb8aba20487..cfc34cd6b2b0cd6e445913aa0d9eece979b01520 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -99,6 +99,8 @@ func main() {
+ 	p.SetCreditExhausted(cfg.CreditExhaustedDur) // 积分耗尽后的冷却时长（credit_exhausted，0 = 旧行为）               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+ 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
+ 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
++	stopSingleWatch := startSingleAccountConfig(*cfgPath, cfg, p, 2*time.Second)
++	defer stopSingleWatch()
+ 
+ 	// 会话粘性路由（可配关闭）。
+ 	var sessRouter *session.Router
+diff --git a/cmd/server/single_account_reload.go b/cmd/server/single_account_reload.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8db8efe1ecf0ab7d870e23cf607c7999036b7d9
+--- /dev/null
++++ b/cmd/server/single_account_reload.go
+@@ -0,0 +1,99 @@
++package main
++
++import (
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"log"
++	"os"
++	"time"
++
++	"workbuddy2api/internal/pool"
++)
++
++// encoding/json 会忽略写给 bool 的 null，重复键会覆盖前值。两者都可能意外关闭固定模式。
++type singleAccountKey struct{ seen bool }
++
++func (k *singleAccountKey) UnmarshalJSON(b []byte) error {
++	if k.seen || (string(b) != "true" && string(b) != "false") {
++		return errors.New("pool.single_account 只能出现一次，且必须为布尔值")
++	}
++	k.seen = true
++	return nil
++}
++
++func validateSingleAccount(raw []byte) error {
++	type fields struct {
++		Flag singleAccountKey `json:"single_account"`
++	}
++	// 旧配置可以缺键。显式 null 表示写入异常，不能当作有效的关闭指令。
++	doc := &struct {
++		Pool *fields `json:"pool"`
++	}{Pool: &fields{}}
++	if err := json.Unmarshal(raw, &doc); err != nil {
++		return err
++	}
++	if doc == nil || doc.Pool == nil {
++		return errors.New("配置文件和 pool 必须是 JSON 对象")
++	}
++	return nil
++}
++
++// 启动时先应用开关，再创建会话路由。退出时保证监听已结束，才允许关闭账号池。
++func startSingleAccountConfig(path string, cfg *Config, p *pool.Pool, interval time.Duration) func() {
++	p.SetSingleAccount(cfg.Pool.SingleAccount)
++	if path == "" {
++		return func() {}
++	}
++	stop, done := make(chan struct{}), make(chan struct{})
++	go func() {
++		defer close(done)
++		ticker := time.NewTicker(interval)
++		defer ticker.Stop()
++		var watch singleAccountWatch
++		for {
++			select {
++			case <-stop:
++				return
++			case <-ticker.C:
++				watch.poll(path, p)
++			}
++		}
++	}()
++	return func() {
++		close(stop)
++		<-done
++	}
++}
++
++type singleAccountWatch struct {
++	last   [sha256.Size]byte
++	warned bool
++}
++
++// 只更新接单开关。面板可能原子替换同大小、同修改时间的配置。
++// 首次轮询也核对内容，涵盖启动读取到监听就绪之间的写入。
++func (w *singleAccountWatch) poll(path string, p *pool.Pool) {
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return // 原子替换或挂载暂时不可用，保留当前开关。
++	}
++	sum := sha256.Sum256(raw)
++	if sum == w.last {
++		w.warned = false
++		return
++	}
++	cfg, err := decodeConfig(raw)
++	if err != nil {
++		if !w.warned {
++			log.Print("WARN: 配置无效，保留当前单账号设置")
++			w.warned = true
++		}
++		return
++	}
++	w.last, w.warned = sum, false
++	if cfg.Pool.SingleAccount != p.SingleAccountEnabled() {
++		p.SetSingleAccount(cfg.Pool.SingleAccount)
++		log.Printf("单账号设置已热加载 pool.single_account=%t", cfg.Pool.SingleAccount)
++	}
++}
+diff --git a/cmd/server/single_account_reload_test.go b/cmd/server/single_account_reload_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b18ad4be0b9e9c354c8b41e2aa279f66e7f57ff5
+--- /dev/null
++++ b/cmd/server/single_account_reload_test.go
+@@ -0,0 +1,130 @@
++package main
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/pool"
++)
++
++func writeSingleAccountConfig(t *testing.T, path, data string) {
++	t.Helper()
++	next := path + ".next"
++	if err := os.WriteFile(next, []byte(data), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	// 同大小更新也保持相同修改时间，防止监听器退回不可靠的时间戳判断。
++	stamp := time.Unix(1700000000, 0)
++	if err := os.Chtimes(next, stamp, stamp); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(next, path); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestSingleAccountConfigRoundTrip(t *testing.T) {
++	if Default().Pool.SingleAccount {
++		t.Fatal("default should be off")
++	}
++	path := filepath.Join(t.TempDir(), "config.json")
++	for _, tc := range []struct {
++		doc  string
++		want bool
++	}{
++		{`{}`, false},
++		{`{"pool":{"max_in_flight":7}}`, false},
++		{`{"pool":{"single_account":true}}`, true},
++		{`{"pool":{"single_account":false}}`, false},
++	} {
++		writeSingleAccountConfig(t, path, tc.doc)
++		cfg, err := Load(path)
++		if err != nil || cfg.Pool.SingleAccount != tc.want {
++			t.Fatalf("load %s, err=%v", tc.doc, err)
++		}
++		wire, err := json.Marshal(cfg.Pool)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var values map[string]any
++		if err = json.Unmarshal(wire, &values); err != nil || values["single_account"] != tc.want {
++			t.Fatalf("pool.single_account must round-trip as a boolean, err=%v", err)
++		}
++	}
++}
++
++func TestSingleAccountReloadPreservesLastValidSetting(t *testing.T) {
++	t.Setenv("WB2A_CROSS_REALM", "")
++	path := filepath.Join(t.TempDir(), "config.json")
++	p := pool.New("")
++	defer p.Close()
++	var watch singleAccountWatch
++	writeSingleAccountConfig(t, path, `{"pool":{"single_account":true}}`)
++	watch.poll(path, p)
++	if !p.SingleAccountEnabled() {
++		t.Fatal("initial config not applied")
++	}
++	if err := os.Remove(path); err != nil {
++		t.Fatal(err)
++	}
++	watch.poll(path, p)
++	if !p.SingleAccountEnabled() {
++		t.Fatal("missing file changed the live setting")
++	}
++	for _, doc := range []string{
++		"", "{", "null", `{"pool":null}`, `{"pool":{"single_account":null}}`,
++		`{"pool":{"single_account":0}}`, `{"pool":{"single_account":"false"}}`,
++		`{"pool":{"single_account":[]}}`, `{"pool":{"single_account":{}}}`,
++		`{"pool":{"single_account":true,"single_account":false}}`,
++		`{"pool":{"single_account":false,"cross_realm":"invalid"}}`,
++	} {
++		writeSingleAccountConfig(t, path, doc)
++		if _, err := Load(path); err == nil {
++			t.Errorf("unexpectedly accepted %q", doc)
++		}
++		watch.poll(path, p)
++		if !p.SingleAccountEnabled() {
++			t.Fatalf("invalid input %q changed the live setting", doc)
++		}
++	}
++	writeSingleAccountConfig(t, path, `{"pool":{}}`)
++	watch.poll(path, p)
++	if p.SingleAccountEnabled() {
++		t.Fatal("removing the option should restore the default")
++	}
++}
++
++func TestSingleAccountStartupAndWatcher(t *testing.T) {
++	const on = `{"pool":{"single_account":true }}`
++	const off = `{"pool":{"single_account":false}}`
++	path := filepath.Join(t.TempDir(), "config.json")
++	writeSingleAccountConfig(t, path, on)
++	cfg, err := Load(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := pool.New("")
++	defer p.Close()
++	stop := startSingleAccountConfig(path, cfg, p, 10*time.Millisecond)
++	defer stop()
++	if !p.SingleAccountEnabled() {
++		t.Fatal("startup must apply the loaded config synchronously")
++	}
++	for _, doc := range []string{off, on, off} {
++		writeSingleAccountConfig(t, path, doc)
++		want := doc == on
++		until := time.Now().Add(3 * time.Second)
++		for p.SingleAccountEnabled() != want && time.Now().Before(until) {
++			time.Sleep(5 * time.Millisecond)
++		}
++		if p.SingleAccountEnabled() != want {
++			t.Fatalf("hot reload did not set pool.single_account=%t", want)
++		}
++	}
++	if !cfg.Pool.SingleAccount {
++		t.Fatal("watcher mutated the startup config")
++	}
++}
+diff --git a/config.example.json b/config.example.json
+index bbb9a35453101fbee667f0a419682748990dbda3..4240813b9acdd64490fe030e8b7ba800ca09efd9 100644
+--- a/config.example.json
++++ b/config.example.json
+@@ -71,6 +71,7 @@
+     "token": ""
+   },
+   "pool": {
++    "single_account": false,
+     "max_in_flight": 3,
+     "max_in_flight_global": 2,
+     "breaker_threshold": 3,
+diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
+index b74c1986eefb43cfa2d7adcd2212f6ccfb1e46e8..f6f93a1ac42ba0f139f1df3cc33cee43da2e0390 100644
+--- a/internal/pool/cooldown.go
++++ b/internal/pool/cooldown.go
+@@ -255,7 +255,7 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
+ // 调用方必须已持有 p.mu。
+ func (p *Pool) cappedSoftUntilLocked(now, resetAt time.Time) time.Time {
+ 	cap := now.Add(p.softRateMaxOr())
+-	if resetAt.After(cap) {
++	if !p.singleAccount && resetAt.After(cap) {
+ 		return cap
+ 	}
+ 	if resetAt.After(now) {
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index 5008f3d7baf99679f7c68a1af6fd8b179b004629..57640f76ed97a0917a189ce60dfcd06d3b910591 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -563,6 +563,7 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
+ 
+ // stateFile 持久化格式。
+ type stateFile struct {
++	Primary  map[string]string       `json:"primary_by_realm,omitempty"`
+ 	Accounts map[string]stateAccount `json:"accounts"`
+ }
+ 
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index 5b5a7fe0e007d13f47dc31070b1b1e901cd27c23..0da0ddd5115d7173680b7168e0ec0c2f4973249f 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -141,6 +141,7 @@ func (p *Pool) load() {
+ 		return
+ 	}
+ 	p.applyAccountsLocked(sf.Accounts)
++	p.primary = sf.Primary
+ }
+ 
+ // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
+@@ -263,6 +264,7 @@ func (p *Pool) adoptSnapshot(s snapshot) {
+ func (p *Pool) applySnapshotLocked(s snapshot) {
+ 	p.byUID = map[string]*entry{}
+ 	p.applyAccountsLocked(s.Accounts)
++	p.primary = s.Primary
+ }
+ 
+ // ensureInitialStateLocked 为首次有账号的池发布真实的本地快照（#598）。
+@@ -407,6 +409,14 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
+ func (p *Pool) stateOverviewLocked() stateFile {
+ 	now := time.Now()
+ 	sf := stateFile{Accounts: map[string]stateAccount{}}
++	for _, realm := range []string{"cn", "global"} {
++		if uid := p.primary[realm]; uid != "" {
++			if sf.Primary == nil {
++				sf.Primary = make(map[string]string)
++			}
++			sf.Primary[realm] = uid
++		}
++	}
+ 	for uid, e := range p.byUID {
+ 		// 模型级冷却落盘（复用既有落盘循环，不新增遍历）。只写 Until 在未来的条目，
+ 		// 与恢复时过期过滤同口径——落盘即清理，避免 state.json 残留已过期条目。
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+index ab22fd91109d59253d2af4a38e80ec661e6ced79..a1a9f2890a7846c7671657cbc7e97630299ff6a1 100644
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -45,7 +45,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 		e.pruneExpiredModelCooldowns(now)
+ 		e.pruneExpiredModelCosts(now)
+ 	}
+-	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
++	realm = p.singleRealmLocked(realm)
++	primary := p.primaryLocked(realm)
++	realmOK := func(e *entry) bool { return (realm == "" || e.a.Realm() == realm) && (primary == nil || e == primary) }
+ 	healthyOf := func(e *entry) bool { return realmOK(e) && e.healthy(now) }
+ 	if reqModel != "" {
+ 		healthyOf = func(e *entry) bool { return realmOK(e) && e.healthyForModel(now, reqModel) }
+@@ -78,6 +80,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 		}
+ 	}
+ 	if len(cands) == 0 {
++		if p.singleAccount {
++			return nil
++		} // 固定模式不得在全冷却时提前重试
+ 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
+ 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
+ 		return p.pickEarliestExpiryLocked(tried, now, realm)
+@@ -236,6 +241,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 		log.Printf("[pool] cost explore model=%s realm=%q acct=%s window=%s",
+ 			reqModel, realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
+ 	}
++	p.pinLocked(e)
+ 	e.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
+ 	p.pickSeq++
+ 	e.usedSeq = p.pickSeq // 单调序号：保证 usedSeq 严格全序（防惊群/LRU 的权威依据）
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 4e29fc111ef56221a46ace7eedccc8afce3777ad..4520d0890ec831e3a1cd8866cbb2b08f7e64a6d4 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -12,10 +12,12 @@ import (
+ )
+ 
+ type Pool struct {
+-	mu      sync.RWMutex
+-	byUID   map[string]*entry
+-	stateFp string
+-	dirty   atomic.Bool // 内存有变更待落盘
++	mu            sync.RWMutex
++	byUID         map[string]*entry
++	singleAccount bool
++	primary       map[string]string // 按版本固定的 UID，与持久化状态一起恢复
++	stateFp       string
++	dirty         atomic.Bool // 内存有变更待落盘
+ 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
+ 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
+ 	store StoreSnapshotter
+@@ -278,6 +280,9 @@ func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
+ 	if e == nil || selected != nil && e.a != selected {
+ 		return nil
+ 	}
++	if p.singleAccount && (p.primaryLocked(e.a.Realm()) != e || !e.healthy(time.Now())) {
++		return nil
++	}
+ 	limit := p.inFlightLimit(e)
+ 	for {
+ 		cur := e.inFlight.Load()
+@@ -342,6 +347,11 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
+ 	for uid := range p.byUID {
+ 		if !seen[uid] {
+ 			delete(p.byUID, uid)
++			for realm, primary := range p.primary {
++				if primary == uid {
++					delete(p.primary, realm)
++				}
++			}
+ 			changed = true
+ 		}
+ 	}
+diff --git a/internal/pool/single_account.go b/internal/pool/single_account.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fa021bed2f53bf3e09bb96beece1f6fd31e3b22
+--- /dev/null
++++ b/internal/pool/single_account.go
+@@ -0,0 +1,221 @@
++package pool
++
++import (
++	"strings"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/logfmt"
++)
++
++// 每个版本只保存被固定的账号标识。冷却、并发、积分及登录状态仍以池中记录为准。
++// 承接新请求才会建立绑定，读取状态或列出候选不能抢占名额。
++type SingleAccountState struct {
++	UID   string     `json:"uid,omitempty"`
++	State string     `json:"state"`
++	Until *time.Time `json:"until,omitempty"`
++}
++
++type SingleAccountStatus struct {
++	Enabled bool               `json:"enabled"`
++	CN      SingleAccountState `json:"cn"`
++	Global  SingleAccountState `json:"global"`
++}
++
++func (p *Pool) SetSingleAccount(enabled bool) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.singleAccount = enabled
++	if !enabled && len(p.primary) > 0 {
++		p.primary = nil
++		p.dirty.Store(true)
++	}
++}
++
++func (p *Pool) SingleAccountEnabled() bool {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	return p.singleAccount
++}
++
++// 显式停用且旧租约已释放，才可让出名额。登录失效、限流、余额不足、
++// 保护暂停和并发满都要留在本账号，不能借冷却兜底或跨版本重发。
++func (p *Pool) primaryLocked(realm string) *entry {
++	if !p.singleAccount {
++		return nil
++	}
++	e := p.byUID[p.primary[realm]]
++	if e == nil || e.a.Realm() != realm || (e.manualDisabled && e.inFlight.Load() == 0) {
++		return nil
++	}
++	return e
++}
++
++func (p *Pool) permitsLocked(e *entry) bool {
++	if !p.singleAccount {
++		return true
++	}
++	primary := p.primaryLocked(e.a.Realm())
++	return primary == nil || primary == e
++}
++
++func (p *Pool) pinLocked(e *entry) {
++	if !p.singleAccount {
++		return
++	}
++	realm := e.a.Realm()
++	if p.primary[realm] == e.a.UID {
++		return
++	}
++	if p.primary == nil {
++		p.primary = make(map[string]string)
++	}
++	p.primary[realm] = e.a.UID
++	p.dirty.Store(true)
++}
++
++// 两个版本都有同名模型时，未指定版本的请求固定走国内版；仅有国际版时
++// 使用国际版。不可用也不在两个身份之间回退。显式版本及专属模型不变。
++func (p *Pool) singleRealmLocked(realm string) string {
++	if !p.singleAccount || realm != "" {
++		return realm
++	}
++	for _, e := range p.byUID {
++		if e.a.Realm() == "cn" {
++			return "cn"
++		}
++	}
++	return "global"
++}
++
++func (p *Pool) SingleRealm(realm string) string {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	return p.singleRealmLocked(realm)
++}
++
++func (p *Pool) SingleStatus() SingleAccountStatus {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	now := time.Now()
++	status := func(realm string) SingleAccountState {
++		st := SingleAccountState{State: "idle"}
++		if !p.singleAccount {
++			return st
++		}
++		e := p.byUID[p.primary[realm]]
++		if e == nil || e.a.Realm() != realm {
++			st.State = "unavailable"
++			for _, candidate := range p.byUID {
++				if candidate.a.Realm() == realm && candidate.healthy(now) && !p.inFlightFull(candidate) {
++					st.State = "idle"
++					break
++				}
++			}
++			return st
++		}
++		st.UID = logfmt.UID8(e.a.UID)
++		switch {
++		case e.manualDisabled || e.refreshRiskActive(now):
++			st.State = "paused"
++		case e.disabled:
++			st.State = "unavailable"
++			if strings.Contains(e.reason, "12153") || strings.Contains(e.reason, "401 auth rejected") {
++				st.State = "reauth"
++			}
++		case !e.healthy(now):
++			until := e.until
++			if e.breakerUntil.After(until) {
++				until = e.breakerUntil
++			}
++			if e.degradeUntil.After(until) {
++				until = e.degradeUntil
++			}
++			st.State = "cooling"
++			if until.After(now) {
++				st.Until = &until
++			}
++		case p.inFlightFull(e):
++			st.State = "busy"
++		default:
++			st.State = "ready"
++		}
++		return st
++	}
++	return SingleAccountStatus{Enabled: p.singleAccount, CN: status("cn"), Global: status("global")}
++}
++
++// 需要在余额或凭据复核后再次确认。暂停、换绑或已有的冷却不能被慢查询覆盖。
++func (p *Pool) CanDispatch(a *auth.Auth, model string) bool {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	if !p.singleAccount {
++		return true
++	}
++	e := p.primaryLocked(a.Realm())
++	return e != nil && e.a == a && e.healthyForModel(time.Now(), model)
++}
++
++// ReplaceDisconnected 在上游尚未收到请求且本地配置的连接无法建立时，
++// 仅允许一次转交。必须有另外独立配置的线路，不得回落到直连。
++// 不能移动有其他在途请求、拒绝记录、暂停、冷却或额度保护的主账号。
++func (p *Pool) ReplaceDisconnected(a *auth.Auth, model string, configured []string) bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	known := make(map[string]bool, len(configured))
++	for _, name := range configured {
++		if name != "" {
++			known[name] = true
++		}
++	}
++	if !p.singleAccount || !known[a.ProxyName] || a.CreditReserve != 0 {
++		return false
++	}
++	now := time.Now()
++	src := p.primaryLocked(a.Realm())
++	if src == nil || src.a != a || src.inFlight.Load() != 1 || !src.healthyForModel(now, model) || src.sessionDeadFails > 0 || src.softStreak > 0 {
++		return false
++	}
++	var next *entry
++	for _, e := range p.byUID {
++		if e.a.Realm() != a.Realm() || !known[e.a.ProxyName] || e.a.ProxyName == a.ProxyName ||
++			e.sessionDeadFails > 0 || e.softStreak > 0 || !e.healthyForModel(now, model) || e.inFlight.Load() != 0 || !p.creditFloorOKLocked(e) {
++			continue
++		}
++		if next == nil || e.credits > next.credits || (e.credits == next.credits && e.a.UID < next.a.UID) {
++			next = e
++		}
++	}
++	if next == nil {
++		return false
++	}
++	p.pinLocked(next)
++	return true
++}
++
++// RetryAfter 返回当前固定账号实际还需等待的时间，不泄露余额及身份。
++func (p *Pool) RetryAfter(realm, model string) time.Duration {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	if !p.singleAccount {
++		return 0
++	}
++	e := p.primaryLocked(p.singleRealmLocked(realm))
++	if e == nil || e.disabled || e.manualDisabled {
++		return 0
++	}
++	until := e.until
++	if e.breakerUntil.After(until) {
++		until = e.breakerUntil
++	}
++	if e.degradeUntil.After(until) {
++		until = e.degradeUntil
++	}
++	if m, ok := e.modelCooldowns[model]; ok && m.Until.After(until) {
++		until = m.Until
++	}
++	if wait := time.Until(until); wait > 0 {
++		return wait
++	}
++	return 0
++}
+diff --git a/internal/pool/single_account_test.go b/internal/pool/single_account_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..80e1cde5af1e6a1e9c3ae6bf006336a4883c818d
+--- /dev/null
++++ b/internal/pool/single_account_test.go
+@@ -0,0 +1,177 @@
++package pool
++
++import (
++	"encoding/json"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func singleFixture(t *testing.T, state string) (*Pool, *auth.Auth, *auth.Auth) {
++	t.Helper()
++	p := New(state)
++	t.Cleanup(p.Close)
++	a := &auth.Auth{UID: "alpha001-private", ProxyName: "local-a"}
++	b := &auth.Auth{UID: "bravo002-private", ProxyName: "local-b"}
++	p.SyncToDir([]*auth.Auth{a, b})
++	p.SetSingleAccount(true)
++	return p, a, b
++}
++
++func TestSingleAccountConcurrentFirstPick(t *testing.T) {
++	p, _, _ := singleFixture(t, "")
++	for _, uid := range []string{"world001-private", "world002-private"} {
++		p.Add(&auth.Auth{UID: uid, Domain: "www.workbuddy.ai"})
++	}
++	if p.SingleStatus().CN.State != "idle" || p.SingleStatus().Global.State != "idle" {
++		t.Fatal("read bound a slot")
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 64; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			realm := []string{"cn", "global"}[i%2]
++			m := []string{"m1", "m2", "m3"}[i%3]
++			a := p.PickExcludingForRealm(nil, m, realm)
++			if a == nil || a.Realm() != realm || !p.CanDispatch(a, m) {
++				t.Errorf("invalid selection %s / %s", realm, m)
++				return
++			}
++			if u := p.AvailableUIDsForModelRealm(m, realm); len(u) != 1 || u[0] != a.UID {
++				t.Errorf("drifting %v", u)
++			}
++			if p.PickExcludingForRealm(map[string]bool{a.UID: true}, m, realm) != nil {
++				t.Error("tried primary fell through")
++			}
++		}(i)
++	}
++	wg.Wait()
++	s := p.SingleStatus()
++	raw, _ := json.Marshal(s)
++	if !s.Enabled || s.CN.State != "ready" || s.Global.State != "ready" || s.CN.UID == s.Global.UID || strings.Contains(string(raw), "private") {
++		t.Fatal(string(raw))
++	}
++	p.SetSingleAccount(true)
++	if s.CN.UID != p.SingleStatus().CN.UID {
++		t.Fatal("idempotent reload reset slot")
++	}
++	p.SetSingleAccount(false)
++	if p.SingleAccountEnabled() || len(p.AvailableUIDsForModelRealm("m", "cn")) != 2 || p.SingleStatus().CN.UID != "" {
++		t.Fatal("toggle did not restore scheduling")
++	}
++}
++
++func TestSingleAccountBusyStickyPauseAndRecovery(t *testing.T) {
++	p, a, b := singleFixture(t, "")
++	p.SetMaxInFlight(1)
++	if p.Pick("m") == b {
++		a, b = b, a
++	}
++	if p.PickByUIDForModel(b.UID, "m") != nil || p.Lease(b) != nil || p.WeightedPickAmong([]string{b.UID}, "m") != "" {
++		t.Fatal("stale binding allowed")
++	}
++	release := p.Lease(a)
++	if release == nil || p.SingleStatus().CN.State != "busy" || p.Pick("m") != nil || p.ServableForRealm("cn") {
++		t.Fatal("full slot switched")
++	}
++	p.SetManualDisabled(a.UID, true, "maintenance")
++	if p.CanDispatch(a, "m") || p.Pick("m") != nil || p.SingleStatus().CN.State != "paused" {
++		t.Fatal("pause ignored")
++	}
++	release()
++	if p.Pick("m") != b {
++		t.Fatal("maintenance replacement missing")
++	}
++	p.SetManualDisabled(a.UID, false, "")
++	if p.Pick("other") != b {
++		t.Fatal("new primary displaced")
++	}
++	p.SetSingleAccount(false)
++	if p.PickByUIDForModel(a.UID, "m") != a {
++		t.Fatal("sticky not restored")
++	}
++}
++
++func TestSingleAccountNoCooldownOrLoginFallback(t *testing.T) {
++	p, _, _ := singleFixture(t, "")
++	a := p.Pick("m")
++	p.SetSoftRateMax(time.Minute)
++	p.CooldownSoftRate(a.UID, time.Minute, time.Now().Add(3*time.Hour), "429 rate limit")
++	if p.RetryAfter("cn", "m") < 2*time.Hour || p.Pick("m") != nil || p.PickByUIDForModel(a.UID, "m") != nil || p.Lease(a) != nil || p.ServableNow() || len(p.AvailableUIDs()) != 0 {
++		t.Fatal("ignored wait or picked another identity")
++	}
++	if s := p.SingleStatus().CN; s.State != "cooling" || s.Until == nil {
++		t.Fatal(s)
++	}
++	p.mu.Lock()
++	p.byUID[a.UID].until = time.Now().Add(-time.Second)
++	p.mu.Unlock()
++	if p.Pick("m") != a {
++		t.Fatal("did not resume original")
++	}
++	p.Disable(a.UID, "12153 session dead")
++	if p.SingleStatus().CN.State != "reauth" || p.Pick("m") != nil || p.ServableNow() {
++		t.Fatal("reauth bypass")
++	}
++	if !p.ReviveDisabled(a.UID) || p.Pick("m") != a {
++		t.Fatal("revived account missing")
++	}
++	p.CooldownSoftForModel(a.UID, time.Minute, time.Now().Add(time.Hour), "m", "6004 model rate limit")
++	if p.Pick("m") != nil || p.Pick("unrelated") != a || p.RetryAfter("cn", "m") < time.Minute {
++		t.Fatal("model limits were lost")
++	}
++}
++
++func TestSingleAccountRestartAndDisable(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	p, _, _ := singleFixture(t, path)
++	acct := p.Pick("m")
++	p.Cooldown(acct.UID, CoolSoft, time.Minute, "rate limit")
++	p.Flush()
++	p.Close()
++	r, _, _ := singleFixture(t, path)
++	if s := r.SingleStatus().CN; s.UID != acct.UID[:8] || s.State != "cooling" || r.Pick("m") != nil {
++		t.Fatal("restart lost binding", s)
++	}
++	r.SetSingleAccount(false)
++	r.Flush()
++	r.Close()
++	q, _, _ := singleFixture(t, path)
++	if q.SingleStatus().CN.UID != "" {
++		t.Fatal("saved disabled slot restored")
++	}
++}
++
++func TestSingleAccountConnectionChangeGuards(t *testing.T) {
++	p, a, b := singleFixture(t, "")
++	if p.Pick("m") == b {
++		a, b = b, a
++	}
++	if g := p.SingleStatus().Global; g.State != "unavailable" || g.UID != "" {
++		t.Fatal("empty realm shown as active", g)
++	}
++	if p.ReplaceDisconnected(a, "m", []string{"local-a", "local-b"}) {
++		t.Fatal("no live lease")
++	}
++	done := p.Lease(a)
++	extra := p.Lease(a)
++	if p.ReplaceDisconnected(a, "m", []string{"local-a", "local-b"}) {
++		t.Fatal("other requests active")
++	}
++	extra()
++	p.NoteAuthFailure(a.UID, "401")
++	if p.ReplaceDisconnected(a, "m", []string{"local-a", "local-b"}) {
++		t.Fatal("auth check pending")
++	}
++	p.ClearSessionDead(a.UID)
++	p.Cooldown(a.UID, CoolSoft, time.Hour, "rate limit")
++	if p.ReplaceDisconnected(a, "m", []string{"local-a", "local-b"}) {
++		t.Fatal("cooldown ignored")
++	}
++	done()
++}
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index 18b16e54d4cdb6de8e3f6d518aa90865f5119eeb..9b37b47a36ef38e1e9028cf628b7de8b735daf45 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -352,7 +352,7 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
+ 		if realm != "" && e.a.Realm() != realm {
+ 			continue
+ 		}
+-		if !health(e, now) {
++		if !p.permitsLocked(e) || !health(e, now) {
+ 			continue
+ 		}
+ 		if p.inFlightFull(e) {
+@@ -377,7 +377,7 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+ 		return nil
+ 	}
+ 	now := time.Now()
+-	if !e.healthyForModel(now, model) {
++	if (p.singleAccount && p.primaryLocked(e.a.Realm()) != e) || !e.healthyForModel(now, model) {
+ 		return nil
+ 	}
+ 	if p.inFlightFull(e) {
+@@ -385,7 +385,7 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+ 	}
+ 	// 保底积分（issue #364）：粘性号跌破阈值时也要让位，否则「一直用同一个号」
+ 	// 会把保底直接吃穿。返回 nil 后 handler 会解绑并重新选号。
+-	if !p.creditFloorOKLocked(e) {
++	if !p.singleAccount && !p.creditFloorOKLocked(e) {
+ 		return nil
+ 	}
+ 	e.lastUsed = now
+@@ -481,7 +481,7 @@ func (p *Pool) servableLocked(realm string) bool {
+ 		if p.inFlightFull(e) {
+ 			continue
+ 		}
+-		if e.healthy(now) || e.modelExempt() {
++		if p.permitsLocked(e) && (e.healthy(now) || (!p.singleAccount && e.modelExempt())) {
+ 			return true
+ 		}
+ 	}
+diff --git a/internal/pool/watch.go b/internal/pool/watch.go
+index a8944dc515c46c385d46050a57256c49174c850a..0603d1e4332e94cf3696c6abb3e388e9f322fec8 100644
+--- a/internal/pool/watch.go
++++ b/internal/pool/watch.go
+@@ -126,6 +126,7 @@ func (p *Pool) restoreAuthDir(dir string) (string, bool) {
+ 	}
+ 	p.mu.Lock()
+ 	p.byUID = pending.byUID
++	p.primary = pending.primary
+ 	p.persistFails = pending.persistFails
+ 	if pending.dirty.Load() {
+ 		p.dirty.Store(true)
+diff --git a/internal/pool/weightedbind.go b/internal/pool/weightedbind.go
+index 7b51ac91dd10201284ffbd1d50cea1887ec79517..2b3d96f007715b6aaf1471645619876694a22e30 100644
+--- a/internal/pool/weightedbind.go
++++ b/internal/pool/weightedbind.go
+@@ -42,7 +42,7 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
+ 	var maxCredits int64
+ 	for _, uid := range candidates {
+ 		e, found := p.byUID[uid]
+-		if !found || !e.healthyForModel(now, model) {
++		if !found || !p.permitsLocked(e) || !e.healthyForModel(now, model) {
+ 			continue
+ 		}
+ 		live = append(live, e)
+diff --git a/internal/server/credit_reserve.go b/internal/server/credit_reserve.go
+index 2c8dbcdbb3bca9e01384144221dfde56bb5dd074..cece377d10162370b859c9696670c8daf40296cc 100644
+--- a/internal/server/credit_reserve.go
++++ b/internal/server/credit_reserve.go
+@@ -99,9 +99,9 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
+ 
+ // Existing non-chat operations return only after a search or a submission
+ // has finished. Release before handling the response (including video polls).
+-// Media without a reserve keeps the original concurrency rules.
+-func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, search bool, send func()) bool {
+-	if search || a.CreditReserve != 0 {
++// Media without a reserve keeps the original concurrency rules outside fixed mode.
++func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, search bool, model string, send func()) bool {
++	if search || a.CreditReserve != 0 || h.cfg.Pool.SingleAccountEnabled() {
+ 		release := h.cfg.Pool.Lease(a)
+ 		if release == nil {
+ 			if a.CreditReserve != 0 {
+@@ -111,7 +111,7 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
+ 		}
+ 		defer release()
+ 	}
+-	if !c.allow(ctx, h, a, "", nil) {
++	if !c.allow(ctx, h, a, "", nil) || !h.cfg.Pool.CanDispatch(a, model) {
+ 		return false
+ 	}
+ 	send()
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 8788a5b5614250d0c61e77f9a1f1ed8929655f8d..0a1be9adfa2c1a5165b702373ba18db1728e821e 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -329,6 +329,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+ 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
+ 	writeJSON(w, http.StatusOK, map[string]any{
+ 		"accounts":       h.cfg.Pool.List(),
++		"single_account": h.cfg.Pool.SingleStatus(),
+ 		"total":          total,
+ 		"healthy":        healthy,
+ 		"cooling":        cooling,
+@@ -728,6 +729,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
+ 	// 裸名 → ("cn", 原串)，CN 现状零回归。
+ 	realm, bareModel, crossMode := h.ResolveEffectiveModel(peek.Model)
++	single := h.cfg.Pool.SingleAccountEnabled()
++	routeChanged := false
++	if single {
++		realm = h.cfg.Pool.SingleRealm(realm)
++		crossMode = ""
++	}
+ 
+ 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
+ 	st := newChatStat(time.Now(), body, peek.Stream)
+@@ -768,7 +775,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		stickyKey = session.StickyFallbackKey(body)
+ 	}
+ 	stickyUID := ""
+-	if h.cfg.Session != nil && stickyKey != "" {
++	if !single && h.cfg.Session != nil && stickyKey != "" {
+ 		// 传给 ResolveForModel 的是**完整**模型名（peek.Model，含 realm 前缀）。
+ 		// 粘性命中校验走 injected AvailableForModel 闭包 → 闭包内部 resolveModel 剥前缀
+ 		// 得 realm+bare，再按 realm 过滤可用集合。若传已剥前缀的 bareModel，闭包对裸名
+@@ -912,9 +919,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	for i := 0; i < h.cfg.MaxRotate; i++ {
+ 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+ 		var acct *auth.Auth
+-		if stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
++		single = single || h.cfg.Pool.SingleAccountEnabled()
++		if single && len(tried) > 0 && !routeChanged {
++			break
++		}
++		if !single && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+ 			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
+ 			if acct == nil || (realm != "" && acct.Realm() != realm) {
++				acct = nil
+ 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+ 				unbindSticky()
+ 			}
+@@ -952,7 +964,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 只要另一个 realm 还有账号，全池判据就永远非空，自愈永不触发；而本次请求
+ 			// 的 realm 池已被负缓存全挡，于是固定 503（换任何模型都一样，逐个被打成
+ 			// 负缓存）。realm 为空时该变体退化为全池语义，单 realm 部署行为不变。
+-			if guard.denied == 0 && !modelBlocksCleared && bareModel != "" && len(h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm)) == 0 {
++			if !single && guard.denied == 0 && !modelBlocksCleared && bareModel != "" && len(h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm)) == 0 {
+ 				if n := h.cfg.Pool.ClearModelBlocks(bareModel); n > 0 {
+ 					modelBlocksCleared = true
+ 					tried = map[string]bool{}
+@@ -973,7 +985,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			if stickyUID != "" && acct.UID == stickyUID {
+ 				unbindSticky()
+ 			}
+-			if !rotateBackoff(i, r.Context()) {
++			if single || !rotateBackoff(i, r.Context()) {
+ 				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
+ 				break
+ 			}
+@@ -993,7 +1005,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 					h.cfg.Pool.NoteError(acct.UID)
+ 				}
+ 				fail(acct.UID)
+-				if !rotateBackoff(i, r.Context()) {
++				if single || !rotateBackoff(i, r.Context()) {
+ 					break // ctx 取消：终止轮转（refresh 失败换号退避，WAF P0-2）
+ 				}
+ 				continue
+@@ -1007,7 +1019,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 
+ 		if !guard.allow(r.Context(), h, acct, bareModel, body) {
+ 			fail(acct.UID)
+-			if !guard.more(r.Context()) {
++			if single || !guard.more(r.Context()) {
+ 				break
+ 			}
+ 			i-- // No generation was attempted.
+@@ -1028,7 +1040,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		// 传 r.Context()：客户端断连/请求取消立即中断在途上游调用并释放租约，
+ 		// 不再让"幽灵请求"占满账号在途名额直到 IdleTimeout。
+-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
++		if !h.cfg.Pool.CanDispatch(acct, bareModel) {
++			fail(acct.UID)
++			break
++		}
++		single = single || h.cfg.Pool.SingleAccountEnabled()
++		dispatch := h.cfg.Upstream.ChatStreamContext
++		ctx := r.Context()
++		var trace dispatchTrace
++		if single {
++			dispatch = h.cfg.Upstream.ChatStreamOnce
++			ctx = trace.watch(ctx)
++		}
++		rc, status, respBody, terr := dispatch(ctx, acct, body, clientIP, chatMeta)
+ 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
+ 		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
+ 		// 抖动换号分支；防御分支（terr 为 nil 但 status>=400，如 ErrNone 兜底）回落
+@@ -1044,9 +1068,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 上游 client 已打 transport error 日志。
+ 			st.status = http.StatusServiceUnavailable
+ 			lastErr = terr
++			if single && !routeChanged && i+1 < h.cfg.MaxRotate && status == 0 && r.Context().Err() == nil &&
++				trace.notConnected(terr) && h.cfg.Pool.ReplaceDisconnected(acct, bareModel, upstream.RouteNames()) {
++				routeChanged = true
++				realm = acct.Realm()
++				crossMode = ""
++				fail(acct.UID)
++				lastErr = nil
++				continue
++			}
+ 			h.cfg.Pool.NoteFailures(acct.UID)
+ 			fail(acct.UID)
+-			if !rotateBackoff(i, r.Context()) {
++			if single || !rotateBackoff(i, r.Context()) {
+ 				break // ctx 取消：终止轮转（传输层错误换号退避，WAF P0-2）
+ 			}
+ 			continue
+@@ -1064,7 +1097,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 请求级抢救（system 文本搬进首条 user），仍被拦就透传原始拒绝并
+ 			// 停止换号，避免同一报文连坐整个账号池。
+ 			if upstream.IsChannelCheck(string(respBody)) {
+-				if kind == upstream.ErrAccountFault && !systemMoved &&
++				if !single && kind == upstream.ErrAccountFault && !systemMoved &&
+ 					(h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") {
+ 					if moved, ok := prompt.MoveSystemToUser(body); ok {
+ 						body = moved
+@@ -1087,7 +1120,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
+ 			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
+ 			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
+-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
++			if !single && kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
+ 				h.degrade.Trigger()
+ 				body = prompt.Rewrite(body, prompt.Degraded)
+ 				degradedApplied = true
+@@ -1234,7 +1267,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
+ 				break
+ 			}
+-			if !rotateBackoff(i, r.Context()) {
++			if single || !rotateBackoff(i, r.Context()) {
+ 				break // ctx 取消：终止轮转（分类错误换号退避，WAF P0-2）
+ 			}
+ 			continue
+@@ -1246,7 +1279,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
+ 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
+ 		// 大请求同样绑定：轮换关闭时必须让它吃到前缀缓存，否则长上下文每轮都整段重算。
+-		if stickyKey != "" && h.cfg.Session != nil && !rotateMode {
++		if !single && stickyKey != "" && h.cfg.Session != nil && !rotateMode {
+ 			h.cfg.Session.Bind(stickyKey, acct.UID)
+ 		}
+ 		if peek.Stream {
+@@ -1383,6 +1416,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			hint = h.hintOf(ue.Kind, earliestRateBody, bareModel, reqHasImage, ue)
+ 		}
+ 	}
++	if single {
++		h.singleRetryAfter(w, realm, bareModel)
++		if ue != nil {
++			if ue.RetryAfter > 0 && status == http.StatusTooManyRequests && w.Header().Get("Retry-After") == "" {
++				w.Header().Set("Retry-After", fmt.Sprint(int64((ue.RetryAfter-1)/time.Second)+1))
++			}
++			switch ue.Kind {
++			case upstream.ErrAuthRejected, upstream.ErrSessionDead:
++				msg = "Account authorization failed. Check the account login in the manager."
++			case upstream.ErrSoftRate:
++				msg = "The active account is rate limited. Please wait before retrying."
++			}
++		}
++	}
+ 	writeOpenAIErrorHint(w, status, code, msg, hint)
+ 	st.status = status
+ }
+@@ -1858,6 +1905,9 @@ func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm st
+ }
+ 
+ func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {
++	if h.cfg.Pool.SingleAccountEnabled() {
++		return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
++	}
+ 	if crossMode == "cn_first" {
+ 		if h.hasUntriedAvailable(tried, bareModel, "cn") {
+ 			if acct := h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "cn"); acct != nil {
+diff --git a/internal/server/images.go b/internal/server/images.go
+index 9d2d71af7afc1dca49a3f8bf6b84be1544943179..e5d8bedf0633e7b2e0863855e7a1a2cb837f2608 100644
+--- a/internal/server/images.go
++++ b/internal/server/images.go
+@@ -75,6 +75,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 	tried := map[string]bool{}
+ 	var guard creditChecks
+ 	var lastErr error
++	single := h.cfg.Pool.SingleAccountEnabled()
+ 	for attempt := 0; attempt < imageAttempts; attempt++ {
+ 		if r.Context().Err() != nil {
+ 			lastErr = r.Context().Err()
+@@ -87,7 +88,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 		}
+ 		tried[a.UID] = true
+ 		var data []byte
+-		if !guard.submit(r.Context(), h, a, false, func() {
++		if !guard.submit(r.Context(), h, a, false, bare, func() {
+ 			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
+ 
+ 			if edit {
+@@ -96,7 +97,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 				data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
+ 			}
+ 		}) {
+-			if !guard.more(r.Context()) {
++			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+ 				break
+ 			}
+ 			attempt-- // No submission was attempted.
+@@ -117,6 +118,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 				}
+ 			}
+ 			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
++			if single || h.cfg.Pool.SingleAccountEnabled() {
++				break
++			}
+ 			continue
+ 		}
+ 		h.cfg.Pool.NoteSuccess(a.UID)
+@@ -140,7 +144,8 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 		return
+ 	}
+ 	switch {
+-	case len(tried) == 0:
++	case len(tried) == 0 || lastErr == nil:
++		h.singleRetryAfter(w, realm, bare)
+ 		status, code = http.StatusServiceUnavailable, "no_account"
+ 		if lastErr == nil {
+ 			lastErr = fmt.Errorf("没有可用的 %s 账号（图像只在 %s 域出图）", realm, realm)
+@@ -152,6 +157,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 		st.status = status
+ 	}
+ 	log.Printf("images model=%s realm=%s: 全部尝试失败（%d 个账号）：%v", bare, realm, len(tried), lastErr)
++	if single {
++		h.singleRetryAfter(w, realm, bare)
++	}
+ 	writeOpenAIError(w, status, code, lastErr.Error())
+ }
+ 
+diff --git a/internal/server/single_account.go b/internal/server/single_account.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb8c57105fa659153f8763731e684ead997c5974
+--- /dev/null
++++ b/internal/server/single_account.go
+@@ -0,0 +1,63 @@
++package server
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/http"
++	"net/http/httptrace"
++	"runtime"
++	"strconv"
++	"sync/atomic"
++	"syscall"
++	"time"
++)
++
++// 只认可建连前的明确系统错误。一旦获得连接、写出请求或收到响应，
++// 即使之后客户端报告连接异常，也不能排除服务端已经计费或受理。
++type dispatchTrace struct{ started atomic.Bool }
++
++func (d *dispatchTrace) watch(ctx context.Context) context.Context {
++	mark := func() { d.started.Store(true) }
++	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
++		GotConn:              func(httptrace.GotConnInfo) { mark() },
++		WroteHeaders:         mark,
++		WroteRequest:         func(httptrace.WroteRequestInfo) { mark() },
++		GotFirstResponseByte: mark,
++	})
++}
++func (d *dispatchTrace) notConnected(err error) bool {
++	var op *net.OpError
++	if d.started.Load() || !errors.As(err, &op) || (op.Op != "dial" && op.Op != "proxyconnect") {
++		return false
++	}
++	// net/http 为代理连接再包一层 proxyconnect，目标地址在内层的 dial 错误中。
++	if op.Op == "proxyconnect" {
++		if !errors.As(op.Err, &op) || op.Op != "dial" {
++			return false
++		}
++	}
++	dst, ok := op.Addr.(*net.TCPAddr)
++	if !ok || dst == nil || !dst.IP.IsLoopback() && !dst.IP.IsPrivate() {
++		return false
++	}
++	if runtime.GOOS == "windows" {
++		// Go 的 syscall.ECONNREFUSED 等在 Windows 上是兼容占位值，ConnectEx 返回 Winsock 错误。
++		const (
++			wsaNetUnreachable    syscall.Errno = 10051
++			wsaConnectionRefused syscall.Errno = 10061
++			wsaHostUnreachable   syscall.Errno = 10065
++		)
++		if errors.Is(op.Err, wsaNetUnreachable) || errors.Is(op.Err, wsaConnectionRefused) || errors.Is(op.Err, wsaHostUnreachable) {
++			return true
++		}
++	}
++	return errors.Is(op.Err, syscall.ECONNREFUSED) || errors.Is(op.Err, syscall.ENETUNREACH) || errors.Is(op.Err, syscall.EHOSTUNREACH)
++}
++
++func (h *Handler) singleRetryAfter(w http.ResponseWriter, realm, model string) {
++	if wait := h.cfg.Pool.RetryAfter(realm, model); wait > 0 {
++		sec := int64((wait-1)/time.Second) + 1
++		w.Header().Set("Retry-After", strconv.FormatInt(sec, 10))
++	}
++}
+diff --git a/internal/server/single_account_test.go b/internal/server/single_account_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..42f1925d5d7c6fbb4ab3f0e63edaed438493459e
+--- /dev/null
++++ b/internal/server/single_account_test.go
+@@ -0,0 +1,199 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/http/httptrace"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/session"
++	"workbuddy2api/internal/upstream"
++)
++
++func singleResponse(code int, body string) *http.Response {
++	return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": []string{"application/json"}, "Retry-After": []string{"180"}}, Body: io.NopCloser(strings.NewReader(body))}
++}
++
++func TestSingleAccountRejectionNeverResubmits(t *testing.T) {
++	const chat = "/v1/chat/completions"
++	const search = "/v1/tools/search"
++	const img = "/v1/images/generations"
++	const vid = "/v1/videos/generations"
++	const ib = `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`
++	const vb = `{"model":"cn:minimax-video-h3","prompt":"x","seconds":4,"wait":false}`
++	for _, tc := range []struct {
++		path, body string
++		code       int
++		reply      string
++	}{
++		{chat, reserveChatBody, 429, "rate limit"},
++		{chat, reserveChatBody, 401, "private-auth-refusal"},
++		{chat, reserveChatBody, 403, `{"code":12153,"msg":"session dead"}`},
++		{chat, reserveChatBody, 502, "unavailable"},
++		{search, reserveSearchBody, 429, "limit"},
++		{search, reserveSearchBody, 401, "not authorized"},
++		{search, reserveSearchBody, 200, `{"code":15001,"msg":"quota"}`},
++		{img, ib, 401, "denied"}, {img, ib, 429, "limit"},
++		{vid, vb, 401, "denied"}, {vid, vb, 429, "limit"}, {vid, vb, 200, `{"data":{}}`},
++	} {
++		t.Run(fmt.Sprintf("%s_%d", tc.path, tc.code), func(t *testing.T) {
++			c := upstream.New()
++			var calls atomic.Int32
++			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
++				calls.Add(1)
++				return singleResponse(tc.code, tc.reply), nil
++			})
++			c.ChatHTTP.Transport = tr
++			c.HTTP.Transport = tr
++			h := newSearchHandler(c, reserveAuth("alpha001-private", 0), reserveAuth("bravo002-private", 0))
++			h.cfg.Pool.SetSingleAccount(true)
++			w := postWithReserve(h, tc.path, tc.body)
++			if w.Code < 400 || calls.Load() != 1 {
++				t.Fatalf("status=%d calls=%d body=%s", w.Code, calls.Load(), w.Body)
++			}
++			if tc.path == chat && tc.code == 429 {
++				if d, err := strconv.Atoi(w.Header().Get("Retry-After")); err != nil || d < 179 || w.Code != 429 {
++					t.Fatalf("wait=%d status=%d", d, w.Code)
++				}
++				next := postWithReserve(h, tc.path, tc.body)
++				if next.Code < 400 || calls.Load() != 1 || next.Header().Get("Retry-After") == "" {
++					t.Fatalf("cooldown was ignored %d %d", calls.Load(), next.Code)
++				}
++			}
++			if tc.path == chat && tc.code == 401 && strings.Contains(w.Body.String(), "private-auth-refusal") {
++				t.Fatal("private response exposed")
++			}
++		})
++	}
++}
++
++func TestSingleAccountOldSessionStatusAndBusyMedia(t *testing.T) {
++	a, b := reserveAuth("alpha001-private", 0), reserveAuth("bravo002-private", 0)
++	fake := &reserveTransport{}
++	sess := session.New(session.Config{TTL: time.Minute, Store: newBindStore(), Available: func() []string { return []string{a.UID, b.UID} }})
++	h := NewHandler(Config{Pool: testPoolWith(a, b), Session: sess, Upstream: fake.client(), MaxRotate: 3})
++	p := h.cfg.Pool
++	p.SetMaxInFlight(1)
++	p.SetSingleAccount(true)
++	if p.Pick("m") == b {
++		a, b = b, a
++	}
++	sess.Bind("conv-1", b.UID)
++	w := postWithReserve(h, "/v1/chat/completions", reserveChatBody)
++	if w.Code != 200 || fake.sent.Load() != 1 {
++		t.Fatalf("chat %d %s", w.Code, w.Body)
++	}
++	if s, _ := p.Status(a.UID); s.SuccessCount != 1 {
++		t.Fatalf("old session won %+v", s)
++	}
++	done := p.Lease(a)
++	if done == nil {
++		t.Fatal("lease missing")
++	}
++	defer done()
++	w = postWithReserve(h, "/v1/images/generations", `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`)
++	if w.Code != 503 || fake.sent.Load() != 1 {
++		t.Fatalf("busy media %d %s", w.Code, w.Body)
++	}
++	get := func() map[string]any {
++		r := httptest.NewRequest("GET", "/status", nil)
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, r)
++		var status struct {
++			Single map[string]any `json:"single_account"`
++		}
++		if json.Unmarshal(w.Body.Bytes(), &status) != nil || w.Code != 200 || status.Single == nil {
++			t.Fatal("status missing")
++		}
++		return status.Single
++	}
++	st := get()
++	cn := st["cn"].(map[string]any)
++	if st["enabled"] != true || cn["uid"] != a.UID[:8] || cn["state"] != "busy" {
++		t.Fatal(st)
++	}
++	done()
++	p.SetSingleAccount(false)
++	if st := get(); st["enabled"] != false {
++		t.Fatal(st)
++	}
++}
++
++func TestSingleAccountMergedModelsStayInRealm(t *testing.T) {
++	for _, mode := range []string{"merge", "cn_first"} {
++		h, p := newCrossRealmTestHandler(t, mode)
++		p.SetSingleAccount(true)
++		a := h.pickForEffectiveRealm(nil, "m", "", mode)
++		if a == nil || a.Realm() != "cn" {
++			t.Fatal("ambiguous realm was not stable")
++		}
++		p.CooldownSoftRate(a.UID, time.Minute, time.Now().Add(time.Hour), "429")
++		if h.pickForEffectiveRealm(nil, "m", "", mode) != nil {
++			t.Fatal("fallback crossed realm")
++		}
++		if b := h.pickForEffectiveRealm(nil, "m", "global", ""); b == nil || b.Realm() != "global" {
++			t.Fatal("explicit independent request blocked")
++		}
++	}
++}
++
++func TestSingleAccountLocalDialGuard(t *testing.T) {
++	dial := func(ip string) error {
++		return &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 9999}, Err: syscall.ECONNREFUSED}
++	}
++	var tr dispatchTrace
++	if tr.notConnected(dial("192.0.2.1")) || tr.notConnected(context.DeadlineExceeded) || !tr.notConnected(dial("127.0.0.1")) {
++		t.Fatal("ambiguous error admitted")
++	}
++	trace := httptrace.ContextClientTrace(tr.watch(context.Background()))
++	trace.GotConn(httptrace.GotConnInfo{})
++	if tr.notConnected(dial("127.0.0.1")) {
++		t.Fatal("already opened a connection")
++	}
++}
++
++// A real loopback connect refusal is safe to replace. The second fixture is
++// another local HTTP server, so no real credentials or external hosts are used.
++func TestSingleAccountLocalConnectionFailureAndRecovery(t *testing.T) {
++	var sent atomic.Int32
++	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		sent.Add(1)
++		w.Header().Set("Content-Type", "text/event-stream")
++		io.WriteString(w, sseOK)
++	}))
++	defer second.Close()
++	first := httptest.NewServer(http.NotFoundHandler())
++	first.Close()
++	upstream.ConfigureProxies(map[string]string{"fixture-primary": first.URL, "fixture-second": second.URL})
++	t.Cleanup(func() { upstream.ConfigureProxies(nil) })
++	c := upstream.New()
++	c.ChatBaseCN = "http://127.0.0.1:1"
++	c.GzipBody = false
++	a, b := reserveAuth("alpha001-private", 0), reserveAuth("bravo002-private", 0)
++	a.ProxyName = "fixture-primary"
++	b.ProxyName = "fixture-second"
++	h := newSearchHandler(c, a)
++	p := h.cfg.Pool
++	p.SetSingleAccount(true)
++	if p.Pick("m") != a {
++		t.Fatal("first account not selected")
++	}
++	p.SyncToDir([]*auth.Auth{a, b})
++	for i := int32(1); i <= 2; i++ {
++		w := postWithReserve(h, "/v1/chat/completions", reserveChatBody)
++		if w.Code != 200 || sent.Load() != i || p.SingleStatus().CN.UID != b.UID[:8] {
++			t.Fatalf("attempt %d got %d calls=%d slot=%v", i, w.Code, sent.Load(), p.SingleStatus())
++		}
++	}
++}
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+index 08883a77a0eb73afd4f12fa1fffcd9f4e74e894b..d91020265eea034b17799965fe40c864a916d46d 100644
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -62,7 +62,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	route := r.PathValue("realm")
+-	single := route != "" || r.Header.Get("X-WB-Search-Attempts") == "1"
++	single := h.cfg.Pool.SingleAccountEnabled() || route != "" || r.Header.Get("X-WB-Search-Attempts") == "1"
+ 	if (req.Realm != "" && req.Realm != "cn" && req.Realm != "global") || (route != "" && route != req.Realm) {
+ 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or inconsistent search realm"})
+ 		return
+@@ -122,11 +122,11 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		tried[acct.UID] = true
+ 		var resp *upstream.AgentToolSearchResponse
+ 		var err error
+-		if !guard.submit(r.Context(), h, acct, true, func() {
++		if !guard.submit(r.Context(), h, acct, true, "", func() {
+ 			setSearchAccount(w, r, acct.UID)
+ 			resp, err = h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
+ 		}) {
+-			if !guard.more(r.Context()) {
++			if h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+ 				break
+ 			}
+ 			if acct.CreditReserve > 0 {
+@@ -138,8 +138,9 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		var uerr *upstream.Error
+ 		if errors.As(err, &uerr) {
+ 			// A scoped client must see provider throttling and credential failures.
+-			if single {
++			if single || h.cfg.Pool.SingleAccountEnabled() {
+ 				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr)
++				h.singleRetryAfter(w, req.Realm, "")
+ 				status := uerr.Status
+ 				if uerr.Kind == upstream.ErrSoftRate {
+ 					status = http.StatusTooManyRequests
+@@ -188,14 +189,15 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 				// 固定时长软冷却（不走 CooldownSoftRate 的 streak 退避：搜索配额
+ 				// 与请求频率无关，固定 10 分钟即语义；恢复由上游日重置或冷却到期）。
+ 				h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, toolSearchQuotaCooldown, "15001 web search quota")
+-				if single {
++				if single || h.cfg.Pool.SingleAccountEnabled() {
++					h.singleRetryAfter(w, req.Realm, "")
+ 					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
+ 					return
+ 				}
+ 				log.Printf("INFO: [server] search quota exhausted acct=%s, rotating", logfmt.Label(acct.UID, acct.Nickname))
+ 				continue
+ 			}
+-			if single {
++			if single || h.cfg.Pool.SingleAccountEnabled() {
+ 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "web search failed", "code": resp.Code})
+ 				return
+ 			}
+@@ -228,6 +230,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		})
+ 		return
+ 	}
++	h.singleRetryAfter(w, req.Realm, "")
+ 	status := http.StatusServiceUnavailable
+ 	if lastStatus >= 400 {
+ 		status = lastStatus
+diff --git a/internal/server/videos.go b/internal/server/videos.go
+index d2c8cc1156b387eb29f5f48174ecedc7626537c2..0280d6b04d8a1714e469a85d96df4085c85bc7e0 100644
+--- a/internal/server/videos.go
++++ b/internal/server/videos.go
+@@ -411,6 +411,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 	tried := map[string]bool{}
+ 	var guard creditChecks
+ 	var lastErr error
++	single := h.cfg.Pool.SingleAccountEnabled()
+ 	for attempt := 0; attempt < videoAttempts; attempt++ {
+ 		if r.Context().Err() != nil {
+ 			lastErr = r.Context().Err()
+@@ -423,12 +424,12 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		tried[a.UID] = true
+ 		var data []byte
+-		if !guard.submit(r.Context(), h, a, false, func() {
++		if !guard.submit(r.Context(), h, a, false, bare, func() {
+ 			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
+ 
+ 			data, err = h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
+ 		}) {
+-			if !guard.more(r.Context()) {
++			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+ 				break
+ 			}
+ 			attempt-- // No submission was attempted.
+@@ -449,6 +450,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 				}
+ 			}
+ 			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
++			if single || h.cfg.Pool.SingleAccountEnabled() {
++				break
++			}
+ 			continue
+ 		}
+ 
+@@ -456,6 +460,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 		if taskID == "" {
+ 			lastErr = fmt.Errorf("上游提交回执缺少任务 id：%s", clipText(string(data), 200))
+ 			log.Printf("videos %s model=%s: %v", logfmt.Label(a.UID, a.Nickname), bare, lastErr)
++			if single || h.cfg.Pool.SingleAccountEnabled() {
++				break
++			}
+ 			continue
+ 		}
+ 		h.cfg.Pool.NoteSuccess(a.UID)
+@@ -514,7 +521,8 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	switch {
+-	case len(tried) == 0:
++	case len(tried) == 0 || lastErr == nil:
++		h.singleRetryAfter(w, realm, bare)
+ 		status, code = http.StatusServiceUnavailable, "no_account"
+ 		if lastErr == nil {
+ 			lastErr = fmt.Errorf("没有可用的 %s 账号（视频只在 %s 域出片）", realm, realm)
+@@ -526,6 +534,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 		st.status = status
+ 	}
+ 	log.Printf("videos model=%s realm=%s: 提交全部失败（%d 个账号）：%v", bare, realm, len(tried), lastErr)
++	if single {
++		h.singleRetryAfter(w, realm, bare)
++	}
+ 	writeOpenAIError(w, status, code, lastErr.Error())
+ }
+ 
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 81be62cac3a85d0e3143649fbb7c39d8fdfd3b99..e69cca95d17fff72fdee1b0059813ad0224fd1e1 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1458,6 +1458,15 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta Cha
+ // 返回（错误透传语义 5755fe3：message 透传上游原文）。判定为 ErrNone 的响应
+ // （理论上不存在，防御）err 为 nil，handler 按 respBody 自行兜底。
+ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (rc io.ReadCloser, status int, respBody []byte, err error) {
++	return c.chatStreamContext(ctx, a, body, clientIP, meta, false)
++}
++
++// ChatStreamOnce 在收到服务端响应后直接交给网关处理，不尝试其他路径。
++func (c *Client) ChatStreamOnce(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (io.ReadCloser, int, []byte, error) {
++	return c.chatStreamContext(ctx, a, body, clientIP, meta, true)
++}
++
++func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta, once bool) (rc io.ReadCloser, status int, respBody []byte, err error) {
+ 	if ctx == nil {
+ 		ctx = context.Background()
+ 	}
+@@ -1532,6 +1541,13 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 			// 上游不接受压缩请求体（issue #297 兜底）：改成未压缩重发**同一条路径**。
+ 			// 只重试一次，且只对 415 / 「解析失败」类 400 生效 —— 其他 4xx 是请求本身
+ 			// 的问题，重发只是多打一次上游。
++			if once {
++				ue := &Error{Kind: Classify(resp.StatusCode, string(raw)), Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
++				if d, ok := ParseRetryAfter(resp.Header); ok {
++					ue.RetryAfter = d
++				}
++				return nil, resp.StatusCode, raw, ue
++			}
+ 			if contentEncoding != "" && !gzipRetried &&
+ 				gzipUnsupported(resp.StatusCode, string(raw)) {
+ 				gzipRetried = true

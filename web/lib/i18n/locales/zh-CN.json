@@ -1875,6 +1875,34 @@
     "adminOnly": "只有管理员可以查看监控配置。",
     "loadFailed": "读取监控配置失败"
   },
+  "singleAccount": {
+    "behavior": "手动停用后，待在途请求结束，其他可用账号可接替。聊天请求尚未发出且本机或内网线路无法连接时，可由绑定另一条线路的候补接替一次。",
+    "scope": "仅影响此上游，不含同址独立目录分组。关闭后恢复原调度，签到、保活和在途请求不受影响。",
+    "saveToEnable": "保存后开始应用。",
+    "saveToDisable": "保存后恢复原调度。下方仍是当前运行状态。",
+    "checking": "正在核对上游运行状态…",
+    "waiting": "已保存，等待上游应用。若长时间未生效，请检查重载状态。",
+    "unsupported": "上游未报告单账号状态，请确认已更新到配套版本。",
+    "offline": "暂时无法确认运行状态，稍后会自动重试。",
+    "idle": "待分配",
+    "ready": "可接单",
+    "busy": "并发已满",
+    "cooling": "冷却中",
+    "reauth": "需重新登录",
+    "paused": "已暂停",
+    "unavailable": "暂无可用账号",
+    "until": "至 {time}",
+    "booleanRequired": "pool.single_account 只能填 true 或 false。",
+    "readbackFailed": "未能确认单账号设置已保存，请刷新配置后重试。",
+    "details": "接替条件与适用范围",
+    "protection": "限流时等待，登录失效需重登。触及保留值不换号。",
+    "realmHint": "两个版本都有同名模型时，单账号模式优先使用国内版，不跨版本重试。可用 cn: 或 global: 指定版本。",
+    "mode": {
+      "off": "关闭",
+      "merge": "双域合池",
+      "cn_first": "国内优先"
+    }
+  },
   "settings": {
     "title": "设置",
     "description": "上游代理配置、模型别名映射与管理端用户",
