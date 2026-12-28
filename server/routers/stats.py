@@ -788,7 +788,7 @@ def by_account(days: int = 30, realm: str | None = None,
     notes = _notes_by_uid8()
     items: list[dict] = []
     for r in rows[:capped]:
-        label = str(r['account'] or '')
+        label = db.clean_account_label(r['account'])
         m = _re.match(r'^(.*)\(([A-Za-z0-9_-]{4,16})\)$', label)
         uid8 = m.group(2) if m else ''
         items.append({
@@ -836,7 +836,7 @@ def by_account_model(days: int = 30, realm: str | None = None,
     notes = _notes_by_uid8()
     items: list[dict] = []
     for r in rows[:capped]:
-        label = str(r['account'] or '')
+        label = db.clean_account_label(r['account'])
         m = _re.match(r'^(.*)\(([A-Za-z0-9_-]{4,16})\)$', label)
         uid8 = m.group(2) if m else ''
         items.append({

@@ -161,6 +161,23 @@ class AttachTest(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertEqual(self._account(rid), '6509授(3a3a19b1)')
 
+    def test_long_label_keeps_uid_and_redacts_credentials_before_truncation(self) -> None:
+        from server import db
+        from server.routers.logs import account_filter_clause
+        rid = self._log(TS_CN)
+        suffix = '(3a3a19b1)'
+        db.attach_request_accounts([
+            {'ts': TS_CN, 'model': 'deepseek-v4.1-flash', 'account': '昵称' * 60 + suffix}])
+        self.assertEqual(self._account(rid), '昵称' * 27 + suffix)
+        clause, args = account_filter_clause('3a3a19b1')
+        self.assertEqual(db.query_one(f'SELECT id FROM request_logs l WHERE {clause}', args)['id'], rid)
+
+        second = self._log(TS_CN + 60)
+        db.attach_request_accounts([
+            {'ts': TS_CN + 60, 'model': 'deepseek-v4.1-flash',
+             'account': 'secret=' + 'sensitive-value' * 60 + suffix}])
+        self.assertEqual(self._account(second), '[redacted]')
+
     def test_matches_nearest_when_several_in_window(self) -> None:
         """窗口内有多条时选**最接近**的那条。
 

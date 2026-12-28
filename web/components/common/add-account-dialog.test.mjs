@@ -126,6 +126,21 @@ test('a late start or poll cannot replace the selected group, unlock another pol
   assert.deepEqual(polls[2].args, ['reopened', 'global', undefined, 3]);
 });
 
+test('a changed account or group stops polling without issuing a second authorization', async t => {
+  const {render, ready, issue, wake, starts, polls, intervals} = await mount(t);
+  await render({upstreamId: 7});
+  await ready();
+  await issue(0, 'login');
+  await wake();
+  const conflict = Object.assign(new Error('group changed'), {response: {status: 409}});
+  await act(async () => polls[0].reject(conflict));
+  assert.match(document.body.textContent, /group changed/);
+  assert.equal(intervals.size, 0);
+  await wake();
+  assert.equal(polls.length, 1);
+  assert.equal(starts.length, 1);
+});
+
 test('closing cancels the success timer and reopening never exposes a previous link', async t => {
   const {render, ready, issue, wake, starts, polls, timers, events} = await mount(t);
   await render();

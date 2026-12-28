@@ -39,6 +39,7 @@ import time
 from typing import Any, Iterable
 
 from .. import config, db
+from ..logsafe import has_credentials, redact_log_error, redacted_message
 
 # 设置项在 settings 表里的键名。用单键存整个配置对象，理由同其它模块：
 # 新增一项不必再来一次迁移，读的时候与默认值合并即可。
@@ -62,6 +63,9 @@ _PRUNE_EVERY = 32
 _SECRET_HEADERS = frozenset({
     'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'apikey',
     'x-goog-api-key', 'cookie', 'set-cookie', 'x-auth-token', 'x-access-token',
+    'www-authenticate', 'proxy-authenticate', 'x-refresh-token', 'access-token', 'refresh-token',
+    'x-token', 'token', 'api_key', 'x-openai-api-key',
+    'accesstoken', 'refreshtoken', 'access_token', 'refresh_token',
     'anthropic-api-key', 'x-anthropic-api-key', 'openai-api-key', 'x-stainless-api-key',
 })
 
@@ -177,7 +181,10 @@ def redact_headers(headers: Iterable[tuple[str, str]] | None) -> dict[str, str]:
         return out
     for name, value in headers:
         key = str(name)
-        out[key] = _mask(value) if key.lower() in _SECRET_HEADERS else str(value)[:512]
+        if key.lower() in ('www-authenticate', 'proxy-authenticate'):
+            out[key] = '***'
+        else:
+            out[key] = _mask(value) if key.lower() in _SECRET_HEADERS else str(value)[:512]
     return out
 
 
@@ -190,6 +197,27 @@ def scrub(text: str) -> str:
     text = _TOKEN_RULES[2].sub(lambda m: f'{m.group(1)}{m.group(2)}{_mask(m.group(3))}', text)
     text = _TOKEN_RULES[3].sub(lambda m: _mask(m.group(0)), text)
     return text
+
+
+# 旧流可能以 200 开始，只有 SSE 错误帧、没有单独的 error 列。只匹配
+# 明确的事件或顶层错误对象，不能把正常回答里引用的错误片段当成失败。
+_ERROR_FRAME = re.compile(
+    r'^[ \t]*(?:event:[ \t]*error[ \t]*\r?$|'
+    r'(?:data:[ \t]*)?\{[ \t]*"(?:error"[ \t]*:[ \t]*[{"\[]|type"[ \t]*:[ \t]*"error"))', re.M)
+
+
+def _safe_error_views(status: int, error: str | None, response: str, client: str | None,
+                      recon: str, usage: str) -> tuple[str, str | None, str, str]:
+    """错误可能同时出现在上游原文、协议翻译和重建文本里；处理所有副本。
+
+    只在失败且含凭证标记时用固定摘要。正常抓包保留原来的对话、格式与截断行为。
+    """
+    failed = status >= 400 or error or any(
+        text and 'error' in text and _ERROR_FRAME.search(text) for text in (response, client))
+    if failed and any(has_credentials(v) for v in (error, response, client, recon, usage)):
+        return (redacted_message(response) if response else response,
+                redacted_message(client) if client else client, '{}', '{}')
+    return response, client, recon, usage
 
 
 # ── 结构提取 ─────────────────────────────────────────────
@@ -893,6 +921,8 @@ def capture(*, body: object, headers: Iterable[tuple[str, str]] | None,
             request_doc['upstream_body'] = upstream_body
         request_text = scrub(json.dumps(request_doc, ensure_ascii=False, default=str))
         request_text, cut_request = _clip(request_text, cfg['max_body'])
+        # 有些转发端把鉴权字段一起塞在请求体里。截断的 JSON 也按键名处理。
+        request_text = _safe_request_text(request_text) or ''
 
         response_text = ''
         cut_response = False
@@ -915,6 +945,9 @@ def capture(*, body: object, headers: Iterable[tuple[str, str]] | None,
 
         recon_text, cut_recon = _clip(
             json.dumps(recon, ensure_ascii=False, default=str), cfg['max_body'])
+        response_text, client_text, recon_text, usage_text = _safe_error_views(
+            status, error, response_text, client_text, recon_text,
+            json.dumps(usage_obj, ensure_ascii=False, default=str)[:8192])
 
         pt = _as_int(usage_obj.get('prompt_tokens'))
         ct = _as_int(usage_obj.get('completion_tokens'))
@@ -938,8 +971,7 @@ def capture(*, body: object, headers: Iterable[tuple[str, str]] | None,
              first_token_ms, pt, ct, _as_int(hit), _as_int(miss), cost,
              request_text, json.dumps(digest, ensure_ascii=False, default=str),
              response_text, client_text or None, recon_text,
-             json.dumps(usage_obj, ensure_ascii=False, default=str)[:8192],
-             _clean(error, 500), 1 if (cut_request or cut_response or cut_recon) else 0,
+             usage_text, redact_log_error(error), 1 if (cut_request or cut_response or cut_recon) else 0,
              _clean(trace_id, 64)),
         )
         db.execute(
@@ -1216,7 +1248,7 @@ def session(session_id: int) -> dict | None:
                 'cache_hit_tokens': t['cache_hit_tokens'],
                 'cache_miss_tokens': t['cache_miss_tokens'],
                 'cost': t['cost'],
-                'error': t['error'],
+                'error': redact_log_error(t['error']),
                 'truncated': bool(t['truncated']),
                 'protocol': t['protocol'],
                 'request_bytes': t['request_bytes'] or 0,
@@ -1243,7 +1275,9 @@ def _loads(text: str | None) -> tuple[object | None, bool]:
 
 # 旧记录可能在 body 或请求头中途截断。显示、对比和导出都先过滤原文，
 # 避免只处理可解析的 JSON 后，仍把未打码的 request_raw 返回给浏览器。
-_STORED_ANTHROPIC_KEY = re.compile(r'("x-anthropic-api-key"\s*:\s*")((?:[^"\\]|\\.)*)', re.I)
+_STORED_SECRET_HEADER = re.compile(
+    r'("(?:' + '|'.join(map(re.escape, sorted(_SECRET_HEADERS)))
+    + r')"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)', re.I)
 
 
 def _safe_request_text(text: str | None) -> str | None:
@@ -1251,11 +1285,11 @@ def _safe_request_text(text: str | None) -> str | None:
         return text
 
     def hide(match: re.Match[str]) -> str:
-        if re.fullmatch(r'[a-zA-Z0-9_.-]{0,6}\*{3}', match[2]):
+        if re.fullmatch(r'(?:(?:bearer|basic|token|digest) )?[\w.+/=-]{0,6}\*{3}', match[2], re.I):
             return match[0]
         return match[1] + '***'
 
-    return _STORED_ANTHROPIC_KEY.sub(hide, text)
+    return _STORED_SECRET_HEADER.sub(hide, text)
 
 
 def turn(turn_id: int) -> dict | None:
@@ -1264,13 +1298,16 @@ def turn(turn_id: int) -> dict | None:
         return None
     request_text = _safe_request_text(row['request_json'])
     request, request_ok = _loads(request_text)
-    recon, _ = _loads(row['recon_json'])
-    usage, _ = _loads(row['usage_json'])
-    response, response_ok = _loads(row['response_text'])
+    response_text, client_text, recon_text, usage_text = _safe_error_views(
+        row['status'] or 0, row['error'], row['response_text'],
+        row['client_response_text'] if 'client_response_text' in row.keys() else None,
+        row['recon_json'], row['usage_json'])
+    recon, _ = _loads(recon_text)
+    usage, _ = _loads(usage_text)
+    response, response_ok = _loads(response_text)
     # 客户端视角的响应：Chat 是透传（直接复用上游原文），翻译层才有独立报文。
     # 存量行没有这一列（NULL）—— 界面按「未采集」显示，不拿上游原文冒充。
     protocol = str(row['protocol'] or 'chat')
-    client_text = row['client_response_text'] if 'client_response_text' in row.keys() else None
     if client_text:
         client_doc, client_ok = _loads(client_text)
         client_recon = client_reconstruct(client_text, protocol)
@@ -1297,7 +1334,7 @@ def turn(turn_id: int) -> dict | None:
         'cache_hit_tokens': row['cache_hit_tokens'],
         'cache_miss_tokens': row['cache_miss_tokens'],
         'cost': row['cost'],
-        'error': row['error'],
+        'error': redact_log_error(row['error']),
         'truncated': bool(row['truncated']),
         'request': request,
         'request_ok': request_ok,
@@ -1310,7 +1347,7 @@ def turn(turn_id: int) -> dict | None:
         if 'request_digest' in row.keys() else None,
         'response': response,
         'response_ok': response_ok,
-        'response_raw': row['response_text'] if (not response_ok or row['stream']) else None,
+        'response_raw': response_text if (not response_ok or row['stream']) else None,
         'recon': recon or {'text': '', 'reasoning': '', 'tool_calls': []},
         'usage': usage or {},
         'trace_id': row['trace_id'] if 'trace_id' in row.keys() else None,

@@ -21,6 +21,7 @@ anthropic 层早就修掉了同一个写法（见其注释：「早先要等到 
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -126,6 +127,58 @@ class StreamErrorLoggingTest(unittest.TestCase):
 
     def _last_error(self) -> str:
         return db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')['error'] or ''
+
+    def _midstream(self, path, error):
+        first = {'choices': [{'index': 0, 'delta': {'content': '测试回答'}}]}
+        raw = ('data: ' + json.dumps(first, ensure_ascii=False) + '\n\ndata: ' +
+               json.dumps({'error': error}, ensure_ascii=False)).encode()
+
+        class BrokenStream(_Resp):
+            status_code = 200
+            headers = {'content-type': 'text/event-stream'}
+
+            async def aiter_bytes(self):
+                # 拆分每个 UTF-8 字符，最后一条完整业务帧无末尾换行。
+                for byte in raw:
+                    yield bytes([byte])
+
+        body = {'model': 'glm-5.2', 'stream': True}
+        if path == '/v1/responses':
+            body['input'] = 'hi'
+        else:
+            body.update(messages=[{'role': 'user', 'content': 'hi'}], max_tokens=128)
+        headers = {'Authorization': f'Bearer {self.token}', 'x-api-key': self.token}
+        with mock.patch.object(config, 'http_client', lambda *a, **k: _Client()), \
+                mock.patch.object(_Client, 'send', return_value=BrokenStream()) as send:
+            response = self.client.post(path, headers=headers, json=body)
+        send.assert_awaited_once()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('测试回答', response.text)
+        if path == '/v1/chat/completions':
+            self.assertEqual(response.content, raw)
+        if path == '/v1/messages':
+            self.assertIn('event: error', response.text)
+        if path == '/v1/responses':
+            self.assertIn('response.failed', response.text)
+            self.assertNotIn('response.completed', response.text)
+        row = db.query_one('SELECT status, error FROM request_logs ORDER BY id DESC LIMIT 1')
+        detail = json.loads(row['error'])
+        self.assertEqual(detail['http_status'], 200)
+        return row['status'], detail['error']['code']
+
+    def test_error_after_first_token_logged_once_with_real_outcome(self):
+        for path in ('/v1/chat/completions', '/v1/messages', '/v1/responses'):
+            for error, status, code in (
+                ({'code': 12153, 'message': '账号访问受限，您的账号因安全策略限制，当前无法访问'},
+                 503, 'account_restricted'),
+                ({'code': 'token_revoked'}, 503, 'token_revoked'),
+                ({'code': 6004}, 429, 'rate_limit_exceeded'),
+                ({'message': 'unexpected failure'}, 502, 'upstream_error'),
+            ):
+                with self.subTest(path=path, code=code):
+                    before = db.query_one('SELECT COUNT(*) FROM request_logs')[0]
+                    self.assertEqual(self._midstream(path, error), (status, code))
+                    self.assertEqual(db.query_one('SELECT COUNT(*) FROM request_logs')[0], before + 1)
 
     def test_stream_small_error_body_is_recorded(self) -> None:
         """核心判据：小错误体（<4000 字节）也必须落进日志。"""

@@ -278,10 +278,10 @@ class BatchRouteTest(unittest.TestCase):
     def test_batch_delete_removes_files_and_reports_partial(self) -> None:
         self._login('admin')
         missing = 'workbuddy-nosuchuuid0000.json'
-        forgot: list[str] = []
+        forgot: list[tuple[str, Path]] = []
         reload_calls: list = []
         with mock.patch('server.routers.accounts.creditsvc.forget',
-                        lambda uid: forgot.append(uid)), \
+                        lambda uid, directory: forgot.append((uid, directory))), \
              mock.patch('server.routers.accounts.reload.request_restart',
                         lambda upstream=None: reload_calls.append(upstream) or True):
             r = self.client.post('/api/accounts/batch-delete',
@@ -293,7 +293,7 @@ class BatchRouteTest(unittest.TestCase):
         self.assertTrue(data['results'][0]['ok'])
         self.assertFalse(data['results'][1]['ok'])
         self.assertEqual(self._names(), [self.f2])
-        self.assertEqual(forgot, [UID1])
+        self.assertEqual(forgot, [(UID1, config.AUTH_DIR)])
         self.assertEqual(len(reload_calls), 1)
         self.assertTrue(data['reload_triggered'])
 

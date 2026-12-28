@@ -192,8 +192,9 @@ class AccountUploadTest(unittest.TestCase):
         self.assertEqual(json.loads((self.auth_dir / 'workbuddy-proxy-2.json').read_text())['proxy'], 'route-a')
 
     def test_entry_failure_message_does_not_disclose_exception_path(self) -> None:
-        with mock.patch.object(accounts.tencent, 'write_auth_file',
-                               side_effect=OSError('C:\\private\\auths\\secret.json')):
+        with self.assertLogs(accounts.logger, level='WARNING') as logs, \
+                mock.patch.object(accounts.tencent, 'write_auth_file',
+                                  side_effect=OSError('C:\\private\\auths\\secret.json')):
             response = self.client.post('/api/accounts/upload', files=[
                 ('files', ('error.json', json.dumps({
                     'uid': 'error-1', 'access_token': 'at', 'expires_at': 4102444800,
@@ -202,6 +203,8 @@ class AccountUploadTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['failed'][0]['message'], '账号导入失败')
         self.assertNotIn('private', response.text)
+        self.assertNotIn('private', str(logs.output))
+        self.assertNotIn('error.json', str(logs.output))
 
     def test_exports_each_account_as_a_reimportable_json_file(self) -> None:
         enabled = {

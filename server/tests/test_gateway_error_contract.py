@@ -369,7 +369,7 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                         self.assertIn(detail, row['error'])
                         self.assertEqual(row['protocol'], protocol)
                         self.assertEqual(row['account_expected'], 1, '远端请求仍应由对应上游日志回填')
-                        if want == 429:
+                        if want in (429, 503):
                             self.assertEqual(r.headers.get('retry-after'), '41')
                         else:
                             self.assertNotIn('retry-after', r.headers)
@@ -401,6 +401,50 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                 self.assertFalse(row['account'])
                 self.assertIsNone(row['credit'])
                 self.assertNotIn('private-name', row['error'])
+
+    def test_safe_pool_diagnostics_across_protocols_and_search(self) -> None:
+        from email.utils import formatdate
+        from server import db
+
+        cases = [('token_revoked', ''), ('account_changed', ''), ('no_healthy_account', 'cooling'),
+                 ('no_healthy_account', 'upstream_unreachable')]
+        for code, reason in cases:
+            for path in ('/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/tools/search'):
+                for stream in ((False,) if path == '/v1/tools/search' else (True, False)):
+                    with self.subTest(path=path, stream=stream, code=code, reason=reason):
+                        details = {'code': code, 'reason': reason, 'message': 'private-proxy',
+                                   'accessToken': 'private-field'}
+                        search = path == '/v1/tools/search'
+                        raw = json.dumps({**details, 'error': 'private-search'} if search else {'error': details})
+                        body = {'query': 'test'} if search else self._body(stream=stream)
+                        r = self._post(body, 503, raw, path, retry_after=formatdate(time.time() + 300, usegmt=True))
+                        self.assertEqual(r.status_code, 503, r.text)
+                        self.assertTrue(295 <= int(r.headers['retry-after']) <= 300)
+                        self.assertIn(code, r.text)
+                        if reason:
+                            self.assertIn(reason, r.text)
+                        self.assertNotIn('private-', r.text)
+                        row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
+                        self.assertNotIn('private-', row['error'])
+
+    def test_credentials_are_not_echoed_by_http_errors(self) -> None:
+        from server import db
+
+        raw = json.dumps({'error': {'code': 'invalid_api_key', 'message': 'Authorization: Bearer test-only'},
+                          'requestId': 'private-request', 'refreshToken': 'private-token'})
+        for path in ('/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/tools/search'):
+            for stream in ((False,) if path == '/v1/tools/search' else (False, True)):
+                with self.subTest(path=path, stream=stream):
+                    body = {'query': 'test'} if path.endswith('search') else self._body(stream=stream)
+                    with mock.patch.object(gateway.tap_svc, 'capture') as tap:
+                        response = self._post(body, 401, raw, path)
+                    self.assertEqual(response.status_code, 401)
+                    error = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')['error']
+                    self.assertIn('invalid_api_key', error)
+                    captured = tap.call_args.kwargs if tap.called else {}
+                    outputs = [captured.get(k) for k in ('payload', 'error', 'text', 'client_response')]
+                    for private in ('private-', 'test-only', 'Bearer'):
+                        self.assertNotIn(private, response.text + error + str(outputs))
 
     def test_unavailable_bindings_keep_internal_identity_in_panel_only(self) -> None:
         from server import db, upstreamsvc

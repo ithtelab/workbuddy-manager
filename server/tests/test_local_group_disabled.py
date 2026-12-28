@@ -168,6 +168,21 @@ class LocalGroupDisabledTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(out['still_disabled'])
         self.assertTrue(grouppool.local_account_disabled(self.group, 'a'))
 
+    async def test_successful_relogin_matches_normalized_directory(self):
+        alias = {**self.group, 'auth_dir': str(self.local) + '/./'}
+        target = {**self.group, 'auth_dir': str(self.local.resolve())}
+        before = grouppool._group_key(alias)
+        grouppool._classify_failure(before, 'a', 'chat', 401, 401, 'access token revoked')
+        self.assertTrue(grouppool.local_account_disabled(target, 'a'))
+        result = {'uid': 'a', 'access_token': 'new-at', 'refresh_token': 'new-rt',
+                  'realm': 'cn', 'expires_at': 4102444800, 'nickname': 'local'}
+        with mock.patch.object(accounts, '_login_targets', {'login': 'a'}), \
+             mock.patch.object(credits, 'clear_session_dead'):
+            saved = await accounts._finish_and_revive(result, 'cn', '', 'login', target)
+        self.assertTrue(saved['revive']['ok'])
+        self.assertFalse(grouppool.local_account_disabled(alias, 'a'))
+        self.assertEqual(before, grouppool._group_key(target))
+
     async def test_local_changes_cannot_restart_or_probe_shared_instance(self):
         with mock.patch.object(reload, '_request_group_reload') as hotload, \
              mock.patch.object(reload, '_restart_container_bg') as background:

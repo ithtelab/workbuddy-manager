@@ -205,7 +205,7 @@ class RefreshAllForceTest(unittest.TestCase):
         stats = self._run(force=True)
         self.assertEqual(stats['checked'], 1)
         self.assertEqual(stats['renewed'], 1)
-        self.clear_mock.assert_called_once_with('fresh001')
+        self.clear_mock.assert_called_once_with('fresh001', None)
 
     def test_force_still_skips_panel_disabled(self) -> None:
         self._write('paused01', expires_in=50 * 86400, disabled=True)

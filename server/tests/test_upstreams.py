@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+from contextlib import closing
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -23,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fastapi.testclient import TestClient  # noqa: E402
 
 from server import config, db, keysvc, security, upstreamsvc  # noqa: E402
+from server.services import pgsync  # noqa: E402
 
 
 class _TempDbMixin:
@@ -139,6 +142,109 @@ class UpstreamServiceTest(_TempDbMixin, unittest.TestCase):
             self.assertIn('不存在', str(ctx.exception))
 
 
+class LocalSingleAccountTest(_TempDbMixin, unittest.TestCase):
+    """独立账号目录的固定接单配置。仅用临时 SQLite 和模拟 PG 游标。"""
+
+    BASE = 'http://localhost:7863'
+    STATE = '{"account":"example-digest","wait_until":4102444800}'
+
+    def setUp(self):
+        self._setup_db()
+        self.addCleanup(self._teardown_db)
+        root = Path(self._tmp.name)
+        self.default, self.directory = root / 'default', root / 'group'
+        self.enterContext(mock.patch.object(config, 'WB2API_BASE', 'http://127.0.0.1:7863'))
+        self.enterContext(mock.patch.object(config, 'AUTH_DIR', self.default))
+        self.enterContext(mock.patch.object(config, 'upstream_api_key', return_value=''))
+
+    def _create(self):
+        group = upstreamsvc.create_upstream(
+            'A', self.BASE, auth_dir=self.directory, local_single_account=True)
+        self.assertIs(group['local_single_account'], True)
+        db.execute('UPDATE upstreams SET local_pin_state = ? WHERE id = ?', (self.STATE, group['id']))
+        return group['id']
+
+    def _stored(self, uid):
+        row = db.query_one('SELECT local_single_account, local_pin_state FROM upstreams WHERE id = ?', (uid,))
+        return tuple(row)
+
+    def test_opt_in_is_scoped_to_non_default_same_address_distinct_directory(self):
+        self.assertIs(upstreamsvc.default_upstream()['local_single_account'], False)
+        local = upstreamsvc.create_upstream('A', self.BASE, auth_dir=self.directory)
+        self.assertIs(local['local_single_account'], False)
+        self.assertEqual(self._stored(local['id']), (0, '{}'))
+        for base, directory in ((self.BASE, ''), (self.BASE, self.default),
+                                (self.BASE, self.directory / '..' / 'default'),
+                                ('http://other.invalid:7863', self.directory),
+                                (self.BASE + '/other', self.directory)):
+            with self.subTest(base=base, directory=directory), self.assertRaises(ValueError):
+                upstreamsvc.create_upstream('invalid', base, auth_dir=directory, local_single_account=True)
+        for bad in (1, 0, 'false', None):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                upstreamsvc.update_upstream(local['id'], {'local_single_account': bad})
+        self.assertEqual(len(upstreamsvc.list_upstreams(include_default=False)), 1)
+
+    def test_state_and_configuration_are_changed_together_only_when_necessary(self):
+        uid = self._create()
+        db.execute("""CREATE TRIGGER require_pin_reset BEFORE UPDATE ON upstreams
+                      WHEN (NEW.auth_dir != OLD.auth_dir OR NEW.base_url != OLD.base_url
+                            OR NEW.local_single_account = 0) AND NEW.local_pin_state != '{}'
+                      BEGIN SELECT RAISE(ABORT, 'unexpected stale binding'); END""")
+        for patch in ({'note': 'memo'}, {'base_url': self.BASE + '/', 'local_single_account': True}):
+            updated = upstreamsvc.update_upstream(uid, patch)
+            self.assertNotIn('local_pin_state', updated)
+            self.assertEqual(self._stored(uid), (1, self.STATE))
+        with self.assertRaises(ValueError):
+            upstreamsvc.update_upstream(uid, {'local_pin_state': '{}'})
+        with self.assertRaises(ValueError):
+            upstreamsvc.update_upstream(uid, {'base_url': 'https://other.invalid', 'local_single_account': True})
+        self.assertEqual(self._stored(uid), (1, self.STATE))
+        with mock.patch.object(config, 'WB2API_BASE', 'http://changed.invalid'):
+            self.assertIs(upstreamsvc.resolve_for_key({'upstream_id': uid})['local_single_account'], False)
+        upstreamsvc.update_upstream(uid, {'auth_dir': self.directory / 'new', 'local_single_account': True})
+        self.assertEqual(self._stored(uid), (1, '{}'))
+        for patch in ({'local_single_account': False}, {'auth_dir': self.directory / 'different'},
+                      {'base_url': 'https://remote.invalid'}):
+            uid = self._create()
+            updated = upstreamsvc.update_upstream(uid, patch)
+            self.assertIs(updated['local_single_account'], False)
+            self.assertEqual(self._stored(uid), (0, '{}'))
+
+    def test_legacy_sqlite_upgrade_is_idempotent(self):
+        with closing(sqlite3.connect(':memory:')) as old:
+            old.execute('CREATE TABLE upstreams(id INTEGER PRIMARY KEY, name TEXT NOT NULL)')
+            old.execute("INSERT INTO upstreams VALUES (5, 'legacy')")
+            old.executescript(db.SCHEMA)
+            db._migrate(old)
+            sql = 'SELECT name, local_single_account, local_pin_state FROM upstreams WHERE id = 5'
+            self.assertEqual(old.execute(sql).fetchone(), ('legacy', 0, '{}'))
+            old.execute('UPDATE upstreams SET local_single_account = 1, local_pin_state = ?', (self.STATE,))
+            db._migrate(old)
+            self.assertEqual(old.execute(sql).fetchone(), ('legacy', 1, self.STATE))
+
+    def test_pg_mirror_preserves_new_binding_and_accepts_older_rows(self):
+        self._create()
+        with closing(pgsync._SqliteSource(config.DB_PATH)) as source:
+            definitions = source.columns('upstreams')
+            ddl = pgsync.pg_ddl('upstreams', definitions)
+            self.assertIn('"local_single_account" BIGINT NOT NULL', ddl)
+            self.assertIn('"local_pin_state" TEXT NOT NULL', ddl)
+            for legacy in (False, True):
+                names = [d['name'] for d in definitions
+                         if not legacy or d['name'] not in ('local_single_account', 'local_pin_state')]
+                rows = next(source.rows('upstreams', names))
+                pg = mock.MagicMock()
+                cur = pg.cursor.return_value
+                cur.__enter__.return_value.fetchall.side_effect = [
+                    [('upstreams',)], [(name, 'text', 'NO') for name in names]]
+                cur.fetchone.side_effect = [rows[0], None]
+                with closing(sqlite3.connect(':memory:')) as local:
+                    local.executescript(db.SCHEMA)
+                    pgsync.copy_data(pgsync._PgSource(pg), pgsync._SqliteSink(local))
+                    saved = local.execute('SELECT local_single_account, local_pin_state FROM upstreams')
+                    self.assertEqual(saved.fetchone(), (0, '{}') if legacy else (1, self.STATE))
+
+
 # ── 2) 密钥绑定（走真实 HTTP 路由）──────────────────────────
 class UpstreamApiE2ETest(_TempDbMixin, unittest.TestCase):
     def setUp(self) -> None:
@@ -185,6 +291,46 @@ class UpstreamApiE2ETest(_TempDbMixin, unittest.TestCase):
     def test_create_rejects_bad_url(self) -> None:
         r = self.client.post('/api/upstreams', json={'name': 'X', 'base_url': 'a.example'})
         self.assertEqual(r.status_code, 400, r.text)
+
+    def test_local_mode_api_is_strict_and_runtime_state_is_private(self):
+        root = Path(self._tmp.name)
+        self.enterContext(mock.patch.object(config, 'WB2API_BASE', 'http://localhost:7863'))
+        self.enterContext(mock.patch.object(config, 'AUTH_DIR', root / 'default'))
+        self.enterContext(mock.patch.object(config, 'upstream_api_key', return_value=''))
+        body = {'name': 'pool', 'base_url': 'http://127.0.0.1:7863', 'auth_dir': str(root / 'independent'),
+                'local_single_account': True}
+        created = self.client.post('/api/upstreams', json=body)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertIs(created.json()['local_group_pool'], True)
+        self.assertIs(created.json()['local_single_account'], True)
+        uid = created.json()['id']
+        url = f'/api/upstreams/{uid}'
+        db.execute('UPDATE upstreams SET local_pin_state = ? WHERE id = ?', (LocalSingleAccountTest.STATE, uid))
+        listed = self.client.get('/api/upstreams')
+        default, group = listed.json()['items']
+        self.assertIs(default['local_group_pool'], False)
+        self.assertIs(default['local_single_account'], False)
+        self.assertIs(group['local_group_pool'], True)
+        self.assertIs(group['local_single_account'], True)
+        with mock.patch.object(security, 'audit') as audit:
+            edited = self.client.patch(url, json={'name': 'renamed'})
+            self.assertIs(edited.json()['local_single_account'], True)
+            for bad in (None, 0, 1, 'true', 'false'):
+                self.assertEqual(self.client.post('/api/upstreams', json=dict(body, local_single_account=bad)).status_code, 422)
+                self.assertEqual(self.client.patch(url, json={'local_single_account': bad}).status_code, 422)
+            private = dict(body, local_pin_state=LocalSingleAccountTest.STATE, api_key='fake-private-key')
+            rejected = [self.client.post('/api/upstreams', json=private), self.client.patch(url, json=private)]
+            for response in rejected:
+                self.assertEqual(response.status_code, 422)
+            for text in [repr(audit.call_args_list), *(r.text for r in [created, listed, edited, *rejected])]:
+                self.assertNotIn('local_pin_state', text)
+                self.assertNotIn('example-digest', text)
+                self.assertNotIn('fake-private-key', text)
+        self.assertEqual(self.client.patch('/api/upstreams/0', json={'local_single_account': True}).status_code, 404)
+        remote = self.client.patch(url, json={'base_url': 'https://other.invalid'})
+        self.assertIs(remote.json()['local_group_pool'], False)
+        self.assertIs(remote.json()['local_single_account'], False)
+        self.assertEqual(self.client.patch(url, json={'local_single_account': True}).status_code, 400)
 
     def test_delete_conflicts_when_key_bound(self) -> None:
         up = self._create_upstream('A组', 'http://a.example')
@@ -407,6 +553,10 @@ class ApiKeyNeverReturnedTest(unittest.TestCase):
 
     def test_no_endpoint_returns_the_plaintext_key(self) -> None:
         import json as _json
+        client = mock.AsyncMock()
+        client.__aenter__.return_value = client
+        client.get.return_value = mock.Mock(status_code=200)
+        self.enterContext(mock.patch.object(config, 'http_client', return_value=client))
         self._login('admin')
         created = self.c.post('/api/upstreams', json={
             'name': 'A', 'base_url': 'http://a.example', 'api_key': self.SECRET})
@@ -418,6 +568,8 @@ class ApiKeyNeverReturnedTest(unittest.TestCase):
             'patch': self.c.patch(f'/api/upstreams/{uid}', json={'note': 'x'}).json(),
             'probe': self.c.post(f'/api/upstreams/{uid}/probe').json(),
         }
+        client.get.assert_awaited_once_with('http://a.example/healthz')
+        self.assertTrue(responses['probe']['ok'])
         for where, body in responses.items():
             with self.subTest(where=where):
                 self.assertNotIn(self.SECRET, _json.dumps(body, ensure_ascii=False),
@@ -431,11 +583,15 @@ class ApiKeyNeverReturnedTest(unittest.TestCase):
         """只读账号能看列表（与密钥列表同口径），但同样看不到明文。"""
         import json as _json
         self._login('admin')
-        self.c.post('/api/upstreams', json={'name': 'A', 'base_url': 'http://a.example',
-                                            'api_key': self.SECRET})
+        created = self.c.post('/api/upstreams', json={'name': 'A', 'base_url': 'http://a.example',
+                                                      'api_key': self.SECRET})
+        db.execute('UPDATE upstreams SET local_pin_state = ? WHERE id = ?',
+                   (LocalSingleAccountTest.STATE, created.json()['id']))
         self.c.cookies.clear()
         self._login('viewer')
         r = self.c.get('/api/upstreams')
         self.assertEqual(r.status_code, 200, r.text)
         self.assertNotIn(self.SECRET, _json.dumps(r.json(), ensure_ascii=False))
+        self.assertNotIn('local_pin_state', r.text)
+        self.assertNotIn('example-digest', r.text)
 

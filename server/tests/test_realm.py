@@ -19,6 +19,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server import config  # noqa: E402
@@ -268,21 +270,18 @@ class StateRealmTest(unittest.TestCase):
 
         tencent._state_cache['phone'] = (_t.time() - 8 * 60, 'cn')
 
-        class _Resp:
-            def json(self) -> dict:
-                return {'code': 0, 'data': {}}
-
         class _Ctx:
             async def __aenter__(self):
                 class _C:
                     async def get(self, *a, **kw):
-                        return _Resp()
+                        return httpx.Response(200, json={'code': 0, 'data': {}})
                 return _C()
 
             async def __aexit__(self, *a):
                 return False
 
-        with mock.patch.object(config, 'http_client', lambda *a, **k: _Ctx()):
+        with mock.patch.object(config, 'account_proxy', return_value=None), \
+                mock.patch.object(config, 'http_client', lambda *a, **k: _Ctx()):
             out = asyncio.run(tencent.poll_login('phone', 'cn'))
         self.assertNotEqual(out['status'], 'expired',
                             '8 分钟就判过期 —— 手机号登录很容易踩到')
@@ -316,13 +315,6 @@ class PollDoesNotDropStateTest(unittest.TestCase):
         """跑一次 poll_login，把出站 HTTP 换成假响应，避免真发请求。"""
         import asyncio
 
-        class _Resp:
-            def __init__(self, payload: dict) -> None:
-                self._payload = payload
-
-            def json(self) -> dict:
-                return self._payload
-
         class _Client:
             async def __aenter__(self):
                 return self
@@ -330,11 +322,11 @@ class PollDoesNotDropStateTest(unittest.TestCase):
             async def __aexit__(self, *a):
                 return False
 
-            async def get(self, url, params=None, headers=None):
+            async def get(self, url, **kwargs):
                 if 'auth/token' in url:
-                    return _Resp({'code': 0, 'data': tokens})
-                return _Resp({'code': 0, 'data': {'uid': 'u123', 'nickname': 'n',
-                                                  'enterpriseId': ''}})
+                    return httpx.Response(200, json={'code': 0, 'data': tokens})
+                return httpx.Response(200, json={'code': 0, 'data': {
+                    'uid': 'u123', 'nickname': 'n', 'enterpriseId': ''}})
 
         class _Ctx:
             async def __aenter__(self):
@@ -343,7 +335,8 @@ class PollDoesNotDropStateTest(unittest.TestCase):
             async def __aexit__(self, *a):
                 return False
 
-        with mock.patch.object(config, 'http_client', lambda *a, **k: _Ctx()):
+        with mock.patch.object(config, 'account_proxy', return_value=None), \
+                mock.patch.object(config, 'http_client', lambda *a, **k: _Ctx()):
             return asyncio.run(tencent.poll_login('s1', 'cn'))
 
     def test_ready_keeps_state_for_caller(self) -> None:
@@ -421,6 +414,9 @@ class AuthPollSaveFailureTest(unittest.TestCase):
                                 json={'username': 'admin', 'password': 'p'}).status_code, 200)
 
         tencent._state_cache['s1'] = (time.time(), 'cn')
+        accounts_mod._login_owner['s1'] = accounts_mod._login_binding(
+            {'username': 'admin'}, accounts_mod._group(None), 'cn')
+        self.addCleanup(accounts_mod._forget_login, 's1')
         ready = {
             'status': 'ready', 'uid': 'u1', 'nickname': 'n', 'enterprise_id': '',
             'access_token': 'AT', 'refresh_token': 'RT',
@@ -464,6 +460,9 @@ class AuthPollSaveFailureTest(unittest.TestCase):
         c.post('/api/login', json={'username': 'admin', 'password': 'p'})
 
         tencent._state_cache['s2'] = (time.time(), 'cn')
+        accounts_mod._login_owner['s2'] = accounts_mod._login_binding(
+            {'username': 'admin'}, accounts_mod._group(None), 'cn')
+        self.addCleanup(accounts_mod._forget_login, 's2')
         ready = {
             'status': 'ready', 'uid': 'u2', 'nickname': 'n2', 'enterprise_id': '',
             'access_token': 'AT', 'refresh_token': 'RT',

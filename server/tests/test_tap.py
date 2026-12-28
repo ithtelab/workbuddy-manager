@@ -21,6 +21,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -135,7 +136,6 @@ class PureTest(unittest.TestCase):
                      messages=BODY['messages'] + [{'role': 'assistant', 'content': 'ok'}]),
                  }}
         # 直接调 diff 需要 turn id，这里复用内部实现：改成等价的两个假 turn
-        import unittest.mock as mock
         with mock.patch.object(tap, 'turn', side_effect=[before, after]):
             out = tap.diff(1, 2)
         assert out is not None
@@ -278,7 +278,7 @@ class DbTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory()
         d = Path(cls._tmp.name)
-        cls._orig = (config.DB_PATH, config.USERS_FILE, config.STATIC_DIR)
+        cls._orig = (config.DB_PATH, config.USERS_FILE, config.STATIC_DIR, db._conn)
         config.DB_PATH = d / 'tap.db'
         config.USERS_FILE = d / 'users.json'
         # STATIC_DIR 要**真的存在**（含 index.html 与 _next/）：main.py 只在
@@ -310,8 +310,7 @@ class DbTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         if db._conn is not None:
             db._conn.close()
-        db._conn = None
-        config.DB_PATH, config.USERS_FILE, config.STATIC_DIR = cls._orig
+        config.DB_PATH, config.USERS_FILE, config.STATIC_DIR, db._conn = cls._orig
         try:
             cls._tmp.cleanup()
         except PermissionError:
@@ -388,7 +387,6 @@ class DbTest(unittest.TestCase):
                     protocol='chat', status=0, latency_ms=None, stream=False,
                     payload=None, usage=None)
         # 2) 库写入失败：必须被吞掉并返回 None（请求已经发给客户端了）
-        import unittest.mock as mock
         with mock.patch.object(db, 'execute', side_effect=RuntimeError('disk full')):
             self.assertIsNone(self._capture())
 
@@ -754,20 +752,12 @@ class HotPathCostTest(unittest.TestCase):
     """抓包关闭时不得给转发路径加成本（回归：无条件 deepcopy / 无条件缓冲）。"""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self._orig = config.DB_PATH
-        config.DB_PATH = Path(self._tmp.name) / 'hot.db'
-        db._conn = None
-        db.connect()
+        # 不在还原路径之后重置开关，否则会改到用户的实际抓包设置。
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(config, 'DB_PATH', root / 'hot.db'))
+        self.enterContext(mock.patch.object(db, '_conn', None))
+        self.addCleanup(db.connect().close)
         db.set_setting(tap.SETTING_KEY, {'enabled': False})
-
-    def tearDown(self) -> None:
-        if db._conn is not None:
-            db._conn.close()
-        db._conn = None
-        config.DB_PATH = self._orig
-        db.set_setting(tap.SETTING_KEY, {'enabled': False})
-        self._tmp.cleanup()
 
     def test_snapshot_returns_same_object_when_disabled(self) -> None:
         body = {'model': 'x', 'messages': [{'role': 'user', 'content': 'hi' * 1000}]}

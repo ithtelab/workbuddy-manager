@@ -41,7 +41,7 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         self.patch(queue, '_next_due', 0.0)
         self.patch(queue, '_running', None)
         self.patch(queue, '_scheduler', None)
-        self.patch(wb2api, '_session_dead_cached', lambda: self.dead)
+        self.patch(wb2api, '_session_dead_cached', lambda directory: self.dead)
         self.read_snapshot = credits.snapshot_entries
         self.patch(credits, 'snapshot_entries', lambda **_: {'accounts': self.snapshots})
         self.patch(queue.accountcache, 'invalidate', mock.Mock())

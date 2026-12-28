@@ -327,7 +327,7 @@ class _Round:
             raise _Pause('ambiguous')
         counts = Counter(a['uid'] for a in files)
         accounts = {}
-        for a in wb2api.merge_pool_status(files, status):
+        for a in wb2api.merge_pool_status(files, status, self.path):
             uid = a['uid']
             p = pool.get(uid)
             if not p or a['disabled_by_panel']:
@@ -364,6 +364,7 @@ class _Round:
                     or auth['expires_at'] and auth['expires_at'] <= time.time()):
                 raise ValueError('changed')
             auth['_strict_credits'] = True
+            auth['_credit_file'] = account['file']
             ok, value, _, cached, *_ = await credits.get_credits(
                 auth, force=True, nickname=auth['nickname'])
             if ok is True and not cached and _valid_balance(value):

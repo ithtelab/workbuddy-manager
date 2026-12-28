@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import hashlib
+import logging
 from pathlib import Path
 import re
 import threading
@@ -10,6 +12,7 @@ import time
 import weakref
 
 from .. import config, db, upstreamsvc
+from ..logsafe import redact_log_text
 from . import accountcache, wb2api
 
 _task: asyncio.Task | None = None
@@ -117,7 +120,7 @@ def record(directory: Path | str | None, account: dict, operation: str, status: 
            ts: int, *, historical: bool = False, detail: str = '') -> tuple[str, bool]:
     initialize()
     scope, uid = scope_of(directory), str(account.get('uid') or '')
-    clean_detail = ' '.join(str(detail or '').split())[:300]
+    clean_detail = redact_log_text(detail, 300)
     ident = hashlib.sha256(f'{scope}\0{uid}\0{operation}\0{status}\0{ts}'.encode()).hexdigest()[:32]
     with db._lock:
         conn = db.connect()
@@ -282,22 +285,27 @@ async def pause_refresh(uid: str, directory: Path | str | None, *, ts: int | Non
 
 def classify_task(event: dict) -> tuple[str, int] | None:
     message, kind = str(event.get('message') or ''), str(event.get('kind') or '')
-    if kind not in _RISK_TASK_KINDS:
+    if kind not in _RISK_TASK_KINDS or event.get('level') in ('ok', 'credit', 'info'):
         return None
     # 重试中间态不是最终结果（issue #405）：上游偶发 5xx 时先记一条
     # 「— 5s 后重试(1/3)」，同一轮往往随后成功。这类行会长期留在容器日志
     # 末尾被反复重放，据此告警等于噪音。
     if '后重试' in message:
         return None
-    if re.search(r'\b429\b', message):
-        return ('token_refresh' if kind == 'keepalive' or 'refresh:' in message else kind, 429)
-    server_error = re.search(r'http (5\d\d)', message, re.I)
-    if server_error or 'grant credits failed' in message:
-        return kind, int(server_error.group(1)) if server_error else 500
+    # 此处可触发暂停，只认错误状态字段。任务号、积分、过期时间等也可能恰好为 429。
+    http = re.search(r'\bhttp(?:/\d+(?:\.\d+)?)?(?:\s*[:=]\s*|\s+)(\d{3})\b', message, re.I)
+    status = int(http.group(1)) if http else None
+    if status == 429 or (status is None and re.match(r'^\s*(?:refresh:\s*)?429(?:\s|:|$)', message, re.I)):
+        refresh = kind == 'keepalive' or message.lower().startswith('refresh:')
+        return ('token_refresh' if refresh else kind, 429)
+    if status is not None:
+        return (kind, status) if 500 <= status < 600 else None
+    if 'grant credits failed' in message:
+        return kind, 500
     return None
 
 
-def _backfill_details(rows) -> dict[str, str]:
+def _backfill_details(rows, *, ambiguous_prefixes: set[str] | None = None) -> dict[str, str]:
     """一次性为多行历史预警补齐 detail。
 
     旧实现对每一行单独 ``SELECT ... LIMIT 1`` + ``UPDATE``；一次 200 行的 GET
@@ -305,42 +313,52 @@ def _backfill_details(rows) -> dict[str, str]:
     一次查询后在内存里匹配，再用一次 executemany 写回。找不到的行保留空串。
     """
     details: dict[str, str] = {}
-    pending: list[tuple[str, int, str, str]] = []
+    pending: list[tuple[str, int, str, str, str, int]] = []
     for row in rows:
         raw = str(row['detail'] or '') if 'detail' in row.keys() else ''
         if raw:
-            details[str(row['id'])] = raw
+            details[str(row['id'])] = redact_log_text(raw, 300)
             continue
         uid = str(row['uid'] or '')
-        if not uid:
+        if not uid or not row['scope'] or row['action_error'] in ('account_id_ambiguous', 'account_not_found'):
             details[str(row['id'])] = ''
             continue
-        kind = 'keepalive' if row['operation'] == 'token_refresh' else str(row['operation'] or '')
-        pending.append((str(row['id']), int(row['ts'] or 0), kind, uid))
+        pending.append((str(row['id']), int(row['ts'] or 0), str(row['operation']), uid,
+                        str(row['scope']), int(row['http_status'])))
     if not pending:
         return details
 
     ts_values = sorted({p[1] for p in pending})
-    kind_values = sorted({p[2] for p in pending})
-    uid_values = sorted({u for _, _, _, u in pending} | {u[:8] for _, _, _, u in pending})
+    operations = {p[2] for p in pending}
+    # 各种定时任务的 refresh 阶段都可能触发令牌预警，只按分类后的操作匹配。
+    kind_values = list(_RISK_TASK_KINDS) if 'token_refresh' in operations else sorted(operations)
+    uid_values = sorted({p[3] for p in pending} | {p[3][:8] for p in pending})
+    scopes = sorted({p[4] for p in pending})
     def marks(values: list) -> str:
         return ','.join('?' for _ in values)
 
     logs = db.query(
-        'SELECT ts,kind,uid,message FROM task_logs '
+        'SELECT scope,ts,kind,uid,level,message FROM task_logs '
         f'WHERE ts IN ({marks(ts_values)}) AND kind IN ({marks(kind_values)}) '
+        f'AND scope IN ({marks(scopes)}) '
         f'AND uid IN ({marks(uid_values)}) AND message<>\'\' ORDER BY id ASC',
-        (*ts_values, *kind_values, *uid_values),
+        (*ts_values, *kind_values, *scopes, *uid_values),
     )
-    found: dict[tuple[int, str, str], str] = {}
+    found: dict[tuple[str, int, str, str, int], set[str]] = {}
     for log in logs:
-        key = (int(log['ts'] or 0), str(log['kind'] or ''), str(log['uid'] or ''))
-        found.setdefault(key, str(log['message'] or ''))
+        classified = classify_task(dict(log))
+        if not classified:
+            continue
+        key = (log['scope'], int(log['ts']), classified[0], log['uid'], classified[1])
+        found.setdefault(key, set()).add(redact_log_text(log['message'], 300))
 
     updates: list[tuple[str, str]] = []
-    for ident, ts, kind, uid in pending:
-        message = found.get((ts, kind, uid)) or found.get((ts, kind, uid[:8])) or ''
-        clean = ' '.join(message.split())[:300]
+    for ident, ts, operation, uid, scope, status in pending:
+        candidates = found.get((scope, ts, operation, uid, status))
+        if not candidates and uid[:8] not in (ambiguous_prefixes or ()):
+            candidates = found.get((scope, ts, operation, uid[:8], status))
+        # 同一秒同状态的不同失败无法区分。宁可留空，不把别的失败原因写成事实。
+        clean = next(iter(candidates)) if candidates and len(candidates) == 1 else ''
         details[ident] = clean
         if clean:
             updates.append((clean, ident))
@@ -483,9 +501,11 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
             visible.append((row, active, risk))
         # 两个版本及全部暂停合并后可能超过一页，控制每批 SQL 参数数量。
         details = {}
+        prefixes = Counter(uid[:8] for uid in local.keys() | pool.keys())
+        ambiguous = {prefix for prefix, count in prefixes.items() if count > 1}
         for start in range(0, len(visible), _WARNINGS_LIMIT):
             batch = visible[start:start + _WARNINGS_LIMIT]
-            details.update(_backfill_details([row for row, _, _ in batch]))
+            details.update(_backfill_details([row for row, _, _ in batch], ambiguous_prefixes=ambiguous))
         for row, active, risk in visible:
             detail = details.get(str(row['id']), '')
             nickname = str(local.get(row['uid'], {}).get('nickname') or row['nickname'] or row['uid'])
@@ -590,24 +610,39 @@ def acknowledge(ident: str) -> bool:
     return cursor.rowcount == 1
 
 
-async def _loop() -> None:
-    initialize()
+async def _replay_recent_tasks() -> None:
+    # 只处理仍在配置中的目录。旧行、无目录容器和已删除分组不能在重启后
+    # 按 uid 猜测来源，也不能根据数据库中保存的任意路径去读取账号文件。
+    scopes = {scope_of(config.AUTH_DIR), *(scope_of(group['auth_dir']) for group in _groups())}
     placeholders = ','.join('?' for _ in _RISK_TASK_KINDS)
     rows = db.query(
-        f"SELECT * FROM task_logs WHERE ts>=? AND kind IN ({placeholders}) "
-        "AND (message LIKE '%429%' OR lower(message) LIKE '%http 5%' OR message LIKE '%grant credits failed%') "
-        "ORDER BY ts DESC LIMIT 500",
+        f"SELECT * FROM task_logs WHERE scope<>'' AND ts>=? AND kind IN ({placeholders}) "
+        "AND level IN ('error','warn') "
+        "AND (message LIKE '%429%' OR message LIKE '%http%' OR message LIKE '%grant credits failed%') "
+        "ORDER BY ts DESC, id DESC LIMIT 500",
         (int(time.time()) - 48 * 3600, *_RISK_TASK_KINDS),
     )
-    await handle_tasks([dict(r) for r in rows])
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        if row['scope'] in scopes:
+            grouped.setdefault(row['scope'], []).append(dict(row))
+    for scope, events in grouped.items():
+        await handle_tasks(events, directory=Path(scope))
+
+
+async def _loop() -> None:
+    initialize()
+    try:
+        await _replay_recent_tasks()
+    except Exception as exc:
+        logging.getLogger(__name__).warning('账号预警历史任务读取失败：%s', type(exc).__name__)
     while True:
         try:
             # 与页面顶栏使用同一份 active_only 快照：后台循环既是状态采集，
             # 也顺带为多标签页提供 20 秒缓存，避免每个标签页各自拉一遍分组状态。
             await warnings(all_groups=True, active_only=True)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception('账号保护预警采集失败')
+        except Exception as exc:
+            logging.getLogger(__name__).warning('账号保护预警采集失败：%s', type(exc).__name__)
         await asyncio.sleep(30)
 
 

@@ -281,6 +281,18 @@ class EveryUsageReadingCallSiteHandsUsageOver(unittest.TestCase):
         offenders: list[str] = []
         for rel in self.MODULES:
             tree = ast.parse((root / rel).read_text(encoding='utf-8'))
+            start = len(checked)
+            playground = rel.endswith('/playground.py')
+            if playground:
+                # 测试台在两条路径共用本地 record，再由它把 usage 交给 _record。
+                # 检查每一层，避免只有本地封装传了空字典也能通过。
+                forwarded = [
+                    kw.value for call in ast.walk(tree)
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                    and call.func.id == 'record'
+                    for kw in call.keywords if kw.arg == 'usage'
+                ]
+                self.assertEqual([ast.unparse(value) for value in forwarded], ['usage', 'usage'])
             # 从 usage 里取出来的局部变量（如 gateway 的 pt / ct）
             derived = {
                 n.targets[0].id
@@ -302,10 +314,9 @@ class EveryUsageReadingCallSiteHandsUsageOver(unittest.TestCase):
                 checked.append(f'{rel}:{node.lineno}')
                 if 'usage' not in {k.arg for k in node.keywords}:
                     offenders.append(f'{rel}:{node.lineno}')
-        # 成功路径一共 8 处（四个模块 × 流式/非流式）。数量对不上说明扫描的判据
-        # 过期了（有人改了调用形态），这时必须回来改守卫，而不是让它空转通过。
-        self.assertEqual(len(checked), 8,
-                         f'扫到的成功路径不是 8 处，守卫可能已空转：{checked}')
+            # 分模块核对，不能让另一个模块新增的调用掩盖缺失路径。
+            self.assertEqual(len(checked) - start, 1 if playground else 2,
+                             f'{rel} 读取用量的调用数不符：{checked[start:]}')
         self.assertEqual(offenders, [],
                          '这些调用点读了 usage 却没把 usage 交出去，'
                          '对应协议的缓存三段会永远是空的：' + ', '.join(offenders))

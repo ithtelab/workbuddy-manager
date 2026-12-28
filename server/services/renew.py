@@ -83,8 +83,8 @@ def _needs_renew(expires_at: int, now: int | None = None) -> bool:
 
 def _account_payload(raw: dict, base_dir: Path | None = None) -> dict:
     """账号文件 → `tencent.refresh_token` 需要的扁平结构。"""
-    acct = raw.get('account') if isinstance(raw.get('account'), dict) else {}
-    auth = raw.get('auth') if isinstance(raw.get('auth'), dict) else {}
+    acct = raw.get('account', raw) or {}
+    auth = raw.get('auth', raw) or {}
     return {
         '_risk_auth_dir': str(base_dir or config.AUTH_DIR),
         'access_token': auth.get('accessToken', ''),
@@ -116,7 +116,7 @@ async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -
             # 若等待响应期间已重登，不把旧账号的失败记到新的登录态上。
             try:
                 if tencent.same_credentials(wb2api.read_account_file(filename, base_dir), auth):
-                    creditsvc.note_session_failure(uid)
+                    creditsvc.note_session_failure(uid, base_dir)
             except (OSError, ValueError):
                 pass
         return False, message, {}
@@ -126,7 +126,7 @@ async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -
         tencent.update_auth_tokens(filename, fields, base_dir, expected=auth)
     except (ValueError, OSError) as exc:
         return False, f'{message}，但写入账号文件失败：{err_text(exc)}（有效期未保存）', {}
-    creditsvc.clear_session_dead(uid)
+    creditsvc.credentials_changed(uid, base_dir)
     if uid:
         try:
             await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'],
@@ -232,7 +232,7 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
             stats['failed'] += 1
             continue
         payload = _account_payload(raw, base_dir)
-        expires_at = wb2api.account_expiry((raw.get('auth') or {}).get('expiresAt'))
+        expires_at = wb2api.account_expiry((raw.get('auth', raw) or {}).get('expiresAt'))
         if (acct.get('uid') and str(acct['uid']) != str(payload['uid'])) or (
                 not force and not _needs_renew(expires_at, now)):
             stats['skipped'] += 1
@@ -252,7 +252,7 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
         stats['renewed'] += 1
         _last_fail_log.pop(label, None)
         logger.info('token 已续期: %s（%s）', label, message)
-        _record(acct, 1, f'token 自动续期成功（{message}）')
+        _record(acct, True, f'token 自动续期成功（{message}）')
     return stats
 
 
@@ -379,7 +379,7 @@ def _record_plan(stats: dict) -> None:
     """把计划执行结果落一条任务记录（kind=keepalive，与续期同类别，用户看得见）。"""
     _record(
         {'uid': '', 'nickname': 'token-refresh-plan', 'file': 'token-refresh-plan'},
-        1 if stats.get('renewed') and not stats.get('failed') else 0,
+        bool(stats.get('renewed') and not stats.get('failed')),
         f"计划任务全量刷新：成功 {stats.get('renewed', 0)}，失败 {stats.get('failed', 0)}，"
         f"跳过 {stats.get('skipped', 0)}",
     )
@@ -395,10 +395,10 @@ def _note_failure(name: str, message: str, acct: dict | None = None) -> None:
     logger.warning('token 续期失败: %s（%s）', name, message)
     record_acct = acct if isinstance(acct, dict) else {
         'uid': '', 'nickname': name, 'file': name}
-    _record(record_acct, 0, f'token 自动续期失败：{message}')
+    _record(record_acct, False, f'token 自动续期失败：{message}')
 
 
-def _record(acct: dict, credits: float, message: str) -> None:
+def _record(acct: dict, ok: bool, message: str) -> None:
     """落一条任务日志（复用「令牌保活」这一类，用户能在任务页看到）。
 
     为什么单独记一条而不是只打日志：用户排查「为什么这个号掉线了」时看的是
@@ -411,8 +411,8 @@ def _record(acct: dict, credits: float, message: str) -> None:
             'ts': int(time.time()),
             'uid': uid,
             'kind': 'keepalive',
-            'level': 'credit' if credits else 'warn',
-            'credits': credits,
+            'level': 'ok' if ok else 'warn',
+            'credits': 0,
             'message': message,
             # 同一账号同一秒内重复写会被去重；续期事件天然低频，加时间戳即可
             'dedup_key': f'renew:{uid}:{int(time.time())}',

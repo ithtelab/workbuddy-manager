@@ -149,7 +149,7 @@ class RefreshOneTokenTest(unittest.TestCase):
                'account': {'uid': 'u1'}}
         out, _write, clear = self._refresh(raw, (True, '刷新成功', {'access_token': 'new'}))
         self.assertTrue(out['ok'])
-        clear.assert_called_once_with('u1')
+        clear.assert_called_once_with('u1', Path('.'))
 
     def test_refresh_failure_keeps_relogin_mark(self) -> None:
         raw = {'auth': {'accessToken': 'at', 'refreshToken': 'rt'},

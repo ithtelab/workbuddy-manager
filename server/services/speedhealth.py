@@ -160,9 +160,10 @@ def collect(window_seconds: int = WINDOW_SECONDS, *,
         buckets.setdefault(acc, []).append(ct / (gen_ms / 1000.0))
     out = []
     for acc, rates in buckets.items():
+        label = db.clean_account_label(acc)
         out.append({
-            'account': acc,
-            'uid': uid_of(acc),
+            'account': label,
+            'uid': uid_of(label),
             'samples': len(rates),
             'rate': round(statistics.median(rates), 1),
         })

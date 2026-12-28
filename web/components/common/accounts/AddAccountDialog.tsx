@@ -113,7 +113,7 @@ export function AddAccountDialog({
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
-  onSuccess?: () => void;
+  onSuccess?: (uid?: string) => void;
   /** 目标分组（多账号池）：新账号落进该分组的账号目录；null / 省略 = 默认分组 */
   upstreamId?: number | null;
   /** 非空 = 重登这个账号（不是添加新账号）；版本以它为准 */
@@ -248,7 +248,7 @@ export function AddAccountDialog({
               : t('addAccount.reviveStillDisabled', {reason: revive.message || ''}));
             // 账号本身已落盘，列表必须刷新（凭证确实是新的）
             window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
-            onSuccess?.();
+            onSuccess?.(target?.uid ?? res.uid);
             return;
           }
           setPhase('success');
@@ -278,16 +278,14 @@ export function AddAccountDialog({
             }, 1600);
           }
           window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
-          onSuccess?.();
+          onSuccess?.(target?.uid ?? res.uid);
         } else if (res.status === 'expired') {
           // 真过了有效期（5 分钟）：重新取一张码才是对的
           stopPoll();
           setPhase('error');
           setMessage(t('addAccount.qrExpired'));
         } else if (res.status === 'invalid') {
-          // 与「过期」分开报：state 不在缓存里意味着**服务端重启过**
-          // （或部署成多进程），二维码本身没问题。以前两者共用一句
-          // 「二维码已失效」，用户会一直重扫却怎么都不成功（issue #26）。
+          // 服务重启、授权记录丢失或轮询会话不匹配都可能导致 state 无效。
           stopPoll();
           setPhase('error');
           setMessage(t('addAccount.stateLost'));
@@ -311,7 +309,8 @@ export function AddAccountDialog({
         // 丢弃并继续轮询，最后必然走到「二维码已失效」——把真实原因藏了起来。
         // 现在连续失败到阈值就报出来，并保留重试入口。
         failures += 1;
-        if (failures >= POLL_FAIL_LIMIT) {
+        // 账号、分组或目录已变更时，继续轮询旧授权码无法恢复。
+        if ((e as {response?: {status?: number}})?.response?.status === 409 || failures >= POLL_FAIL_LIMIT) {
           stopPoll();
           setPhase('error');
           setMessage(errText(e));

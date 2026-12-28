@@ -1,0 +1,1590 @@
+diff --git a/cmd/login/main.go b/cmd/login/main.go
+index 560ccd8c37f5f656a1e8990074420f689fbaf9db..deaaecd0254c55fa632fd7838862521c2628d1d7 100644
+--- a/cmd/login/main.go
++++ b/cmd/login/main.go
+@@ -25,6 +25,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/http/cookiejar"
++	"net/url"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -73,18 +74,12 @@ func commonHeaders(origin string) func(*http.Request) {
+ 	}
+ }
+ 
+-// apiEnvelope 上游 {code,msg,data} 业务信封（与 upstream doJSON 家族解析口径一致）。
+-type apiEnvelope struct {
+-	Code int             `json:"code"`
+-	Msg  string          `json:"msg"`
+-	Data json.RawMessage `json:"data"`
+-}
+-
+-// doJSON 与 upstream.doJSON 语义一致：{code,msg,data} 信封，code!=0 → error
++// OAuth replies may carry stale data alongside an HTTP or business error.
++// Never print a request URL, server-supplied message or response fragment.
+ func doJSON(client *http.Client, method, fullURL string, headers func(*http.Request), body io.Reader) (json.RawMessage, int, error) {
+ 	req, err := http.NewRequest(method, fullURL, body)
+ 	if err != nil {
+-		return nil, 0, err
++		return nil, 0, fmt.Errorf("invalid login endpoint")
+ 	}
+ 	if headers != nil {
+ 		headers(req)
+@@ -92,30 +87,27 @@ func doJSON(client *http.Client, method, fullURL string, headers func(*http.Requ
+ 		// 缺省头：CN origin（与原 commonHeaders() 行为一致，零回归）
+ 		commonHeaders(originRefererCN)(req)
+ 	}
+-	resp, err := client.Do(req)
++	req.Header.Set("Cache-Control", "no-store, no-cache")
++	safeClient := *client
++	safeClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	resp, err := safeClient.Do(req)
+ 	if err != nil {
+-		return nil, 0, err
++		return nil, 0, fmt.Errorf("login service unavailable")
+ 	}
+ 	defer resp.Body.Close()
+-	raw, err := io.ReadAll(resp.Body)
+-	if err != nil {
+-		// 读失败 → 传输层错误：半截 body 不进 Unmarshal（避免误报 parse failed）。
+-		return nil, resp.StatusCode, fmt.Errorf("read body: %w", err)
++	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
++		return nil, resp.StatusCode, fmt.Errorf("upstream HTTP %d", resp.StatusCode)
+ 	}
+-	if resp.StatusCode >= 400 {
+-		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream %d", resp.StatusCode)
++	if age := resp.Header.Get("Age"); age != "" && age != "0" {
++		return nil, resp.StatusCode, fmt.Errorf("cached login response")
+ 	}
+-	if resp.StatusCode >= 300 {
+-		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream redirect %d", resp.StatusCode)
++	const limit = 1 << 20
++	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
++	if err != nil || len(raw) > limit {
++		return nil, resp.StatusCode, fmt.Errorf("read body: incomplete or oversized login response")
+ 	}
+-	var env apiEnvelope
+-	if err := json.Unmarshal(raw, &env); err != nil {
+-		return nil, resp.StatusCode, fmt.Errorf("parse failed: %w", err)
+-	}
+-	if env.Code != 0 {
+-		return nil, resp.StatusCode, fmt.Errorf("code=%d msg=%s", env.Code, env.Msg)
+-	}
+-	return env.Data, resp.StatusCode, nil
++	data, err := loginData(raw)
++	return data, resp.StatusCode, err
+ }
+ 
+ func fatal(format string, args ...any) {
+@@ -200,7 +192,7 @@ func promptRealm(in io.Reader, out io.Writer) string {
+ // state 无 realm（旧文件）放行；非空且不一致 → error。
+ func validateRealmMatch(stateRealm, cliRealm string) error {
+ 	if stateRealm != "" && stateRealm != cliRealm {
+-		return fmt.Errorf("realm mismatch: state file realm=%q, command --realm=%q（url 与 poll 需同一 realm）", stateRealm, cliRealm)
++		return fmt.Errorf("realm mismatch: url 与 poll 需同一 realm")
+ 	}
+ 	return nil
+ }
+@@ -218,12 +210,12 @@ func runURL(base, origin, realm, statePath string, client *http.Client, out io.W
+ 		State   string `json:"state"`
+ 		AuthURL string `json:"authUrl"`
+ 	}
+-	if err := json.Unmarshal(data, &st); err != nil || st.State == "" || st.AuthURL == "" {
+-		fatal("auth state: missing state or authUrl")
++	if err := json.Unmarshal(data, &st); err != nil || !validOpaque(st.State) || !trustedLoginURL(st.AuthURL, base, st.State) {
++		fatal("auth state: invalid state or authorization URL")
+ 	}
+ 	raw, _ := json.Marshal(loginState{State: st.State, Realm: realm})
+-	if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+-		fatal("write state: %v", err)
++	if err := saveState(statePath, raw); err != nil {
++		fatal("could not save login state")
+ 	}
+ 	fmt.Fprintln(out, st.AuthURL)
+ }
+@@ -232,68 +224,59 @@ func runURL(base, origin, realm, statePath string, client *http.Client, out io.W
+ // GET 一次，成功再 GET login/account（带 Bearer），stdout 打印完整 token+account JSON。
+ // statePath 可注入临时文件便于测试。
+ func runPoll(base, origin, realm, statePath string, client *http.Client, out io.Writer) {
+-	raw, err := os.ReadFile(statePath)
++	ls, err := readState(statePath)
+ 	if err != nil {
+-		fatal("read state: %v (先跑 login url)", err)
+-	}
+-	var ls loginState
+-	if err := json.Unmarshal(raw, &ls); err != nil {
+-		fatal("parse state: %v", err)
++		fatal("授权状态无效或已过期，请重新运行 login url")
+ 	}
+-	// 防混域：state 落盘 realm 与命令行 --realm 不一致则拒绝（url 与 poll 必须同域）
+ 	if err := validateRealmMatch(ls.Realm, realm); err != nil {
+ 		fatal("%v", err)
+ 	}
++	query := url.Values{"state": {ls.State}}.Encode()
+ 	headers := commonHeaders(origin)
+ 	// handlePollLogin：auth/token 是权威登录状态端点，
+ 	// pending 时业务 code 非 0（"login ing"），完成时 code=0 + token bundle
+-	tokRaw, status, errTok := doJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?state="+ls.State, headers, nil)
++	tokRaw, _, errTok := doJSON(client, http.MethodGet, base+"/v2/plugin/auth/token?"+query, headers, nil)
+ 	if errTok != nil {
+-		if status == 0 || status >= 500 {
+-			fatal("token endpoint error: %v", errTok)
++		if errTok == errLoginPending {
++			fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
+ 		}
+-		fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
++		fatal("token endpoint error: %v", errTok)
+ 	}
+-	var tok struct {
+-		AccessToken  string `json:"accessToken"`
+-		RefreshToken string `json:"refreshToken"`
+-		ExpiresIn    int64  `json:"expiresIn"`
+-		Domain       string `json:"domain"`
+-	}
+-	if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
+-		fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
+-	}
+-	// login/account 拿 uid/nickname（带 Bearer）
+-	var acct struct {
+-		UID          string `json:"uid"`
+-		EnterpriseID string `json:"enterpriseId"`
+-		Nickname     string `json:"nickname"`
++	received := time.Now()
++	tok, tokenUID, ok := parseLoginToken(tokRaw, ls.State)
++	if !ok {
++		fatal("登录凭证无效，请重新完成授权")
+ 	}
+ 	acctHeaders := func(r *http.Request) {
+ 		headers(r)
+ 		r.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+ 	}
+-	if acctRaw, _, errAcct := doJSON(client, http.MethodGet, base+"/v2/plugin/login/account?state="+ls.State, acctHeaders, nil); errAcct == nil {
+-		_ = json.Unmarshal(acctRaw, &acct)
++	acctRaw, _, errAcct := doJSON(client, http.MethodGet, base+"/v2/plugin/login/account?"+query, acctHeaders, nil)
++	if errAcct != nil {
++		fatal("account verification failed: %v", errAcct)
++	}
++	acct, ok := parseLoginAccount(acctRaw, ls.State, tokenUID)
++	if !ok {
++		fatal("账号回执无效或与登录凭证不匹配")
++	}
++	current, err := readState(statePath)
++	if err != nil || current != ls {
++		fatal("授权状态已变更，请重新登录")
++	}
++	tok.ExpiresIn -= int64(time.Since(received) / time.Second)
++	if tok.ExpiresIn <= 0 {
++		fatal("授权凭证已过期，请重新登录")
++	}
++	if err := json.NewEncoder(out).Encode(buildLoginOutput(tok, realm, acct)); err != nil {
++		fatal("无法输出登录结果，请重试")
+ 	}
+-	oraw, _ := json.Marshal(buildLoginOutput(tok, realm, acct))
+-	fmt.Fprintln(out, string(oraw))
+-	os.Remove(statePath)
++	_ = os.Remove(statePath)
+ }
+ 
+ // buildLoginOutput 组装 poll 输出的完整 JSON（login.sh 据此落盘 auth 文件）。
+ // realm 永不空：显式 --realm 优先（ResolveRealm 处理），否则按上游返回的 domain 推断——
+ // 保证登录落盘的 auth 文件恒带 realm 键。
+-func buildLoginOutput(tok struct {
+-	AccessToken  string `json:"accessToken"`
+-	RefreshToken string `json:"refreshToken"`
+-	ExpiresIn    int64  `json:"expiresIn"`
+-	Domain       string `json:"domain"`
+-}, realm string, acct struct {
+-	UID          string `json:"uid"`
+-	EnterpriseID string `json:"enterpriseId"`
+-	Nickname     string `json:"nickname"`
+-}) map[string]any {
++func buildLoginOutput(tok loginToken, realm string, acct loginAccount) map[string]any {
+ 	return map[string]any{
+ 		"access_token":  tok.AccessToken,
+ 		"refresh_token": tok.RefreshToken,
+diff --git a/cmd/login/validation.go b/cmd/login/validation.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca33855d51baf6ab3f53a23bd4b6b15f6b12f9d8
+--- /dev/null
++++ b/cmd/login/validation.go
+@@ -0,0 +1,264 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++	"unicode"
++	"unicode/utf8"
++
++	auth2 "workbuddy2api/internal/auth"
++)
++
++const loginTTL = 15 * time.Minute
++
++var (
++	errInvalidLogin = errors.New("invalid login response")
++	errLoginPending = errors.New("authorization not completed")
++	loginUID        = regexp.MustCompile(`^[0-9A-Za-z_-]{1,80}$`)
++	hostLabel       = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
++	loginCode       = regexp.MustCompile(`^-?[0-9]{1,10}$`)
++	loginSeconds    = regexp.MustCompile(`^[0-9]{1,9}$`)
++)
++
++type loginToken struct {
++	AccessToken  string `json:"accessToken"`
++	RefreshToken string `json:"refreshToken"`
++	ExpiresIn    int64  `json:"expiresIn"`
++	Domain       string `json:"domain"`
++}
++
++type loginAccount struct {
++	UID          string `json:"uid"`
++	EnterpriseID string `json:"enterpriseId"`
++	Nickname     string `json:"nickname"`
++}
++
++// Decode only a complete, unambiguous object. encoding/json otherwise lets
++// later keys replace earlier ones, including case aliases in typed structs.
++func loginObject(raw []byte) (map[string]json.RawMessage, bool) {
++	if !utf8.Valid(raw) || !json.Valid(raw) {
++		return nil, false
++	}
++	d := json.NewDecoder(bytes.NewReader(raw))
++	if t, err := d.Token(); err != nil || t != json.Delim('{') {
++		return nil, false
++	}
++	out := make(map[string]json.RawMessage)
++	for d.More() {
++		t, err := d.Token()
++		key, ok := t.(string)
++		if err != nil || !ok {
++			return nil, false
++		}
++		key = strings.ToLower(key)
++		if _, dup := out[key]; dup {
++			return nil, false
++		}
++		var value json.RawMessage
++		if d.Decode(&value) != nil {
++			return nil, false
++		}
++		out[key] = value
++	}
++	return out, len(out) > 0
++}
++
++func numberText(v json.RawMessage) string {
++	if len(v) > 0 && v[0] == '"' {
++		var s string
++		if json.Unmarshal(v, &s) != nil {
++			return ""
++		}
++		return s
++	}
++	return string(v)
++}
++
++func loginData(raw []byte) (json.RawMessage, error) {
++	env, ok := loginObject(raw)
++	if !ok {
++		return nil, errInvalidLogin
++	}
++	code := strings.TrimSpace(numberText(env["code"]))
++	if !loginCode.MatchString(code) {
++		return nil, errInvalidLogin
++	}
++	if n, _ := strconv.ParseInt(code, 10, 64); n != 0 {
++		return nil, errLoginPending
++	}
++	data, ok := loginObject(env["data"])
++	if !ok {
++		return nil, errInvalidLogin
++	}
++	if c := data["code"]; c != nil && numberText(c) != "0" {
++		return nil, errInvalidLogin
++	}
++	for _, node := range []map[string]json.RawMessage{env, data} {
++		switch string(node["error"]) {
++		case "", "null", "false", `""`:
++		default:
++			return nil, errInvalidLogin
++		}
++		if value := node["success"]; value != nil && string(value) != "true" {
++			return nil, errInvalidLogin
++		}
++	}
++	return env["data"], nil
++}
++
++func validOpaque(s string) bool {
++	if s == "" {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		if s[i] < '!' || s[i] > '~' {
++			return false
++		}
++	}
++	return true
++}
++
++func trustedLoginURL(raw, base, state string) bool {
++	if !validOpaque(raw) || strings.Contains(raw, `\`) {
++		return false
++	}
++	u, err := url.Parse(raw)
++	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
++		return false
++	}
++	query, err := url.ParseQuery(u.RawQuery)
++	if err != nil {
++		return false
++	}
++	if values, present := query["state"]; present && (len(values) != 1 || values[0] != state) {
++		return false
++	}
++	// The configured upstream itself may use an explicit port (also useful
++	// for an isolated test server). All public aliases use HTTPS port 443.
++	if endpoint, err := url.Parse(base); err == nil && strings.EqualFold(u.Host, endpoint.Host) &&
++		(endpoint.Scheme == "https" || endpoint.Hostname() == "127.0.0.1" || endpoint.Hostname() == "::1") {
++		return true
++	}
++	if u.Port() != "" && u.Port() != "443" {
++		return false
++	}
++	host := strings.ToLower(u.Hostname())
++	if len(host) > 253 {
++		return false
++	}
++	for _, label := range strings.Split(host, ".") {
++		if !hostLabel.MatchString(label) {
++			return false
++		}
++	}
++	if host == "copilot.tencent.com" {
++		return true
++	}
++	for _, suffix := range []string{"workbuddy.cn", "workbuddy.ai", "codebuddy.cn", "codebuddy.ai"} {
++		if host == suffix || strings.HasSuffix(host, "."+suffix) {
++			return true
++		}
++	}
++	return false
++}
++
++func parseLoginToken(raw []byte, state string) (loginToken, string, bool) {
++	var wire struct {
++		AccessToken  string          `json:"accessToken"`
++		RefreshToken string          `json:"refreshToken"`
++		ExpiresIn    json.RawMessage `json:"expiresIn"`
++		Domain       string          `json:"domain"`
++		UID          *string         `json:"uid"`
++		State        *string         `json:"state"`
++	}
++	if json.Unmarshal(raw, &wire) != nil || !validOpaque(wire.AccessToken) ||
++		(wire.Domain != "" && !validOpaque(wire.Domain)) || (wire.State != nil && *wire.State != state) {
++		return loginToken{}, "", false
++	}
++	tok := loginToken{AccessToken: wire.AccessToken, RefreshToken: wire.RefreshToken, Domain: wire.Domain, ExpiresIn: 3600}
++	if wire.RefreshToken != "" && !validOpaque(wire.RefreshToken) {
++		return loginToken{}, "", false
++	}
++	if wire.ExpiresIn != nil {
++		s := numberText(wire.ExpiresIn)
++		if !loginSeconds.MatchString(s) {
++			return loginToken{}, "", false
++		}
++		tok.ExpiresIn, _ = strconv.ParseInt(s, 10, 64)
++		if tok.ExpiresIn <= 0 || tok.ExpiresIn >= 10*365*86400 {
++			return loginToken{}, "", false
++		}
++	}
++	if wire.UID == nil {
++		return tok, "", true
++	}
++	if !loginUID.MatchString(*wire.UID) {
++		return loginToken{}, "", false
++	}
++	return tok, *wire.UID, true
++}
++
++func parseLoginAccount(raw []byte, state, expectedUID string) (loginAccount, bool) {
++	var wire struct {
++		loginAccount
++		State *string `json:"state"`
++	}
++	if json.Unmarshal(raw, &wire) != nil || !loginUID.MatchString(wire.UID) ||
++		(expectedUID != "" && expectedUID != wire.UID) || (wire.State != nil && *wire.State != state) ||
++		(wire.EnterpriseID != "" && !validOpaque(wire.EnterpriseID)) || strings.IndexFunc(wire.Nickname, unicode.IsControl) >= 0 ||
++		strings.ContainsAny(wire.Nickname, "\u2028\u2029\ufffd") {
++		return loginAccount{}, false
++	}
++	return wire.loginAccount, true
++}
++
++// Write via a private file in the same directory. Never follow an existing
++// link or reuse a file with permissive access bits.
++func saveState(path string, raw []byte) error {
++	if len(raw) > 64<<10 {
++		return errInvalidLogin
++	}
++	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
++		return errInvalidLogin
++	} else if err != nil && !os.IsNotExist(err) {
++		return err
++	}
++	f, err := os.CreateTemp(filepath.Dir(path), ".wb-login-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	_, werr := f.Write(raw)
++	cerr := f.Close()
++	if werr != nil {
++		return werr
++	}
++	if cerr != nil {
++		return cerr
++	}
++	return os.Rename(f.Name(), path)
++}
++
++func readState(path string) (loginState, error) {
++	var state loginState
++	fi, err := os.Lstat(path)
++	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 64<<10 || time.Since(fi.ModTime()) > loginTTL || fi.ModTime().After(time.Now().Add(time.Minute)) {
++		return state, errInvalidLogin
++	}
++	raw, err := auth2.ReadAuthFile(path)
++	if err != nil {
++		return state, errInvalidLogin
++	}
++	if _, ok := loginObject(raw); !ok || json.Unmarshal(raw, &state) != nil || !validOpaque(state.State) {
++		return loginState{}, errInvalidLogin
++	}
++	return state, nil
++}
+diff --git a/cmd/login/validation_test.go b/cmd/login/validation_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e7f94c81447920ef6aefc18bdefa242a8155430
+--- /dev/null
++++ b/cmd/login/validation_test.go
+@@ -0,0 +1,219 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++type loginTransport func(*http.Request) (*http.Response, error)
++
++func (f loginTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++func loginReply(status int, body string) *http.Response {
++	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
++}
++
++func expectRejected(t *testing.T, run func()) {
++	t.Helper()
++	prevExit, prevOutput := exitFunc, os.Stderr
++	capture, err := os.CreateTemp(t.TempDir(), "stderr")
++	if err != nil {
++		t.Fatal(err)
++	}
++	exitFunc = func(code int) { panic(code) }
++	os.Stderr = capture
++	defer func() {
++		exitFunc, os.Stderr = prevExit, prevOutput
++		_ = capture.Close()
++		if recover() != 1 {
++			t.Fatal("login did not fail closed")
++		}
++		raw, err := os.ReadFile(capture.Name())
++		if err != nil || len(raw) == 0 || bytes.Contains(raw, []byte("SENTINEL")) {
++			t.Fatal("missing or unsafe failure diagnostic")
++		}
++	}()
++	run()
++}
++
++func TestRequireFreshLoginEnvelope(t *testing.T) {
++	for _, body := range []string{
++		`{"data":{"uid":"old"}}`, `{"code":null,"data":{"uid":"old"}}`,
++		`{"code":false,"data":{"uid":"old"}}`, `{"code":0.5,"data":{"uid":"old"}}`,
++		`{"code":1,"msg":"SENTINEL","data":{"uid":"old"}}`,
++		`{"code":1,"code":0,"data":{"uid":"old"}}`,
++		`{"code":0,"data":{"uid":"old","UID":"new"}}`,
++		`{"code":0,"data":{"code":12153,"uid":"old"}}`,
++		`{"code":0,"data":{"uid":"old"},"success":false}`,
++		`{"code":0,"data":{"uid":"old"},"error":{"message":"SENTINEL"}}`,
++		`{"code":0,"data":[]}`, `{"code":0,"data":null}`,
++		`{"code":0,"data":{}}`, `{"code":0,"data":{"uid":"old"}}garbage`, `<HTML>SENTINEL</HTML>`,
++	} {
++		data, err := loginData([]byte(body))
++		if len(data) != 0 || err == nil || strings.Contains(err.Error(), "SENTINEL") {
++			t.Fatalf("accepted invalid envelope %s", body)
++		}
++	}
++	for _, s := range []string{`{"code":0,"data":{"uid":"u1"}}`, `{"code":"0","data":{"uid":"u1"}}`} {
++		if _, err := loginData([]byte(s)); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func TestLoginRejectsFailedAccountWithoutOutput(t *testing.T) {
++	const token = `{"code":0,"data":{"accessToken":"SENTINEL","uid":"u1"}}`
++	const valid = `{"code":0,"data":{"uid":"u1"}}`
++	for _, tc := range []struct {
++		name   string
++		status int
++		body   string
++	}{
++		{"redirect", 302, valid}, {"denied", 401, valid}, {"limited", 429, valid}, {"server", 503, valid},
++		{"business", 200, `{"code":11140,"msg":"SENTINEL","data":{"uid":"u1"}}`},
++		{"plain", 200, `SENTINEL`}, {"no uid", 200, `{"code":0,"data":{"nickname":"n1"}}`},
++		{"empty uid", 200, `{"code":0,"data":{"uid":""}}`},
++		{"other uid", 200, `{"code":0,"data":{"uid":"u2"}}`},
++		{"other state", 200, `{"code":0,"data":{"uid":"u1","state":"another"}}`},
++		{"cached", 200, valid}, {"replaced", 200, valid},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "state.json")
++			if err := saveState(path, []byte(`{"state":"SENTINEL+&scope=bad"}`)); err != nil {
++				t.Fatal(err)
++			}
++			calls := 0
++			client := &http.Client{Transport: loginTransport(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if r.URL.Query().Get("state") != "SENTINEL+&scope=bad" || len(r.URL.Query()) != 1 {
++					t.Error("state changed in transit")
++				}
++				if calls == 1 {
++					return loginReply(200, token), nil
++				}
++				if strings.TrimSpace(r.Header.Get("Authorization")) != "Bearer SENTINEL" {
++					t.Error("missing authorization")
++				}
++				response := loginReply(tc.status, tc.body)
++				switch tc.name {
++				case "cached":
++					response.Header.Set("Age", "15")
++				case "redirect":
++					response.Header.Set("Location", "https://elsewhere.invalid/SENTINEL")
++				case "replaced":
++					if err := saveState(path, []byte(`{"state":"replacement"}`)); err != nil {
++						t.Error(err)
++					}
++				}
++				return response, nil
++			})}
++			var out bytes.Buffer
++			expectRejected(t, func() { runPoll(upstreamBaseCN, originRefererCN, realmCN, path, client, &out) })
++			if calls != 2 || out.Len() != 0 || !fileExists(path) {
++				t.Fatalf("requests=%d bytes=%d; unauthorized output or consumed state", calls, out.Len())
++			}
++		})
++	}
++}
++
++func TestLoginInputValidation(t *testing.T) {
++	for _, uid := range []string{"", "../a", "a/b", `a\b`, "1:stream", "a.b", " abc ", "a\n", "a\x00", "中", strings.Repeat("z", 81)} {
++		raw, _ := json.Marshal(map[string]string{"uid": uid})
++		if _, ok := parseLoginAccount(raw, "s", ""); ok {
++			t.Errorf("accepted invalid UID %q", uid)
++		}
++	}
++	if _, ok := parseLoginAccount([]byte(`{"uid":"a-B_2","nickname":"林 美☀️"}`), "s", ""); !ok {
++		t.Fatal("valid UID rejected")
++	}
++	for _, raw := range []string{
++		`{"accessToken":""}`, `{"accessToken":"x y"}`, `{"accessToken":"x\r\nX-Server: y"}`,
++		`{"accessToken":"x","refreshToken":"y\n"}`, `{"accessToken":"x","domain":" x"}`,
++		`{"accessToken":"x","expiresIn":-1}`, `{"accessToken":"x","expiresIn":315360000}`,
++		`{"accessToken":"x","expiresIn":0}`, `{"accessToken":"x","expiresIn":1.3}`,
++		`{"accessToken":"x","uid":"../x"}`, `{"accessToken":"x","state":"old"}`,
++	} {
++		if _, _, ok := parseLoginToken([]byte(raw), "s"); ok {
++			t.Errorf("accepted invalid token payload: %s", raw)
++		}
++	}
++	for _, raw := range []string{`{"accessToken":"x"}`, `{"accessToken":"x","expiresIn":"3600"}`} {
++		got, _, ok := parseLoginToken([]byte(raw), "s")
++		if !ok || got.ExpiresIn != 3600 || got.RefreshToken != "" {
++			t.Error("legacy token failed")
++		}
++	}
++}
++
++func TestLoginURLAndStateSafety(t *testing.T) {
++	for _, raw := range []string{"http://www.codebuddy.cn", "https://www.codebuddy.cn.invalid", "https://evilworkbuddy.cn", "https://user@www.codebuddy.cn", "https://.workbuddy.cn", "https://www.workbuddy.cn:9999", "https://www.workbuddy.cn/a?state=old", "https://www.workbuddy.cn/\n", "javascript:alert(1)", `https://www.workbuddy.cn\path`} {
++		if trustedLoginURL(raw, upstreamBaseCN, "s") {
++			t.Errorf("accepted unsafe URL: %q", raw)
++		}
++	}
++	for _, raw := range []string{"https://www.workbuddy.ai/login", "https://www.codebuddy.cn/?state=s", "https://copilot.tencent.com/", "https://workbuddy.cn:443/a"} {
++		if !trustedLoginURL(raw, upstreamBaseCN, "s") {
++			t.Errorf("valid URL rejected: %q", raw)
++		}
++	}
++	dir := t.TempDir()
++	path := filepath.Join(dir, "state")
++	if err := saveState(path, []byte(`{"state":"SENTINEL"}`)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := readState(path); err != nil {
++		t.Fatal("legacy state rejected")
++	}
++	old := time.Now().Add(-loginTTL - time.Minute)
++	if err := os.Chtimes(path, old, old); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := readState(path); err == nil {
++		t.Fatal("stale state accepted")
++	}
++	link := filepath.Join(dir, "link")
++	if err := os.Symlink(path, link); err == nil {
++		if err := saveState(link, []byte("overwrite")); err == nil {
++			t.Fatal("overwrote state via symlink")
++		}
++		if _, err := readState(link); err == nil {
++			t.Fatal("read state via symlink")
++		}
++	}
++}
++
++func TestLoginDoesNotLeakFailedState(t *testing.T) {
++	for _, mode := range []string{"network", "business", "plain", "unsafe", "too large", "redirect"} {
++		t.Run(mode, func(t *testing.T) {
++			client := &http.Client{Transport: loginTransport(func(*http.Request) (*http.Response, error) {
++				switch mode {
++				case "network":
++					return nil, errors.New("private SENTINEL")
++				case "business":
++					return loginReply(200, `{"code":123,"msg":"SENTINEL","data":{"state":"old","authUrl":"https://workbuddy.cn"}}`), nil
++				case "plain":
++					return loginReply(200, "SENTINEL"), nil
++				case "unsafe":
++					return loginReply(200, `{"code":0,"data":{"state":"SENTINEL","authUrl":"https://x.invalid"}}`), nil
++				case "too large":
++					return loginReply(200, strings.Repeat(" ", 1<<20)+"SENTINEL"), nil
++				default:
++					return loginReply(301, "SENTINEL"), nil
++				}
++			})}
++			path := filepath.Join(t.TempDir(), "state.json")
++			var out bytes.Buffer
++			expectRejected(t, func() { runURL(upstreamBaseCN, originRefererCN, realmCN, path, client, &out) })
++			if out.Len() != 0 || fileExists(path) {
++				t.Fatal("invalid authorization published")
++			}
++		})
++	}
++}
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index c1f0c11ee4ff281f0dd61e01ec591ae8e78e728a..2743b6a7280251af7cacf387e60be9e637a4c26f 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -76,6 +76,7 @@ type Auth struct {
+ 
+ 	// 受 mu 保护。防止旧对象写回时复活已停用账号，或覆盖别的进程轮换后的凭证。
+ 	storedTokens [32]byte
++	storedFile   [32]byte // 上次读写文件的摘要，只存内存；续期成功待写回时用于识别旧快照
+ 	onDisk       bool
+ }
+ 
+@@ -224,6 +225,17 @@ func (a *Auth) realmLocked() string {
+ 	if !globalEnabled.Load() {
+ 		return "cn"
+ 	}
++	return a.nativeRealmLocked()
++}
++
++// NativeRealm 返回凭据自身对应的版本，进程级路由开关不会改变回执归属。
++func (a *Auth) NativeRealm() string {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	return a.nativeRealmLocked()
++}
++
++func (a *Auth) nativeRealmLocked() string {
+ 	if strings.TrimSpace(a.realm) == "global" || isGlobalDomain(a.Domain) {
+ 		return "global"
+ 	}
+@@ -466,12 +478,12 @@ func LoadAuthFiles(dir string) ([]string, error) {
+ }
+ 
+ // LoadAuthFilesStrict 供 watcher 复用相同的文件清单；保留目录错误以及
+-// 所有匹配项，由 ReadAuthFile 统一拒绝非常规文件。
+-func LoadAuthFilesStrict(dir string) ([]string, error) {
+-	return authFiles(dir, true)
++// 所有匹配项，由 ReadAuthFile 统一拒绝非常规文件。停用文件只通知原名，不读取内容。
++func LoadAuthFilesStrict(dir string, onDisabled ...func(string)) ([]string, error) {
++	return authFiles(dir, true, onDisabled...)
+ }
+ 
+-func authFiles(dir string, strict bool) ([]string, error) {
++func authFiles(dir string, strict bool, onDisabled ...func(string)) ([]string, error) {
+ 	// 只对文件名做 glob，目录名中的 [ 等字符应按字面处理。
+ 	entries, err := os.ReadDir(dir)
+ 	if os.IsNotExist(err) && !strict {
+@@ -484,6 +496,14 @@ func authFiles(dir string, strict bool) ([]string, error) {
+ 	for _, e := range entries { // os.ReadDir 已按文件名排序。
+ 		if match, _ := filepath.Match(AuthFileGlob, e.Name()); match && (strict || e.Type().IsRegular()) {
+ 			files = append(files, filepath.Join(dir, e.Name()))
++		} else if len(onDisabled) != 0 && e.Type().IsRegular() {
++			if match, _ := filepath.Match(AuthFileGlob+".disabled", e.Name()); match {
++				for _, visit := range onDisabled {
++					if visit != nil {
++						visit(strings.TrimSuffix(e.Name(), ".disabled"))
++					}
++				}
++			}
+ 		}
+ 	}
+ 	return files, nil
+@@ -499,12 +519,24 @@ func LoadDir(dir string) ([]*Auth, error) {
+ 
+ // LoadDirWithReader 供 watcher 在读取同一份字节时计算指纹。非空 read 应封装
+ // ReadAuthFile，并让临时 I/O 错误中止本轮同步，以免误删仍在使用的账号。
+-func LoadDirWithReader(dir string, read func(string) ([]byte, error)) ([]*Auth, error) {
++func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled ...func(string)) ([]*Auth, error) {
+ 	strict := read != nil
+ 	if !strict {
+ 		read = ReadAuthFile
+ 	}
+-	files, err := LoadAuthFilesStrict(dir)
++	// 启用和停用两份同名文件并存时，不能靠遍历顺序决定是否发送。
++	var disabled map[string]bool
++	files, err := LoadAuthFilesStrict(dir, func(name string) {
++		if disabled == nil {
++			disabled = make(map[string]bool)
++		}
++		disabled[name] = true
++		for _, visit := range onDisabled {
++			if visit != nil {
++				visit(name)
++			}
++		}
++	})
+ 	if os.IsNotExist(err) && !strict {
+ 		return nil, nil
+ 	}
+@@ -526,15 +558,19 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error)) ([]*Auth,
+ 			}
+ 			continue
+ 		}
++		// 让监听方先记录活动路径指纹，再跳过冲突文件的解析和写回。
++		if disabled[filepath.Base(f)] {
++			continue
++		}
+ 		a, err := Parse(raw)
+-		if err != nil {
++		if err != nil || strings.TrimSpace(a.UID) == "" {
+ 			if errors.Is(err, errInvalidCreditReserve) {
+ 				log.Printf("WARN: [auth] 跳过 %q：%v", filepath.Base(f), errInvalidCreditReserve)
+ 			}
+ 			continue
+ 		}
+ 		a.FilePath = f
+-		a.onDisk = true
++		a.rememberFile(raw)
+ 		if prev := seenUID[a.UID]; prev != nil {
+ 			if a.CreditReserve > 0 || prev.CreditReserve > 0 || conflicts[a.UID] {
+ 				conflicts[a.UID] = true
+@@ -548,8 +584,8 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error)) ([]*Auth,
+ 			if changed, r := a.BackfillRealm(); changed {
+ 				if err := a.SaveAtomic(); err != nil {
+ 					log.Printf("WARN: auth %s realm backfill save: %v", logfmt.Label(a.UID, a.Nickname), err)
+-					if errors.Is(err, os.ErrNotExist) {
+-						continue // 读取后已被移除或停用，不让旧快照重新进池。
++					if errors.Is(err, os.ErrNotExist) || errors.Is(err, errStorageChanged) {
++						continue // 来源被移除、停用或已替换，不让旧快照重新进池。
+ 					}
+ 				} else if r == "global" {
+ 					log.Printf("auth %s 存量迁移: 补 realm=global（domain=%s）", logfmt.Label(a.UID, a.Nickname), a.Domain)
+diff --git a/internal/auth/session_owner_test.go b/internal/auth/session_owner_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..14e1010f3dd47a6274112374e5f08c736a79ccf0
+--- /dev/null
++++ b/internal/auth/session_owner_test.go
+@@ -0,0 +1,93 @@
++package auth
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestSessionDisabledMarkerPreservesRemovalAndRejectsConflicts(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u.json")
++	const raw = `{"uid":"u","accessToken":"a","realm":"cn"}`
++	putReserveFile(t, path, raw)
++	a := loadReserveAccount(t, dir)
++	if err := os.Rename(path, path+".disabled"); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.SaveAtomic(); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("lost source removal: %v", err)
++	}
++	if _, err := os.Stat(path); !os.IsNotExist(err) {
++		t.Fatal("recreated disabled account")
++	}
++	putReserveFile(t, path, raw)
++	if err := a.SaveAtomic(); !errors.Is(err, errStorageChanged) {
++		t.Fatalf("expected conflict rejection: %v", err)
++	}
++	marked := false
++	got, err := LoadDirWithReader(dir, func(f string) ([]byte, error) {
++		if f != path {
++			t.Fatal("reader received disabled credentials")
++		}
++		return ReadAuthFile(f)
++	}, func(name string) { marked = name == filepath.Base(path) })
++	if err != nil || len(got) != 0 || !marked {
++		t.Fatal("conflicting credentials loaded or marker missed")
++	}
++	if got, err = LoadDir(dir); err != nil || len(got) != 0 {
++		t.Fatal("plain loader activated conflicting files")
++	}
++	if err := os.Remove(path + ".disabled"); err != nil {
++		t.Fatal(err)
++	}
++	if got, err = LoadDir(dir); err != nil || len(got) != 1 {
++		t.Fatal("resolved conflict did not recover")
++	}
++}
++
++func TestSessionOwnerAcrossRenewAndReLogin(t *testing.T) {
++	withGlobalDisabled(t)
++	for _, tc := range []struct{ name, raw string }{
++		{"uid", `{"uid":"other","enterpriseId":"one","accessToken":"a","refreshToken":"r","realm":"cn"}`},
++		{"enterprise", `{"uid":"u","enterpriseId":"two","accessToken":"a","refreshToken":"r","realm":"cn"}`},
++		{"realm", `{"uid":"u","enterpriseId":"one","accessToken":"a","refreshToken":"r","realm":"global"}`},
++		{"domain", `{"uid":"u","enterpriseId":"one","accessToken":"a","refreshToken":"r","realm":"cn","domain":"www.workbuddy.ai"}`},
++		{"ambiguous", `{"uid":"u","enterpriseId":"one","accessToken":"a","refreshToken":"r","realm":"unknown"}`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "workbuddy-u.json")
++			putReserveFile(t, path, `{"uid":"u","enterpriseId":"one","accessToken":"a","refreshToken":"r","realm":"cn"}`)
++			old := loadReserveAccount(t, dir)
++			disk, err := Parse([]byte(tc.raw))
++			if err != nil {
++				t.Fatal(err)
++			}
++			disk.AccessToken, disk.RefreshToken = "updated-a", "updated-r"
++			if old.AdoptNewerTokens(disk) || old.AccessTokenValue() != "a" || old.RefreshTokenValue() != "r" {
++				t.Fatal("adopted different identity")
++			}
++			putReserveFile(t, path, tc.raw)
++			if _, err := old.ReadStoredSession(); err == nil {
++				t.Fatal("re-login confirmed a different identity")
++			}
++			old.AccessToken, old.RefreshToken = "refreshed-a", "refreshed-r"
++			if err := old.SaveAtomic(); err == nil {
++				t.Fatal("wrote old refresh to a different identity")
++			}
++			if b, err := os.ReadFile(path); err != nil || string(b) != tc.raw {
++				t.Fatal("changed disk credentials")
++			}
++		})
++	}
++}
++
++func TestSessionOwnerAllowsEquivalentLegacyRealm(t *testing.T) {
++	a := &Auth{UID: "u", EnterpriseID: "one", Domain: "workbuddy.ai", RefreshToken: "old"}
++	b := &Auth{UID: "u", EnterpriseID: "one", realm: "global", AccessToken: "new-access", RefreshToken: "new-refresh"}
++	if !a.AdoptNewerTokens(b) || a.AccessTokenValue() != "new-access" || a.RefreshTokenValue() != "new-refresh" {
++		t.Fatal("failed to adopt verified equivalent identity")
++	}
++}
+diff --git a/internal/auth/storage.go b/internal/auth/storage.go
+index 9bf66bbd67398b111103cd0a8daa9668436df4ce..f480b2f8366c28897537ed6c8233bd8664331e68 100644
+--- a/internal/auth/storage.go
++++ b/internal/auth/storage.go
+@@ -60,35 +60,147 @@ func (a *Auth) tokenVersion() [32]byte {
+ 	return sha256.Sum256(raw)
+ }
+ 
++func (a *Auth) rememberFile(raw []byte) {
++	a.onDisk, a.storedFile = true, sha256.Sum256(raw)
++}
++
++// AccessUnchanged 为一次请求记录本对象内的令牌版本。续期可原地更新 *Auth，
++// 仅凭指针相同无法断定迟到的失败属于现有会话。闭包不额外保留旧令牌明文。
++func (a *Auth) AccessUnchanged() func() bool {
++	before := sha256.Sum256([]byte(a.AccessTokenValue()))
++	return func() bool {
++		return a != nil && before == sha256.Sum256([]byte(a.AccessTokenValue()))
++	}
++}
++
++// SameRefreshSession 用于热加载期间迟到的刷新限流。只改权重等设置仍属于原会话，
++// 但任一令牌、企业或版本变化后不能让旧回执暂停新会话。两份凭据分别加锁。
++func (a *Auth) SameRefreshSession(other *Auth) bool {
++	if a == nil || other == nil {
++		return false
++	}
++	if a == other {
++		return true
++	}
++	next := other.refreshSnapshot()
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	return a.sameOwnerLocked(next) && a.AccessToken != "" && a.RefreshToken != "" &&
++		a.AccessToken == next.AccessToken && a.RefreshToken == next.RefreshToken
++}
++
++// SameLoadedFile 比较两个来自账号文件的快照。可变凭据各自在自己的锁内读取，
++// 避免交换两个账号时嵌套锁。不能只看令牌，线路、余额保护等策略也可能变化。
++func (a *Auth) SameLoadedFile(other *Auth) bool {
++	if a == other {
++		return true
++	}
++	if a == nil || other == nil || a.FilePath == "" || a.FilePath != other.FilePath ||
++		a.UID != other.UID || a.EnterpriseID != other.EnterpriseID || a.Nickname != other.Nickname ||
++		a.DeviceToken != other.DeviceToken || a.ProxyName != other.ProxyName || a.Weight != other.Weight ||
++		a.SkipTasks != other.SkipTasks || a.CreditReserve != other.CreditReserve {
++		return false
++	}
++	type credentials struct {
++		access, refresh, domain, realm string
++		expires                        int64
++	}
++	read := func(a *Auth) (credentials, [32]byte, bool) {
++		a.mu.Lock()
++		defer a.mu.Unlock()
++		return credentials{a.AccessToken, a.RefreshToken, a.Domain, a.realm, a.ExpiresAt}, a.storedFile, a.onDisk
++	}
++	prev, before, loaded := read(a)
++	next, after, stored := read(other)
++	// 别的文件变化恰逢当前账号在内存中完成续期，不能重新装入仍未写回的旧令牌。
++	return loaded && stored && (prev == next || (before != [32]byte{} && before == after && prev.realm == next.realm))
++}
++
++// sameOwnerLocked 归属按原始的账号、企业、落盘版本以及域名路由共同核对。
++// 即使运行时关闭国际版，也不能把 global 账号当成同 UID 的国内账号。
++// 调用方持有 a.mu，next 是尚未公开的磁盘快照。
++func (a *Auth) sameOwnerLocked(next *Auth) bool {
++	realm := ResolveRealm(a.realm, a.Domain)
++	return strings.TrimSpace(a.UID) != "" && a.UID == next.UID && a.EnterpriseID == next.EnterpriseID &&
++		(realm == "cn" || realm == "global") && realm == ResolveRealm(next.realm, next.Domain) &&
++		a.nativeRealmLocked() == next.nativeRealmLocked()
++}
++
++// ReadStoredSession 只复核先前已从磁盘加载的同一份账号文件。管理请求不提供路径。
++func (a *Auth) ReadStoredSession() (*Auth, error) {
++	a.mu.Lock()
++	path, version, loaded := a.FilePath, a.storedFile, a.onDisk
++	a.mu.Unlock()
++	if !loaded || path == "" {
++		return nil, errStorageChanged
++	}
++	if _, err := os.Lstat(path + ".disabled"); !os.IsNotExist(err) {
++		return nil, errStorageChanged
++	}
++	raw, err := ReadAuthFile(path)
++	if err != nil {
++		return nil, err
++	}
++	next, err := Parse(raw)
++	if err != nil {
++		return nil, err
++	}
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if !a.sameOwnerLocked(next) || a.storedFile != version || a.FilePath != path {
++		return nil, errStorageChanged
++	}
++	if next.storedTokens == a.storedTokens && a.tokenVersion() != a.storedTokens {
++		return nil, errStorageChanged // 续期已在内存中完成，但落盘尚未结束
++	}
++	next.FilePath = path
++	next.rememberFile(raw)
++	return next, nil
++}
++
++// 先读取来源，释放锁后才能与另一份凭证比较或合并。
++func (a *Auth) refreshSnapshot() *Auth {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	return &Auth{
++		UID: a.UID, EnterpriseID: a.EnterpriseID, realm: a.realm, Domain: a.Domain,
++		AccessToken: a.AccessToken, RefreshToken: a.RefreshToken, ExpiresAt: a.ExpiresAt,
++		storedFile: a.storedFile,
++	}
++}
++
+ // AdoptNewerTokens 在跨进程刷新重试前采纳刚从磁盘解析出的凭证。
+ // 同时记录写回基线。面板设置仍由热加载整体替换，不原地修改。
+ func (a *Auth) AdoptNewerTokens(disk *Auth) bool {
+-	if disk == nil || disk == a || disk.UID != a.UID {
++	if disk == nil || disk == a {
+ 		return false
+ 	}
++	next := disk.refreshSnapshot()
+ 	a.mu.Lock()
+ 	defer a.mu.Unlock()
+-	if disk.RefreshToken == "" || disk.RefreshToken == a.RefreshToken {
++	if !a.sameOwnerLocked(next) || strings.TrimSpace(next.AccessToken) == "" ||
++		strings.TrimSpace(next.RefreshToken) == "" || next.RefreshToken == a.RefreshToken {
+ 		return false
+ 	}
+-	a.AccessToken, a.RefreshToken, a.ExpiresAt = disk.AccessToken, disk.RefreshToken, disk.ExpiresAt
+-	if disk.Domain != "" {
+-		a.Domain = disk.Domain
++	a.AccessToken, a.RefreshToken, a.ExpiresAt = next.AccessToken, next.RefreshToken, next.ExpiresAt
++	if next.Domain != "" {
++		a.Domain = next.Domain
+ 	}
+-	a.storedTokens, a.onDisk = disk.tokenVersion(), true
++	a.storedTokens, a.onDisk = next.tokenVersion(), true
++	a.storedFile = next.storedFile
+ 	return true
+ }
+ 
+ // 手工停用会把 .json 改名成 .json.disabled。旧刷新任务不能复活它。
+ func (a *Auth) readForSave() ([]byte, error) {
+ 	raw, err := ReadAuthFile(a.FilePath)
+-	if os.IsNotExist(err) && !a.onDisk {
+-		if _, disabledErr := os.Lstat(a.FilePath + ".disabled"); os.IsNotExist(disabledErr) {
+-			return nil, nil // 全新文件
+-		}
++	if err != nil && (a.onDisk || !os.IsNotExist(err)) {
++		return nil, err // 已被移除或改名的来源必须保留 os.ErrNotExist。
++	}
++	if _, err := os.Lstat(a.FilePath + ".disabled"); !os.IsNotExist(err) {
+ 		return nil, errStorageChanged
+ 	}
+-	return raw, err
++	return raw, nil // 仅全新文件可以在没有原始字节时继续创建。
+ }
+ 
+ // 刷新只拥有凭证字段。磁盘中的策略（含新值、显式 0 及删除键）、账号信息、
+@@ -101,7 +213,7 @@ func (a *Auth) mergeStored(before []byte, fresh map[string]any) (map[string]any,
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if disk.UID != a.UID {
++	if !a.sameOwnerLocked(disk) {
+ 		return nil, errStorageChanged
+ 	}
+ 	if a.storedTokens != [32]byte{} && disk.storedTokens != a.storedTokens && disk.storedTokens != a.tokenVersion() {
+@@ -205,6 +317,7 @@ func (a *Auth) saveLatest(fresh map[string]any) error {
+ 	if err := os.Rename(tmp.Name(), a.FilePath); err != nil {
+ 		return err
+ 	}
+-	a.storedTokens, a.onDisk = a.tokenVersion(), true
++	a.storedTokens = a.tokenVersion()
++	a.rememberFile(raw)
+ 	return nil
+ }
+diff --git a/login.sh b/login.sh
+index 82a3438659a6f670afe575d1e045d218e98b6d0a..7dbd97b810b147103bd31cdc73dfdc9b9108844c 100644
+--- a/login.sh
++++ b/login.sh
+@@ -14,7 +14,9 @@
+ #   3. 你在浏览器打开 URL 完成登录
+ #   4. 回到这里按 y → poll 拿 token+uid+nickname → （仅 CN）签到 → 落盘 auths/workbuddy-<uid>.json
+ #   5. 重启 workbuddy2api 容器加载新账号
++set +x  # Never trace the OAuth result or credentials.
+ set -euo pipefail
++export PYTHONUTF8=1
+ 
+ cd "$(dirname "$0")"
+ AUTH_DIR="./auths"
+@@ -23,7 +25,7 @@ CONTAINER="workbuddy2api"
+ mkdir -p "$AUTH_DIR" 2>/dev/null || true
+ # ─── auths/ 可写性预检（issue #160）：chown -R 10001 后 host 侧 uid 无写权限，
+ #      此时走完整 OAuth 再在落盘处失败 = 白跑一次浏览器授权。OAuth 启动前 fail-fast。───
+-if ! [[ -w "$AUTH_DIR" ]]; then
++if [[ -L "$AUTH_DIR" || ! -d "$AUTH_DIR" || ! -w "$AUTH_DIR" ]]; then
+     echo "❌ 无法写入 $AUTH_DIR（auths/ 已归属容器 uid 10001？）" >&2
+     echo "    请在容器内登录（无需 chown 回滚，属主自动正确）：" >&2
+     echo "    docker compose exec -it wb2api bash -c './login.sh' && docker compose restart wb2api" >&2
+@@ -79,6 +81,7 @@ fi
+ 
+ echo ""
+ read -rp "完成登录后按 y 继续: " ans
++ans="${ans%$'\r'}"
+ if [[ "$ans" != "y" && "$ans" != "Y" ]]; then
+     echo "已取消"
+     exit 1
+@@ -103,8 +106,8 @@ USER_ID=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdi
+ ENT_ID=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('enterprise_id',''))")
+ NICKNAME=$(echo "$RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin).get('nickname',''))")
+ 
+-if [[ -z "$USER_ID" ]]; then
+-    echo "无法获取 uid，请检查 token 是否有效"
++if [[ ! "$USER_ID" =~ ^[0-9A-Za-z_-]{1,80}$ || ! "$EXPIRES_IN" =~ ^[1-9][0-9]{0,8}$ || -z "$TOKEN" ]]; then
++    echo "登录结果异常，未保存凭证" >&2
+     exit 1
+ fi
+ 
+@@ -144,32 +147,16 @@ req = urllib.request.Request(
+ try:
+     with urllib.request.urlopen(req, timeout=15) as r:
+         body = json.loads(r.read().decode() or "{}")
+-    if body.get("code") == 0:
+-        data = body.get("data") or {}
+-        print(f"签到: 成功 {json.dumps(data, ensure_ascii=False)[:150]}")
+-    else:
+-        print(f"签到: {body.get('msg', json.dumps(body)[:150])}")
++    print("签到: 成功" if body.get("code") == 0 else "签到: 未完成（不阻断登录）")
+ except urllib.error.HTTPError as e:
+-    # 已签到等业务错误也走 4xx（实测 code=10001 "今天已签到"）
+-    try:
+-        body = json.loads(e.read().decode() or "{}")
+-        print(f"签到: {body.get('msg', 'http %d' % e.code)}")
+-    except Exception:
+-        print(f"签到: http {e.code}")
+-except Exception as e:
+-    print(f"签到: {e}")
++    print(f"签到: HTTP {e.code}（不阻断登录）")
++except Exception:
++    print("签到: 接口暂时不可用（不阻断登录）")
+ PYEOF
+ fi
+ 
+ # ─── 落盘 auth 文件（与 internal/auth 读取格式一致）─────────────────
+ AUTH_FILE="$AUTH_DIR/workbuddy-${USER_ID}.json"
+-if [[ -f "$AUTH_FILE" ]]; then
+-    echo "账号已存在（uid=${USER_ID}），将覆盖更新凭证"
+-    ACTION="覆盖"
+-else
+-    echo "新账号（uid=${USER_ID}），新增 auth 文件"
+-    ACTION="新增"
+-fi
+ WB2A_LOGIN_TOKEN="$TOKEN" \
+ WB2A_LOGIN_REFRESH="$REFRESH" \
+ WB2A_LOGIN_EXPIRES_AT="$EXPIRES_AT" \
+@@ -179,35 +166,107 @@ WB2A_LOGIN_ENT_ID="$ENT_ID" \
+ WB2A_LOGIN_NICKNAME="$NICKNAME" \
+ WB2A_LOGIN_REALM="$REALM" \
+ WB2A_LOGIN_AUTH_FILE="$AUTH_FILE" \
+-WB2A_LOGIN_ACTION="$ACTION" \
+ python3 - <<'PYEOF'
+ import json, os, sys, tempfile
++import re
++import stat
+ 
+-auth = {
+-    "account": {
+-        "uid": os.environ["WB2A_LOGIN_USER_ID"],
+-        "enterpriseId": os.environ["WB2A_LOGIN_ENT_ID"],
+-        "nickname": os.environ["WB2A_LOGIN_NICKNAME"]
+-    },
+-    "auth": {
+-        "accessToken": os.environ["WB2A_LOGIN_TOKEN"],
+-        "refreshToken": os.environ["WB2A_LOGIN_REFRESH"],
+-        "expiresAt": int(os.environ["WB2A_LOGIN_EXPIRES_AT"]),
+-        "domain": os.environ["WB2A_LOGIN_DOMAIN"],
+-        "realm": os.environ["WB2A_LOGIN_REALM"]
+-    }
+-}
++uid = os.environ["WB2A_LOGIN_USER_ID"]
+ auth_file = os.environ["WB2A_LOGIN_AUTH_FILE"]
+-# 容器内 app 运行 uid（Dockerfile USER 10001）：属主不匹配会导致账号数为 0（issue #108）
++auth_dir = os.path.dirname(auth_file) or "."
++if (not re.fullmatch(r"[0-9A-Za-z_-]{1,80}", uid)
++        or os.path.basename(auth_file) != f"workbuddy-{uid}.json"
++        or os.path.islink(auth_dir)):
++    sys.exit("无法安全识别账号路径，未写入凭证")
++
++# 与 Go 热加载和面板一致，重登更新原文件，不另建同 UID 副本。
++def snapshot(path):
++    info = os.lstat(path)
++    if not stat.S_ISREG(info.st_mode) or info.st_size > 4 << 20:
++        raise ValueError
++    with open(path, "rb") as f:
++        if not os.path.samestat(info, os.fstat(f.fileno())):
++            raise ValueError
++        data = f.read((4 << 20) + 1)
++    if len(data) > 4 << 20:
++        raise ValueError
++    return data
++
++def locate_account():
++    matches = []
++    for entry in os.scandir(auth_dir):
++        if not entry.name.startswith("workbuddy") or not entry.name.endswith((".json", ".json.disabled")):
++            continue
++        canonical = entry.name in (f"workbuddy-{uid}.json", f"workbuddy-{uid}.json.disabled")
++        try:
++            before = snapshot(entry.path)
++            doc = json.loads(before)
++            if not isinstance(doc, dict):
++                raise ValueError
++            account = doc.get("account", doc)
++            if not isinstance(account, dict) or account.get("uid") != uid:
++                if canonical:
++                    raise ValueError
++                continue
++        except ValueError:
++            if canonical:
++                raise
++            continue
++        matches.append((entry.path, before, doc))
++    if len(matches) > 1:
++        raise ValueError
++    return matches[0] if matches else (auth_file, None, {})
++
++def merge_login(doc):
++    account = doc.get("account", {})
++    auth = doc.get("auth", {})
++    if not isinstance(account, dict) or not isinstance(auth, dict):
++        raise ValueError
++    realm = os.environ["WB2A_LOGIN_REALM"]
++    old_realm = auth.get("realm") or doc.get("realm")
++    if realm not in ("cn", "global") or (old_realm and old_realm != realm):
++        raise ValueError
++    if not re.fullmatch(r"[!-~]+", os.environ["WB2A_LOGIN_TOKEN"]):
++        raise ValueError
++    for key in ("WB2A_LOGIN_REFRESH", "WB2A_LOGIN_DOMAIN", "WB2A_LOGIN_ENT_ID"):
++        if not re.fullmatch(r"[!-~]*", os.environ[key]):
++            raise ValueError
++    # 兼容扁平旧格式。去掉旧身份和令牌别名，保留线路、设备、保底和任务偏好。
++    fields = {"accesstoken", "refreshtoken", "expiresat", "expiresin", "domain",
++              "realm", "uid", "enterpriseid", "nickname"}
++    for obj in (doc, account, auth):
++        for key in list(obj):
++            if key.lower().replace("_", "") in fields:
++                del obj[key]
++    account.update(uid=uid, enterpriseId=os.environ["WB2A_LOGIN_ENT_ID"],
++                   nickname=os.environ["WB2A_LOGIN_NICKNAME"])
++    auth.update(accessToken=os.environ["WB2A_LOGIN_TOKEN"],
++                refreshToken=os.environ["WB2A_LOGIN_REFRESH"],
++                expiresAt=int(os.environ["WB2A_LOGIN_EXPIRES_AT"]),
++                domain=os.environ["WB2A_LOGIN_DOMAIN"], realm=realm)
++    doc.update(account=account, auth=auth)
++
+ CONTAINER_UID = 10001
+-# mkstemp 必须在 try 块内（issue #160）：目录不可写时它第一个抛 PermissionError，
+-# 放在 try 外会使下方 207-210 的失败指引成为死代码（裸 traceback 直接冒出）。
+ tmp_file = None
+ try:
+-    fd, tmp_file = tempfile.mkstemp(prefix=".workbuddy-auth-", dir=os.path.dirname(auth_file) or ".")
+-    with os.fdopen(fd, "w") as f:
+-        json.dump(auth, f, indent=1)
++    auth_file, before, doc = locate_account()
++    merge_login(doc)
++    payload = json.dumps(doc, ensure_ascii=False, indent=1, allow_nan=False).encode()
++    if len(payload) > 4 << 20:
++        raise ValueError
++    fd, tmp_file = tempfile.mkstemp(prefix=".workbuddy-auth-", dir=auth_dir)
++    with os.fdopen(fd, "wb") as f:
++        f.write(payload)
++        f.flush()
++        os.fsync(f.fileno())
++    # 不覆盖并发修改或已被移走的文件。
++    if before is None:
++        if os.path.lexists(auth_file):
++            raise ValueError
++    elif snapshot(auth_file) != before:
++        raise ValueError
+     os.replace(tmp_file, auth_file)
++    tmp_file = None
+     # 权限检测：容器内 app(uid 10001) 需要读此文件
+     st = os.stat(auth_file)
+     if st.st_uid != CONTAINER_UID:
+@@ -226,8 +285,8 @@ except Exception:
+         print(f"\n❌ 写入失败：目录 {auth_dir} 不可写（权限不足）", file=sys.stderr)
+         print(f"    请执行：chown -R {CONTAINER_UID}:{CONTAINER_UID} ./auths", file=sys.stderr)
+         print(f"    或在容器内登录：docker compose exec -it wb2api bash -c './login.sh'\n", file=sys.stderr)
+-    raise
+-print(f"已保存（{os.environ['WB2A_LOGIN_ACTION']}）: {auth_file}")
++    sys.exit("凭证未保存。请检查账号文件、版本、目录权限及是否有重复或并发更新。")
++print(f"已保存（{'新增' if before is None else '更新'}）: {auth_file}")
+ PYEOF
+ 
+ # ─── 国际版注册激活 + trial 领取（仅 global；token 已落盘，失败只提示不阻断）──────
+@@ -249,9 +308,9 @@ sys.path.insert(0, os.path.join(os.getcwd(), "scripts"))
+ sys.path.insert(0, "/app/scripts")
+ try:
+     import global_region as gr
+-except ImportError as e:
++except ImportError:
+     gr = None
+-    print(f"注册地区: 未加载 global_region.py（{e}），跳过完善+trial 步骤")
++    print("注册地区: 未加载 global_region.py，跳过完善步骤")
+ 
+ GLOBAL_BASE = "https://www.workbuddy.ai"
+ ACCOUNT_UID = os.environ["WB2A_LOGIN_USER_ID"]
+@@ -289,22 +348,22 @@ if gr is not None:
+         needs_region = True
+         print("注册激活: 需完善注册地区")
+     else:
+-        print(f"注册激活: {msg}")
++        print("注册激活: 未完成（不阻断登录）")
+ else:
+     r = _register_inline()
+     if "_net_error" in r:
+-        print(f"注册激活: 网络失败（不阻断登录）: {r['_net_error']}")
++        print("注册激活: 网络失败（不阻断登录）")
+     elif r.get("code") == 200:
+         print("注册激活: 成功")
+     else:
+-        print(f"注册激活: {r.get('msg', json.dumps(r)[:120])}")
++        print("注册激活: 未完成（不阻断登录）")
+ 
+ # 1b) 需完善地区 → 自动出选项单并提交（无需打开网页）。
+ if needs_region and gr is not None:
+     try:
+         ok, countries, msg = gr.fetch_countries(base=GLOBAL_BASE)
+         if not ok:
+-            print(f"  拉取地区列表失败: {msg}")
++            print("  拉取地区列表失败")
+         else:
+             # 检测当前地区（若已设置，直接复用，不出选项单）。
+             _, cur_ios2, _, _ = gr.detect_region(TOKEN, base=GLOBAL_BASE)
+@@ -324,9 +383,9 @@ if needs_region and gr is not None:
+                 if okc:
+                     print(f"  地区已完善: {picked['IOS2']} {picked['EnName']}（register 重新验证通过）")
+                 else:
+-                    print(f"  地区完善失败: {msgc}")
+-    except Exception as e:
+-        print(f"  自动完善地区异常（不阻断登录）: {e}")
++                    print("  地区完善失败")
++    except Exception:
++        print("  自动完善地区异常（不阻断登录）")
+ 
+ # 2) trial 领取（幂等）：POST /billing/ide/trial；14051=已领过，不算失败。
+ if gr is not None:
+@@ -335,7 +394,7 @@ if gr is not None:
+         suffix = "（已领取过）" if already else ""
+         print(f"国际版 trial: 已激活，可以开始对话{suffix}")
+     else:
+-        print(f"国际版 trial: {msgtr}（不阻断登录）")
++        print("国际版 trial: 未完成（不阻断登录）")
+ else:
+     headers = {
+         "Authorization": "Bearer " + TOKEN,
+@@ -359,11 +418,11 @@ else:
+         trial = {"_net_error": str(e)}
+ 
+     if "_net_error" in trial:
+-        print(f"国际版 trial: 网络失败（不阻断登录）: {trial['_net_error']}")
+-    elif trial.get("code") == 0 or "14051" in json.dumps(trial, ensure_ascii=False):
++        print("国际版 trial: 网络失败（不阻断登录）")
++    elif trial.get("code") in (0, 14051, "0", "14051"):
+         print("国际版 trial: 已激活，可以开始对话")
+     else:
+-        print(f"国际版 trial: {trial.get('msg', json.dumps(trial)[:150])}")
++        print("国际版 trial: 未完成（不阻断登录）")
+ PYEOF
+ fi
+ echo ""
+@@ -373,7 +432,7 @@ if docker ps --format '{{.Names}}' | grep -q "^${CONTAINER}$"; then
+     sleep 2
+     # API_KEY 从 config.json 读取（该变量在脚本中未定义，fallback 仅为占位，不会通过鉴权）
+     API_KEY=$(python3 -c "import json; print(json.load(open('config.json')).get('api_key',''))" 2>/dev/null)
+-    COUNT=$(curl -s http://127.0.0.1:7863/status -H "Authorization: Bearer ${API_KEY:-test_key}" 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('accounts',[])))" 2>/dev/null || echo "?")
++    COUNT=$(printf 'Authorization: Bearer %s\n' "${API_KEY:-test_key}" | curl -s http://127.0.0.1:7863/status -H @- 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('accounts',[])))" 2>/dev/null || echo "?")
+     echo "服务已重启，当前账号数: $COUNT"
+ else
+     echo "容器 $CONTAINER 未运行，auth 文件已保存，下次启动自动加载"
+@@ -385,6 +444,5 @@ echo "  登录完成！"
+ echo "  UID: $USER_ID"
+ echo "  Realm: $REALM"
+ echo "  Nickname: ${NICKNAME:-（未获取到）}"
+-echo "  Token: ${TOKEN:0:30}..."
+ echo "  有效期: $(date -d "@$EXPIRES_AT" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$EXPIRES_AT")"
+ echo "============================================================"
+diff --git a/scripts/test_login_sh.sh b/scripts/test_login_sh.sh
+index 27769e2c8961de2e625181f17ff656ab92ee0a84..ffa5a20d089e02d7f467af6d13bd7846e5a673a0 100644
+--- a/scripts/test_login_sh.sh
++++ b/scripts/test_login_sh.sh
+@@ -104,10 +104,10 @@ t1() {
+     else
+         fail "缺少「不可写」指引（诊断仍是死代码？）"
+     fi
+-    if grep -q "Traceback" <<<"$OUT"; then
+-        ok "Traceback 仍在（raise 保留，语义同 issue 修复方向 1）"
++    if grep -q "凭证未保存" <<<"$OUT" && ! grep -q "Traceback" <<<"$OUT"; then
++        ok "明确报告保存失败，未回显异常或目录中的私密信息"
+     else
+-        fail "Traceback 消失了（不应吞异常）"
++        fail "缺少脱敏的保存失败提示"
+     fi
+     if grep -q "chown -R 10001:10001" <<<"$OUT"; then
+         ok "指引含 chown 命令"
+diff --git a/scripts/test_login_storage.py b/scripts/test_login_storage.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..12591296eb7affa0e16a4156b02896e75bd5bed9
+--- /dev/null
++++ b/scripts/test_login_storage.py
+@@ -0,0 +1,152 @@
++"""Exercise the login.sh storage stage with synthetic credentials only."""
++
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++import unittest
++
++
++SCRIPT = (Path(__file__).resolve().parents[1] / "login.sh").read_text(encoding="utf-8")
++START = SCRIPT.index("import json, os, sys, tempfile")
++STORAGE = SCRIPT[START:SCRIPT.index("\nPYEOF", START)]
++
++
++class LoginStorageTest(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.directory = Path(tmp.name)
++        self.target = self.directory / "workbuddy-user_123.json"
++
++    def save(self, success=True, prelude="", **overrides):
++        values = {
++            "TOKEN": "new-credential-SENTINEL",
++            "REFRESH": "new-refresh-SENTINEL",
++            "EXPIRES_AT": "2100000000",
++            "DOMAIN": "www.codebuddy.cn",
++            "USER_ID": "user_123",
++            "ENT_ID": "",
++            "NICKNAME": "测试昵称",
++            "REALM": "cn",
++            "AUTH_FILE": str(self.target),
++        }
++        values.update(overrides)
++        env = os.environ.copy()
++        env.update({"WB2A_LOGIN_" + k: v for k, v in values.items()})
++        result = subprocess.run(
++            [sys.executable, "-I", "-X", "utf8", "-c", prelude + STORAGE], cwd=self.directory,
++            env=env, capture_output=True, timeout=10, encoding="utf-8",
++        )
++        self.assertEqual(result.returncode == 0, success, result.stderr)
++        self.assertNotIn("SENTINEL", result.stdout + result.stderr)
++        self.assertNotIn("Traceback", result.stderr)
++        self.assertFalse(list(self.directory.glob(".workbuddy-auth-*")))
++        return result
++
++    def test_new_then_update(self):
++        self.save()
++        first = json.loads(self.target.read_text(encoding="utf-8"))
++        self.assertEqual(first["account"]["uid"], "user_123")
++        if os.name != "nt":
++            self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
++        first["auth"]["extra"] = "retain"
++        first["account"]["tag"] = "keep"
++        preferences = dict(proxy="line-A", weight=3, credit_reserve=50,
++                           device_token="device-SENTINEL", skip_tasks=True)
++        first.update(preferences)
++        self.target.write_text(json.dumps(first), encoding="utf-8")
++        self.save(TOKEN="rotated-SENTINEL", REFRESH="")
++        saved = json.loads(self.target.read_text(encoding="utf-8"))
++        self.assertEqual(saved["auth"]["accessToken"], "rotated-SENTINEL")
++        self.assertEqual(saved["auth"]["refreshToken"], "")
++        self.assertEqual(saved["auth"]["extra"], "retain")
++        self.assertEqual(saved["account"]["tag"], "keep")
++        for key, value in preferences.items():
++            self.assertEqual(saved[key], value)
++
++    def test_legacy_custom_path_preserves_disabled(self):
++        custom = self.directory / "workbuddy-custom.json.disabled"
++        custom.write_text(json.dumps({
++            "uid": "user_123", "accessToken": "old-SENTINEL", "refreshToken": "old-rt",
++            "domain": "old", "realm": "cn", "credit_reserve": 90, "weight": 2,
++        }), encoding="utf-8")
++        self.save()
++        raw = custom.read_text(encoding="utf-8")
++        self.assertNotIn("old-SENTINEL", raw)
++        self.assertNotIn("old-rt", raw)
++        saved = json.loads(raw)
++        self.assertEqual(saved["credit_reserve"], 90)
++        self.assertEqual(saved["weight"], 2)
++        self.assertFalse(self.target.exists())
++        self.assertFalse(list(self.directory.glob("*.json")))
++
++    def test_refuse_invalid_inputs_and_conflicts(self):
++        for bad in ({"USER_ID": "../escape"}, {"TOKEN": ""}, {"REFRESH": "private\nvalue"},
++                    {"DOMAIN": "x\ry"}, {"ENT_ID": "x y"}):
++            with self.subTest(bad=bad):
++                self.save(False, **bad)
++                self.assertFalse(self.target.exists())
++        for raw in ("not json", '{"uid":"other"}', '{"uid":"user_123","realm":"global"}'):
++            with self.subTest(raw=raw):
++                self.target.write_text(raw, encoding="utf-8")
++                self.save(False)
++                self.assertEqual(self.target.read_text(encoding="utf-8"), raw)
++        raw = '{"account":{"uid":"user_123"},"credit_reserve":40}'
++        duplicate = self.directory / "workbuddy-custom.json"
++        for path in (duplicate, self.target):
++            path.write_text(raw, encoding="utf-8")
++        self.save(False)
++        for path in (duplicate, self.target):
++            self.assertEqual(path.read_text(encoding="utf-8"), raw)
++
++    def test_refuse_symlink(self):
++        original = self.directory / "other.json"
++        original.write_text("untouched", encoding="utf-8")
++        try:
++            self.target.symlink_to(original)
++        except OSError as exc:
++            self.skipTest(f"symlinks unavailable: {exc.errno}")
++        self.save(False)
++        self.assertEqual(original.read_text(encoding="utf-8"), "untouched")
++        self.assertTrue(self.target.is_symlink())
++
++    def test_refuse_non_regular_target(self):
++        self.target.mkdir()
++        self.save(False)
++        self.assertTrue(self.target.is_dir())
++
++    def test_permissions_diagnostic_is_sanitized(self):
++        deny = """import os, tempfile
++def deny_write(*args, **kwargs):
++    raise PermissionError('private SENTINEL')
++tempfile.mkstemp = deny_write
++os.access = lambda *args: False
++"""
++        result = self.save(False, prelude=deny)
++        self.assertIn("不可写", result.stderr)
++        self.assertIn("凭证未保存", result.stderr)
++        self.assertIn("chown -R 10001:10001", result.stderr)
++        self.assertFalse(self.target.exists())
++
++    def test_concurrent_file_change_is_preserved(self):
++        self.save()
++        change = """import os
++def changed(*args):
++    with open(os.environ["WB2A_LOGIN_AUTH_FILE"], "w", encoding="utf-8") as f:
++        f.write("updated elsewhere")
++os.fsync = changed
++"""
++        self.save(False, prelude=change)
++        self.assertEqual(self.target.read_text(encoding="utf-8"), "updated elsewhere")
++
++    def test_no_secret_preview(self):
++        self.assertNotIn("TOKEN:0:", SCRIPT)
++        self.assertNotIn("echo \"$TOKEN\"", SCRIPT)
++        self.assertNotIn('curl -s http://127.0.0.1:7863/status -H "Authorization:', SCRIPT)
++
++
++if __name__ == "__main__":
++    unittest.main()

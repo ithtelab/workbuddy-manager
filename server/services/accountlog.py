@@ -227,9 +227,12 @@ def _request_entry(line: str, ts: int) -> dict | None:
              'event_id': _event_id(line, ts)}
     # 只从指标列取数，昵称、模型名中的 tok= / total= 不能影响匹配。
     metrics = line[m.end():]
+    if media or not _has_account(entry):
+        # 无账号的 503 不能误标邻近的 401 等已选号失败。正常聊天的流式状态
+        # 可能被网关重写，仍由用量和耗时定位，不对它加状态约束。
+        entry['status'] = int(m.group('status'))
     if media:
         entry['protocol'] = 'video' if mode == 'video' else 'image'
-        entry['status'] = int(m.group('status'))
         if mode == 'video' and task is not None:
             # task=- 是没有拿到任务号的提交失败；旧式 TTFB 行没有这一列。
             task = task.strip()
@@ -268,8 +271,8 @@ def _native_entries(lines: list[str], mtime: float) -> list[dict]:
 def _entries(lines: list[str], mtime: float | None) -> list[dict]:
     """解析出**全部**对话行，含没选出账号的。`mtime` 为 None 时只认 docker 前缀。"""
     docker = _docker_entries(lines)
-    # 有带账号的 docker 行就只认 docker 行；没有才按原生行靠 mtime 还原日期。
-    if any(_has_account(e) for e in docker) or mtime is None:
+    # 只有未选出账号的行也有精确日期，不能用文件修改时间覆盖。
+    if docker or mtime is None:
         return docker
     return _native_entries(lines, mtime)
 
@@ -378,6 +381,9 @@ def _collect_once() -> int:
     # 一次性发布完整快照，读侧不会看到新 parsed 配上上一轮 filled。
     global _last
     _last = {'checked_at': int(time.time()), 'lines': len(lines),
+             # systemd 也可能重定向到文件。这里只影响自诊断，
+             # 保留上面的来源键，升级时不能再消费一次历史日志。
+             'redirected': mode == 'systemd' and mtime is not None,
              'parsed': len(entries), 'no_account': len(no_account), 'filled': filled, 'error': ''}
     return filled
 
@@ -392,16 +398,24 @@ def status() -> dict:
     """
     mode = config.WB2API_MODE
     snap = dict(_last)
+    redirected = snap.pop('redirected', False) and mode == 'systemd'
     info: dict = {
         'mode': mode,
-        'source': (str(config.WB2API_CHAT_LOG_FILE) if mode == 'native'
+        'source': (str(config.WB2API_CHAT_LOG_FILE) if mode == 'native' or redirected
                    else config.WB2API_SERVICE if mode == 'systemd'
                    else config.WB2API_CONTAINER),
         **snap,
     }
-    if mode == 'native':
+    if mode == 'native' or redirected:
+        info['exists'] = config.WB2API_CHAT_LOG_FILE.is_file()
+    else:
+        info['exists'] = mode == 'systemd' or updater.can_control_docker()
+    if snap['error']:
+        # 首轮就失败时也要展示原因，不能被“尚未开始”和日志源提示盖住。
+        info['hint'] = f"账号采集失败：{snap['error']}。请重新检查日志读取与数据库状态。"
+        return info
+    if mode == 'native' or redirected:
         path = config.WB2API_CHAT_LOG_FILE
-        info['exists'] = path.is_file()
         if not info['exists']:
             info['hint'] = (f'对话日志文件不存在：{path}。确认上游以原生模式运行，'
                             '并把它的 stdout 重定向到这个文件（.env 的 WB2API_CHAT_LOG_FILE）。')
@@ -409,7 +423,7 @@ def status() -> dict:
         try:
             info['size'] = path.stat().st_size
         except OSError as exc:
-            info['hint'] = f'读不到日志文件：{exc}'
+            info['hint'] = f'读不到日志文件：{type(exc).__name__}'
             return info
         if not info['size']:
             info['hint'] = '日志文件是空的：上游还没写过任何请求，或输出没被重定向到这里。'
@@ -417,7 +431,6 @@ def status() -> dict:
     elif mode == 'systemd':
         # journalctl 读不到时也返回空列表，和「docker 不可用」一样是静默的；
         # 这里至少把 unit 名与需要做的事说清楚（journal 权限 / unit 名写错）。
-        info['exists'] = True
         if not snap['checked_at']:
             info['hint'] = '采集还没跑过第一轮（启动后最多 15 秒）。稍等再看。'
         elif not snap['lines']:
@@ -429,7 +442,6 @@ def status() -> dict:
         if info.get('hint'):
             return info
     else:
-        info['exists'] = updater.can_control_docker()
         if not info['exists']:
             if updater.in_container():
                 info['hint'] = (
@@ -453,8 +465,6 @@ def status() -> dict:
     recognized = snap['parsed'] or snap.get('no_account', 0)
     if not snap['checked_at']:
         info['hint'] = '采集还没跑过第一轮（启动后最多 15 秒）。稍等再看。'
-    elif snap['error']:
-        info['hint'] = f"账号采集失败：{snap['error']}。请重新检查日志读取与数据库状态。"
     elif snap['lines'] and not recognized:
         info['hint'] = ('读到了日志，但没有一行符合上游的请求格式。请检查日志来源和上游版本。'
                         '如需反馈，请先遮盖账号、任务号等敏感信息。')
@@ -470,6 +480,7 @@ def status() -> dict:
 
 
 async def _loop() -> None:
+    global _last
     while True:
         try:
             # 读 docker logs 是阻塞调用（subprocess），放线程池里跑——
@@ -479,8 +490,11 @@ async def _loop() -> None:
                 logger.debug('回填账号 %d 条', filled)
         except Exception as exc:  # noqa: BLE001
             # 采集失败只是这一轮没有数据，下一轮继续；不影响任何请求
-            _last.update(filled=0, error=str(exc)[:200])
-            logger.warning('账号回填失败（不影响请求）: %s', exc)
+            # 异常原文可能带凭据或日志内容。失败快照也必须完整，避免混入上一轮数据。
+            error = type(exc).__name__
+            _last = {'checked_at': int(time.time()), 'lines': 0, 'parsed': 0,
+                     'no_account': 0, 'filled': 0, 'error': error}
+            logger.warning('账号回填失败（不影响请求）: %s', error)
         await asyncio.sleep(_POLL_SECONDS)
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -295,6 +296,16 @@ class ParseTaskLines(unittest.TestCase):
         assert ev is not None
         self.assertEqual(ev['ts'], 0)
         self.assertEqual(ev['credits'], 50)
+
+    def test_go_log_prefix_uses_local_clock_and_explicit_utc_wins(self) -> None:
+        body = '2026/09/11 17:43:44.123456 keepalive 89374120: refresh: http 429'
+        local = tasklog.parse_line(body)
+        self.assertEqual(local['ts'], int(datetime(2026, 9, 11, 17, 43, 44).timestamp()))
+        docker = tasklog.parse_line(DOCKER + body.replace('/11 ', '/12 '))
+        self.assertEqual(docker['ts'], 1789148624)
+        later = tasklog.parse_line(body.replace('/11 ', '/12 '))
+        self.assertNotEqual(local['dedup_key'], later['dedup_key'])
+        self.assertEqual(tasklog.parse_line(body.replace('/11 ', '/32 '))['ts'], 0)
 
     def test_dedup_key_is_stable_and_unique(self) -> None:
         line = f'{DOCKER}travel 89374120: claim ok record=1 reward=50'
