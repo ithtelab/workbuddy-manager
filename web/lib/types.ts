@@ -20,6 +20,10 @@ export interface Account {
    * 写在上游 auth 文件顶层 `weight` 里 —— 上游刷新 token 时会保留它。
    */
   weight?: number;
+  /** 仅该账号的转发余额下限。未配置或 0 时沿用全池策略。 */
+  credit_reserve?: number;
+  /** 上游已加载的值。旧上游或未入池的账号可能没有这项。 */
+  active_credit_reserve?: number;
   /**
    * 账号级「不参与定时任务」（issue #437）：写在上游 auth 文件顶层 `skip_tasks`。
    *
@@ -1326,7 +1330,7 @@ export interface TaskRunStatus {
 
 
 /** 账号 × 模型探测的单条结果（issue #270） */
-export type ProbeStatus = 'ok' | 'rate' | 'credit' | 'auth' | 'no_model' | 'error';
+export type ProbeStatus = 'ok' | 'rate' | 'credit' | 'credit_reserve' | 'auth' | 'no_model' | 'error';
 
 export interface ProbeModelResult {
   /** 探测成功且已同步网关（解除该模型 11102 误标）；上游没开管理接口时缺省 */

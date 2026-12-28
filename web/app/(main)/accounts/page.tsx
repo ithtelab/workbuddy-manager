@@ -15,6 +15,9 @@ import {
   CalendarCheck,
   Check,
   Coins,
+  Shield,
+  Clock3,
+  ShieldCheck,
   RefreshCw,
   ChevronLeft,
   ChevronRight,
@@ -38,6 +41,7 @@ import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
 import {accountApi, upstreamApi, upstreamsApi, errText} from '@/lib/api';
+import {desktopSwitchState} from '@/lib/desktop-switch';
 import type {
   Account,
   CreditExpiry,
@@ -88,6 +92,7 @@ import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountInviteButton} from '@/components/common/accounts/AccountInviteButton';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
+import {AccountCreditReserveDialog} from '@/components/common/accounts/AccountCreditReserveDialog';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
 import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
 import {AccountCoolingDialog} from '@/components/common/accounts/AccountCoolingDialog';
@@ -239,7 +244,17 @@ export default function AccountsPage() {
    * 账号分组（多账号池）：一个分组 = 一套上游实例（账号池）。
    * null = 默认分组（升级前那套，行为逐字不变）；其余 = 上游记录的 id。
    */
-  const [groupId, setGroupId] = useState<number | null>(null);
+  const [groupId, selectGroup] = useState<number | null>(null);
+  const [reserveTarget, setReserveTarget] = useState<{
+    account: Account;
+    upstreamId: number | null;
+  } | null>(null);
+  function setGroupId(id: number | null) {
+    if (id === groupId) return;
+    creditsGeneration.current += 1;
+    setReserveTarget(null);
+    selectGroup(id);
+  }
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
   const [moveTarget, setMoveTarget] = useState<Account | null>(null);
   const [checkinAllBusy, setCheckinAllBusy] = useState(false);
@@ -330,27 +345,31 @@ export default function AccountsPage() {
     return a && b && c;
   }, [reload, reloadStatus, reloadGroups]);
 
-  // 桌面端登录态状态（切换功能）：是否挂载/可写、当前登录 uid、是否可切回。
-  // 只读接口，打开页面与每次切换/切回后刷新一次。
-  const [desktopStatus, setDesktopStatus] = useState<{
-    mounted: boolean;
-    writable: boolean;
-    auth_dir: string;
-    hint: string;
-    products: Record<'cn' | 'global', {
-      current_uid: string; current_nickname: string;
-      can_restore: boolean; restore_uid: string; restore_nickname: string;
-    }>;
-  } | null>(null);
+  // 保存后立即读文件，再等过上游 5 秒重载和面板 4 秒列表缓存，核对运行值。
+  const reserveCheck = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(reserveCheck.current), [groupId]);
+  function afterReserveSaved() {
+    void reloadAll();
+    window.clearTimeout(reserveCheck.current);
+    reserveCheck.current = window.setTimeout(() => { void reload(); }, 6500);
+  }
+
+  // 只有会话管理员可以查看桌面状态。未配置时不显示操作或警告。
+  const [desktopStatus, setDesktopStatus] =
+    useState<Awaited<ReturnType<typeof accountApi.desktopStatus>> | null>(null);
+  const desktop = desktopSwitchState(isAdmin, desktopStatus);
   const loadDesktopStatus = useCallback(async () => {
+    if (!isAdmin) {
+      setDesktopStatus(null);
+      return;
+    }
     try {
       const r = await accountApi.desktopStatus();
-      if (r.ok) setDesktopStatus(r);
+      setDesktopStatus(r.ok ? r : null);
     } catch {
-      // 探测失败按"未就绪"处理，切换按钮会禁用并给引导，不阻塞页面其余功能。
       setDesktopStatus(null);
     }
-  }, []);
+  }, [isAdmin]);
   useEffect(() => { void loadDesktopStatus(); }, [loadDesktopStatus]);
 
   // 打开页面时自动拉一次实时积分：上游 /status 的 credits 可能滞后数小时，
@@ -874,14 +893,20 @@ export default function AccountsPage() {
     okMsg: string,
     preferOkMsg = false,
   ) {
+    const generation = creditsGeneration.current;
     setBusyFile(file);
     try {
       const res = (await fn()) as {
         message?: string;
+        status?: string;
         ok?: boolean;
         credits?: number | null;
         expiries?: CreditExpiry[];
       };
+      if (res.status === 'credit_reserve') {
+        notify.info(t('accounts.probeStatusCreditReserve'), t('accounts.probeCreditReserveHint'));
+        return;
+      }
       const ok = res.ok !== false;
       // 签到 / 测活会带回**刚问到**的实时积分与到期时间。
       //
@@ -889,7 +914,8 @@ export default function AccountsPage() {
       // 后者是上游 `/status` 的快照位，`renderCredits` 只在没有实时值时才用它。
       // 原来写进快照位，等于写了一个**看不见的值**（实时值一存在就被盖住），
       // 而且两个值的语义本来就不同——一个是我刚问到的，一个是上游按小时刷的。
-      const uid = accounts?.find((a) => a.file === file)?.uid;
+      const uid = generation === creditsGeneration.current
+        ? accounts?.find((a) => a.file === file)?.uid : undefined;
       if (typeof res.credits === 'number' && uid) {
         setLiveCredits((prev) => ({...prev, [uid]: res.credits as number}));
       }
@@ -902,7 +928,6 @@ export default function AccountsPage() {
       const message = res.message && !(ok && preferOkMsg) ? tp(res.message) : okMsg;
       (ok ? notify.ok : notify.err)(message);
       await reloadAll();
-      void loadDesktopStatus();
       window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
     } catch (e) {
       notify.err(errText(e));
@@ -1273,7 +1298,7 @@ export default function AccountsPage() {
    *  所以快照值：① 打「上游快照」标签；② **不用红色** ——「快照说 0」不等于
    *  「确实没积分」，不该报警。
    */
-  function renderCredits(a: Account) {
+  function renderBalance(a: Account) {
     // 「需重登」优先于任何余额：实时值可能是失效前查到的旧数，单账号刷新失败
     // 时也不会被删掉；继续展示数字会让人以为账号还能用（2026-11-28 审查）。
     if (a.needs_relogin) {
@@ -1346,7 +1371,41 @@ export default function AccountsPage() {
     );
   }
 
-  /** Token 有效期进度条 */
+  function renderCredits(a: Account) {
+    const balance = renderBalance(a);
+    if (!isAdmin || !a.file || groupInfo?.manageable === false) return balance;
+    const points = a.credit_reserve ?? 0;
+    const label = t('accounts.creditReserveTitle');
+    const enabled = points > 0 || (a.active_credit_reserve ?? 0) > 0;
+    const pending = enabled && points !== a.active_credit_reserve;
+    const Icon = pending ? Clock3 : enabled ? ShieldCheck : Shield;
+    const hint = pending ? t('accounts.creditReservePending')
+      : enabled ? t('accounts.creditReserveActive') : label;
+    return (
+      <div className="flex min-w-0 max-w-full flex-col items-start gap-0.5">
+        {balance}
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          title={hint}
+          disabled={busyFile === a.file}
+          onClick={() => setReserveTarget({account: a, upstreamId: groupId})}
+          className={
+            'inline-flex min-h-7 max-w-full items-center gap-1 rounded-sm text-left text-xs tabular-nums ' +
+            'whitespace-normal hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring ' +
+            (points > 0 ? 'font-medium text-foreground' : 'text-muted-foreground')
+          }
+        >
+          <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="min-w-0 break-words">
+            {label}{points > 0 && <> <span className="inline-block">{fmtNumber(points)}</span></>}
+            {enabled && <span className="sr-only"> {hint}</span>}
+          </span>
+        </button>
+      </div>
+    );
+  }
+
   useEffect(() => {
     let active = true;
     accountApi.proxies().then((data) => {
@@ -1414,7 +1473,7 @@ export default function AccountsPage() {
           {fmtRemain(a.remain_seconds)}
         </div>
         <div className="h-1.5 overflow-hidden rounded-full bg-border">
-          <div className="h-full rounded-full transition-all" style={{width: `${pct}%`, background: vis.barColor}} />
+          <div className="h-full rounded-full motion-safe:transition-[width,background-color]" style={{width: `${pct}%`, background: vis.barColor}} />
         </div>
         {issued != null && (
           <div
@@ -1664,19 +1723,13 @@ export default function AccountsPage() {
             · 未挂载 / 不可写 → 图标置灰、不可点击，悬停用 Tooltip 显示原因与引导。
               用 Tooltip 而非原生 title：disabled 按钮上原生 title 在部分浏览器不弹
               （本页 renderStatus 已有同款结论），Radix Tooltip 悬停即显。 */}
-        {(() => {
+        {desktop && (() => {
           const product: 'cn' | 'global' = (a.realm ?? 'cn') === 'cn' ? 'cn' : 'global';
+          const action = desktopSwitchState(isAdmin, desktopStatus, product);
+          if (!action) return null;
           const dsProduct = desktopStatus?.products?.[product];
-          const ready = Boolean(desktopStatus?.mounted && desktopStatus?.writable);
           const isCurrent = Boolean(dsProduct?.current_uid && dsProduct.current_uid === a.uid);
           const canRestore = isCurrent && Boolean(dsProduct?.can_restore);
-          const hint = !desktopStatus
-            ? t('accounts.desktopStatusChecking')
-            : !desktopStatus.mounted
-              ? t('accounts.desktopNotMounted')
-              : !desktopStatus.writable
-                ? t('accounts.desktopNotWritable')
-                : '';
           const icon = canRestore
             ? <Undo2 className="h-3.5 w-3.5" />
             : <MonitorSmartphone className="h-3.5 w-3.5" />;
@@ -1685,7 +1738,8 @@ export default function AccountsPage() {
             : t('accounts.switchDesktop');
 
           // 不可用：置灰 + Tooltip 引导，点击不发生。
-          if (!ready) {
+          if (!action.ready) {
+            const hint = action.setup ? `${t(action.reason)} ${t(action.setup)}` : t(action.reason);
             return (
               <Tooltip>
                 {/* disabled 按钮不派发 pointer 事件，用 span 包一层作 trigger，
@@ -1702,7 +1756,7 @@ export default function AccountsPage() {
                     </Button>
                   </span>
                 </TooltipTrigger>
-                <TooltipContent className="max-w-[280px] py-2">
+                <TooltipContent className="max-w-64 py-2 [overflow-wrap:anywhere]">
                   <div className="space-y-1 text-left leading-4">
                     <p className="font-semibold">{t('accounts.desktopNotReadyTitle')}</p>
                     <p>{hint}</p>
@@ -1720,11 +1774,16 @@ export default function AccountsPage() {
                 ? t('accounts.restoreDesktopDesc', {name: dsProduct?.restore_nickname || dsProduct?.restore_uid || ''})
                 : t('accounts.switchDesktopDesc', {name: a.nickname || a.uid})}
               confirmText={canRestore ? t('accounts.restoreDesktopConfirm') : t('accounts.switchDesktopConfirm')}
-              onConfirm={() => canRestore
-                ? run(a.file, () => accountApi.restoreDesktop(a.file, product, groupId),
-                      t('accounts.restoreDesktopDone'))
-                : run(a.file, () => accountApi.switchDesktop(a.file, groupId, product),
-                      t('accounts.switchDesktopDone'))}
+              onConfirm={async () => {
+                if (canRestore) {
+                  await run(a.file, () => accountApi.restoreDesktop(a.file, product, groupId, dsProduct?.current_uid),
+                            t('accounts.restoreDesktopDone'));
+                } else {
+                  await run(a.file, () => accountApi.switchDesktop(a.file, groupId, product),
+                            t('accounts.switchDesktopDone'));
+                }
+                await loadDesktopStatus();
+              }}
               trigger={
                 <Button
                   variant="ghost"
@@ -1733,6 +1792,7 @@ export default function AccountsPage() {
                     ? 'text-cyan-600 hover:text-cyan-700 dark:text-cyan-400'
                     : 'text-violet-600 hover:text-violet-700 dark:text-violet-400')}
                   title={actionTitle}
+                  aria-label={actionTitle}
                   disabled={busy}
                 >
                   {icon}
@@ -1923,12 +1983,12 @@ export default function AccountsPage() {
           本页没有早返回的整页守卫（取不到账号时只在下面给错误态）。 */}
       <PageSectionTabs />
 
-      {/* 桌面端切换未就绪引导：只有挂载了宿主 auth 目录且可写才允许切换。
-          未挂载时给出可照做的挂载命令，避免用户面对一个灰掉的按钮不知所以。 */}
-      {desktopStatus && !(desktopStatus.mounted && desktopStatus.writable) && (
-        <div className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-          <div className="font-semibold">{t('accounts.desktopNotReadyTitle')}</div>
-          <div className="mt-1 whitespace-pre-line">{desktopStatus.hint}</div>
+      {desktop && !desktop.ready && (
+        <div role="status" className="min-w-0 rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-200">
+          <div className="font-medium">{t('accounts.desktopNotReadyTitle')}</div>
+          <p className="mt-1 text-xs leading-5 [overflow-wrap:anywhere]">
+            {t(desktop.reason)} {desktop.setup && t(desktop.setup)}
+          </p>
         </div>
       )}
 
@@ -2247,8 +2307,8 @@ export default function AccountsPage() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 max-w-full items-start gap-1.5">
                   <Coins className="h-3.5 w-3.5 text-muted-foreground" />
                   {renderCredits(a)}
                 </div>
@@ -2498,6 +2558,15 @@ export default function AccountsPage() {
         onSaved={reloadAll}
         upstreamId={groupId}
       />
+      {isAdmin && reserveTarget && reserveTarget.upstreamId === groupId && (
+        <AccountCreditReserveDialog
+          account={reserveTarget.account}
+          open
+          onOpenChange={(open) => { if (!open) setReserveTarget(null); }}
+          onSaved={afterReserveSaved}
+          upstreamId={reserveTarget.upstreamId}
+        />
+      )}
       <AccountCoolingDialog
         account={coolingTarget}
         open={coolingTarget !== null}

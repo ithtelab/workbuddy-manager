@@ -278,6 +278,10 @@ export const accountApi = {
   setWeight: (filename: string, weight: number, upstreamId?: number | null) =>
     put<{ok: boolean; weight: number; reload_triggered: boolean}>(
       `/api/accounts/${encodeURIComponent(filename)}/weight` + groupQs(upstreamId), {weight}),
+  setCreditReserve: (file: string, points: number, upstreamId?: number | null, expectedUid?: string) =>
+    put<{ok: boolean; file: string; credit_reserve: number; changed?: boolean; reload_triggered?: boolean}>(
+      `/api/accounts/${encodeURIComponent(file)}/credit-reserve` + groupQs(upstreamId),
+      {credit_reserve: points, expected_uid: expectedUid}),
   /**
    * 设置 / 清除账号级「不参与定时任务」（issue #437）。
    *
@@ -506,7 +510,7 @@ export const accountApi = {
   upstreamLogs: (limit = 200) =>
     get<{available: boolean; lines: string[]; total: number}>('/api/upstream/logs', {limit}),
   test: (file: string, upstreamId?: number | null) =>
-    post<{ok: boolean; message: string}>(
+    post<{ok: boolean; message: string; status?: 'credit_reserve'}>(
       `/api/accounts/${encodeURIComponent(file)}/test${groupQs(upstreamId)}`),
   refresh: (file: string, upstreamId?: number | null) =>
     post<{ok: boolean; message: string}>(
@@ -525,17 +529,19 @@ export const accountApi = {
   /** 桌面端登录态状态：是否挂载/可写、当前登录 uid、是否可切回。 */
   desktopStatus: () =>
     get<{ok: boolean; mounted: boolean; writable: boolean; auth_dir: string;
+         configured?: boolean; deployment?: 'docker' | 'native' | 'windows';
          hint: string; products: Record<'cn' | 'global', {
+           mounted?: boolean; writable?: boolean; invalid?: boolean;
            current_uid: string; current_nickname: string;
            can_restore: boolean; restore_uid: string; restore_nickname: string;
          }>}>('/api/desktop-status'),
   /** 把桌面端切回切换前的原账号。 */
   restoreDesktop: (file: string, product: 'cn' | 'global',
-                   upstreamId?: number | null) =>
+                   upstreamId?: number | null, currentUid?: string) =>
     post<{ok: boolean; message: string; uid: string; product: string;
           reload_triggered: boolean}>(
       `/api/accounts/${encodeURIComponent(file)}/switch-desktop/restore${groupQs(upstreamId)}`,
-      {product}),
+      {product, current_uid: currentUid}),
   /** 账号 × 模型主动探测（issue #270）：files 为账号文件名，models 为模型 id。 */
   probeModels: (files: string[], models: string[], upstreamId?: number | null) =>
     post<ProbeModelsResponse>(`/api/accounts/probe-models${groupQs(upstreamId)}`,

@@ -27,6 +27,7 @@ const STATUS_KEY: Record<ProbeStatus, string> = {
   ok: 'accounts.probeStatusOk',
   rate: 'accounts.probeStatusRate',
   credit: 'accounts.probeStatusCredit',
+  credit_reserve: 'accounts.probeStatusCreditReserve',
   auth: 'accounts.probeStatusAuth',
   no_model: 'accounts.probeStatusNoModel',
   error: 'accounts.probeStatusError',
@@ -36,12 +37,13 @@ const STATUS_STYLE: Record<ProbeStatus, string> = {
   ok: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
   rate: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
   credit: 'bg-orange-500/10 text-orange-600 dark:text-orange-400',
+  credit_reserve: 'bg-muted text-muted-foreground',
   auth: 'bg-red-500/10 text-red-600 dark:text-red-400',
   no_model: 'bg-muted text-muted-foreground',
   error: 'bg-red-500/10 text-red-600 dark:text-red-400',
 };
 
-const STATUS_ORDER: ProbeStatus[] = ['ok', 'rate', 'credit', 'auth', 'no_model', 'error'];
+const STATUS_ORDER: ProbeStatus[] = ['ok', 'rate', 'credit', 'credit_reserve', 'auth', 'no_model', 'error'];
 
 /**
  * 账号 × 模型主动探测（issue #270）。
@@ -117,7 +119,7 @@ export function ModelProbeDialog({
     setStopping(false);
     stopRequested.current = false;
     const merged: ProbeModelsResponse = {
-      results: [], summary: {ok: 0, rate: 0, credit: 0, auth: 0, no_model: 0, error: 0}, requests: 0,
+      results: [], summary: {ok: 0, rate: 0, credit: 0, credit_reserve: 0, auth: 0, no_model: 0, error: 0}, requests: 0,
     };
     try {
       for (const batch of batches) {
@@ -262,7 +264,7 @@ export function ModelProbeDialog({
             <div className="min-w-0 space-y-2">
               <div className="flex flex-wrap gap-1.5">
                 <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] text-primary">
-                  {t('accounts.probeSynced', {n: result.results.filter((r) => r.gateway_synced).length})}
+                  {t('accounts.probeSynced', {n: result.results.filter((r) => r.status === 'ok' && r.gateway_synced).length})}
                 </span>
                 {STATUS_ORDER.filter((s) => (result.summary[s] ?? 0) > 0).map((s) => (
                   <span key={s}
@@ -271,7 +273,12 @@ export function ModelProbeDialog({
                   </span>
                 ))}
               </div>
-              {result.results.some((r) => r.gateway_synced === false && !r.gateway_sync_skipped) && (
+              {result.summary.credit_reserve > 0 && (
+                <p role="status" className="text-xs leading-5 text-muted-foreground">
+                  {t('accounts.probeCreditReserveHint')}
+                </p>
+              )}
+              {result.results.some((r) => r.status === 'ok' && r.gateway_synced === false && !r.gateway_sync_skipped) && (
                 <p className="text-[11px] text-amber-600">{t('accounts.probeSyncFailed')}</p>
               )}
               <div className="max-h-[32vh] min-w-0 max-w-full overflow-auto rounded-xl border">
@@ -302,7 +309,9 @@ export function ModelProbeDialog({
                               {r ? (
                                 <span
                                   className={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 ${STATUS_STYLE[r.status]}`}
-                                  title={`${t(STATUS_KEY[r.status])}\n${r.message}${r.gateway_sync_message ? `\n${r.gateway_sync_message}` : ''}`}
+                                  title={r.status === 'credit_reserve'
+                                    ? t('accounts.probeCreditReserveHint')
+                                    : `${t(STATUS_KEY[r.status])}\n${r.message}${r.gateway_sync_message ? `\n${r.gateway_sync_message}` : ''}`}
                                 >
                                   {t(STATUS_KEY[r.status])}
                                 </span>

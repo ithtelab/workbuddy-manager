@@ -63,6 +63,10 @@ export function ReloginQueueDialog({
     setBusyFile(a.file);
     try {
       const res = await accountApi.test(a.file, upstreamId);
+      if (res.status === 'credit_reserve') {
+        notify.info(t('accounts.probeStatusCreditReserve'), t('accounts.probeCreditReserveHint'));
+        return;
+      }
       (res.ok ? notify.ok : notify.warn)(res.message || t('accounts.testDone'));
       // ping 通过说明该账号已可用：刷新一次让状态与队列同步（后端可能在后台
       // 刚完成「登录后自动解除系统禁用」，列表还停在旧快照上）。
