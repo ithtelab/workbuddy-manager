@@ -38,6 +38,7 @@ function poolHint(reason: string) {
   switch (reason) {
     case 'cooling': return 'logs.hintCooling';
     case 'model_cooling': return 'logs.hintModelRate';
+    case 'model_missing': return 'logs.hintModel';
     case 'credit_exhausted': return 'logs.hintCredits';
     case 'reauth': return 'logs.hintSession';
     case 'paused': return 'logs.hintPaused';
@@ -56,13 +57,14 @@ export function requestLogHint(status: number, error: string | null): string | n
   if (codes.has('invalid_api_key')) return 'logs.hintAuth';
   if (codes.has('account_restricted')) return 'logs.hintRestricted';
   if (codes.has('account_changed')) return 'logs.hintAccountChanged';
+  if (codes.has('auth_gateway_unavailable')) return 'logs.hintAuthGateway';
+  if (codes.has('auth_realm_unavailable')) return 'logs.hintAuthRealm';
+  if (codes.has('refresh_busy')) return 'logs.hintRefreshBusy';
+  if (codes.has('refresh_unavailable')) return 'logs.hintRefreshUnavailable';
   if (codes.has('token_revoked')) return 'logs.hintRevoked';
   if (codes.has('token_expired')) return 'logs.hintExpired';
   if (codes.has('credit_reserve') || /^积分保留保护已拦截/.test(message)) return 'logs.hintReserve';
   if (codes.has('11101') || codes.has('11133') || codes.has('11148')) return 'logs.hintRequest';
-  if (codes.has('11102') || codes.has('model_not_found') || /service info not found/i.test(message)) {
-    return 'logs.hintModel';
-  }
   if (codes.has('14018')) return 'logs.hintCredits';
   if (codes.has('6004') || (codes.has('11140') && /model provider is rate[- ]limiting/i.test(message))) {
     return 'logs.hintModelRate';
@@ -75,6 +77,9 @@ export function requestLogHint(status: number, error: string | null): string | n
   }
   if (status === 401) return 'logs.hintAuth';
   if (status === 429) return 'logs.hintRate';
+  if (status !== 403 && (codes.has('11102') || codes.has('model_not_found') || /service info not found/i.test(message))) {
+    return 'logs.hintModel';
+  }
   if (status !== 502 && status !== 503) return null;
 
   if (/密钥绑定的上游/.test(message)) return 'logs.hintBinding';

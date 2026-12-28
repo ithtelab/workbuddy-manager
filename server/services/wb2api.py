@@ -562,7 +562,8 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
 
 
 def merge_pool_status(accounts: list[dict], status: dict,
-                      auth_dir: str | Path | None = None) -> list[dict]:
+                      auth_dir: str | Path | None = None, *,
+                      session_dead: set[str] | None = None) -> list[dict]:
     """把 /status 的运行时状态合并进账号列表（含积分余额）。
 
     credits：账号当前可花费积分余额，由上游聚合所有套餐的
@@ -599,7 +600,8 @@ def merge_pool_status(accounts: list[dict], status: dict,
             row.get('realm') or 'cn', str(row.get('enterprise_id') or '')))
 
     from .credits import billing_restricted, session_scope
-    dead = _session_dead_cached(auth_dir)
+    # 要实际发送请求的批次可传刚核对过凭证代次的记录，不复用列表展示的短缓存。
+    dead = _session_dead_cached(auth_dir) if session_dead is None else session_dead
     owner = session_scope(auth_dir)
     inactive_auth = (status or {}).get('inactive_auth')
     for a in accounts:
@@ -2561,23 +2563,32 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if val and val != '0' and not _DURATION_RE.match(val):
                 raise ValueError('cost_explore_interval 时长格式有误，应为 30m / 1h；0 = 关停')
             out[key] = val
-        elif section == 'pool' and key.casefold() == 'single_account':
+        elif section == 'pool' and key.casefold() in ('single_account', 'expiring_first'):
             # Go 对 JSON 字段名忽略大小写，不能让别名绕过布尔校验。
-            if key != 'single_account' or not isinstance(raw, bool):
-                raise ValueError('pool.single_account 必须是 true 或 false，请使用小写字段名')
+            if key != key.casefold() or not isinstance(raw, bool):
+                raise ValueError(f'pool.{key.casefold()} 必须是 true 或 false，请使用小写字段名')
             out[key] = raw
         elif section == 'pool' and key == 'cross_realm':
             val = str(raw or '').strip().lower() or 'off'
             if val not in ('off', 'merge', 'cn_first'):
                 raise ValueError('pool.cross_realm 只能是 off、merge 或 cn_first')
             out[key] = val
-        elif section == 'pool' and key == 'expiring_soon':
+        elif section == 'pool' and key.casefold() == 'expiring_soon':
             # 快过期积分窗口（上游 2026-09-14 新增）：选号时优先消耗窗口内到期的
             # 积分。语义与普通时长不同——**空串或 "0" 表示禁用分桶**，不是非法值，
             # 所以不能套上面那条「必须匹配时长格式」的规则（否则用户没法关掉）。
-            val = str(raw or '').strip()
-            if val and val != '0' and not _DURATION_RE.match(val):
-                raise ValueError('expiring_soon 时长格式有误，应为 168h / 1h；留空或 0 = 禁用')
+            if key != 'expiring_soon' or not (isinstance(raw, str) or type(raw) is int and raw == 0):
+                raise ValueError('pool.expiring_soon 需使用小写字段名和时长字符串')
+            val = str(raw).strip()
+            if val and val != '0':
+                match = re.fullmatch(r'([0-9]{1,10})\s*([smhSMH])', val)
+                if not match:
+                    raise ValueError('expiring_soon 时长格式有误，应为 168h / 1h；留空或 0 = 禁用')
+                # Go 的 time.ParseDuration 不接受大写、空格或超过 int64 纳秒的时长。
+                unit = match[2].lower()
+                if int(match[1]) * {'s': 1, 'm': 60, 'h': 3600}[unit] > 9_223_372_036:
+                    raise ValueError('expiring_soon 时长超出上游可用范围')
+                val = match[1] + unit
             out[key] = val
         elif section == 'cooldown' and key == 'credit_exhausted':
             # 积分耗尽冷却（issue #78，我们自己的上游补丁 0004）：空 = 旧行为
@@ -2704,7 +2715,8 @@ def _settings_except_watched(cfg: dict) -> str:
     rest.pop('prompt', None)
     pool = rest.get('pool', {})
     if isinstance(pool, dict):
-        rest['pool'] = {k: v for k, v in pool.items() if k != 'single_account'}
+        rest['pool'] = {k: v for k, v in pool.items() if k != 'single_account'
+                        and not (k == 'expiring_first' and v is False)}
     return json.dumps(rest, sort_keys=True)
 
 
@@ -2745,16 +2757,18 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
     pool = patch.get('pool', {})
     if not isinstance(pool, dict) or ('pool' in patch and not isinstance(cfg.get('pool', {}), dict)):
         raise ValueError('pool 必须是 JSON 对象')
-    if 'expected_single_account' in patch:
-        expected = patch['expected_single_account']
-        if 'single_account' not in pool or not isinstance(expected, bool):
-            raise ValueError('expected_single_account 必须是与 pool.single_account 一起提交的布尔值')
-        if cfg.get('pool', {}).get('single_account', False) is not expected:
-            raise UpstreamConfigConflict('单账号设置已被其他操作修改，请刷新页面后重试')
-    if 'single_account' in pool:
-        if any(k.casefold() == 'single_account' and k != 'single_account'
-               for k in cfg.get('pool', {})):
-            raise ValueError('上游配置中的 pool.single_account 字段名必须小写，请先检查配置文件')
+    saved_pool = cfg.get('pool', {})
+    for switch, label in (('single_account', '单账号'), ('expiring_first', '临期积分优先')):
+        guard = 'expected_' + switch
+        if guard in patch:
+            expected = patch[guard]
+            if switch not in pool or not isinstance(expected, bool):
+                raise ValueError(f'{guard} 必须是与 pool.{switch} 一起提交的布尔值')
+            if saved_pool.get(switch, False) is not expected:
+                raise UpstreamConfigConflict(f'{label}设置已被其他操作修改，请刷新页面后重试')
+    for field in ('single_account', 'expiring_first', 'expiring_soon'):
+        if field in pool and any(k.casefold() == field and k != field for k in saved_pool):
+            raise ValueError(f'上游配置中的 pool.{field} 字段名必须小写，请先检查配置文件')
     watched = 'single_account' in pool or 'prompt' in patch
     previous = _settings_except_watched(cfg) if watched else None
 

@@ -185,11 +185,18 @@ class RefreshLockTest(unittest.IsolatedAsyncioTestCase):
         self.refresh.side_effect = self.real_refresh
         self.enterContext(mock.patch.object(accountrisk, 'paused', return_value=False))
         pause = self.enterContext(mock.patch.object(accountrisk, 'pause_refresh', return_value=True))
-        for body, flag in (({'code': 6020}, 'refresh_throttled'),
-                           ({'error': {'code': '429'}}, 'refresh_throttled'),
-                           ({'code': 503}, 'refresh_wait')):
+        cases = ((200, {'code': 6020}, 'refresh_throttled'),
+                 (200, {'error': {'code': '429'}}, 'refresh_throttled'),
+                 (401, {'code': 429}, 'refresh_throttled'),
+                 (200, {'code': 503}, 'refresh_wait'))
+        for index, (status, body, flag) in enumerate(cases):
+            # 每个样例使用不同会话，同一会话的等待不能被下一次调用清空。
+            self.raw['auth']['accessToken'] = f'at-{index}'
+            self.write()
+            self.payload = renew._account_payload(self.raw, self.base)
+
             def reply(request):
-                return httpx.Response(200, json={**body, 'retry_after': 870, 'msg': 'private-fixture'})
+                return httpx.Response(status, json={**body, 'retry_after': 870, 'msg': 'private-fixture'})
             with mock.patch.object(tencent, '_account_http_client',
                                    side_effect=lambda _: httpx.AsyncClient(transport=httpx.MockTransport(reply))):
                 ok, message, info = await self.run_refresh()
@@ -198,7 +205,165 @@ class RefreshLockTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(info['retry_after'], 870)
             self.assertNotIn('private-fixture', message)
             self.reject.assert_not_called()
-        self.assertEqual(pause.await_count, 2)
+        self.assertEqual(pause.await_count, 3)
+
+    async def test_throttle_survives_risk_outage_and_restart_until_server_deadline(self):
+        self.refresh.side_effect = self.real_refresh
+        self.enterContext(mock.patch.object(accountrisk, 'paused', return_value=False))
+        pause = self.enterContext(mock.patch.object(accountrisk, 'pause_refresh', return_value=False))
+        clock = self.enterContext(mock.patch.object(renew, '_refresh_clock', return_value=1000))
+        wall = self.enterContext(mock.patch.object(time, 'time', return_value=int(time.time())))
+        replies = iter((httpx.Response(429, headers={'Retry-After': '86400'},
+                                       json={'code': 12153, 'message': 'private-fixture'}),
+                        httpx.Response(200, json={'accessToken': 'new-at', 'expiresIn': 3600})))
+        self.enterContext(mock.patch.object(tencent, '_account_http_client',
+                          side_effect=lambda _: httpx.AsyncClient(transport=httpx.MockTransport(
+                              lambda req: next(replies)))))
+        ok, message, info = await self.run_refresh()
+        self.assertFalse(ok)
+        self.assertEqual(info, {'refresh_throttled': True, 'retry_after': 86400})
+        self.assertNotIn('private-fixture', message)
+        marker = filelock.refresh_lock_path(self.path).with_suffix('.wait')
+        persisted = marker.read_bytes()
+        record = json.loads(persisted)
+        self.assertEqual((record['state'], record['step'], record['until']),
+                         ('throttle', 0, (wall.return_value + 86400) * 1000))
+        for secret in (b'account', b'org', b'private-fixture', b'old-at', b'old-rt'):
+            self.assertNotIn(secret, persisted)
+        for elapsed in (10, 30000, 56389):
+            wall.return_value += elapsed
+            clock.return_value += elapsed
+            if elapsed == 30000:
+                # 网关告警可能只保留 6 小时，重启后的面板仍须遵守完整的服务端截止时间。
+                renew._backoff.clear()
+            ok, message, info = await self.run_refresh()
+            self.assertFalse(ok)
+            self.assertIn('限流', message)
+            self.assertEqual(info, {'refresh_throttled': True, 'refresh_skipped': True,
+                                    'retry_after': 86400 - (clock.return_value - 1000)})
+            self.assertEqual((await renew.refresh_all(force=True))['skipped'], 1)
+            self.assertEqual(marker.read_bytes(), persisted)
+            self.assertEqual(wb2api.read_account_file(self.path.name), self.raw)
+            self.refresh.assert_awaited_once()
+            pause.assert_awaited_once()
+            self.reject.assert_not_called()
+            self.logs.assert_not_called()
+        wall.return_value += 1
+        clock.return_value += 1
+        self.assertTrue((await self.run_refresh())[0])
+        self.assertEqual(self.refresh.await_count, 2)
+        self.assertEqual(wb2api.read_account_file(self.path.name)['auth']['accessToken'], 'new-at')
+        self.assertFalse(marker.exists())
+        self.notify.assert_awaited_once()
+
+    async def test_throttle_is_bound_to_the_exact_account_and_both_credentials(self):
+        self.refresh.return_value = False, '限流', {'refresh_throttled': True}
+        ok, _, info = await self.run_refresh()
+        self.assertFalse(ok)
+        self.assertEqual(info['retry_after'], 300)
+        with filelock.refresh_lock(self.path):
+            gate = renew.RefreshWait(self.path)
+            self.assertEqual(gate.read(self.payload)['state'], 'throttle')
+            for key in ('uid', 'enterprise_id', 'access_token', 'refresh_token', 'realm'):
+                with self.subTest(key=key):
+                    changed = {**self.payload, key: 'global' if key == 'realm' else 'changed'}
+                    self.assertFalse(gate.read(changed))
+        self.raw['auth']['accessToken'] = 'new-login-at'
+        self.write()
+        self.payload = renew._account_payload(self.raw, self.base)
+        self.refresh.return_value = True, 'ok', {'access_token': 'new-at', 'expires_at': int(time.time()) + 600}
+        self.assertTrue((await self.run_refresh())[0])
+        self.assertFalse(gate.path.exists())
+        self.reject.assert_not_called()
+
+    async def test_late_throttle_does_not_pause_new_login(self):
+        self.refresh.side_effect = self.real_refresh
+        self.enterContext(mock.patch.object(accountrisk, 'paused', return_value=False))
+        pause = self.enterContext(mock.patch.object(accountrisk, 'pause_refresh'))
+
+        def reply(request):
+            self.raw['auth'].update(accessToken='another-at', refreshToken='another-rt')
+            self.write()
+            return httpx.Response(429, headers={'Retry-After': '711'})
+
+        with mock.patch.object(tencent, '_account_http_client', side_effect=lambda _: httpx.AsyncClient(
+                transport=httpx.MockTransport(reply))):
+            ok, _, info = await self.run_refresh()
+        self.assertFalse(ok)
+        self.assertEqual(info, {'refresh_throttled': True, 'retry_after': 711})
+        with filelock.refresh_lock(self.path):
+            gate = renew.RefreshWait(self.path)
+            self.assertEqual(gate.read(self.payload)['state'], 'throttle')
+            self.assertFalse(gate.read(renew._account_payload(self.raw, self.base)))
+        self.assertEqual(wb2api.read_account_file(self.path.name), self.raw)
+        self.reject.assert_not_called()
+        pause.assert_not_called()
+
+    async def test_invalid_throttle_record_is_not_used_or_replaced(self):
+        marker = filelock.refresh_lock_path(self.path).with_suffix('.wait')
+        with filelock.refresh_lock(self.path):
+            renew.RefreshWait(self.path).write(self.payload, 'throttle', wait=300)
+        record = json.loads(marker.read_bytes())
+        for invalid in ({'step': 60}, {'step': False}, {'until': 0},
+                        {'until': int((time.time() + 90000) * 1000)}):
+            payload = json.dumps({**record, **invalid}).encode('utf-8')
+            marker.write_bytes(payload)
+            ok, _, info = await self.run_refresh()
+            self.assertFalse(ok)
+            self.assertEqual(info, {'refresh_skipped': True})
+            self.assertEqual(marker.read_bytes(), payload)
+        self.refresh.assert_not_awaited()
+
+    async def test_failed_throttle_write_does_not_shorten_in_memory_wait_to_pending(self):
+        self.refresh.return_value = False, '限流', {'refresh_throttled': True, 'retry_after': 7200}
+        clock = self.enterContext(mock.patch.object(renew, '_refresh_clock', return_value=1000))
+        wall = self.enterContext(mock.patch.object(time, 'time', return_value=int(time.time())))
+        original = renew.RefreshWait.write
+
+        def fail_throttle(gate, auth, state, **kwargs):
+            if state == 'throttle':
+                raise OSError('private-fixture')
+            return original(gate, auth, state, **kwargs)
+
+        with mock.patch.object(renew.RefreshWait, 'write', fail_throttle), \
+                self.assertLogs(renew.logger, level='WARNING') as logs:
+            self.assertEqual((await self.run_refresh())[2]['retry_after'], 7200)
+        self.assertNotIn('private-fixture', str(logs.output))
+        with filelock.refresh_lock(self.path):
+            self.assertEqual(renew.RefreshWait(self.path).read(self.payload)['state'], 'pending')
+        clock.return_value += 1801
+        wall.return_value += 1801
+        self.assertEqual((await self.run_refresh())[2], {
+            'refresh_throttled': True, 'retry_after': 5399, 'refresh_skipped': True,
+        })
+        self.refresh.assert_awaited_once()
+
+    async def test_gateway_challenge_wait_is_not_429_or_a_confirmed_session_rejection(self):
+        self.refresh.side_effect = self.real_refresh
+        self.enterContext(mock.patch.object(accountrisk, 'paused', return_value=False))
+        pause = self.enterContext(mock.patch.object(accountrisk, 'pause_refresh'))
+        for index, reply in enumerate((
+            httpx.Response(401, content=b'', headers={'Retry-After': '740'}),
+            httpx.Response(401, json={}, headers={'Retry-After': '740'}),
+            httpx.Response(401, json={'retry_policy': {'retry_after': 740}}),
+            httpx.Response(403, text='<html>private-fixture</html>', headers={'Retry-After': '740'}),
+        )):
+            self.raw['auth']['accessToken'] = f'at-{index}'
+            self.write()
+            self.payload = renew._account_payload(self.raw, self.base)
+            with mock.patch.object(tencent, '_account_http_client',
+                                   side_effect=lambda _: httpx.AsyncClient(
+                                       transport=httpx.MockTransport(lambda request: reply))):
+                ok, message, info = await self.run_refresh()
+            self.assertFalse(ok)
+            self.assertNotIn('private-fixture', message)
+            self.assertNotIn('refresh_throttled', info)
+            self.assertEqual(info['refresh_wait'], 740)
+            self.assertEqual(info['retry_after'], 740)
+            with filelock.refresh_lock(self.path):
+                self.assertEqual(renew.RefreshWait(self.path).read(self.payload)['state'], 'gateway')
+            self.reject.assert_not_called()
+            pause.assert_not_called()
 
     async def test_saved_credentials_are_authoritative_when_invalidation_fails(self):
         self.refresh.return_value[2]['expires_at'] = int(time.time()) + 3600

@@ -128,6 +128,10 @@
     "legal": "登录即表示您已获得该系统的访问授权，所有操作将被记录。",
     "emptySubmit": "用户名或密码为空：若使用了浏览器自动填充，请手动把密码重新输入一次。",
     "expiredHint": "会话已过期，请重新登录。",
+    "verifyFailed": "暂时无法确认登录状态",
+    "verifyHint": "检查网络或面板服务后，可在此页重试。",
+    "unconfirmedLogout": "未能确认退出，请重试。",
+    "unconfirmedRevoke": "未能确认所有会话已退出，请重试。",
     "initialPwdHint": "首次登录？随机初始密码在 data/initial-admin-password.txt，或服务日志里（journalctl -u workbuddy-web | grep -A3 初始管理员）。改过密码后这份文件会自动删除。"
   },
   "notFound": {
@@ -1021,6 +1025,10 @@
     "hintModelRate": "当前模型已触发限流。请查看账号页的模型冷却时间，等到重置后再试。",
     "hintRestriction": "请在账号页核对模型限制、冷却时间和停用原因。仅凭 11140 无法判断账号是否被封。",
     "hintSession": "请在账号页核对会话和续期结果。若会话已失效，请重新登录。",
+    "hintAuthGateway": "上游认证服务暂时不可用，无法确认登录状态。请稍后再检查。",
+    "hintAuthRealm": "请检查账号所属版本是否启用，确认账号和上游的版本设置一致。",
+    "hintRefreshBusy": "账号正在续期，请等待本次续期完成，无需重复扫码。",
+    "hintRefreshUnavailable": "续期尚未完成。请在账号页检查上次续期结果，按提示等待或处理保存失败。",
     "hintRevoked": "上游已撤销令牌。即使本地显示尚未过期，也需要重新登录。",
     "hintAccountChanged": "请求期间账号凭证已更新。请确认账号当前状态，稍后再试。",
     "hintExpired": "上游报告令牌已过期。请先刷新令牌，续期失败时重新登录。",
@@ -2002,6 +2010,14 @@
     "restricted": "查询权限不足或访问受限，请检查账号权限。",
     "throttled": "查询过于频繁，请稍后再试。",
     "failed": "暂时无法确认签到状态，请稍后再试。"
+  },
+  "creditPriority": {
+    "label": "临期积分优先",
+    "groupScope": "只影响新会话。根据本组近 60 秒的余额记录，优先用 7 天内最早到期的积分。",
+    "fixed": "单账号接单优先。关闭单账号接单后才按积分到期日分配。",
+    "noWindow": "请先设置非零的快过期积分窗口。",
+    "booleanRequired": "pool.expiring_first 只能填 true 或 false。",
+    "readbackFailed": "未能确认临期积分设置已保存，请刷新后核对。"
   },
   "singleAccount": {
     "label": "单账号接单",

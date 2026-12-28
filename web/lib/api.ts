@@ -242,12 +242,27 @@ const del = async <T>(url: string): Promise<T> => (await http.delete<T>(url)).da
 
 /* ── 鉴权 ───────────────────────────────────────────── */
 export const authApi = {
-  me: async (signal?: AbortSignal) => (await http.get<Me>('/api/me', {signal})).data,
-  login: (username: string, password: string) =>
-    post<{ok: boolean; username: string; role: string}>('/api/login', {username, password}),
-  logout: () => post<{ok: boolean}>('/api/logout'),
+  // 跨标签页切换或从页面快照恢复后，上一会话的响应不能再主导跳转。
+  sessionChanged: () => { sessionRevision += 1; },
+  me: async (signal?: AbortSignal) => (await http.get<Me>('/api/me', {signal, timeout: 12000})).data,
+  login: async (username: string, password: string) => {
+    const result = await post<{ok: boolean; username: string; role: string}>('/api/login', {username, password});
+    if (result?.ok !== true) throw new Error(t('login.verifyFailed'));
+    return result;
+  },
+  logout: async () => {
+    const result = await post<{ok: boolean}>('/api/logout');
+    if (result?.ok !== true) throw new Error(t('login.unconfirmedLogout'));
+    return result;
+  },
   /** 吊销当前用户的**全部**会话（含本机）——服务端递增会话版本，所有 cookie 立即失效。 */
-  revokeSessions: () => post<{ok: boolean; relogin_required: boolean}>('/api/sessions/revoke'),
+  revokeSessions: async () => {
+    const result = await post<{ok: boolean; relogin_required: boolean}>('/api/sessions/revoke');
+    if (result?.ok !== true || result.relogin_required !== true) {
+      throw new Error(t('login.unconfirmedRevoke'));
+    }
+    return result;
+  },
 };
 
 /* ── 账号 ───────────────────────────────────────────── */
@@ -807,6 +822,7 @@ export type UpstreamWrite = {
    */
   auth_dir?: string;
   local_single_account?: boolean;
+  local_expiring_first?: boolean;
   /** 该分组上游实例的容器名（可选）：「重启该分组」按它 docker restart。 */
   container?: string;
 };

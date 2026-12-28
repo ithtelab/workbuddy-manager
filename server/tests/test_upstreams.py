@@ -210,28 +210,52 @@ class LocalSingleAccountTest(_TempDbMixin, unittest.TestCase):
             self.assertIs(updated['local_single_account'], False)
             self.assertEqual(self._stored(uid), (0, '{}'))
 
+    def test_expiring_first_belongs_to_one_local_directory_and_preserves_pin(self):
+        uid = self._create()
+        self.assertIs(upstreamsvc.get_upstream(uid)['local_expiring_first'], False)
+        self.assertIs(upstreamsvc.default_upstream()['local_expiring_first'], False)
+        for bad in (1, 0, 'false', None):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                upstreamsvc.update_upstream(uid, {'local_expiring_first': bad})
+        for directory in ('', self.default, self.directory / '..' / 'default'):
+            with self.subTest(path=directory), self.assertRaises(ValueError):
+                upstreamsvc.create_upstream('同址', self.BASE, auth_dir=directory, local_expiring_first=True)
+        upstreamsvc.update_upstream(uid, {'local_expiring_first': True})
+        # 旧客户端保存备注或单号开关不能覆盖新设置。单独切换余额优先也不能取消等待。
+        saved = upstreamsvc.update_upstream(uid, {'note': '旧客户端', 'local_single_account': True})
+        self.assertIs(saved['local_expiring_first'], True)
+        self.assertEqual(self._stored(uid), (1, self.STATE))
+        with mock.patch.object(config, 'WB2API_BASE', 'https://other.invalid'):
+            self.assertIs(upstreamsvc.resolve_for_key({'upstream_id': uid})['local_expiring_first'], False)
+        moved = upstreamsvc.update_upstream(uid, {'auth_dir': self.directory / 'other'})
+        self.assertIs(moved['local_expiring_first'], False)
+        self.assertEqual(self._stored(uid), (0, '{}'))
+
     def test_legacy_sqlite_upgrade_is_idempotent(self):
         with closing(sqlite3.connect(':memory:')) as old:
             old.execute('CREATE TABLE upstreams(id INTEGER PRIMARY KEY, name TEXT NOT NULL)')
             old.execute("INSERT INTO upstreams VALUES (5, 'legacy')")
             old.executescript(db.SCHEMA)
             db._migrate(old)
-            sql = 'SELECT name, local_single_account, local_pin_state FROM upstreams WHERE id = 5'
-            self.assertEqual(old.execute(sql).fetchone(), ('legacy', 0, '{}'))
-            old.execute('UPDATE upstreams SET local_single_account = 1, local_pin_state = ?', (self.STATE,))
+            sql = 'SELECT name, local_single_account, local_pin_state, local_expiring_first FROM upstreams WHERE id = 5'
+            self.assertEqual(old.execute(sql).fetchone(), ('legacy', 0, '{}', 0))
+            old.execute('UPDATE upstreams SET local_single_account=1, local_pin_state=?, local_expiring_first=1',
+                        (self.STATE,))
             db._migrate(old)
-            self.assertEqual(old.execute(sql).fetchone(), ('legacy', 1, self.STATE))
+            self.assertEqual(old.execute(sql).fetchone(), ('legacy', 1, self.STATE, 1))
 
     def test_pg_mirror_preserves_new_binding_and_accepts_older_rows(self):
-        self._create()
+        upstreamsvc.update_upstream(self._create(), {'local_expiring_first': True})
         with closing(pgsync._SqliteSource(config.DB_PATH)) as source:
             definitions = source.columns('upstreams')
             ddl = pgsync.pg_ddl('upstreams', definitions)
             self.assertIn('"local_single_account" BIGINT NOT NULL', ddl)
             self.assertIn('"local_pin_state" TEXT NOT NULL', ddl)
+            self.assertIn('"local_expiring_first" BIGINT NOT NULL', ddl)
             for legacy in (False, True):
                 names = [d['name'] for d in definitions
-                         if not legacy or d['name'] not in ('local_single_account', 'local_pin_state')]
+                         if not legacy or d['name'] not in ('local_single_account', 'local_pin_state',
+                                                            'local_expiring_first')]
                 rows = next(source.rows('upstreams', names))
                 pg = mock.MagicMock()
                 cur = pg.cursor.return_value
@@ -241,8 +265,9 @@ class LocalSingleAccountTest(_TempDbMixin, unittest.TestCase):
                 with closing(sqlite3.connect(':memory:')) as local:
                     local.executescript(db.SCHEMA)
                     pgsync.copy_data(pgsync._PgSource(pg), pgsync._SqliteSink(local))
-                    saved = local.execute('SELECT local_single_account, local_pin_state FROM upstreams')
-                    self.assertEqual(saved.fetchone(), (0, '{}') if legacy else (1, self.STATE))
+                    saved = local.execute('SELECT local_single_account, local_pin_state, local_expiring_first '
+                                          'FROM upstreams')
+                    self.assertEqual(saved.fetchone(), (0, '{}', 0) if legacy else (1, self.STATE, 1))
 
 
 # ── 2) 密钥绑定（走真实 HTTP 路由）──────────────────────────
@@ -291,6 +316,29 @@ class UpstreamApiE2ETest(_TempDbMixin, unittest.TestCase):
     def test_create_rejects_bad_url(self) -> None:
         r = self.client.post('/api/upstreams', json={'name': 'X', 'base_url': 'a.example'})
         self.assertEqual(r.status_code, 400, r.text)
+
+    def test_expiring_first_api_roundtrip_strict_boolean_and_scope(self):
+        self.enterContext(mock.patch.object(config, 'WB2API_BASE', 'http://localhost:7863'))
+        self.enterContext(mock.patch.object(config, 'AUTH_DIR', Path(self._tmp.name) / 'default'))
+        body = {'name': 'local', 'base_url': 'http://127.0.0.1:7863',
+                'auth_dir': str(Path(self._tmp.name) / 'group'), 'local_expiring_first': True}
+        created = self.client.post('/api/upstreams', json=body)
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertIs(created.json()['local_expiring_first'], True)
+        url = f"/api/upstreams/{created.json()['id']}"
+        for bad in (None, 'true', 'false', 1, 0):
+            patch = {'local_expiring_first': bad}
+            self.assertEqual(self.client.post('/api/upstreams', json={**body, **patch}).status_code, 422)
+            self.assertEqual(self.client.patch(url, json=patch).status_code, 422)
+        default, group = self.client.get('/api/upstreams').json()['items']
+        self.assertIs(default['local_expiring_first'], False)
+        self.assertIs(group['local_expiring_first'], True)
+        for enabled in (False, True):
+            edited = self.client.patch(url, json={'local_expiring_first': enabled})
+            self.assertIs(edited.json()['local_expiring_first'], enabled)
+        remote = self.client.patch(url, json={'base_url': 'https://other.invalid'})
+        self.assertIs(remote.json()['local_expiring_first'], False)
+        self.assertEqual(self.client.patch(url, json={'local_expiring_first': True}).status_code, 400)
 
     def test_local_mode_api_is_strict_and_runtime_state_is_private(self):
         root = Path(self._tmp.name)

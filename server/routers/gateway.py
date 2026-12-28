@@ -74,6 +74,11 @@ def _model_missing_body(payload: object, text: str) -> dict | None:
     else:
         code, detail = tencent._parse_error_body(text, 503)
         message = ''
+    # 认证、限流等明确的错误码优先于文本中的模型名或历史报错。
+    outer = source.get('code', payload.get('code')) if isinstance(source, dict) else None
+    if any(str(value) in ('401', '403', '429', '6004', 'rate_limit_exceeded', 'invalid_api_key')
+           for value in (code, outer)):
+        return None
     # requestId / 模型名中恰好包含 11102 不代表请求的模型不存在。
     if (str(code) not in ('11102', 'model_not_found')
             and 'service info not found' not in detail.lower()
@@ -148,6 +153,22 @@ def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailu
         headers = _retry_after_header(seconds) or {}
     pool_error = upstreamerrors.pool_error(status, data)
     if pool_error is not None:
+        # 旧网关把模型不存在和限流都归为 model_cooling，只在明确收到 11102
+        # 且没有上游等待时兼容改判。新网关的纯负缓存也会给出 model_missing。
+        reason = pool_error.get('reason')
+        if reason in ('model_missing', 'model_cooling'):
+            source = data['error'] if isinstance(data.get('error'), dict) else data
+            code = str(tencent._error_fields(source)[0])
+            missing = code in ('11102', 'model_not_found')
+            if ((reason == 'model_missing' and (missing or code == 'no_healthy_account'))
+                    or (reason == 'model_cooling' and missing and not headers)):
+                body = {'error': {'type': 'invalid_request_error', 'code': 'model_not_found',
+                                  'message': upstreamerrors.POOL_MESSAGES['model_missing']}}
+                return _UpstreamFailure(404, body, json.dumps(body), {})
+            if reason == 'model_missing':
+                # 内层业务码与外层原因冲突，仍只返回已知摘要。
+                reason = 'model_cooling' if code == '6004' else 'unavailable'
+                pool_error.update(reason=reason, message=upstreamerrors.POOL_MESSAGES[reason])
         # 账号授权失败不是调用方 API Key 无效。各协议只转发固定摘要及可验证的等待秒数。
         body = {'error': pool_error}
         return _UpstreamFailure(status, body, json.dumps(body, ensure_ascii=False), headers)

@@ -195,6 +195,19 @@ async def paused_targets(directory: Path | str | None) -> set[str]:
     scope = scope_of(directory)
     group = _group(directory)
     status = {} if group is None or upstreamsvc.uses_local_group_pool(group) else await _remote_status(group, scope)
+    return _sync_pauses(scope, status)
+
+
+async def batch_status(group: dict) -> dict:
+    """同批检查共享一次网关状态。复用暂停同步的时序校验，出站前仍核对本地最新暂停。"""
+    initialize()
+    scope = scope_of(group['auth_dir'])
+    status = await _remote_status(group, scope)
+    _sync_pauses(scope, status)
+    return status
+
+
+def _sync_pauses(scope: str, status: dict) -> set[str]:
     # Cached deadlines expire during outages too. Old protection_active flags
     # and reason prefixes cannot create permanent automatic stops.
     protected = {r['uid'] for r in db.query('''SELECT DISTINCT uid FROM account_risk_events

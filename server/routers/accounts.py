@@ -260,7 +260,7 @@ async def upload_accounts(
             content = await upload.read(_ACCOUNT_UPLOAD_MAX_BYTES + 1)
             if len(content) > _ACCOUNT_UPLOAD_MAX_BYTES:
                 raise ValueError('文件不能超过 2 MB')
-            raw = load_account_json(content.decode('utf-8-sig'))
+            raw = load_account_json(content.decode('utf-8-sig'), upload=True)
             for entry in _uploaded_entries(raw):
                 try:
                     account = _uploaded_account(entry, name)
@@ -2451,6 +2451,16 @@ def credits_snapshot(include_inactive: bool = Query(False),
     }
 
 
+def _skip_auto_credits(account: dict) -> bool:
+    """页面心跳不测活。模型专属冷却或积分不足不等同于登录失效。"""
+    return bool(
+        account.get('disabled_by_panel') or account.get('manual_disabled') or account.get('disabled')
+        or account.get('is_expired') or account.get('needs_relogin') or account.get('invalid_reason')
+        or account.get('auth_status') in ('token_expired', 'token_revoked', 'session_dead',
+                                          'auth_rejected', 'account_restricted')
+    )
+
+
 @router.post('/accounts/refresh-credits')
 async def refresh_all_credits(
     force: bool = True,
@@ -2502,7 +2512,18 @@ async def refresh_all_credits(
     # 「单号测活报 请求异常: PoolTimeout」正是被这一批批量请求挤出来的：测活借的
     # 是同一个池，它排在队尾。限流后批量任务最多占 CREDITS_CONCURRENCY 个连接，
     # 而交互操作（测活/单号刷新）另走独立车道，谁也不会把谁饿死。
-    accounts, skipped = await _routable_batch(group, accounts)
+    # 只读账号也会定时走这里。一批只取一次状态，避免为每个账号重复拉全池；
+    # 同址分组只使用自己目录的状态，不能把默认组同名账号的暂停带进来。
+    count = len(accounts)
+    if group and not force and not group.get('enabled', True):
+        accounts = []
+    accounts = [a for a in accounts if not a.get('realm_unavailable') and routable_realm(a) is not None]
+    if accounts and group:
+        status = (grouppool.group_pool_status(group) if upstreamsvc.uses_local_group_pool(group)
+                  else await accountrisk.batch_status(group))
+        wb2api.merge_pool_status(accounts, status, base_dir, session_dead=creditsvc.session_dead_uids(base_dir))
+    accounts = [a for a in accounts if not a.get('realm_unavailable')]
+    skipped = count - len(accounts)
     sem = asyncio.Semaphore(config.CREDITS_CONCURRENCY)
 
     async def one(
@@ -2518,6 +2539,12 @@ async def refresh_all_credits(
                 return acc['uid'], False, None, '读取账号文件失败，请检查文件或刷新列表', False, None, [], ''
             auth = _auth_dict(raw, base_dir)
             auth['_credit_file'] = acc['file']
+            auth['_risk_cached'] = True
+            if not force:
+                auth['_auto_credits'] = True
+                auth['_skip_credits'] = _skip_auto_credits(acc)
+            if accountrisk.is_risk_pause(acc):
+                return acc['uid'], False, None, '账号已保护性暂停，请检查账号预警', False, None, [], revision
             if routable_realm(auth) is None or (acc.get('realm') and stored_realm(auth) != acc['realm']):
                 return acc['uid'], False, None, '账号版本不可用或已变更，已跳过', False, None, [], ''
             if not auth['uid'] or str(auth['uid']) != acc['uid']:
@@ -2549,14 +2576,20 @@ async def refresh_all_credits(
         }
         # 企业额度不限量时，查询成功但没有可相加的数值。
         if not ok:
-            if creditsvc.restricted_message(message):
+            if creditsvc.restricted_message(message) or (
+                    not force and revision and revision == acc.get('account_revision')
+                    and acc.get('auth_status') == 'account_restricted'):
                 meta[uid]['auth_status'] = 'account_restricted'
+            if not force and (_skip_auto_credits(acc) or accountrisk.is_risk_pause(acc)):
+                skipped += 1
+                continue
             failed.append(f'{uid[:12]}: {message}')
 
+    total = count - skipped
     return {
-        'total': len(accounts),
+        'total': total,
         'skipped': skipped,
-        'succeeded': len(accounts) - len(failed),
+        'succeeded': total - len(failed),
         'credits': credits_map,
         'meta': meta,
         'failed': failed,

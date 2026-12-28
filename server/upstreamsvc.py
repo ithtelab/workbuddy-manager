@@ -38,7 +38,7 @@ MAX_PATH = 500
 
 # 调度器维护的绑定与等待状态不属于分组配置，常规查询不读取它。
 _GROUP_COLUMNS = ('id, name, base_url, api_key, note, enabled, auth_dir, container, '
-                  'local_single_account, created_at, updated_at')
+                  'local_single_account, local_expiring_first, created_at, updated_at')
 
 
 class UpstreamUnavailable(Exception):
@@ -119,7 +119,9 @@ def _row_to_dict(row) -> dict:
         'is_default': False,
     }
     # 默认实例地址或账号目录也可能在重启时改变，不能只相信历史配置位。
-    group['local_single_account'] = row['local_single_account'] == 1 and uses_local_group_pool(group)
+    local = (row['local_single_account'] == 1 or row['local_expiring_first'] == 1) and uses_local_group_pool(group)
+    group['local_single_account'] = local and row['local_single_account'] == 1
+    group['local_expiring_first'] = local and row['local_expiring_first'] == 1
     return group
 
 
@@ -133,6 +135,7 @@ def default_upstream() -> dict:
         'note': '来自 WB2API_BASE 与上游 config.json（未配置多上游时使用的接入点）',
         'enabled': True,
         'local_single_account': False,
+        'local_expiring_first': False,
         # 默认分组的账号目录即部署时的 WB_AUTH_DIR —— 只读展示，不由界面修改
         # （改了它只会让面板与上游看到两个目录，属于配置漂移而不是功能）。
         'auth_dir': str(config.AUTH_DIR),
@@ -166,30 +169,32 @@ def list_upstreams(*, include_default: bool = True) -> list[dict]:
     return out
 
 
-def _local_single_account(value: object, group: dict) -> int:
+def _local_pool_option(value: object, group: dict, name: str) -> int:
     if type(value) is not bool:
-        raise ValueError('固定接单开关必须是布尔值')
+        raise ValueError(f'{name}开关必须是布尔值')
     if value and not uses_local_group_pool(group):
-        raise ValueError('仅与默认上游地址相同且使用独立账号目录的分组可启用固定接单')
+        raise ValueError(f'仅与默认上游地址相同且使用独立账号目录的分组可启用{name}')
     return int(value)
 
 
 def create_upstream(name: object, base_url: object, api_key: object = '',
                     note: object = '', enabled: object = True,
                     auth_dir: object = '', container: object = '',
-                    local_single_account: object = False) -> dict:
+                    local_single_account: object = False, local_expiring_first: object = False) -> dict:
     nm = _clean(name, MAX_NAME)
     if not nm:
         raise ValueError('上游名称不能为空')
     url = normalize_base_url(base_url)
     directory = normalize_auth_dir(auth_dir)
-    single = _local_single_account(local_single_account, {'base_url': url, 'auth_dir': directory})
+    group = {'base_url': url, 'auth_dir': directory}
+    single = _local_pool_option(local_single_account, group, '固定接单')
+    expiring = _local_pool_option(local_expiring_first, group, '临期积分优先')
     now = int(time.time())
     uid = db.execute(
         'INSERT INTO upstreams(name, base_url, api_key, note, enabled, auth_dir, container, '
-        'local_single_account, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'local_single_account, local_expiring_first, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (nm, url, _clean(api_key, MAX_URL), _clean(note, MAX_NOTE),
-         1 if enabled else 0, directory, normalize_container(container), single,
+         1 if enabled else 0, directory, normalize_container(container), single, expiring,
          now, now),
     )
     row = db.query_one(f'SELECT {_GROUP_COLUMNS} FROM upstreams WHERE id = ?', (uid,))
@@ -235,10 +240,13 @@ def _update_group(current: dict, patch: dict) -> dict | None:
     if 'local_single_account' in patch or changed:
         # 地址/目录变化时，新池必须明确选择是否开启。原池绑定与配置在同一条
         # UPDATE 内一起清理。普通改名、重复保存开关均不打断正在执行的等待。
-        single = _local_single_account(patch.get('local_single_account', False), {**current, **fields})
+        single = _local_pool_option(patch.get('local_single_account', False), {**current, **fields}, '固定接单')
         fields['local_single_account'] = single
         if changed or not single or not current['local_single_account']:
             fields['local_pin_state'] = '{}'
+    if 'local_expiring_first' in patch or changed:
+        fields['local_expiring_first'] = _local_pool_option(
+            patch.get('local_expiring_first', False), {**current, **fields}, '临期积分优先')
     if fields:
         fields['updated_at'] = int(time.time())
         assignments = ', '.join(f'{k} = ?' for k in fields)

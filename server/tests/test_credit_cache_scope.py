@@ -36,9 +36,11 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(mock.patch.object(db, 'set_setting', side_effect=self.settings.__setitem__))
         self.enterContext(mock.patch.object(db, 'add_task_logs', side_effect=self.logs.extend))
         self.enterContext(mock.patch.object(accounts, '_group', side_effect=self.groups.get))
+        self.enterContext(mock.patch.object(accountrisk, 'batch_status', return_value={'connected': False}))
         self.enterContext(mock.patch.object(credits, '_cache', {}))
         self.enterContext(mock.patch.object(credits, '_pending_checks', {}))
         self.enterContext(mock.patch.object(credits, '_restrictions', {}))
+        self.enterContext(mock.patch.object(credits, '_waits', {}))
         self.enterContext(mock.patch.object(accountcache, '_cache', {}))
         self.enterContext(mock.patch.object(wb2api, '_SESSION_DEAD_CACHE', {'at': 0, 'set': set()}))
         self.enterContext(mock.patch.object(balance, '_pool_cache', {}))
@@ -397,12 +399,14 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalidated_call_cannot_cancel_a_newer_query_or_mark_it_as_rejected(self):
         gates = [asyncio.Event(), asyncio.Event()]
+        started = [asyncio.Event(), asyncio.Event()]
         count = 0
 
         async def delayed(auth):
             nonlocal count
             index = count
             count += 1
+            started[index].set()
             await gates[index].wait()
             if index == 0:
                 return False, None, '查询失败 code=401', []
@@ -411,10 +415,10 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
         self.fetch.side_effect = delayed
         credits.note_session_failure('same', self.a)
         stale = asyncio.create_task(accounts.account_credits(self.filename, True, 1))
-        await asyncio.sleep(0)
+        await asyncio.wait_for(started[0].wait(), 2)
         credits.invalidate('same', auth_dir=self.a)
         current = asyncio.create_task(accounts.account_credits(self.filename, True, 1))
-        await asyncio.sleep(0)
+        await asyncio.wait_for(started[1].wait(), 2)
         self.assertEqual(count, 2)
         gates[0].set()
         self.assertFalse((await stale)['ok'])

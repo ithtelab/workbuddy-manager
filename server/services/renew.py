@@ -162,8 +162,8 @@ def _account_payload(raw: dict, base_dir: Path | None = None) -> dict:
 
 _RefreshResult = tuple[bool, str, dict]
 _inflight: dict[tuple[asyncio.AbstractEventLoop, Path], tuple[dict, asyncio.Task[_RefreshResult]]] = {}
-# 进程内使用单调时钟，第三项是本进程写入的 UTC 毫秒截止时间，用来识别跨进程更新。
-_backoff: dict[bytes, tuple[float, int, int]] = {}
+# 单调时钟截止、指数退避步长、写入的 UTC 毫秒截止、是否限流。写盘失败时仍保护本进程。
+_backoff: dict[bytes, tuple[float, int, int, bool]] = {}
 # RT 已被服务端轮换但无法写盘。进程内只记录旧凭证摘要，不缓存可用令牌。
 _unsaved: dict[bytes, None] = {}
 _backoff_lock = threading.Lock()
@@ -268,14 +268,20 @@ async def _refresh_locked(filename: str, base_dir: Path | None, auth: dict) -> _
             return False, '上次换发的凭证未能保存，请检查账号目录并重新登录', {
                 'refresh_unsaved': True, 'refresh_skipped': True,
             }
-        until, step, written = _backoff.get(key, (0.0, 0, 0))
+        until, step, written, throttled = _backoff.get(key, (0.0, 0, 0, False))
     if record and record['until'] != written:
         # 另一进程可能已提交同一个一次性凭据。只恢复同一会话的等待，不跨账号沿用。
         remaining = (record['until'] - time.time() * 1000) / 1000
-        if now + remaining > until or not written:
+        # 外部记录只能延长仍有效的本地等待。写盘失败时留下的 pending 可能更短。
+        if now + remaining > until or not until:
             until, step = now + remaining, record['step']
+            throttled = record['state'] == 'throttle'
     if until > now:
-        wait = math.ceil(until - now)
+        wait = min(86400, math.ceil(until - now))
+        if throttled:
+            return False, f'令牌刷新接口限流，请在 {wait} 秒后再试', {
+                'refresh_throttled': True, 'retry_after': wait, 'refresh_skipped': True,
+            }
         return False, f'续期服务暂时不可用，请在 {wait} 秒后再试', {
             'refresh_wait': wait, 'refresh_skipped': True,
         }
@@ -287,7 +293,7 @@ async def _refresh_locked(filename: str, base_dir: Path | None, auth: dict) -> _
         return False, '无法安全保存续期进度，未发送请求，请检查账号目录权限', {'refresh_skipped': True}
 
     result = await _refresh_attempt(filename, base_dir, auth, key, rotation_key, step, gate)
-    if not result[2].get('refresh_wait'):
+    if not (result[2].get('refresh_wait') or result[2].get('refresh_throttled')):
         # 进程异常退出或任务被取消时保留 pending，避免接手的进程立即重放。
         try:
             if result[2].get('refresh_unsaved'):
@@ -323,14 +329,20 @@ async def _refresh_attempt(filename: str, base_dir: Path | None, auth: dict, key
             key = _backoff_key(filename, base_dir, auth)
             step = 0
         ok, message, fields = False, '续期未返回有效的访问令牌，已暂停重试', {'refresh_transient': True}
-    if not ok and fields.get('refresh_transient'):
+    throttled = fields.get('refresh_throttled') is True
+    if not ok and (throttled or fields.get('refresh_transient')):
         now = _refresh_clock()
-        step = max(60, min(1800, step * 2))
         requested = fields.get('retry_after')
         if type(requested) is not int or not 0 < requested <= 86400:
             requested = 0
-        wait = max(step, requested)
-        kind = 'gateway' if fields.get('auth_signal') in ('auth_rejected', 'auth_gateway_unavailable') else 'wait'
+        if throttled:
+            # 账号预警可能没能同步到网关，或比 Retry-After 更早结束。
+            # 续期锁内另存这次会话的截止时间，限流不参与网络故障的指数退避。
+            kind, step, wait = 'throttle', 0, max(300, requested)
+        else:
+            step = max(60, min(1800, step * 2))
+            wait = max(step, requested)
+            kind = 'gateway' if fields.get('auth_signal') in ('auth_rejected', 'auth_gateway_unavailable') else 'wait'
         try:
             written = gate.write(auth, kind, wait=wait, step=step)
         except (ValueError, OSError):
@@ -339,7 +351,9 @@ async def _refresh_attempt(filename: str, base_dir: Path | None, auth: dict, key
         with _backoff_lock:
             if len(_backoff) >= _BACKOFF_LIMIT and key not in _backoff:
                 _backoff.pop(min(_backoff, key=lambda k: _backoff[k][0]))
-            _backoff[key] = now + wait, step, written
+            _backoff[key] = now + wait, step, written, throttled
+        if throttled:
+            return False, f'{message}（等待 {wait} 秒）', {'refresh_throttled': True, 'retry_after': wait}
         meta = {'refresh_wait': wait}
         if requested:
             meta['retry_after'] = requested

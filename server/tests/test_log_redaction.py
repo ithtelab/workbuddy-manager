@@ -31,7 +31,8 @@ class RequestLogRedactionTest(unittest.TestCase):
 
     def test_gateway_replaces_complete_sensitive_message_but_retains_reason(self) -> None:
         for code in ('token_expired', 'token_revoked', 'auth_rejected', 'session_dead',
-                     'account_restricted', 'account_changed', 'invalid_api_key', '11140', '12153'):
+                     'account_restricted', 'account_changed', 'refresh_busy', 'refresh_unavailable',
+                     'invalid_api_key', '11140', '12153'):
             with self.subTest(code=code):
                 error = json.dumps({'error': {'code': code, 'message': CHALLENGE,
                                               'requestId': SECRET}})
@@ -65,10 +66,11 @@ class RequestLogRedactionTest(unittest.TestCase):
         gateway._record(None, '127.0.0.1', 'test', '', 401, 0, 0, 20, 'ua',
                         f'Bearer\t{SECRET}', False)
         self.assertNotIn(SECRET, self._last()['error'])
-        error = json.dumps({'error': {'code': 'no_healthy_account', 'reason': 'reauth', 'message': CHALLENGE}})
-        db.add_request_log(ts=1, status=503, error=error)
-        self.assertEqual(json.loads(self._last()['error'])['error']['reason'], 'reauth')
-        self.assertNotIn(SECRET, self._last()['error'])
+        for reason in ('reauth', 'model_missing'):
+            error = json.dumps({'error': {'code': 'no_healthy_account', 'reason': reason, 'message': CHALLENGE}})
+            db.add_request_log(ts=1, status=503, error=error)
+            self.assertEqual(json.loads(self._last()['error'])['error']['reason'], reason)
+            self.assertNotIn(SECRET, self._last()['error'])
 
     def test_credential_marker_straddles_capture_chunk(self) -> None:
         self.assertTrue(has_credentials('x' * 8185 + f'Authorization: Basic {SECRET}'))

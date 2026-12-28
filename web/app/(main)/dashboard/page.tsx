@@ -21,7 +21,7 @@ import {
 } from 'recharts';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
-import {collectScopedExpiries} from '@/lib/dashboard-credits';
+import {collectScopedExpiries, upcomingExpiries} from '@/lib/dashboard-credits';
 import {flowSeries, flowAxis, flowTop as niceFlowTop, flowBars as toFlowBars} from '@/lib/credits-flow-chart';
 import {
   getCreditsChartType,
@@ -461,12 +461,25 @@ export default function DashboardPage() {
    * 仍会显示国内版更早的那一笔。名单或元数据变了都要重算——切版本时名单变、
    * 刷新时元数据变，两边都可能单独发生。
    */
-  const scopedExpiries = useMemo(
+  const collectedExpiries = useMemo(
     () => collectScopedExpiries(creditTotals.usableAccounts, creditsMeta),
     [creditTotals, creditsMeta],
   );
+  const [expiryTick, setExpiryTick] = useState(0);
+  const scopedExpiries = useMemo(
+    () => upcomingExpiries(collectedExpiries, Date.now() / 1000),
+    [collectedExpiries, expiryTick],
+  );
   /** 最近一笔：升序后的第一条。按天归并关着时卡片就显示它。 */
   const nextExpiry = scopedExpiries[0] ?? null;
+  // 只在下一笔到期时重算整张卡片，不让倒计时每秒重绘仪表盘的图表。
+  // 最长一天后重新排程，避免很远的日期溢出浏览器的定时器上限。
+  useEffect(() => {
+    if (!nextExpiry) return;
+    const wait = Math.max(0, nextExpiry.at * 1000 - Date.now());
+    const timer = window.setTimeout(() => setExpiryTick(tick => tick + 1), Math.min(wait, 86_400_000));
+    return () => window.clearTimeout(timer);
+  }, [nextExpiry, expiryTick]);
   // 7 天内的到期算紧急（与倒计时胶囊的琥珀/红分档同一条线）。取渲染时刻即可：
   // 阈值是 7 天，而本页每 30 秒重渲染一次，几秒的偏差不影响分档。
   const expiryUrgent = !!nextExpiry && nextExpiry.at - Date.now() / 1000 < 7 * 86400;
@@ -641,7 +654,7 @@ export default function DashboardPage() {
                 <>
                   <span className="inline-flex flex-wrap items-baseline gap-1.5">
                     <span>{creditTotals.known ? fmtNumber(creditTotals.available) : '—'}</span>
-                    <CreditCountdown expiries={expiryShown} />
+                    <CreditCountdown expiries={dailyGroup ? scopedExpiries : expiryShown} />
                   </span>
                   <span className="text-xs font-medium tracking-normal text-muted-foreground">
                     {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtNumber(creditTotals.unavailable) : '—'}

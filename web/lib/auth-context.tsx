@@ -9,17 +9,16 @@ import type {Me, Role} from '@/lib/types';
 // Cookie 在标签页之间共享。这里只发送变更信号，身份必须由各标签页向 /me 确认。
 const AUTH_CHANGED = `${ME_CACHE_KEY}:changed`;
 
-function notifyOtherTabs(): void {
+function notifyOtherTabs(channel: BroadcastChannel | null): void {
   if (typeof window === 'undefined') return;
   try {
-    if (window.BroadcastChannel) {
-      const channel = new window.BroadcastChannel(AUTH_CHANGED);
+    // 只有发送消息的实例不会收到该消息。另开一个频道会让本页在刚登录时清空身份。
+    if (channel) {
       channel.postMessage('changed');
-      channel.close();
       return;
     }
   } catch {
-    // 某些浏览器在隐私模式下不允许创建频道。
+    // 频道不可用时继续尝试 storage 事件。
   }
   try {
     window.localStorage.setItem(AUTH_CHANGED, String(Date.now()));
@@ -29,20 +28,16 @@ function notifyOtherTabs(): void {
   }
 }
 
-/** 缓存登录态，避免每次整页加载都先空一下再填充 */
-function readCachedMe(): Me | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.sessionStorage.getItem(ME_CACHE_KEY);
-    const value = raw ? JSON.parse(raw) : null;
-    if (!value || typeof value.username !== 'string' || !value.username ||
-        (value.role !== 'admin' && value.role !== 'viewer')) return null;
-    return {username: value.username, role: value.role};
-  } catch {
-    return null;
-  }
+// 反代可能用 200 返回登录页、空值或错误对象。它们既不能证明身份，也不能证明已退出。
+function parseIdentity(value: unknown): Me | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const {username, role, ok, error} = value as Record<string, unknown>;
+  if (ok === false || error || typeof username !== 'string' || !username.trim()
+      || (role !== 'admin' && role !== 'viewer')) return;
+  return {username, role};
 }
 
+// 存储仅用于判断下次要不要提示会话已过期。新标签页和整页刷新始终以服务端为准。
 function writeCachedMe(me: Me | null): void {
   if (typeof window === 'undefined') return;
   try {
@@ -58,38 +53,38 @@ interface AuthContextValue {
   /** 仅在服务端确认过身份后使用本地的个人记录，不信任上次缓存的角色。 */
   verifiedUsername: string;
   verifyingIdentity: boolean;
-  loading: boolean;
+  anonymous: boolean;
   isAdmin: boolean;
   role: Role | null;
   refresh: () => Promise<void>;
   login: (username: string, password: string) => Promise<void>;
-  logout: (alreadyRevoked?: boolean) => Promise<void>;
+  logout: (revokeAll?: typeof authApi.revokeSessions) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({children}: {children: ReactNode}) {
-  const [me, setMe] = useState<Me | null>(null);
-  // 有缓存时直接视为已就绪，页面无需为登录校验停留
-  const [loading, setLoading] = useState(true);
+  // undefined 代表还无法确认，null 仅用于面板确认会话失效或主动退出。
+  const [identity, setIdentity] = useState<Me | null>();
+  const me = identity ?? null;
   const hydrated = useRef(false);
-  const [verifiedUsername, setVerifiedUsername] = useState('');
+  const channel = useRef<BroadcastChannel | null>(null);
   const [verifyingIdentity, setVerifyingIdentity] = useState(true);
   const confirmed = useRef<Me | null>(null);
   const checking = useRef<AbortController | null>(null);
+  const changeRevision = useRef(0);
   const [identityRevision, setIdentityRevision] = useState(0);
 
-  const acceptSession = useCallback((next: Me | null, newLogin = false) => {
+  const acceptSession = useCallback((next: Me | null | undefined, newLogin = false) => {
     const previous = confirmed.current;
     if (newLogin || !next || previous?.username !== next.username || previous.role !== next.role) {
       clearGenerationSessions();
       // 换人或降权时丢弃上一用户的组件状态（包括未提交的表单和已加载的列表）。
       if (previous) setIdentityRevision((revision) => revision + 1);
     }
-    confirmed.current = next;
-    setVerifiedUsername(next?.username ?? '');
-    setMe(next);
-    writeCachedMe(next);
+    confirmed.current = next ?? null;
+    setIdentity(next);
+    writeCachedMe(next ?? null);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -98,12 +93,11 @@ export function AuthProvider({children}: {children: ReactNode}) {
     checking.current = controller;
     setVerifyingIdentity(true);
     try {
-      const data = await authApi.me(controller.signal);
-      if (!controller.signal.aborted) acceptSession(data);
+      const data = parseIdentity(await authApi.me(controller.signal));
+      if (data && !controller.signal.aborted) acceptSession(data);
     } catch (e) {
-      // 只有 401（会话真的失效）才清登录态。网络抖动 / 5xx 时保留缓存：
-      // 以前一律 setMe(null) 会在后端瞬时故障时把有效会话用户踢回登录页。
-      const status = (e as {response?: {status?: number}}).response?.status;
+      // 拦截器已将未标记的网关挑战转成普通错误。暂时失败时保留已确认的身份。
+      const status = (e as {response?: {status?: number}})?.response?.status;
       if (status === 401 && !controller.signal.aborted) {
         acceptSession(null);
       }
@@ -111,58 +105,69 @@ export function AuthProvider({children}: {children: ReactNode}) {
       if (checking.current === controller) {
         checking.current = null;
         setVerifyingIdentity(false);
-        setLoading(false);
       }
     }
   }, [acceptSession]);
 
-  const login = useCallback(async (username: string, password: string) => {
-    // 首次加载的 /me 可能晚于登录返回。取消旧校验，也避免它的 401 触发重定向。
-    checking.current?.abort();
+  const cancelCheck = useCallback(() => {
+    const active = checking.current;
     checking.current = null;
-    try {
-      const res = await authApi.login(username, password);
-      acceptSession({username: res.username, role: res.role as Role}, true);
-      notifyOtherTabs();
-    } finally {
-      setVerifyingIdentity(false);
-      setLoading(false);
-    }
-  }, [acceptSession]);
+    active?.abort();
+  }, []);
 
-  const logout = useCallback(async (alreadyRevoked = false) => {
-    checking.current?.abort();
-    checking.current = null;
+  const finishChange = useCallback((revision: number, next: Me | null) => {
+    cancelCheck();
+    notifyOtherTabs(channel.current);
+    if (changeRevision.current !== revision) {
+      // 请求期间发生换人，迟到的响应也可能刚更新共享 Cookie。
+      // 只在这种竞争下重新核实身份，不能直接恢复旧角色或跳回登录页。
+      acceptSession(undefined);
+      void refresh();
+      return false;
+    }
+    acceptSession(next, !!next);
+    return true;
+  }, [acceptSession, cancelCheck, refresh]);
+
+  const login = useCallback(async (username: string, password: string) => {
+    const revision = ++changeRevision.current;
+    cancelCheck();
+    try {
+      const next = parseIdentity(await authApi.login(username, password));
+      if (!next || next.username !== username) throw new Error('请求失败');
+      finishChange(revision, next);
+    } finally {
+      if (!checking.current) setVerifyingIdentity(false);
+    }
+  }, [cancelCheck, finishChange]);
+
+  const logout = useCallback(async (revokeAll?: typeof authApi.revokeSessions) => {
+    const revision = ++changeRevision.current;
+    cancelCheck();
     setVerifyingIdentity(true);
     try {
-      // 吊销全部会话时，服务端已经清除了当前 Cookie，无需重复请求。
-      // 普通退出失败则交给确认框展示错误，保留再次尝试的入口。
-      if (!alreadyRevoked) await authApi.logout();
+      // 两种操作都由服务端清除本机 Cookie。只有确认成功后才清空本地身份。
+      if (revokeAll) await revokeAll();
+      else await authApi.logout();
+      if (finishChange(revision, null) && typeof window !== 'undefined') {
+        window.location.href = `${BASE_PATH}/login`;
+      }
     } finally {
-      setVerifyingIdentity(false);
+      if (!checking.current) setVerifyingIdentity(false);
     }
-    acceptSession(null);
-    notifyOtherTabs();
-    // 裸跳转不走 next/router，basePath 不会自动生效，必须显式拼上
-    if (typeof window !== 'undefined') window.location.href = `${BASE_PATH}/login`;
-  }, [acceptSession]);
+  }, [cancelCheck, finishChange]);
 
   useEffect(() => {
     if (hydrated.current) return;
     hydrated.current = true;
-    // 先用缓存立即还原界面，再后台校验一次
-    const cached = readCachedMe();
-    if (cached) {
-      setMe(cached);
-      setLoading(false);
-    }
-    refresh();
+    void refresh();
   }, [refresh]);
 
   useEffect(() => {
     const changed = () => {
-      setLoading(true);
-      acceptSession(null);
+      changeRevision.current += 1;
+      authApi.sessionChanged();
+      acceptSession(undefined);
       void refresh();
     };
     const onStorage = (e: StorageEvent) => {
@@ -171,11 +176,10 @@ export function AuthProvider({children}: {children: ReactNode}) {
     const onPageShow = (e: PageTransitionEvent) => {
       if (e.persisted) changed();
     };
-    let channel: BroadcastChannel | undefined;
     try {
       if (window.BroadcastChannel) {
-        channel = new window.BroadcastChannel(AUTH_CHANGED);
-        channel.onmessage = changed;
+        channel.current = new window.BroadcastChannel(AUTH_CHANGED);
+        channel.current.onmessage = changed;
       }
     } catch {
       // 同时保留 storage 事件作为兼容路径。
@@ -183,7 +187,8 @@ export function AuthProvider({children}: {children: ReactNode}) {
     window.addEventListener('storage', onStorage);
     window.addEventListener('pageshow', onPageShow);
     return () => {
-      channel?.close();
+      channel.current?.close();
+      channel.current = null;
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('pageshow', onPageShow);
     };
@@ -193,7 +198,7 @@ export function AuthProvider({children}: {children: ReactNode}) {
     <AuthContext.Provider
       key={identityRevision}
       value={{
-        me, verifiedUsername, verifyingIdentity, loading,
+        me, verifiedUsername: me?.username ?? '', verifyingIdentity, anonymous: identity === null,
         isAdmin: me?.role === 'admin', role: me?.role ?? null, refresh, login, logout,
       }}
     >

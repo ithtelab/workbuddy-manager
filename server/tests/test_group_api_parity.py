@@ -117,6 +117,7 @@ class GroupRequestTests(SingleGroupFixture, unittest.IsolatedAsyncioTestCase):
 
 class ProtocolChoiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_conversion_errors_return_400_without_network_or_search(self):
+        self.enterContext(mock.patch.object(gateway.tap_svc, 'enabled', return_value=False))
         self.enterContext(mock.patch.object(gateway, '_map_model', return_value=None))
         self.enterContext(mock.patch.object(gateway, '_record'))
         for router in (gateway, anthropic):

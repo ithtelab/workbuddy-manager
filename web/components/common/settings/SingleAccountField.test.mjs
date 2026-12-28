@@ -115,6 +115,29 @@ async function mount(t, pool = {}, admin = true, status = connected, config = {}
   return {api, control, text, click, save, advanced, refresh, button};
 }
 
+test('credit expiry priority is opt-in, preserves other settings and checks JSON edits', async t => {
+  const {api, click, save, advanced, control} = await mount(t, {expiring_soon: '0'});
+  const priority = document.querySelector('[aria-label="临期积分优先"]');
+  assert.equal(priority.checked, false);
+  await click(priority);
+  const hint = () => document.getElementById(priority.getAttribute('aria-describedby'))?.textContent;
+  assert.equal(hint(), 'creditPriority.noWindow');
+  await click(control());
+  assert.equal(hint(), 'creditPriority.fixed');
+  await click(control());
+  await save();
+  assert.deepEqual(api.writes, [{pool: {expiring_first: true}, expected_expiring_first: false}]);
+  assert.equal(api.reads, 0);
+  const {write} = await advanced();
+  await write({expiring_first: 'false'});
+  assert.equal(api.writes.length, 1);
+  assert.deepEqual(api.events.at(-1), ['err', 'creditPriority.booleanRequired']);
+  await write({expiring_first: false});
+  assert.deepEqual(api.writes[1], {pool: {expiring_first: false}, expected_expiring_first: true});
+  assert.equal(priority.checked, false);
+  assert.equal(hint(), undefined);
+});
+
 test('default off, drafts do not poll, structured save sends only changed fields, JSON can disable', async t => {
   const {api, control, click, save, advanced, text, refresh} = await mount(t, {credit_floor: 100});
   assert.equal(control().checked, false);

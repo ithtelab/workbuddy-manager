@@ -602,6 +602,8 @@ export interface UpstreamEndpoint {
   local_group_pool?: boolean;
   /** 仅适用于本地独立分组。默认组由配套上游配置。 */
   local_single_account?: boolean;
+  /** 仅在本地分组中使用新鲜的余额明细，为未绑定的会话优先分配临期积分。 */
+  local_expiring_first?: boolean;
   /**
    * 该分组上游实例的容器名（可选）：面板「重启该分组」按它 docker restart。
    * 空串 = 不能从面板重启（账号文件的增删改由上游热加载自动收录）。

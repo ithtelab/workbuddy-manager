@@ -513,6 +513,7 @@ CREATE TABLE IF NOT EXISTS upstreams (
   -- 仅同址独立目录分组使用。运行状态只由调度器维护，不随分组配置对外返回。
   local_single_account INTEGER NOT NULL DEFAULT 0,
   local_pin_state TEXT NOT NULL DEFAULT '{}',
+  local_expiring_first INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -943,6 +944,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('upstreams', 'container', "TEXT NOT NULL DEFAULT ''"),
     ('upstreams', 'local_single_account', 'INTEGER NOT NULL DEFAULT 0'),
     ('upstreams', 'local_pin_state', "TEXT NOT NULL DEFAULT '{}'"),
+    ('upstreams', 'local_expiring_first', 'INTEGER NOT NULL DEFAULT 0'),
     # 积分额度与已用量（issue #27）。存量密钥为 0/0 = **不限积分**，行为不变。
     #
     # 为什么要在 token 之外单独记一笔：两者**不成比例** —— 同样 1M token，

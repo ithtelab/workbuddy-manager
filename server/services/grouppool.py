@@ -31,8 +31,10 @@ import re
 import threading
 import time
 import uuid
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -135,8 +137,8 @@ class _AccountRuntime:
 _lock = threading.RLock()
 # group_key -> {uid: _AccountRuntime}
 _runtime_by_group: dict[str, dict[str, _AccountRuntime]] = {}
-# group_key -> {sticky_key: (uid, last_active_ts)}
-_sticky_by_group: dict[str, dict[str, tuple[str, float]]] = {}
+# group_key -> {(realm, sticky_key): (uid, last_active_ts)}
+_sticky_by_group: dict[str, dict[tuple[str, str], tuple[str, float]]] = {}
 
 
 def reset_state() -> None:
@@ -532,6 +534,60 @@ def _extract_sticky_key(body: dict) -> str:
     return ''
 
 
+def _expiry_rank(account: dict, now: float) -> tuple[int, Decimal] | None:
+    """仅用本组当前会话的短期账单。升序比较东八区到期日，再比较当日可用额的负数。"""
+    try:
+        reserve = validate_credit_reserve(account.get('credit_reserve', 0))
+        cached = creditsvc.cached_expiring_credits(account)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not cached:
+        return None
+    balance, batches = cached
+    if balance <= reserve:
+        return None
+
+    first_day = None
+    total = Decimal(0)
+    for batch in batches:
+        at, amount = batch.get('at'), batch.get('amount')
+        if (type(at) is not int or not now < at <= now + 7 * 86400
+                or type(amount) not in (int, float) or not 0 < amount <= balance):
+            continue
+        day = (at + 8 * 3600) // 86400
+        if first_day is None or day < first_day:
+            first_day, total = day, Decimal(0)
+        if first_day == day:
+            total += Decimal(str(amount))
+    if first_day is None:
+        return None
+    # 排名不授予消费权限，发送前仍须通过 SpendGuard 的实时保留检查。
+    return first_day, -min(total, Decimal(str(balance)) - reserve)
+
+
+def _expiry_ranks(gkey: str, accounts: list[dict], realm: str,
+                  binding: tuple[str, str] | None) -> dict[str, tuple[int, Decimal]]:
+    """在池锁外取缓存，避免与账单锁交叉。已有粘性和重复 UID 不参与临期首选。"""
+    now = time.time()
+    if binding:
+        with _lock:
+            hit = _sticky_by_group.get(gkey, {}).get(binding)
+        if hit and now - hit[1] <= _STICKY_TTL_SECONDS:
+            return {}
+    counts = Counter(a['uid'] for a in accounts if a['realm'] == realm)
+    if len(counts) < 2:
+        return {}
+    ranks = {}
+    for acct in accounts:
+        uid = acct['uid']
+        if acct['realm'] != realm or counts[uid] != 1 or acct.get('credit_reserve_conflict'):
+            continue
+        rank = _expiry_rank(acct, now)
+        if rank is not None:
+            ranks[uid] = rank
+    return ranks
+
+
 def _select_next_account(
     gkey: str,
     accounts: list[dict],
@@ -540,8 +596,12 @@ def _select_next_account(
     bare_model: str,
     tried: set[str],
     sticky_key: str = '',
+    expiring_first: bool = False,
 ) -> dict | None:
-    """在分组账号集合内选出下一个候选账号（版本过滤 → 健康检查 → 粘性 / 平滑加权轮询）。"""
+    """版本与健康检查 → 已有会话 → 首次分配可选临期优先 → 平滑加权轮询。"""
+    # 两个版本可使用同一个 conversation_id，各自的绑定互不覆盖。
+    binding = (target_realm, sticky_key) if sticky_key else None
+    ranks = _expiry_ranks(gkey, accounts, target_realm, binding) if expiring_first and not tried else None
     now = time.time()
     by_uid: dict[str, dict] = {}
     live: list[dict] = []
@@ -567,14 +627,19 @@ def _select_next_account(
         if not live:
             return None
 
-        if sticky_key:
+        if binding:
             sticky_map = _sticky_by_group.setdefault(gkey, {})
-            hit = sticky_map.get(sticky_key)
+            hit = sticky_map.get(binding)
             if hit is not None:
                 bound_uid, last_ts = hit
                 if now - last_ts <= _STICKY_TTL_SECONDS and bound_uid in by_uid:
-                    sticky_map[sticky_key] = (bound_uid, now)
+                    sticky_map[binding] = (bound_uid, now)
                     return by_uid[bound_uid]
+
+        if ranks:
+            best = min((ranks[a['uid']] for a in live if a['uid'] in ranks), default=None)
+            if best is not None:
+                live = [a for a in live if ranks.get(a['uid']) == best]
 
         # 标准平滑加权轮询（Smooth Weighted Round-Robin）
         total_weight = sum(float(c['pick_weight']) for c in live)
@@ -588,9 +653,9 @@ def _select_next_account(
                 best_acct = acct
         _runtime_for(gkey, best_acct['uid']).swrr_current -= total_weight
 
-        if sticky_key:
+        if binding:
             sticky_map = _sticky_by_group.setdefault(gkey, {})
-            sticky_map[sticky_key] = (best_acct['uid'], now)
+            sticky_map[binding] = (best_acct['uid'], now)
             if len(sticky_map) > _MAX_STICKY_PER_GROUP:
                 expired_keys = [k for k, (_, ts) in sticky_map.items() if now - ts > _STICKY_TTL_SECONDS]
                 for k in expired_keys:
@@ -1447,6 +1512,9 @@ class GroupPoolClient:
 
     def __init__(self, upstream: dict, timeout: float = 120, *, connect: float = 5) -> None:
         self.upstream = upstream
+        # 固定接单始终沿用原来的初选与交接，不因积分消耗而换绑。
+        self._expiring_first = (upstream.get('local_expiring_first') is True
+                                and upstream.get('local_single_account') is not True)
         self.timeout = timeout
         self.connect = connect
 
@@ -1576,6 +1644,7 @@ class GroupPoolClient:
                 bare_model=bare_model,
                 tried=tried,
                 sticky_key=sticky_key,
+                expiring_first=self._expiring_first,
             )
             if acct is None:
                 break
@@ -2037,6 +2106,7 @@ class GroupPoolClient:
             for r_candidate in realms:
                 acct = _select_next_account(
                     gkey, accounts, target_realm=r_candidate, bare_model='', tried=tried,
+                    expiring_first=self._expiring_first,
                 )
                 if acct is not None:
                     break

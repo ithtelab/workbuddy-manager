@@ -73,6 +73,25 @@ async function mount(t) {
   return api;
 }
 
+test('local expiry preference survives single-account mode and cannot leak into a remote group', async t => {
+  const api = await mount(t);
+  await api.render({...local, local_expiring_first: true});
+  const toggle = () => document.querySelector('[id$="-expiring"]');
+  const hint = () => document.getElementById(toggle().getAttribute('aria-describedby')).textContent;
+  assert.equal(toggle().getAttribute('aria-checked'), 'true');
+  assert.equal(hint(), 'creditPriority.fixed');
+  await act(async () => api.single().click());
+  assert.equal(hint(), 'creditPriority.groupScope');
+  assert.equal((await api.submit()).payload.local_expiring_first, true);
+  await act(async () => toggle().click());
+  api.readback = {local_expiring_first: true};
+  assert.equal((await api.submit()).payload.local_expiring_first, false);
+  assert.deepEqual(api.notices.at(-1), ['warn', 'creditPriority.readbackFailed']);
+  await api.input('base_url', 'https://other.invalid/v1');
+  assert.equal(toggle(), null);
+  assert.equal('local_expiring_first' in (await api.submit()).payload, false);
+});
+
 test('simple create defaults off, describes the handover and sends the opted-in group setting only', async t => {
   const api = await mount(t);
   await api.render(null, true);

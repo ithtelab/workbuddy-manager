@@ -5,7 +5,7 @@ import json
 import re
 from urllib.parse import unquote
 
-from .services.upstreamerrors import AUTH_MESSAGES, POOL_MESSAGES
+from .services.upstreamerrors import GATEWAY_MESSAGES, POOL_MESSAGES
 
 _CONTROLS = re.compile(r'[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]')
 _ASCII_ESCAPE = re.compile(r'\\(?:u00|x)([0-9a-fA-F]{2})')
@@ -22,8 +22,8 @@ _CREDENTIAL = re.compile(
     r'|://[^\s/?#]*@|://[^\s/:?#\[]+:[^0-9\s/]'
 )
 _LOG_CODES = frozenset({
-    *AUTH_MESSAGES,
-    'invalid_api_key', 'invalid_token', 'invalid_grant', 'no_healthy_account', 'account_changed',
+    *GATEWAY_MESSAGES,
+    'invalid_api_key', 'invalid_token', 'invalid_grant', 'no_healthy_account',
     'upstream_unavailable', 'credit_reserve', 'model_not_found', 'rate_limit_exceeded',
     '6004', '11101', '11102', '11133', '11140', '11148', '12153', '14018',
 })

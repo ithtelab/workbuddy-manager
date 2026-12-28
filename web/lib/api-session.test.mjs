@@ -20,7 +20,7 @@ function setup(path = '/panel/accounts') {
   api.http.defaults.adapter = config => new Promise((resolve, reject) => {
     calls.push({
       url: config.url,
-      ok: () => resolve({status: 200, data: {ok: true}, headers: {}, config}),
+      ok: (data = {ok: true}) => resolve({status: 200, data, headers: {}, config}),
       fail(status, data, headers = {}) {
         const response = {status, data, headers: new AxiosHeaders(headers), config};
         reject(new AxiosError('failed', 'ERR_BAD_REQUEST', config, null, response));
@@ -31,6 +31,25 @@ function setup(path = '/panel/accounts') {
 }
 
 const marker = {'X-WorkBuddy-Session': 'invalid'};
+
+test('a gateway returning HTTP 200 cannot confirm login or revocation', async () => {
+  const {api, calls, cache, location} = setup();
+  for (const body of ['<html>login</html>', null, {ok: false}, {username: 'user', role: 'viewer'}]) {
+    const login = api.authApi.login('user', 'test');
+    calls.at(-1).ok(body);
+    await assert.rejects(login, /login.verifyFailed/);
+  }
+  for (const body of [null, '<html>login</html>', {ok: false}, {ok: true}, {ok: true, relogin_required: false}]) {
+    const revoke = api.authApi.revokeSessions();
+    calls.at(-1).ok(body);
+    await assert.rejects(revoke, /login.unconfirmedRevoke/);
+  }
+  assert.equal(cache.size, 1);
+  assert.equal(location.href, location.pathname);
+  const valid = api.authApi.revokeSessions();
+  calls.at(-1).ok({ok: true, relogin_required: true});
+  await valid;
+});
 
 test('upstream and login errors leave the panel session intact and trigger no extra requests', async () => {
   const {api, calls, cache, location} = setup();
@@ -97,4 +116,19 @@ test('an expired response from an earlier login cannot clear a freshly confirmed
     assert.equal(cache.size, 0);
     assert.equal(location.href, '/panel/login?expired=1');
   }
+});
+
+test('tab changes invalidate old 401s before the next check, and a gateway page cannot confirm logout', async () => {
+  const {api, calls, cache, location} = setup();
+  const stale = api.http.get('/api/accounts');
+  api.authApi.sessionChanged();
+  calls[0].fail(401, {}, marker);
+  await assert.rejects(stale);
+  assert.equal(location.href, location.pathname);
+  assert.equal(cache.size, 1);
+  const logout = api.authApi.logout();
+  calls[1].ok('<html>gateway challenge</html>');
+  await assert.rejects(logout, /login.unconfirmedLogout/);
+  assert.equal(location.href, location.pathname);
+  assert.equal(cache.size, 1);
 });

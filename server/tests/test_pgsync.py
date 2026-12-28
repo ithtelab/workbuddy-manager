@@ -651,7 +651,7 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
         state = json.dumps({'cn': {'owner': 'a' * 64, 'file': 'b' * 64, 'epoch': 'c' * 32,
                                    'until': 4102444800, 'reason': '429 rate limit'}})
         self.db.execute('INSERT INTO upstreams(name, base_url, auth_dir, local_single_account, '
-                        'local_pin_state, created_at, updated_at) VALUES(?, ?, ?, 1, ?, 1, 1)',
+                        'local_pin_state, local_expiring_first, created_at, updated_at) VALUES(?, ?, ?, 1, ?, 1, 1, 1)',
                         ('pg-pin', config.WB2API_BASE, str(config.DATA_DIR / 'pin'), state))
         self.db.execute('INSERT INTO settings(key, value) VALUES(?, ?)',
                         ('model_map', '{"pg": "x"}'))
@@ -674,9 +674,10 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
                                 ('pg-roundtrip',))
         self.assertIsNotNone(row, '数据表应随恢复回来')
         self.assertEqual(row['note'], 'before')
-        row = self.db.query_one("SELECT local_single_account, local_pin_state FROM upstreams WHERE name = 'pg-pin'")
+        row = self.db.query_one("SELECT local_single_account, local_pin_state, local_expiring_first "
+                                "FROM upstreams WHERE name = 'pg-pin'")
         self.assertIsNotNone(row)
-        self.assertEqual(tuple(row), (1, state))
+        self.assertEqual(tuple(row), (1, state, 1))
         row = self.db.query_one("SELECT value FROM settings WHERE key = 'model_map'")
         self.assertIsNotNone(row, '白名单里的业务配置应随恢复回来')
         self.assertEqual(json.loads(row['value']), {'pg': 'x'})
@@ -689,7 +690,7 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
 if __name__ == '__main__':
     unittest.main()
 
-class AutoExportBackoffTest(unittest.TestCase):
+class AutoExportBackoffTest(_Case):
     """自动导出失败后的退避（issue #457 的第二个遗留）。
 
     事故形态：`tap_turns` 一次导出吃 500MB 被内核 OOM kill。进程直接消失，
@@ -701,11 +702,7 @@ class AutoExportBackoffTest(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        db.connect()
-        db.set_setting(pgsync.LAST_ATTEMPT_KEY, 0)
-        db.set_setting(pgsync.FAIL_COUNT_KEY, 0)
-
-    def tearDown(self) -> None:
+        super().setUp()
         db.set_setting(pgsync.LAST_ATTEMPT_KEY, 0)
         db.set_setting(pgsync.FAIL_COUNT_KEY, 0)
 

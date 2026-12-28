@@ -141,6 +141,7 @@ export function UpstreamFormDialog({
   const id = useId();
   const [form, setForm] = useState<FormState>(emptyForm);
   const [single, setSingle] = useState(false);
+  const [expiring, setExpiring] = useState(false);
   const [busy, setBusy] = useState(false);
   /** 账号目录是否被手动改过：没改过时跟随名称刷新建议路径 */
   const [dirTouched, setDirTouched] = useState(false);
@@ -153,6 +154,7 @@ export function UpstreamFormDialog({
   useEffect(() => {
     if (!open) return;
     setSingle(editing?.local_group_pool === true && editing.local_single_account === true);
+    setExpiring(editing?.local_group_pool === true && editing.local_expiring_first === true);
     if (editing) {
       setForm({
         name: editing.name,
@@ -186,7 +188,7 @@ export function UpstreamFormDialog({
     }
     const payload = {
       ...form, base_url: baseUrl,
-      ...(local ? {local_single_account: single} : {}),
+      ...(local ? {local_single_account: single, local_expiring_first: expiring} : {}),
     };
     setBusy(true);
     try {
@@ -196,6 +198,8 @@ export function UpstreamFormDialog({
       if (local && saved.local_single_account !== single) {
         // 新建可能已落盘，回到列表核对，不保留可重复提交的弹窗。
         notify.warn(t('singleAccount.readbackFailed'));
+      } else if (local && saved.local_expiring_first !== expiring) {
+        notify.warn(t('creditPriority.readbackFailed'));
       } else {
         notify.ok(editing ? t('upstreams.updated') : t('upstreams.created'));
       }
@@ -334,6 +338,20 @@ export function UpstreamFormDialog({
                   <p>{t('singleAccount.groupScope')}</p>
                   {single && <p>{t('singleAccount.groupRecovery')}</p>}
                 </div>
+                <div className="flex items-center justify-between gap-3 pt-3">
+                  <Label htmlFor={id + '-expiring'} className="text-sm">{t('creditPriority.label')}</Label>
+                  <Switch
+                    id={id + '-expiring'}
+                    aria-label={t('creditPriority.label')}
+                    aria-describedby={id + '-expiring-hint'}
+                    checked={expiring}
+                    disabled={busy}
+                    onCheckedChange={setExpiring}
+                  />
+                </div>
+                <p id={id + '-expiring-hint'} className="text-muted-foreground text-xs leading-5">
+                  {t(single ? 'creditPriority.fixed' : 'creditPriority.groupScope')}
+                </p>
               </div>
             )}
           </div>
