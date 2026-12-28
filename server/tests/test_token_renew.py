@@ -358,7 +358,28 @@ class RenewOnceTest(unittest.TestCase):
         self.assertEqual(stats['checked'], 1, '把不该刷的账号也刷了')
         self.assertEqual(len(calls), 1)
         self.assertEqual(stats['renewed'], 1)
-        _clear.assert_called_once_with('soon0001')
+        _clear.assert_called_once_with('soon0001', None)
+
+    def test_renews_legacy_flat_file_in_place(self) -> None:
+        path = self.dir / 'workbuddy-flat.json'
+        path.write_text(json.dumps({
+            'uid': 'legacy', 'accessToken': 'old', 'refreshToken': 'rt',
+            'expiresAt': int(time.time()) + 900, 'realm': 'cn', 'weight': 3,
+        }), encoding='utf-8')
+        stats, calls, clear = self._run(_Resp(200, {'accessToken': 'new', 'refreshToken': 'new-rt'}))
+        self.assertEqual((stats['renewed'], len(calls)), (1, 1))
+        clear.assert_called_once_with('legacy', None)
+        saved = json.loads(path.read_text(encoding='utf-8'))
+        self.assertEqual((saved['accessToken'], saved['refreshToken'], saved['weight']), ('new', 'new-rt', 3))
+        self.assertNotIn('auth', saved)
+
+    def test_renewal_events_and_plan_results_do_not_count_as_credits(self) -> None:
+        logs = []
+        with mock.patch.object(renew.db, 'add_task_logs', side_effect=logs.extend):
+            renew._record({'uid': 'u'}, True, '成功')
+            renew._record_plan({'renewed': 2, 'failed': 0})
+            renew._record_plan({'renewed': 1, 'failed': 1})
+        self.assertEqual([(e['level'], e['credits']) for e in logs], [('ok', 0), ('ok', 0), ('warn', 0)])
 
     def test_disabled_by_panel_skipped(self) -> None:
         """改名停用的账号已退出账号池，用户明确不用它 —— 不刷。"""
@@ -399,7 +420,7 @@ class RenewOnceTest(unittest.TestCase):
         self._write('good0001', expires_in=3600)
         _stats, _calls, clear = self._run(_Resp(200, {
             'accessToken': 'new-at', 'refreshToken': 'rt-2', 'expiresIn': 5184000}))
-        clear.assert_called_once_with('good0001')
+        clear.assert_called_once_with('good0001', None)
         raw = json.loads((self.dir / 'workbuddy-good0001.json').read_text(encoding='utf-8'))
         self.assertEqual(raw['auth']['accessToken'], 'new-at')
         self.assertEqual(raw['auth']['refreshToken'], 'rt-2')

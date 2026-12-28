@@ -50,13 +50,13 @@ with sync_playwright() as pw:
     page.goto(BASE+'/dashboard',wait_until='networkidle')
     card = page.get_by_text('可用积分',exact=True).locator('../..')
     card.wait_for()
-    # 冷却账号的 10 分计入可用（#381）；封禁 96066 + 会话失效 20 仍不可用。
+    # 冷却中的 10 分仍可计入。认证失败后，旧余额既不能作可用积分，也不能作已知余额。
     assert '110' in card.inner_text(),card.inner_text()
-    assert '不可用积分: 96,086' in card.inner_text(),card.inner_text()
+    assert '不可用积分: 96,066' in card.inner_text(),card.inner_text()
     snapshot = page.get_by_text('正常账号',exact=True).locator('../..')
     assert '未知' in snapshot.inner_text() and '已过期' not in snapshot.inner_text(), snapshot.inner_text()
     page.get_by_text('● 账号被封禁 1',exact=True).wait_for()
-    page.get_by_text('● 已禁用 1',exact=True).wait_for()
+    page.get_by_text('● 需重登 1',exact=True).wait_for()
     page.screenshot(path=str(ROOT/'dashboard-desktop.png'))
     page.set_viewport_size({'width':390,'height':844})
     assert card.bounding_box()['width'] < 390
@@ -65,7 +65,7 @@ with sync_playwright() as pw:
     # 独立刷新可能让余额请求比账号状态晚到。认证失效后不得重新计入旧余额。
     accounts[1]['needs_relogin'] = True
     page.reload(wait_until='networkidle')
-    assert '不可用积分: 20' in card.inner_text() and '96,0' not in card.inner_text(),card.inner_text()
+    assert '不可用积分: 0' in card.inner_text() and '96,0' not in card.inner_text(),card.inner_text()
     page.set_viewport_size({'width':1440,'height':1000})
     page.goto(BASE+'/accounts',wait_until='networkidle')
     row = page.locator('tbody tr').filter(has_text='封禁账号')
@@ -98,5 +98,5 @@ with sync_playwright() as pw:
     assert '封禁账号' not in dialog.inner_text()
     page.screenshot(path=str(ROOT/'relogin-queue.png'))
     assert not errors,errors
-    print('PASS: available=110, unavailable=96086 then 20, unknown expiry, desktop/mobile ban badge, appeal hint, session-only relogin queue, reload and rate-limit warnings; no browser errors')
+    print('PASS available=110, unavailable=96066 then 0, unknown expiry, desktop/mobile ban badge, appeal hint, session-only relogin queue, reload and rate-limit warnings, no browser errors')
     browser.close()

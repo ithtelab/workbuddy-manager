@@ -290,6 +290,8 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.calls, [])
         self.assertEqual((await self._chat()).status_code, 200)
         self._write(reserve=0)
+        # 恢复原副本后测试同归属、无保留值的兼容路径。不能留下同名停用标记。
+        duplicate['_spend_path'].rename(path)
         self._write(filename='workbuddy-copy.json', reserve=0)
         self.assertEqual((await self._chat()).status_code, 200)
 

@@ -67,7 +67,7 @@ class CoordinatedRefreshTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(group)
             self.refresh.assert_awaited_once()
             write.assert_called_once()
-        self.clear.assert_called_once_with('sample')
+        self.clear.assert_called_once_with('sample', self.directory)
         self.assertEqual(account['access_token'], 'new-at')
         saved = json.loads(self.path.read_text(encoding='utf-8'))
         self.assertEqual(saved['auth']['refreshToken'], 'new-rt')
@@ -149,12 +149,12 @@ class CoordinatedRefreshTest(unittest.IsolatedAsyncioTestCase):
         a, b = await asyncio.gather(self.manual(), self.manual())
         self.assertFalse(a['ok'] or b['ok'])
         self.refresh.assert_awaited_once()
-        self.note.assert_called_once_with('sample')
+        self.note.assert_called_once_with('sample', self.directory)
         self.clear.assert_not_called()
         self.reply = True, '刷新成功', {'access_token': 'restored-at'}
         self.assertTrue((await self.manual())['ok'])
         self.assertEqual(self.refresh.await_count, 2)
-        self.clear.assert_called_once_with('sample')
+        self.clear.assert_called_once_with('sample', self.directory)
 
     async def test_risk_notification_failure_does_not_discard_rotated_credentials(self):
         self.finish.set()

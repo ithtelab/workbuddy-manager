@@ -19,7 +19,9 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .. import config, db, iputil, keysvc, upstreamsvc
+from .. import config, db, iputil, keysvc, logsafe, upstreamsvc
+from ..services import upstreamerrors
+from ..services.streamdecode import decoder as _sse_decoder
 from ..services import grouppool, imagebudget, modelcatalog, modelmap, spendguard, tap as tap_svc, tencent, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
@@ -46,43 +48,8 @@ def _shielded_cleanup() -> anyio.CancelScope:
     return anyio.CancelScope(shield=True)
 
 
-# 上游 6004 的重置文案：「将在 2026-10-29 16:21:07 UTC+8 重置」。时区后缀必须
-# 一起匹配：面板进程可能跑在 UTC 或别的时区，只按本地时间算会差出整小时级
-# （最坏被 86400 上限截成 1 天，等于让客户端白等一天）。
-_RETRY_AT_RE = re.compile(
-    r'将在\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})'
-    r'(?:\s*UTC\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?')
-
-
 def _retry_after_seconds(text: str | None) -> int | None:
-    """把上游 429 文案里的「将在 YYYY-MM-DD HH:MM:SS [UTC±N] 重置」换成秒数。
-
-    上游 6004 的正文自带重置墙钟，客户端却只能从中文里自己抠——退回给它们一个
-    标准头，重试节奏由协议决定，不靠猜。**时区以文案里的 `UTC±N` 为准**（缺省
-    才按面板本地时间），否则面板跑在 UTC 时算出的间隔会整体差 8 小时。
-    """
-    if not text:
-        return None
-    match = _RETRY_AT_RE.search(text)
-    if not match:
-        return None
-    try:
-        import datetime as _dt
-        y, mo, d, h, mi, sec = (int(g) for g in match.groups()[:6])
-        sign, hours, minutes = match.group(7), match.group(8), match.group(9)
-        tz = None
-        if sign:
-            offset = _dt.timedelta(hours=int(hours), minutes=int(minutes or 0))
-            tz = _dt.timezone(-offset if sign == '-' else offset)
-        when = _dt.datetime(y, mo, d, h, mi, sec, tzinfo=tz)
-        now = _dt.datetime.now(tz) if tz is not None else _dt.datetime.now()
-    except (TypeError, ValueError):
-        return None
-    delta = (when - now).total_seconds()
-    if delta <= 1:
-        return None
-    return int(min(delta, 86400))
-
+    return upstreamerrors.clock_wait(text)
 
 def _retry_after_header(seconds: int | None) -> dict[str, str] | None:
     if not seconds or seconds <= 0:
@@ -131,6 +98,14 @@ def _reserve_error_body() -> dict:
     return {'error': {'type': 'api_error', 'code': spendguard.CODE, 'message': spendguard.MESSAGE}}
 
 
+def _redacted_failure(text: str) -> dict:
+    """上游把凭证误拼进错误体时，最多保留已知的业务码。"""
+    safe = logsafe.redacted_message(text)
+    if safe.startswith('{'):
+        return json.loads(safe)
+    return {'error': {'type': 'api_error', 'message': safe}}
+
+
 class _UpstreamFailure(NamedTuple):
     status: int
     body: object
@@ -145,6 +120,10 @@ class _UpstreamFailure(NamedTuple):
     @property
     def credit_reserved(self) -> bool:
         return _is_credit_reserve(self.status, self.body)
+
+    @property
+    def pool_error(self) -> bool:
+        return self.credit_reserved or upstreamerrors.pool_error(self.status, self.body) is not None
 
     def openai_response(self) -> JSONResponse:
         body = self.body if self.body is not None else {
@@ -163,17 +142,27 @@ def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailu
         text = getattr(resp, 'text', '') or (str(data) if data is not None else '')
     if not text.strip():
         text = f'HTTP {status}'
+    headers: dict[str, str] = {}
+    if status in (429, 503):
+        seconds = upstreamerrors.retry_seconds(getattr(resp, 'headers', None), text)
+        headers = _retry_after_header(seconds) or {}
+    pool_error = upstreamerrors.pool_error(status, data)
+    if pool_error is not None:
+        # 账号授权失败不是调用方 API Key 无效。各协议只转发固定摘要及可验证的等待秒数。
+        body = {'error': pool_error}
+        return _UpstreamFailure(status, body, json.dumps(body, ensure_ascii=False), headers)
+    sensitive = logsafe.has_credentials(text)
     if status >= 500:
         missing = _model_missing_body(data, text)
         if missing is not None:
+            if sensitive:
+                missing['error'].pop('gateway_hint', None)
+                missing['error']['message'] = '11102: service info not found'
+                text = json.dumps(missing)
             return _UpstreamFailure(404, missing, text, {})
-    headers: dict[str, str] = {}
-    if status == 429:
-        supplied = str((getattr(resp, 'headers', None) or {}).get('retry-after', '')).strip()
-        seconds = int(supplied) if re.fullmatch(r'[0-9]{1,5}', supplied) else 0
-        if not 0 < seconds <= 86400:
-            seconds = _retry_after_seconds(text)
-        headers = _retry_after_header(seconds) or {}
+    if sensitive:
+        data = _redacted_failure(text)
+        text = json.dumps(data)
     return _UpstreamFailure(status, data, text, headers)
 
 
@@ -568,7 +557,7 @@ def _error_hint(data: object) -> str | None:
     if not isinstance(err, dict):
         return None
     hint = err.get('gateway_hint')
-    if isinstance(hint, str) and hint.strip():
+    if isinstance(hint, str) and hint.strip() and not logsafe.has_credentials(hint):
         return hint.strip()[:300]
     return None
 
@@ -802,7 +791,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         # 别名本身不带前缀，按它判会把一次真实的国际版调用记成国内版，界面按
         # 版本筛选时这条就跑到另一栏去了。没有映射时 mapped 为空，判请求名。
         #
-        # **所有外部来源的文本都要清洗 + 截断**（`db._clean`）：
+        # **所有外部来源的文本都要清洗 + 截断**：
         #   * `model` 来自请求体，长度无上限。此前一个 1 MiB 的 model 会被写进
         #     `request_logs.model`、`mapped_model` 以及 `usage_daily.model`
         #     **三处**（后者还在主键里，等于再加一份索引），单次请求就能放大
@@ -831,11 +820,13 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             first_token_ms=first_token,
             first_frame_ms=first_frame,
             ua=db._clean(ua, 512),
-            error=db._clean(error, 500),
+            # 错误体由存储层先检查凭证再截断。提前删 TAB 会把 Bearer 与令牌拼在一起。
+            error=error or '',
             stream=1 if stream else 0,
             credit=credit,
             realm=realm,
-            account=db._clean(account, 64) if account else None,
+            # 由存储层统一清理并保留末尾 uid8，不能预先从尾部截断。
+            account=account or None,
             cache_hit_tokens=cache_hit,
             cache_miss_tokens=cache_miss,
             cache_write_tokens=cache_write,
@@ -1094,7 +1085,55 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
         return None, _oai_error(exc.public_message, 503, 'api_error', 'upstream_unavailable')
 
 
-def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
+def _stream_event_error(obj: dict) -> dict | None:
+    """识别开流后的 OpenAI 错误和上游业务帧。普通 choices 的文字或工具参数不参与判断。"""
+    if obj.get('choices'):
+        return None
+    err = obj.get('error')
+    if not err and obj.get('code') in (None, 0, 200, '0', '200'):
+        return None
+    source = err if isinstance(err, dict) else obj
+    code, message = tencent._error_fields(source, obj.get('code'))
+    if isinstance(err, str):
+        message = err
+    signal = upstreamerrors.auth_signal(200, json.dumps(obj))
+    if signal:
+        return {'code': signal, 'message': upstreamerrors.AUTH_MESSAGES[signal]}
+    if str(code) in ('6004', '429', 'rate_limit_exceeded'):
+        return {'code': 'rate_limit_exceeded', 'message': f'{code}: rate limit'}
+    if str(code) == 'account_changed':
+        return {'code': 'account_changed', 'message': upstreamerrors.ACCOUNT_CHANGED}
+    if logsafe.has_credentials(message):
+        return {'code': 'upstream_error', 'message': '[redacted]'}
+    return {'code': 'upstream_error', 'message': message or '上游流式请求失败'}
+
+
+def _stream_log_result(status: int, error: str | None, event: dict | None,
+                       observed: str = '') -> tuple[int, str | None]:
+    """HTTP 200 开流后，另记实际终态，并在失败详情里保留开流时的 HTTP 状态。"""
+    if status >= 400 or (not event and not observed and (not error or error == CLIENT_DISCONNECTED)):
+        return status, error
+    code = (event or {}).get('code') or 'upstream_error'
+    message = (event or {}).get('message') or observed or error or '上游流式请求失败'
+    if observed in upstreamerrors.AUTH_MESSAGES or observed == 'account_changed':
+        code = observed
+    if code in upstreamerrors.AUTH_MESSAGES or code == 'account_changed':
+        message = upstreamerrors.AUTH_MESSAGES.get(code, upstreamerrors.ACCOUNT_CHANGED)
+        result = 503
+    elif code == 'rate_limit_exceeded' or observed in ('429: rate limit', '6004: model rate limit'):
+        code = 'rate_limit_exceeded'
+        result = 429
+    elif message.startswith('upstream idle for '):
+        result = 504
+    else:
+        result = 502
+    if logsafe.has_credentials(message):
+        message = '[redacted]'
+    detail = {'error': {'code': code, 'message': message[:320]}, 'http_status': status}
+    return result, json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
+
+
+def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None) -> tuple[str, bool]:
     """扫描 SSE 文本片段：提取 usage，并判断是否已出现首个正文。
 
     返回 (未处理完的残留缓冲, 本次是否见到正文 delta)。
@@ -1116,6 +1155,8 @@ def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
             continue
         if not isinstance(obj, dict):
             continue
+        if errors is not None and not errors and (err := _stream_event_error(obj)):
+            errors.append(err)
         if isinstance(obj.get('usage'), dict):
             usage.update(obj['usage'])
         choices = obj.get('choices')
@@ -1258,28 +1299,44 @@ async def list_models(request: Request):
     if upstream_err:
         return upstream_err
     started = time.time()
+    local_pool = upstreamsvc.uses_local_group_pool(upstream)
     try:
         async with grouppool.upstream_client(upstream, 30, connect=3) as client:
+            # 先限定本地分组的版本，再拉目录。不能因最后一层过滤而提前绑定另一版本。
+            options = {'realm': keysvc._norm_realm(key.get('realm'))} if local_pool else {}
             resp = await client.get(f'{upstream["base_url"]}/v1/models',
-                                    headers=_upstream_headers(upstream))
-        latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', resp.status_code, 0, 0, latency, request.headers.get('user-agent'), None, False)
-        payload = _scope_models(resp.json(), key)
+                                    headers=_upstream_headers(upstream), **options)
+        try:
+            data = resp.json()
+        except (ValueError, RecursionError):
+            if resp.status_code < 400:
+                raise
+            data = None
+        failure = _http_failure(resp, data)
+        if failure:
+            latency = int((time.time() - started) * 1000)
+            _record(key, ip, '', '', failure.status, 0, 0, latency, request.headers.get('user-agent'),
+                    failure.text[:500], False, account_expected=False)
+            return failure.openai_response()
+        if not 200 <= resp.status_code < 300:
+            raise ValueError('模型目录返回非预期的重定向')
+        payload = _scope_models(data, key)
         # 目录收缩（issue #239）：上游模型表可能仍列着腾讯已经下架的 id，
         # 客户端选中后才 503。模型中心直连腾讯的目录是当前可用的权威清单，
         # 取得到且来源是腾讯时按它裁一次；取不到就原样透传。
         # 同址账号分组已由本组账号直连腾讯拉取实时目录，不再读取默认分组目录。
-        if not upstreamsvc.uses_local_group_pool(upstream):
+        if not local_pool:
             payload = await _drop_models_outside_catalog(payload, key)
-        # 能力字段兜底（issue #211）：随包上游的版本可能比面板旧 —— 补丁只在上游
-        # 侧时，下游经面板拿到的清单仍缺字段，客户端会整条跳过模型。
-        payload = _listing_compat_models(payload)
         # 国内版 id 去掉 `cn:` 前缀，与模型中心显示的名字一致（裸名 = 国内版）。
-        payload = _bare_cn_model_ids(payload)
-        # Anthropic 客户端（Claude Code 等）也会调这个路径，但期望的结构不同
+        # Anthropic 先读原始能力。旧目录为兼容 #211 补的 text 不能证明模型不支持图片。
         if request.headers.get('anthropic-version'):
-            payload = _as_anthropic_models(payload)
-        return JSONResponse(payload, status_code=resp.status_code)
+            payload = _as_anthropic_models(_bare_cn_model_ids(payload))
+        else:
+            payload = _bare_cn_model_ids(_listing_compat_models(payload))
+        response = JSONResponse(payload, status_code=resp.status_code)
+        latency = int((time.time() - started) * 1000)
+        _record(key, ip, '', '', resp.status_code, 0, 0, latency, request.headers.get('user-agent'), None, False)
+        return response
     except Exception as exc:  # noqa: BLE001
         diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
@@ -1292,18 +1349,34 @@ def _anthropic_model_metadata(m: dict) -> dict:
     """从已过滤的模型清单映射能力，同时保留兼容客户端读取的上游字段。"""
     meta = {k: m[k] for k in ('image_generation', 'video_generation', 'supports_images')
             if isinstance(m.get(k), bool)}
-    if isinstance(m.get('modalities'), dict):
-        meta['modalities'] = m['modalities']
+    modalities = m.get('modalities')
+    modes = {}
+    if isinstance(modalities, dict):
+        for name in ('input', 'output'):
+            raw = modalities.get(name)
+            if isinstance(raw, list):
+                values = [v for v in raw if isinstance(v, str)
+                          and v in ('text', 'image', 'audio', 'video', 'file', 'pdf')]
+                if values:
+                    modes[name] = list(dict.fromkeys(values))
+    if 'supports_images' in meta:
+        inputs = modes.get('input', ['text'])
+        if meta['supports_images']:
+            modes['input'] = list(dict.fromkeys([*inputs, 'image']))
+        else:
+            modes['input'] = [v for v in inputs if v != 'image'] or ['text']
+    if modes:
+        meta['modalities'] = modes
     # 生图 / 视频没有聊天预算，不把通用兜底值当成可用的对话能力。
     if meta.get('image_generation') or meta.get('video_generation'):
         return meta
 
     for src, dst in (('context_length', 'max_input_tokens'), ('max_output_tokens', 'max_tokens')):
         value = m.get(src)
-        if type(value) is int and value > 0:
+        if type(value) is int and 0 < value < 2**53:
             meta[src] = meta[dst] = value
         native = m.get(dst)
-        if type(native) is int and native > 0:
+        if type(native) is int and 0 < native < 2**53:
             meta[dst] = native
 
     caps = {}
@@ -1313,12 +1386,15 @@ def _anthropic_model_metadata(m: dict) -> dict:
     elif isinstance(inputs, list):
         caps['image_input'] = {'supported': 'image' in inputs}
 
+    names = ('low', 'medium', 'high', 'xhigh', 'max')
+    known = ('off', 'minimal', *names)
     raw = m.get('reasoning_supported_efforts')
-    efforts = [e for e in raw if isinstance(e, str) and e] if isinstance(raw, list) else []
+    efforts = [e for e in raw if e in known] if isinstance(raw, list) else []
     levels = m.get('supported_reasoning_levels')
     if not efforts and isinstance(levels, list):
         efforts = [v['effort'] for v in levels if isinstance(v, dict)
-                   and isinstance(v.get('effort'), str) and v['effort']]
+                   and v.get('effort') in known]
+    efforts = list(dict.fromkeys(efforts))
     # 显式关闭推理时，忽略旧清单中残留的档位。
     thinking = m.get('supports_reasoning')
     if efforts and thinking is not False:
@@ -1327,12 +1403,11 @@ def _anthropic_model_metadata(m: dict) -> dict:
         if m.get('reasoning_default_effort') in efforts:
             meta['reasoning_default_effort'] = m['reasoning_default_effort']
         # 与 anthropic._reasoning_effort 接受的 output_config.effort 一致。
-        names = ('low', 'medium', 'high', 'xhigh', 'max')
         caps['effort'] = {'supported': any(e in efforts for e in names),
                           **{e: {'supported': e in efforts} for e in names}}
 
     if efforts or isinstance(thinking, bool):
-        supported = thinking is not False
+        supported = thinking is True or (thinking is not False and efforts != ['off'])
         meta['supports_reasoning'] = supported
         caps['thinking'] = {'supported': supported, 'types': {
             'enabled': {'supported': supported},
@@ -1341,6 +1416,16 @@ def _anthropic_model_metadata(m: dict) -> dict:
     if caps:
         meta['capabilities'] = caps
     return meta
+
+
+def _model_created_at(value: object) -> str:
+    """隔离单条目录的无效时间戳，避免因本机 gmtime 范围差异令整页失败。"""
+    if type(value) in (int, float) and 0 < value < 253402300800:
+        try:
+            return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(value))
+        except (ValueError, OSError, OverflowError):
+            pass
+    return '1970-01-01T00:00:00Z'
 
 
 def _as_anthropic_models(payload: object) -> object:
@@ -1361,14 +1446,13 @@ def _as_anthropic_models(payload: object) -> object:
     data = [
         {
             'type': 'model',
-            'id': str(m.get('id') or ''),
-            'display_name': str(m.get('name') or m.get('id') or ''),
-            # 协议要求 ISO8601；上游给的是 created(epoch)，缺省时用纪元起点占位
-            'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(m.get('created') or 0)),
+            'id': m['id'],
+            'display_name': m['name'] if isinstance(m.get('name'), str) and m['name'] else m['id'],
+            'created_at': _model_created_at(m.get('created')),
             **_anthropic_model_metadata(m),
         }
         for m in items
-        if isinstance(m, dict) and m.get('id')
+        if isinstance(m, dict) and isinstance(m.get('id'), str) and m['id'].strip()
     ]
     return {
         'data': data,
@@ -1697,7 +1781,7 @@ async def _chat(request: Request, upstream_path: str):
             except Exception:
                 data = None
             failure = _http_failure(resp, data)
-            if failure and failure.credit_reserved:
+            if failure and failure.body is not data:
                 data, usage = failure.body, {}
             pt = int(usage.get('prompt_tokens') or 0)
             ct = int(usage.get('completion_tokens') or 0)
@@ -1766,6 +1850,8 @@ async def _chat(request: Request, upstream_path: str):
     async def generator():
         usage: dict = {}
         pending = ''
+        stream_errors: list[dict] = []
+        decoder = _sse_decoder()
         error_text: str | None = None
         # 首字延迟：只记一次，取「首个含正文的 delta」到达时刻。
         # 注意起点含建连 + 上游排队 + 模型开始思考，这正是「上游多久开始回话」。
@@ -1794,7 +1880,7 @@ async def _chat(request: Request, upstream_path: str):
                 if await request.is_disconnected():
                     error_text = CLIENT_DISCONNECTED
                     break
-                piece = chunk.decode('utf-8', errors='ignore')
+                piece = decoder.decode(chunk)
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次，且与下面的 `last_activity_at` 互不干扰
                 # （各自独立的变量，一个记「首次到达」，一个记「最近活跃」）。
@@ -1826,10 +1912,18 @@ async def _chat(request: Request, upstream_path: str):
                                   % idle_limit)
                     break
                 pending += piece
-                pending, saw_content = _scan_sse(pending, usage)
+                pending, saw_content = _scan_sse(pending, usage, stream_errors)
+                if len(pending) > 8 * 1024 * 1024:
+                    error_text = '上游响应异常：数据流缺少分隔'
+                    break
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+            else:
+                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors)
+        except (httpx.HTTPError, OSError):
+            error_text = '上游响应读取失败'
+            raise
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。两者都不是上游故障，而是客户端先走了
@@ -1842,6 +1936,9 @@ async def _chat(request: Request, upstream_path: str):
                 await resp.aclose()
                 await client.aclose()
                 latency = int((time.time() - started) * 1000)
+                log_status, error_text = _stream_log_result(
+                    status_code, error_text, stream_errors[0] if stream_errors else None,
+                    getattr(resp, 'wb_stream_error', ''))
                 if error_text == CLIENT_DISCONNECTED:
                     # 写进服务端日志，让 `docker logs` 也能直接区分是谁断的；
                     # 不是服务端崩溃，别让它看起来像上游故障。
@@ -1851,14 +1948,14 @@ async def _chat(request: Request, upstream_path: str):
                 pt = int(usage.get('prompt_tokens') or 0)
                 ct = int(usage.get('completion_tokens') or 0)
                 _record(
-                    key, ip, requested_model or '', mapped or '', status_code, pt, ct,
+                    key, ip, requested_model or '', mapped or '', log_status, pt, ct,
                     latency, ua, error_text, True, usage=usage,
                     first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
                     **account_fields,
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                    path=upstream_path, protocol='chat', status=status_code,
+                    path=upstream_path, protocol='chat', status=log_status,
                     latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                     text=raw_stream.text(), usage=usage, error=error_text,
                     upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
@@ -1975,8 +2072,7 @@ def _search_headers(upstream: dict) -> dict:
 
 
 def _search_retry_after(resp: object) -> int | None:
-    value = str(getattr(resp, 'headers', {}).get('retry-after', ''))
-    return int(value) if re.fullmatch('[0-9]{1,10}', value) else None
+    return upstreamerrors.retry_seconds(getattr(resp, 'headers', None), getattr(resp, 'text', ''))
 
 
 async def _post_search(upstream: dict, path: str, body: dict, headers: dict):
@@ -2053,10 +2149,20 @@ async def tools_search(request: Request):
             data = None
         if _is_credit_reserve(resp.status_code, data):
             data, account = _reserve_error_body(), None
+        elif (pool_error := upstreamerrors.pool_error(resp.status_code, data)) is not None:
+            if isinstance(data.get('error'), str):
+                data = {'error': pool_error['message'], 'code': pool_error['code']}
+                if 'reason' in pool_error:
+                    data['reason'] = pool_error['reason']
+            else:
+                data = {'error': pool_error}
+        elif resp.status_code >= 400 and logsafe.has_credentials(resp.text):
+            data = _redacted_failure(resp.text)
         error = None if resp.status_code < 400 else (
             str(data)[:500] if data is not None else resp.text[:500])
         result = data if data is not None else {'error': {'message': resp.text[:1000], 'type': 'api_error'}}
-        retry = _search_retry_after(resp) if resp.status_code == 429 else None
+        retry = (_search_retry_after(resp) if resp.status_code in (429, 503)
+                 and not _is_credit_reserve(resp.status_code, data) else None)
         output = JSONResponse(result, status_code=resp.status_code, headers=_retry_after_header(retry))
     except upstreamsvc.UpstreamUnavailable as exc:
         error = exc.public_message

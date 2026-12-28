@@ -44,7 +44,7 @@ async function setup(t, accountApi) {
       Dialog: ({open, children}) => open ? children : null, DialogContent: ({children}) => children,
       DialogDescription: 'p', DialogFooter: 'footer', DialogHeader: 'header', DialogTitle: 'h2',
     },
-    './AddAccountDialog': {AddAccountDialog: () => null},
+    './AddAccountDialog': {AddAccountDialog: ({open, target}) => open ? h('output', null, target?.uid) : null},
   };
   const mount = async (name, component) => {
     const output = {};
@@ -53,10 +53,12 @@ async function setup(t, accountApi) {
       compilerOptions: {jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
     }).outputText;
     new Function('require', 'exports', code)(id => modules[id], output);
-    await act(async () => root.render(h(output[component], {
-      open: true, accounts: [account], upstreamId: 7, realm: 'personal',
+    const render = (accounts, upstreamId = 7) => act(async () => root.render(h(output[component], {
+      open: true, accounts, upstreamId, realm: 'personal',
       onSuccess: () => messages.push('success'),
     })));
+    await render([account]);
+    return render;
   };
   const click = key => act(async () => {
     const button = Array.from(document.querySelectorAll('button')).find(el => el.textContent === key);
@@ -117,4 +119,19 @@ test('a skipped ping gives a neutral notice and leaves the relogin queue alone',
   await click('accounts.reloginQueuePing');
   await click('accounts.reloginQueuePing');
   assert.deepEqual(messages.slice(1), [['warn', 'expired'], ['ok', 'available'], 'success']);
+});
+
+test('queue updates cannot retarget an open login dialog or turn it into a new login', async t => {
+  const {click, mount} = await setup(t, {});
+  const render = await mount('./ReloginQueue.tsx', 'ReloginQueueDialog');
+  const other = {...account, file: 'other.json', uid: 'other'};
+  await click('accounts.reloginQueueReloginCurrent');
+  for (const accounts of [[other, account], [other], []]) {
+    await render(accounts);
+    assert.equal(document.querySelector('output').textContent, account.uid);
+  }
+  await render([other], 8);
+  assert.equal(document.querySelector('output'), null);
+  await render([account]);
+  assert.equal(document.querySelector('output'), null);
 });

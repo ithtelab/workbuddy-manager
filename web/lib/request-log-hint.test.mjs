@@ -4,6 +4,28 @@ import {test} from 'node:test';
 import {requestLogHint} from './request-log-hint.ts';
 
 const hints = [
+  ...Object.entries({
+    cooling: 'hintCooling', model_cooling: 'hintModelRate', paused: 'hintPaused',
+    disabled: 'hintDisabled', reauth: 'hintSession', restricted: 'hintRestricted',
+    credit_exhausted: 'hintCredits', busy: 'hintBusy', empty: 'hintEmpty',
+    unavailable: 'hintPool', unknown: 'hintPool', upstream_unreachable: 'hintConnection',
+  }).map(([reason, hint]) => [503, JSON.stringify({error: {code: 'no_healthy_account', reason}}), hint]),
+  ...Object.entries({
+    token_revoked: 'hintRevoked', token_expired: 'hintExpired', auth_rejected: 'hintSession',
+    account_changed: 'hintAccountChanged',
+    account_restricted: 'hintRestricted', session_dead: 'hintSession', credit_reserve: 'hintReserve',
+  }).flatMap(([code, hint]) => [
+    [503, JSON.stringify({error: {code, message: 'upstream'}}), hint],
+    [503, JSON.stringify({code, error: 'search'}), hint],
+  ]),
+  [503, '{"error":{"code":"no_healthy_account","message":"Account authorization failed. Check the account login in the manager."}}', 'hintSession'],
+  [503, '{"error":{"code":"no_healthy_account","message":"12153 session dead"}}', 'hintSession'],
+  [503, '{"error":{"code":"no_healthy_account","message":"401 auth rejected"}}', 'hintSession'],
+  [503, '{"error":{"code":"no_healthy_account","metadata":{"reason":"restricted"}}}', 'hintPool'],
+  [401, '{"error":{"code":"invalid_api_key","message":"401 auth rejected"}}', 'hintAuth'],
+  [401, '{"error":"invalid_grant"}', 'hintSession'],
+  [403, '{"code":11140,"msg":"The model provider is rate-limiting requests"}', 'hintModelRate'],
+  [503, '积分保留保护已拦截新请求，请检查可用余额或稍后重试', 'hintReserve'],
   [503, '{"error":{"code":"no_healthy_account","requestId":"req-11102"}}', 'hintPool'],
   [503, '绑定分组内当前没有可用的国内版账号（最后原因：14018: insufficient credit）', 'hintCredits'],
   [503, JSON.stringify({error: {message: JSON.stringify({code: 12153, msg: 'expired'})}}), 'hintSession'],

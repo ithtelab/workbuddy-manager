@@ -8,9 +8,8 @@
  * 两份拷贝会漂移，而这里每个字段都直接影响路由行为（地址错了请求打错地方、
  * 目录错了账号管到别的组去）。
  *
- * **账号页的入口用 `simple` 模式：只显示名称一个字段**——地址与账号目录的默认值
- * 静默带出（地址 = 默认分组的、目录 = 默认目录同级 + 名称后缀），要细调到
- * 「设置 → 上游」。用户反馈：添加分组只想填个名字。
+ * 账号页的简洁模式只需名称，可另行开启本分组的单账号接单。
+ * 地址与目录由默认组推导，更多字段在「设置 → 上游」中编辑。
  *
  * 新增时的**建议值**：
  *   · 上游地址默认带出「默认分组」的地址（同址 = 与默认分组共用实例；
@@ -20,7 +19,7 @@
  * 编辑时**不回填明文 api_key**（接口只回脱敏值，见 routers/upstreams.py）：
  * 留空 = 不修改。
  */
-import {useEffect, useState} from 'react';
+import {useEffect, useId, useState} from 'react';
 
 import {errText, upstreamsApi} from '@/lib/api';
 import {useT} from '@/lib/i18n/provider';
@@ -75,6 +74,45 @@ function suggestAuthDir(defaultDir: string, name: string): string {
   return `${base}-${slug || 'new'}`;
 }
 
+// 现有分组由服务端判断（含目录符号链接）。新增或修改地址、目录时，按
+// upstreamsvc.uses_local_group_pool 预览资格，最终仍由服务端核实。
+function endpointKey(raw: string) {
+  const value = raw.trim();
+  if (!value) return '';
+  try {
+    const url = new URL(value.includes('://') ? value : `http://${value}`);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+    const host = ['localhost', '[::1]'].includes(url.hostname) ? '127.0.0.1' : url.hostname;
+    return `${url.protocol}//${host}:${url.port}${url.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return '';
+  }
+}
+
+function directoryKey(raw: string) {
+  const path = raw.trim();
+  const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(path);
+  if (!windows && !path.startsWith('/')) return '';
+  const parts: string[] = [];
+  for (const part of (windows ? path.toLowerCase().replaceAll('\\', '/') : path).split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
+  return '/' + parts.join('/');
+}
+
+function isLocalDraft(
+  editing: UpstreamEndpoint | null, form: FormState, defaultBase: string, defaultDir: string,
+) {
+  if (editing?.is_default) return false;
+  if (typeof editing?.local_group_pool === 'boolean' && editing.base_url === form.base_url
+    && editing.auth_dir === form.auth_dir) return editing.local_group_pool;
+  const base = endpointKey(form.base_url);
+  const dir = directoryKey(form.auth_dir);
+  return Boolean(base && dir && base === endpointKey(defaultBase) && dir !== directoryKey(defaultDir));
+}
+
 export function UpstreamFormDialog({
   open,
   onOpenChange,
@@ -95,23 +133,26 @@ export function UpstreamFormDialog({
    */
   defaultUpstream?: UpstreamEndpoint | null;
   /**
-   * true = 极简模式（账号页「添加分组」）：**只显示名称**，其余字段不出现，
-   * 用默认值提交（地址 = 默认分组、账号目录 = 建议路径）。
+   * 账号页的简洁模式：地址沿用默认分组，账号目录使用建议路径。
    */
   simple?: boolean;
 }) {
   const t = useT();
+  const id = useId();
   const [form, setForm] = useState<FormState>(emptyForm);
+  const [single, setSingle] = useState(false);
   const [busy, setBusy] = useState(false);
   /** 账号目录是否被手动改过：没改过时跟随名称刷新建议路径 */
   const [dirTouched, setDirTouched] = useState(false);
 
   const defaultBaseUrl = defaultUpstream?.base_url || '';
   const defaultDir = defaultUpstream?.auth_dir || '';
+  const local = isLocalDraft(editing, form, defaultBaseUrl, defaultDir);
 
   // 打开时按 editing / 默认分组重置。依赖只取字符串（见上面的注释）。
   useEffect(() => {
     if (!open) return;
+    setSingle(editing?.local_group_pool === true && editing.local_single_account === true);
     if (editing) {
       setForm({
         name: editing.name,
@@ -143,13 +184,21 @@ export function UpstreamFormDialog({
       notify.err(t('upstreams.nameUrlRequired'));
       return;
     }
-    const payload = {...form, base_url: baseUrl};
+    const payload = {
+      ...form, base_url: baseUrl,
+      ...(local ? {local_single_account: single} : {}),
+    };
     setBusy(true);
     try {
       const saved = editing
         ? await upstreamsApi.update(editing.id as number, payload)
         : await upstreamsApi.create(payload);
-      notify.ok(editing ? t('upstreams.updated') : t('upstreams.created'));
+      if (local && saved.local_single_account !== single) {
+        // 新建可能已落盘，回到列表核对，不保留可重复提交的弹窗。
+        notify.warn(t('singleAccount.readbackFailed'));
+      } else {
+        notify.ok(editing ? t('upstreams.updated') : t('upstreams.created'));
+      }
       onOpenChange(false);
       onSaved?.(saved);
     } catch (e) {
@@ -173,8 +222,9 @@ export function UpstreamFormDialog({
         <DialogBody className="max-h-[min(640px,calc(100dvh-12rem))]">
           <div className="space-y-4 px-6 pb-2">
             <div className="space-y-1.5">
-              <Label className="text-[11px] text-muted-foreground">{t('upstreams.fieldName')}</Label>
+              <Label htmlFor={id + '-name'} className="text-xs text-muted-foreground">{t('upstreams.fieldName')}</Label>
               <Input
+                id={id + '-name'}
                 value={form.name}
                 onChange={(e) => {
                   const name = e.target.value;
@@ -192,20 +242,22 @@ export function UpstreamFormDialog({
             {!simple && (
               <>
                 <div className="space-y-1.5">
-                  <Label className="text-[11px] text-muted-foreground">{t('upstreams.fieldUrl')}</Label>
+                  <Label htmlFor={id + '-base_url'} className="text-xs text-muted-foreground">{t('upstreams.fieldUrl')}</Label>
                   <Input
+                    id={id + '-base_url'}
                     value={form.base_url}
                     onChange={(e) => setForm({...form, base_url: e.target.value})}
                     placeholder="http://127.0.0.1:7863"
                     maxLength={500}
                   />
-                  <p className="text-[11px] leading-4 text-muted-foreground">
+                  <p className="text-xs leading-5 text-muted-foreground">
                     {t('upstreams.fieldUrlHint')}
                   </p>
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-[11px] text-muted-foreground">{t('upstreams.fieldKey')}</Label>
+                  <Label htmlFor={id + '-api_key'} className="text-xs text-muted-foreground">{t('upstreams.fieldKey')}</Label>
                   <Input
+                    id={id + '-api_key'}
                     value={form.api_key}
                     onChange={(e) => setForm({...form, api_key: e.target.value})}
                     // 编辑时不回填明文（接口只回脱敏值），当前值显示在占位里，「留空 = 不修改」
@@ -216,8 +268,9 @@ export function UpstreamFormDialog({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-[11px] text-muted-foreground">{t('upstreams.fieldDir')}</Label>
+                  <Label htmlFor={id + '-auth_dir'} className="text-xs text-muted-foreground">{t('upstreams.fieldDir')}</Label>
                   <Input
+                    id={id + '-auth_dir'}
                     value={form.auth_dir}
                     onChange={(e) => {
                       setForm({...form, auth_dir: e.target.value});
@@ -226,36 +279,62 @@ export function UpstreamFormDialog({
                     placeholder={t('upstreams.fieldDirPlaceholder')}
                     maxLength={500}
                   />
-                  <p className="text-[11px] leading-4 text-muted-foreground">
+                  <p className="text-xs leading-5 text-muted-foreground">
                     {t('upstreams.fieldDirHint')}
                   </p>
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-[11px] text-muted-foreground">{t('upstreams.fieldContainer')}</Label>
+                  <Label htmlFor={id + '-container'} className="text-xs text-muted-foreground">{t('upstreams.fieldContainer')}</Label>
                   <Input
+                    id={id + '-container'}
                     value={form.container}
                     onChange={(e) => setForm({...form, container: e.target.value})}
                     placeholder={t('upstreams.fieldContainerPlaceholder')}
                     maxLength={64}
                   />
-                  <p className="text-[11px] leading-4 text-muted-foreground">
+                  <p className="text-xs leading-5 text-muted-foreground">
                     {t('upstreams.fieldContainerHint')}
                   </p>
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-[11px] text-muted-foreground">{t('upstreams.fieldNote')}</Label>
+                  <Label htmlFor={id + '-note'} className="text-xs text-muted-foreground">{t('upstreams.fieldNote')}</Label>
                   <Textarea
+                    id={id + '-note'}
                     value={form.note}
                     onChange={(e) => setForm({...form, note: e.target.value})}
                     maxLength={200}
                     rows={2}
                   />
                 </div>
-                <div className="flex items-center justify-between">
-                  <Label className="text-[11px] text-muted-foreground">{t('upstreams.fieldEnabled')}</Label>
-                  <Switch checked={form.enabled} onCheckedChange={(v) => setForm({...form, enabled: v})} aria-label={t('upstreams.fieldEnabled')} />
+                <div className="flex items-center justify-between gap-3">
+                  <Label htmlFor={id + '-enabled'} className="text-sm">{t('upstreams.fieldEnabled')}</Label>
+                  <Switch
+                    id={id + '-enabled'}
+                    aria-label={t('upstreams.fieldEnabled')}
+                    checked={form.enabled}
+                    onCheckedChange={(v) => setForm({...form, enabled: v})}
+                  />
                 </div>
               </>
+            )}
+            {local && (
+              <div className="space-y-1.5 border-t border-border/60 pt-4">
+                <div className="flex items-center justify-between gap-3">
+                  <Label htmlFor={id + '-single'} className="text-sm">{t('singleAccount.label')}</Label>
+                  <Switch
+                    id={id + '-single'}
+                    aria-label={t('singleAccount.label')}
+                    checked={single}
+                    disabled={busy}
+                    aria-describedby={id + '-single-hint'}
+                    onCheckedChange={setSingle}
+                  />
+                </div>
+                <div id={id + '-single-hint'} className="space-y-1 text-xs leading-5 text-muted-foreground">
+                  <p>{t('singleAccount.groupScope')}</p>
+                  {single && <p>{t('singleAccount.groupRecovery')}</p>}
+                </div>
+              </div>
             )}
           </div>
         </DialogBody>

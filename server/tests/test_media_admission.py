@@ -114,6 +114,48 @@ class MediaAdmissionTests(unittest.TestCase):
         self.assertEqual(response.headers['retry-after'], '7')
         self.assertEqual(db.query_one('SELECT account_expected FROM request_logs')['account_expected'], 1)
 
+    def test_media_error_headers_are_validated_and_unrelated_details_preserved(self):
+        from email.utils import formatdate
+
+        regular = {'error': {'code': 'task_not_found', 'message': 'missing'}, 'custom': {'value': 7}}
+        for status, raw, supplied, expected in (
+            (429, False, '31', 31),
+            (429, True, '123456789', None),
+            (503, True, formatdate(time.time() + 420, usegmt=True), 420),
+            (503, False, '1, 99', None),
+            (404, False, '', None), (405, False, '', None),
+        ):
+            with self.subTest(status=status, supplied=supplied):
+                self.respond = lambda req: httpx.Response(
+                    status, headers={'Retry-After': supplied},
+                    **({'text': 'maintenance'} if raw else {'json': regular}))
+                response = self.client.post('/v1/images/generations', headers=self.headers,
+                                            json={'model': 'hunyuan-image-alpha', 'prompt': 'x'})
+                self.assertEqual(response.status_code, status)
+                if not raw:
+                    self.assertEqual(response.json(), regular)
+                if expected:
+                    self.assertTrue(expected - 3 <= int(response.headers['retry-after']) <= expected)
+                else:
+                    self.assertNotIn('retry-after', response.headers)
+
+    def test_account_refusal_never_binds_video_or_charges_usage(self):
+        for route, model in (('/v1/images/generations', 'hunyuan-image-alpha'),
+                             ('/v1/videos', 'minimax-video-h3')):
+            self.respond = lambda req: httpx.Response(503, json={
+                'error': {'code': 'token_revoked', 'message': 'private-details'},
+                'usage': {'credit': 27}, 'id': 'private-task', 'status': 'completed'},
+                headers={'X-Request-ID': 'private-trace'})
+            response = self.client.post(route, headers=self.headers, json={'model': model, 'prompt': 'x'})
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()['error']['code'], 'token_revoked')
+            self.assertNotIn('private-', response.text + str(response.headers))
+            row = db.query_one('SELECT * FROM request_logs ORDER BY id DESC LIMIT 1')
+            self.assertFalse(row['task_id'])
+            self.assertFalse(row['credit'])
+            self.assertNotIn('private-', row['error'])
+        self.assertFalse(db.query('SELECT id FROM video_task_reservations WHERE settled = 0'))
+
     def test_read_error_cannot_replace_or_settle_an_existing_video(self):
         rejected = self.respond
         self.respond = lambda req: httpx.Response(200, json={'id': 'pending', 'status': 'queued'})

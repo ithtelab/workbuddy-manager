@@ -725,6 +725,7 @@ export type UpstreamWrite = {
    * 添号 / 移动账号；空串 = 该分组只用于密钥转发。
    */
   auth_dir?: string;
+  local_single_account?: boolean;
   /** 该分组上游实例的容器名（可选）：「重启该分组」按它 docker restart。 */
   container?: string;
 };

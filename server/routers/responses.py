@@ -41,11 +41,12 @@ import logging
 import time
 import uuid
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
-from ..services import grouppool, imagebudget, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamtimeout
 from . import gateway
 
 logger = logging.getLogger('workbuddy.responses')
@@ -292,7 +293,7 @@ def _failed(message: str, status: int, err_type: str = 'api_error',
 
 def _http_error_response(failure: gateway._UpstreamFailure) -> JSONResponse:
     """开流前收到 HTTP 错误，保留模型缺失语义、上游建议和重试时间。"""
-    if failure.missing_model or failure.credit_reserved:
+    if failure.missing_model or failure.pool_error:
         return failure.openai_response()
     response = _failed(_upstream_error_text(failure.body, fallback=failure.text[:500]),
                        failure.status, hint=gateway._error_hint(failure.body))
@@ -1301,6 +1302,7 @@ class _StreamTranslator:
         self.custom_tool_names = custom_tool_names or set()
         self.bridge = bridge or _ToolBridge([])
         self.failed = False
+        self.failure: dict | None = None
         self.buffer_tool_events = bool(self.custom_tool_names or self.bridge.search_names)
         self.tool_error: ToolSearchArgumentsError | None = None
 
@@ -1688,6 +1690,11 @@ class _StreamTranslator:
                 out += self._close_tools()
         except (CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
             self.failed = True
+            self.failure = {
+                'code': 'invalid_tool_search_arguments' if isinstance(exc, ToolSearchArgumentsError)
+                else 'invalid_custom_tool_arguments',
+                'message': str(exc),
+            }
             out.append(_event('response.failed', {
                 'type': 'response.failed',
                 'response': {
@@ -1697,10 +1704,7 @@ class _StreamTranslator:
                     'status': 'failed',
                     'model': self.model,
                     'output': self.items,
-                    'error': {
-                        'code': 'invalid_tool_search_arguments' if isinstance(exc, ToolSearchArgumentsError) else 'invalid_custom_tool_arguments',
-                        'message': str(exc),
-                    },
+                    'error': self.failure,
                     'usage': _usage_object(self.usage),
                     **_response_echo(self.request),
                 },
@@ -1828,7 +1832,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             except Exception:  # noqa: BLE001
                 data = None
             failure = gateway._http_failure(resp, data)
-            if failure and failure.credit_reserved:
+            if failure and failure.body is not data:
                 data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
             error = failure.text[:500] if failure else None
@@ -1936,6 +1940,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             model, resp_id, custom_tool_names=custom_tool_names, bridge=bridge,
             defer_finish=True, request=body)
         error_text: str | None = None
+        stream_error = None
         first_token_ms: int | None = None
         # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
         # 与首字分开记，口径见 `gateway._has_data_frame` / `gateway._record`。
@@ -1950,11 +1955,10 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         last_activity_at = time.monotonic()
 
         try:
-            async for chunk in resp.aiter_bytes():
+            async for piece in streamdecode.translated_chunks(resp):
                 if await request.is_disconnected():
                     error_text = gateway.CLIENT_DISCONNECTED
                     break
-                piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 不存在互相覆盖（一个记首次到达，一个记最近活跃）。
@@ -1993,8 +1997,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         continue
 
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
-                    err_obj = obj.get('error')
-                    if isinstance(err_obj, dict) and not obj.get('choices'):
+                    err_obj = gateway._stream_event_error(obj)
+                    if err_obj:
+                        stream_error = err_obj
                         msg = err_obj.get('message')
                         error_text = str(msg if msg else err_obj)[:500]
                         # 带上上游的 gateway_hint（可执行建议）。收尾时以
@@ -2027,7 +2032,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         'status': 'failed',
                         'model': model,
                         'output': translator.items,
-                        'error': {'code': 'upstream_error', 'message': error_text},
+                        'error': {'code': stream_error['code'] if stream_error else 'upstream_error',
+                                  'message': error_text},
                     },
                 })
                 client_stream.feed(failed_event.decode('utf-8', 'ignore'))
@@ -2036,6 +2042,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 for event in translator.finish(None, force=True):
                     client_stream.feed(event.decode('utf-8', 'ignore'))
                     yield event
+        except (httpx.HTTPError, OSError):
+            error_text = '上游响应读取失败'
+            raise
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
@@ -2058,8 +2067,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 # Hermes 的消耗完全看不见）。当时 credit 却已经从同一个 usage 取了，
                 # 属于「值拿到了却没用上」——与本文件其它几处修过的同类问题一样。
                 usage = translator.usage if isinstance(translator.usage, dict) else {}
+                log_status, error_text = gateway._stream_log_result(
+                    resp.status_code, error_text, stream_error or translator.failure,
+                    getattr(resp, 'wb_stream_error', ''))
                 gateway._record(
-                    key, ip, model, mapped or '', 200,
+                    key, ip, model, mapped or '', log_status,
                     _as_int(usage.get('prompt_tokens')),
                     _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
@@ -2068,7 +2080,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                    path='/v1/responses', protocol='responses', status=200,
+                    path='/v1/responses', protocol='responses', status=log_status,
                     latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                     text=raw_stream.text(), usage=usage, error=error_text,
                     upstream_body=payload, upstream_headers=up_headers,

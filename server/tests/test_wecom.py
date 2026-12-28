@@ -104,6 +104,22 @@ class WeComTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.post.call_args.args[0], _KEY + '-new')
         self.assertIn('abcdefgh', self.post.call_args.args[1])
 
+    async def test_same_uid_in_another_group_is_a_separate_sanitized_event(self):
+        self.enable()
+        self.mark()
+        await wecom.check_once()
+        directory = config.AUTH_DIR / 'private-account-directory'
+        for _ in range(2):
+            credits.note_session_failure(_UID, directory)
+        await wecom.check_once()
+        await wecom.check_once()
+        self.assertEqual(self.post.call_count, 2)
+        msg = self.post.call_args.args[1]
+        self.assertIn('abcdefgh…', msg)
+        self.assertNotIn('private-account-directory', msg)
+        self.assertNotIn(credits.session_scope(directory), msg)
+        self.assertNotIn(_UID, msg)
+
     async def test_retry_only_pending_marks(self):
         self.mark()
         self.enable()

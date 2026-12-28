@@ -88,7 +88,7 @@ upstream repo is gone, and its source is now maintained here.
 - **Account groups** — several pools side by side; lists, check-in and keys stay per-group
 - **Credits & expiry** — live balance, graded colouring, countdown for soon-to-expire credits
 - **Credit reserve** — optionally reserve a balance per account. At or below that amount, only chat models with a verified zero multiplier can run. The final charge may exceed the reserve.
-- **Single-account mode** — optionally use one account per region across models and sessions. The console shows the active account, cooldown and sign-in status. [Scope and handoff conditions](docs/features.md#账号管理)
+- **Single-account mode** — optionally use one account per region across models and sessions. Groups that share an endpoint but use separate account directories can enable it independently. The console shows the active account, cooldown and sign-in status. [Scope and handoff conditions](docs/features.md#账号管理)
 - **Task history** — check-in / travel / activity / keep-alive results and credit flow, paged
 
 ### Gateway (`/v1`)

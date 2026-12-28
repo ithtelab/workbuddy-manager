@@ -329,9 +329,19 @@ class GroupBulkOpsTest(_GroupCase):
 
 # ── 5) 添加账号落进指定分组 + 分组贯通到收尾 ───────────────
 class AddAccountIntoGroupTest(_GroupCase):
+    def _issue(self, state: str) -> None:
+        from server.routers import accounts
+        from server.services import tencent
+        with mock.patch.object(tencent, 'start_login', return_value={'state': state}), \
+                mock.patch.object(accounts, '_poll_login_background'):
+            issued = self.client.post('/api/auth/start', params={'upstream_id': self.g1})
+        self.assertEqual(issued.status_code, 200, issued.text)
+        self.addCleanup(accounts._forget_login, state)
+
     def test_auth_poll_writes_into_group_dir(self) -> None:
         from server.services import tencent
         import server.routers.accounts as acct_mod
+        self._issue('s1')
         ready = {'status': 'ready', 'uid': UID_G, 'nickname': '新号',
                  'enterprise_id': '', 'access_token': 'AT-new',
                  'refresh_token': 'RT-new', 'expires_at': int(time.time()) + 3600,
@@ -352,6 +362,78 @@ class AddAccountIntoGroupTest(_GroupCase):
         # 热加载等待同样要指向该分组
         _args, kwargs = rl.call_args
         self.assertEqual(kwargs['upstream']['id'], self.g1)
+
+    def test_poll_never_redirects_a_code_or_cached_result_to_the_default_group(self) -> None:
+        from server.routers import accounts
+        from server.services import tencent
+        state = 'group-retry'
+        self._issue(state)
+        ready = {**_acct(UID_G), 'status': 'ready'}
+        write = tencent.write_auth_file
+        attempts = []
+
+        def save(result, directory):
+            attempts.append(directory)
+            if len(attempts) == 1:
+                raise PermissionError('not writable')
+            return write(result, directory)
+
+        def poll(group=None):
+            params = {'state': state}
+            if group is not None:
+                params['upstream_id'] = group
+            return self.client.get('/api/auth/poll', params=params)
+
+        with mock.patch.object(tencent, 'poll_login', return_value=ready) as upstream, \
+                mock.patch.object(tencent, 'checkin', return_value=(0, 'ok')) as checkin, \
+                mock.patch.object(tencent, 'write_auth_file', side_effect=save), \
+                mock.patch.object(accounts.reload, 'request_reload_or_restart') as reload, \
+                mock.patch.object(accounts, '_schedule_revive_after_login'):
+            self.assertEqual(poll().status_code, 409)
+            upstream.assert_not_awaited()
+            self.assertEqual(poll(self.g1).status_code, 500)
+            self.assertIn(state, accounts._login_ready)
+            self.assertEqual(poll(0).status_code, 409)
+            self.assertEqual(len(attempts), 1)
+            saved = poll(self.g1).json()
+            self.assertEqual(saved['status'], 'success')
+            self.assertNotIn(state, accounts._login_ready)
+            self.assertEqual(poll(self.g1).json(), saved)
+            self.assertEqual(poll().status_code, 409)
+            upstream.assert_awaited_once()
+            checkin.assert_awaited_once()
+            reload.assert_called_once()
+            self.assertEqual(attempts, [self.g1_dir.resolve()] * 2)
+        self.assertTrue((self.g1_dir / f'workbuddy-{UID_G}.json').is_file())
+        self.assertFalse(list(config.AUTH_DIR.glob('*.json')))
+        self.assertNotIn(ready['access_token'], json.dumps(accounts._login_polls[state]))
+        self.assertNotIn(ready['refresh_token'], json.dumps(accounts._login_polls[state]))
+
+    def test_directory_change_during_authorization_never_writes(self) -> None:
+        from server.services import tencent
+        self._issue('edited-group')
+
+        async def change_directory(*args):
+            upstreamsvc.update_upstream(self.g1, {'auth_dir': str(config.AUTH_DIR)})
+            return {**_acct(UID_G), 'status': 'ready'}
+
+        with mock.patch.object(tencent, 'poll_login', change_directory), \
+                mock.patch.object(tencent, 'checkin') as checkin, \
+                mock.patch.object(tencent, 'write_auth_file') as save:
+            response = self.client.get('/api/auth/poll',
+                                       params={'state': 'edited-group', 'upstream_id': self.g1})
+        self.assertEqual(response.status_code, 409, response.text)
+        checkin.assert_not_awaited()
+        save.assert_not_called()
+
+    def test_group_without_directory_cannot_start_login(self) -> None:
+        from server.services import tencent
+        with mock.patch.object(tencent, 'start_login') as start:
+            r = self.client.post('/api/auth/start', params={'upstream_id': self.g2})
+            self.assertEqual(r.status_code, 409, r.text)
+            r = self.client.post('/api/auth/start', json={'upstream_id': self.g2})
+            self.assertEqual(r.status_code, 400, r.text)
+        start.assert_not_awaited()
 
     def test_unknown_group_on_auth_start_404(self) -> None:
         r = self.client.post('/api/auth/start', params={'upstream_id': 999999})

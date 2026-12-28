@@ -46,6 +46,11 @@ class NoAccountParseTest(unittest.TestCase):
                          (TS, MODEL, '-'))
         self.assertEqual(got[0]['total_ms'], 100, '耗时同样要带上：并列时靠它消歧')
         self.assertNotIn('tok', got[0], 'usage 缺失时没有 token 数')
+        self.assertEqual(got[0]['status'], 503)
+
+    def test_rejected_only_prefixed_log_keeps_its_own_date(self) -> None:
+        row, = accountlog.parse_no_account_lines([LINE_REJECTED], TS + 3 * 86400)
+        self.assertEqual(row['ts'], TS)
 
     def test_account_line_carries_completion_tokens(self) -> None:
         from server.services import accountlog
@@ -286,6 +291,20 @@ class CollectOrderTest(_TempRequestLogs):
         self.assertEqual(self._collect([LINE_REJECTED]), 0)
         self.assertEqual(self._row(rejected)['account_expected'], 0)
         self.assertEqual(accountlog._last['parsed'], 0, '无账号行不算账号事件')
+
+    def test_no_account_503_does_not_consume_a_nearer_401(self) -> None:
+        auth = self._log(TS, 401, 100)
+        unavailable = self._log(TS + 1, 503, 100)
+        refused = LINE_OK.replace('| 200 |', '| 401 |').replace('tok=144', 'tok=-')
+        self.assertEqual(self._collect([LINE_REJECTED, refused]), 1)
+        self.assertEqual(self._row(auth)['account'], 'demo-user-01(0a1b2c3d)')
+        self.assertEqual(self._row(unavailable)['account_expected'], 0)
+        self.assertEqual(self._collect([LINE_REJECTED, refused]), 0)
+
+    def test_no_account_leaves_other_codes_and_successes_alone(self) -> None:
+        rows = [self._log(TS, status, 100) for status in (202, 401, 429)]
+        self._collect([LINE_REJECTED, LINE_REJECTED.replace('| 503 |', '| 202 |')])
+        self.assertTrue(all(self._row(rid)['account_expected'] for rid in rows))
 
     def test_account_lines_alone_unchanged(self) -> None:
         ok = self._log(TS + 1, 200, 1205, tokens=144)

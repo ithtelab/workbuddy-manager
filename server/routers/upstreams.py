@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from .. import security, upstreamsvc
 from ..iputil import client_ip
@@ -18,7 +18,20 @@ from ..services import accountcache, wb2api
 router = APIRouter(prefix='/api/upstreams', tags=['upstreams'])
 
 
-class UpstreamIn(BaseModel):
+class _LocalPoolOptions(BaseModel):
+    # PATCH 使用 exclude_unset，未提供开关时按原值保留。
+    local_single_account: StrictBool = False
+
+    @model_validator(mode='before')
+    @classmethod
+    def reject_runtime_state(cls, value: object) -> object:
+        if isinstance(value, dict) and 'local_pin_state' in value:
+            # 不把请求中的运行状态或同一表单里的 api_key 回显到校验错误。
+            raise HTTPException(status_code=422, detail='固定接单的运行状态不能直接修改')
+        return value
+
+
+class UpstreamIn(_LocalPoolOptions):
     name: str = Field(min_length=1, max_length=64)
     base_url: str = Field(min_length=1, max_length=500)
     # 上游的 api_key。允许为空：少数自建上游不开鉴权，或者密钥先留空、稍后再填。
@@ -32,7 +45,7 @@ class UpstreamIn(BaseModel):
     container: str = Field(default='', max_length=64)
 
 
-class UpstreamPatch(BaseModel):
+class UpstreamPatch(_LocalPoolOptions):
     name: str | None = None
     base_url: str | None = None
     api_key: str | None = None
@@ -56,8 +69,13 @@ def _serialize(items: list[dict]) -> list[dict]:
     counts = upstreamsvc.key_counts()
     out = []
     for item in items:
-        row = dict(item)
-        raw_key = str(row.pop('api_key', '') or '')
+        row = {k: item[k] for k in (
+            'id', 'name', 'base_url', 'note', 'enabled', 'auth_dir', 'container',
+            'created_at', 'updated_at', 'is_default',
+        ) if k in item}
+        row['local_group_pool'] = upstreamsvc.uses_local_group_pool(item)
+        row['local_single_account'] = row['local_group_pool'] and item.get('local_single_account') is True
+        raw_key = str(item.get('api_key') or '')
         row['has_key'] = bool(raw_key)
         row['api_key_masked'] = wb2api._mask(raw_key) if raw_key else ''
         uid = row.get('id')
@@ -83,6 +101,7 @@ def create_upstream(body: UpstreamIn, request: Request,
             name=body.name, base_url=body.base_url, api_key=body.api_key,
             note=body.note, enabled=body.enabled,
             auth_dir=body.auth_dir, container=body.container,
+            local_single_account=body.local_single_account,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

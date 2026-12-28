@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,8 +19,11 @@ class AccountBackfillStatusTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        accountlog._last = {'checked_at': 0, 'lines': 0, 'parsed': 0,
-                            'filled': 0, 'error': ''}
+        self.enterContext(mock.patch.object(accountlog.config, 'DB_PATH', Path(self.temp.name) / 'logs.db'))
+        self.enterContext(mock.patch.object(accountlog.db, '_conn', None))
+        self.addCleanup(accountlog.db.connect().close)
+        self.enterContext(mock.patch.object(accountlog, '_last', {
+            'checked_at': 0, 'lines': 0, 'parsed': 0, 'filled': 0, 'error': ''}))
 
     def _native(self, path: Path):
         # 原生模式读的是**对话日志**（上游 stdout），不是业务日志（stderr）
@@ -177,18 +181,39 @@ class AccountBackfillStatusTest(unittest.TestCase):
         self.assertNotIn('docker.sock', info['hint'])
         self.assertIn('systemd-journal', info['hint'])
 
-    def test_collect_loop_records_the_error_text(self) -> None:
-        # 采集抛异常时，界面要能看到原因，而不是只有一条 warning 埋在后端日志
-        lines = ['| #001 | 13:09:49 | m | stream | 200 | u(3a3a19b1) | TTFB=1ms |']
-        with mock.patch.object(accountlog.wb2api, 'read_container_logs',
-                               return_value=(lines, 1_700_000_000.0)), \
-                mock.patch.object(accountlog.db, 'attach_request_accounts',
-                                  side_effect=RuntimeError('db is locked')):
-            with self.assertRaises(RuntimeError):
-                accountlog._collect_once()
-        # _collect_once 自己抛；外层 _loop 会记录。这里直接验证字段可被写入
-        accountlog._last['error'] = 'db is locked'
-        self.assertIn('db is locked', accountlog._last['error'])
+    def test_collect_loop_reports_first_failure_without_secrets_or_stale_counts(self) -> None:
+        for checked in (0, 1):
+            accountlog._last.update(checked_at=checked, lines=20, parsed=5, no_account=2, filled=3)
+            with mock.patch.object(accountlog.config, 'WB2API_MODE', 'systemd'), \
+                    mock.patch.object(accountlog.wb2api, 'read_container_logs',
+                                      side_effect=RuntimeError('password=private-value')), \
+                    mock.patch.object(accountlog.asyncio, 'sleep', side_effect=asyncio.CancelledError), \
+                    self.assertLogs(accountlog.logger, 'WARNING') as logs:
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(accountlog._loop())
+                info = accountlog.status()
+            self.assertGreater(info['checked_at'], checked)
+            self.assertEqual([info[k] for k in ('lines', 'parsed', 'no_account', 'filled')], [0] * 4)
+            self.assertIn('RuntimeError', info['hint'])
+            self.assertNotIn('private-value', str((info, logs.output)))
+
+    def test_systemd_redirect_reports_file_and_recovers_on_next_read(self) -> None:
+        chat = Path(self.temp.name) / 'redirected.log'
+        chat.write_text('| #1 | 13:09:49 | m | stream | 200 | u(3a3a19b1) | TTFB=1ms |\n', encoding='utf-8')
+        accountlog._last['error'] = 'previous error'
+        with mock.patch.object(accountlog.config, 'WB2API_MODE', 'systemd'), \
+                mock.patch.object(accountlog.config, 'WB2API_CHAT_LOG_FILE', chat), \
+                mock.patch.object(accountlog.wb2api, '_journal_lines', return_value=[]) as journal, \
+                mock.patch.object(accountlog.db, 'attach_request_accounts', return_value=0), \
+                mock.patch.object(accountlog, '_has_pending_accounts', return_value=False):
+            accountlog._collect_once()
+            info = accountlog.status()
+            journal.assert_not_called()
+            self.assertEqual((info['source'], info['parsed'], info['error']), (str(chat), 1, ''))
+            chat.write_text('', encoding='utf-8')
+            accountlog._collect_once()
+            self.assertEqual(accountlog.status()['source'], accountlog.config.WB2API_SERVICE)
+            journal.assert_called_once()
 
     def test_partial_success_does_not_hide_overdue_accounts(self) -> None:
         with mock.patch.object(accountlog.config, 'WB2API_MODE', 'docker'), \

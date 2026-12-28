@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from .. import db, keysvc, security
+from ..logsafe import redact_log_error
 from ..services import accountlog
 
 router = APIRouter(prefix='/api/logs', tags=['logs'])
@@ -45,9 +46,8 @@ def account_filter_clause(account: str | None) -> tuple[str, list[object]]:
     做成不碰数据库的纯函数，是为了能脱离 HTTP 单独测这段 SQL——接口层只做薄包装。
     （接口层的接线另有走 HTTP 的用例，见 test_logs_account_filter 的 EndpointOverHttpTest。）
 
-    已知限制：写入侧 `attach_request_accounts` 用 `_clean(acct, 64)` 把过长的标签从**尾部**
-    截断，昵称 ≥ 55 字符时闭合括号连同 uid8 会被切掉。这类括号形态的行筛不到对应账号，
-    也不算「未采集」——不是这里引入的，但这个筛选是又一个依赖行尾 `(uid8)` 完整的地方。
+    旧版本可能把长昵称后面的 uid8 一起截掉，这类历史记录无法按 uid8 筛选。
+    新记录在清理账号标签时为末尾的 uid8 预留长度。
 
     `none` = 「未采集」：只含**本该有账号却没有**的行，即 COALESCE(account_expected, 1) = 1。
     被 IP 拦截、鉴权失败这类 account_expected = 0 的行本来就没有账号，不算「未采集」；
@@ -198,13 +198,14 @@ def list_logs(
             'cache_miss_tokens': r['cache_miss_tokens'],
             'cache_write_tokens': r['cache_write_tokens'],
             'ua': r['ua'],
-            'error': r['error'],
+            # 历史行可能含有旧版本存下的上游原文，读取时也要保护。
+            'error': redact_log_error(r['error']),
             'stream': bool(r['stream']),
             'credit': r['credit'],
             # 本次实际用了哪个上游账号（issue #69）。NULL = 尚未回填 ——
             # 账号是采集上游日志后按时间对回来的，比请求本身晚几秒，
             # 所以刚打完的请求这一列可能是空的（界面显示「—」，刷新即可）。
-            'account': r['account'],
+            'account': db.clean_account_label(r['account']) if r['account'] is not None else None,
             # 旧记录为 NULL，沿用未采集筛选的口径。明确未选号的行不会自动回填。
             'account_expected': r['account_expected'] != 0,
             # 思考强度（reasoning_effort）：客户端显式传的档位；NULL=没传/旧记录。

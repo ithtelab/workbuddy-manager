@@ -29,8 +29,10 @@ from .filelock import file_lock, upstream_config_lock
 from . import realm as _realm
 from .errtext import err_text
 from .realm import realm_of, supports_checkin
+from .upstreamerrors import AUTH_REASONS
 
 logger = logging.getLogger(__name__)
+_AUTH_BY_REASON = {reason: kind for kind, reason in AUTH_REASONS.items()}
 
 
 def _safe_file(filename: str, auth_dir: Path | None = None) -> Path:
@@ -370,17 +372,21 @@ def token_issued_at(access_token: str) -> int | None:
 # 不缓存就是一次列表请求读一次库。30 秒与其它状态缓存同量级，置位/清除的延迟
 # 对用户不可感知。
 _SESSION_DEAD_CACHE: dict = {'at': 0.0, 'set': set()}
+_RELOGIN_REASON = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
 
 
-def _session_dead_cached() -> set[str]:
+def _session_dead_cached(auth_dir: str | Path | None = None) -> set[str]:
+    from .credits import session_dead_uids, session_scope
+    scope = session_scope(auth_dir)
     now = time.time()
-    if not 0 <= now - float(_SESSION_DEAD_CACHE['at']) <= 30:
+    if (_SESSION_DEAD_CACHE.get('scope', scope) != scope
+            or not 0 <= now - float(_SESSION_DEAD_CACHE['at']) <= 30):
         try:
-            from .credits import session_dead_uids
-            _SESSION_DEAD_CACHE['set'] = session_dead_uids()
+            dead = session_dead_uids(auth_dir)
         except Exception:  # noqa: BLE001
-            _SESSION_DEAD_CACHE['set'] = set()
-        _SESSION_DEAD_CACHE['at'] = now
+            dead = set()
+        _SESSION_DEAD_CACHE.update(at=now, scope=scope, set=dead)
+        return dead
     return _SESSION_DEAD_CACHE['set']  # type: ignore[return-value]
 
 
@@ -513,7 +519,8 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     return out
 
 
-def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
+def merge_pool_status(accounts: list[dict], status: dict,
+                      auth_dir: str | Path | None = None) -> list[dict]:
     """把 /status 的运行时状态合并进账号列表（含积分余额）。
 
     credits：账号当前可花费积分余额，由上游聚合所有套餐的
@@ -536,7 +543,12 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
         if isinstance(item, dict) and item.get('uid'):
             pool[str(item['uid'])] = item
 
-    dead = _session_dead_cached()
+    from .credits import billing_restricted, session_scope
+    dead = _session_dead_cached(auth_dir)
+    owner = session_scope(auth_dir)
+    inactive_auth = (status or {}).get('inactive_auth')
+    ambiguous = (status or {}).get('ambiguous_uids')
+    conflicts = {uid for uid in ambiguous if isinstance(uid, str)} if isinstance(ambiguous, list) else set()
     for a in accounts:
         p = pool.get(a['uid'])
         a['in_pool'] = p is not None
@@ -550,12 +562,39 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
         # 登录态失效（issue #490）：单独给一个布尔字段，前端据此渲染「需重登」。
         # 不能只塞中文 invalid_reason —— 前端原来只在「未加载」分支用它，
         # 池内账号看到的是「在线」+ 积分空白的误导组合。
-        a['needs_relogin'] = a['uid'] in dead
+        # 上游的系统禁用与本地余额告警各自恢复。明确的账号限制不能靠重登解决。
+        if a.get('needs_relogin') and a.get('invalid_reason') == _RELOGIN_REASON:
+            a['invalid_reason'] = ''
+        a.pop('auth_status', None)
+        inactive = (inactive_auth.get(a['uid']) if not p and a.get('disabled_by_panel')
+                    and isinstance(inactive_auth, dict) else None)
+        if isinstance(inactive, str) and inactive in AUTH_REASONS:
+            a['auth_status'] = inactive
+            a['disabled'] = inactive in ('token_revoked', 'account_restricted')
+            a['disabled_reason'] = AUTH_REASONS[inactive] if a['disabled'] else ''
+            a['credits'] = None
+        restricted = (bool(p and is_account_banned(p)) or inactive == 'account_restricted'
+                      or billing_restricted(a, auth_dir, owner=owner))
+        if restricted:
+            a['auth_status'] = 'account_restricted'
+            a['credits'] = None
+        elif p and (p.get('disabled') is True or p.get('cooling') is True):
+            # 独立分组可用短暂冷却表示鉴权失败。冷却到期后不能继续展示旧原因。
+            field = 'disabled_reason' if p.get('disabled') is True else 'cool_reason'
+            kind = _AUTH_BY_REASON.get(str(p.get(field) or '').strip().lower())
+            if kind:
+                a['auth_status'] = kind
+        a['needs_relogin'] = not restricted and a['uid'] in dead
         if a['needs_relogin']:
             a['credits'] = None
             if not a.get('invalid_reason'):
-                a['invalid_reason'] = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
+                a['invalid_reason'] = _RELOGIN_REASON
         if not p:
+            if a['uid'] in conflicts:
+                a['credits'] = None
+                a['invalid_reason_code'] = 'ambiguous_identity'
+                a['invalid_reason'] = '同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件'
+                continue
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
             a.setdefault('credits', None)
@@ -571,7 +610,9 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
             continue
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。
-        if not a['needs_relogin']:
+        if a.get('auth_status'):
+            a['credits'] = None
+        elif not a['needs_relogin']:
             a['credits'] = int(credits) if isinstance(credits, (int, float)) else None
         a['cooling'] = bool(p.get('cooling'))
         # 冷却剩余秒数：上游状态机给的是权威值（可能是它解析出的「上游重置时刻」，
@@ -816,7 +857,9 @@ async def _admin_account_call(uid: str, action: str, *, reason: str = '',
     if not uid:
         return False, 'uid 为空', 'error', {}
     base = (base_url or config.WB2API_BASE).rstrip('/')
-    url = f'{base}/admin/accounts/{uid}/{action}'
+    if uid in ('.', '..') or any(c in uid for c in ('/', '\\', '\x00')):
+        return False, '账号 uid 格式无效', 'error', {}
+    url = f'{base}/admin/accounts/{quote(uid, safe="")}/{action}'
     body: dict = payload if payload is not None else ({'reason': reason} if (action == 'disable' and reason) else {})
     try:
         async with config.http_client(10, connect=3) as client:
@@ -900,7 +943,9 @@ def is_account_banned(account: dict) -> bool:
     reason = str(account.get('disabled_reason') or '')
     if account.get('disabled') is not True or re.search(r'11128|11-128|channel check|渠道校验', reason, re.I):
         return False
-    return bool(re.search(r'账号存在异常行为|已被限制使用', reason) or (
+    return bool(reason.strip().lower() == AUTH_REASONS['account_restricted']
+                or re.search(r'账号存在异常行为|已被限制使用|账[号户]访问受限|安全策略限制.{0,32}无法访问', reason)
+                or (
         re.search(r'\b11140\b', reason) and re.search(r'request illegal|account banned', reason, re.I)))
 
 
@@ -934,26 +979,46 @@ async def revive_account(uid: str, *, base_url: str | None = None,
         return False, '账号 uid 不能为空', 'error'
     # 换令牌不能解除腾讯侧风控；自动重登与手动启用均不得重新投放已封禁账号。
     status = await get_status(base_url=base_url, api_key=api_key)
-    account = next((a for a in status.get('accounts') or [] if str(a.get('uid') or '') == uid), None)
+    account = next((a for a in status.get('accounts') or []
+                    if isinstance(a, dict) and str(a.get('uid') or '') == uid), None)
     if not status.get('connected') or account is None:
         return False, '无法确认账号封禁状态，未解除系统禁用，请稍后重试', 'error'
     if is_account_banned(account):
-        return False, '账号被封禁：上游限制使用，重新登录不能解除限制；如需申诉请向腾讯提交反馈', 'banned'
+        return False, '上游限制该账号访问，重新登录无法解除限制。请在官方客户端核实或申诉。', 'banned'
+    if account.get('disabled') is True:
+        reason = str(account.get('disabled_reason') or '').strip().lower()
+        if reason not in _AUTH_BY_REASON:
+            return False, '禁用原因与登录凭证无明确关联，已保留原状态。请先核实上游账号状态。', 'error'
+    elif account.get('disabled') is not False:
+        return False, '无法确认上游账号状态，未执行恢复', 'error'
+    elif not _login_sync_required(account):
+        return True, '该账号未被系统禁用', 'ok'
     ok, msg, code, payload = await _admin_account_call(
-        uid, 'revive', base_url=base_url, api_key=api_key)
+        uid, 'revive', payload={'scope': 'session'}, base_url=base_url, api_key=api_key)
     if not ok:
+        if msg == '上游返回 409':
+            return False, '上游账号状态已变化或新凭证尚未加载，请稍后核实账号状态。', code
         return False, msg, code
     if payload.get('disabled') is True:
         # 上游回了 200 但禁用位还在：这不该发生（除非它改了语义），如实报出来，
         # 不能像以前那样无条件回一句「已启用」——那正是用户被误导的来源。
         return False, '上游已接受请求，但账号仍处于禁用状态', 'error'
+    if not account['disabled']:
+        return True, '上游已核对新登录', 'ok'
     return True, ('已解除系统禁用' if payload.get('changed') else '该账号未被系统禁用'), 'ok'
 
 
+def _login_sync_required(account: dict) -> bool:
+    """支持按会话同步时，健康的旧登录也要重读，防止轮询窗口内的旧返回。"""
+    count = account.get('auth_failures')
+    return account.get('session_sync') is True or (type(count) is int and count > 0)
+
+
 async def account_disabled(uid: str, *, base_url: str | None = None,
-                           api_key: str | None = None) -> bool | None:
+                           api_key: str | None = None, check_login: bool = False) -> bool | None:
     """从 `/status` 读某账号当前的**系统自动禁用**位。
 
+    已验证的新登录需要复核凭证，并清除未达禁用阈值的连续失败。仅同步前传 check_login。
     返回 True/False；读不到（上游不可达、uid 不在池里）返回 None。
     用它做「enable 之后到底有没有真的回到池子」的最终判据：admin 端点的回显
     在旧版本上可能没有 `disabled` 字段，而 `/status` 一直是有的。
@@ -966,8 +1031,8 @@ async def account_disabled(uid: str, *, base_url: str | None = None,
     except Exception:  # noqa: BLE001
         return None
     for a in st.get('accounts') or []:
-        if str(a.get('uid') or '') == uid:
-            return bool(a.get('disabled'))
+        if isinstance(a, dict) and str(a.get('uid') or '') == uid:
+            return bool(a.get('disabled')) or (check_login and _login_sync_required(a))
     return None
 
 

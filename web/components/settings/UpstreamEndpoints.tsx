@@ -95,10 +95,10 @@ export function UpstreamEndpoints() {
 
   return (
     <section className="space-y-3 rounded-[20px] bg-muted p-4">
-      <div className="flex items-start justify-between gap-3">
-        <div className="space-y-1">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-[1_1_15rem] space-y-1">
           <h2 className="text-sm font-semibold">{t('upstreams.title')}</h2>
-          <p className="text-[11px] leading-4 text-muted-foreground">{t('upstreams.desc')}</p>
+          <p className="text-xs leading-5 text-muted-foreground">{t('upstreams.desc')}</p>
         </div>
         {isAdmin && (
           <Button className="rounded-full" onClick={openCreate}>
@@ -118,42 +118,47 @@ export function UpstreamEndpoints() {
             >
               <div className="min-w-0 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-sm font-medium">{item.name}</span>
+                  <span className="min-w-0 truncate text-sm font-medium">{item.name}</span>
                   {item.is_default && (
-                    <Badge variant="secondary" className="rounded-full text-[10px]">
+                    <Badge variant="secondary" className="rounded-full text-xs">
                       {t('upstreams.defaultTag')}
                     </Badge>
                   )}
+                  {item.local_group_pool && item.local_single_account && (
+                    <Badge variant="secondary" className="rounded-full text-xs">
+                      {t('singleAccount.label')}
+                    </Badge>
+                  )}
                   {!item.enabled && (
-                    <Badge variant="destructive" className="rounded-full text-[10px]">
+                    <Badge variant="destructive" className="rounded-full text-xs">
                       {t('upstreams.disabledTag')}
                     </Badge>
                   )}
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-xs text-muted-foreground">
                     {t('upstreams.boundKeys', {n: item.bound_keys ?? 0})}
                   </span>
                 </div>
-                <div className="truncate font-mono text-[11px] text-muted-foreground">
+                <div className="truncate font-mono text-xs text-muted-foreground">
                   {item.base_url}
                 </div>
                 {item.auth_dir ? (
                   <div
-                    className="truncate font-mono text-[11px] text-muted-foreground"
+                    className="truncate font-mono text-xs text-muted-foreground"
                     title={t('upstreams.dirLine', {dir: item.auth_dir})}
                   >
                     {t('upstreams.dirLine', {dir: item.auth_dir})}
                   </div>
                 ) : (
-                  <div className="truncate text-[11px] text-muted-foreground">
+                  <div className="truncate text-xs text-muted-foreground">
                     {t('upstreams.noDirLine')}
                   </div>
                 )}
                 {item.note ? (
-                  <div className="truncate text-[11px] text-muted-foreground">{item.note}</div>
+                  <div className="truncate text-xs text-muted-foreground">{item.note}</div>
                 ) : null}
               </div>
               {isAdmin && !item.is_default && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="outline"
                     className="rounded-full"
@@ -185,7 +190,7 @@ export function UpstreamEndpoints() {
         </div>
       )}
 
-      <p className="text-[11px] leading-4 text-muted-foreground">{t('upstreams.hint')}</p>
+      <p className="text-xs leading-5 text-muted-foreground">{t('upstreams.hint')}</p>
 
       <UpstreamFormDialog
         open={formOpen}

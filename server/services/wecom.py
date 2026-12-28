@@ -119,13 +119,15 @@ async def check_once() -> None:
         return
     # 用首次确认时刻区分两次掉线，覆盖两轮检查之间「已重登又失效」的情况。
     # 只保存事件摘要，避免在通知配置中另存一份已删除账号的 UID。
-    events = {uid: hashlib.sha256(f'{uid}:{at}'.encode()).hexdigest()
-              for uid, at in credits.session_dead_since().items()}
+    events = {key: hashlib.sha256(f'{key}:{at}'.encode()).hexdigest()
+              for key, at in credits.session_dead_since(all_scopes=True).items()}
     sent = set(cfg.get('sent', []))
     batch = [uid for uid, event in events.items() if event not in sent][:_BATCH]
     if not batch:
         return
-    ok = await asyncio.to_thread(_post, cfg['key'], _message(batch))
+    # 相同 UID 在不同分组可以分别掉线，范围只参与本地去重，不发给机器人。
+    uids = [re.sub(r'^[0-9a-f]{64}:', '', key, count=1) for key in batch]
+    ok = await asyncio.to_thread(_post, cfg['key'], _message(uids))
     # 网络请求期间管理员可能清除了凭据或更换了机器人，不得把旧设置写回。
     current = _load()
     if current['key'] != cfg['key']:

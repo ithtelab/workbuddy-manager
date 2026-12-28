@@ -35,8 +35,8 @@ def auth_dict_from_raw(
     is_default_group: bool = True,
 ) -> dict:
     """从落盘的账号 JSON 构造 `tencent.*` / `creditsvc.get_credits` 所需的 auth dict。"""
-    acct = raw.get('account') or {}
-    auth = raw.get('auth') or {}
+    acct = raw.get('account', raw) or {}
+    auth = raw.get('auth', raw) or {}
     expires_at = wb2api.account_expiry(auth.get('expiresAt'))
     out: dict = {
         'access_token': str(auth.get('accessToken') or ''),
@@ -44,7 +44,7 @@ def auth_dict_from_raw(
         'nickname': str(acct.get('nickname') or ''),
         'enterprise_id': str(acct.get('enterpriseId') or ''),
         'domain': str(auth.get('domain') or ''),
-        'realm': auth.get('realm') or raw.get('realm'),
+        'realm': raw.get('realm') or auth.get('realm'),
         'device_token': str(raw.get('device_token') or ''),
         'proxy': str(raw.get('proxy') or ''),
         'proxy_session': str(raw.get('proxy_session') or ''),
@@ -56,6 +56,27 @@ def auth_dict_from_raw(
             # 分组账号池不在默认上游实例里，仅读本端风险缓存，避免误查默认 /status
             out['_risk_cached'] = True
     return out
+
+
+def _account_changed() -> dict:
+    return {
+        'ok': False, 'registered': False, 'trial_claimed': False, 'activated': False,
+        'region': '', 'region_source': '', 'message': '账号已变更，请刷新列表后重试',
+    }
+
+
+async def init_stored_account(auth: dict, uid: str, *, region: str | None = None,
+                              auto_detect: bool = True) -> dict:
+    """排队或初始化期间可能重登。旧凭证的返回不能取消新会话的查询。"""
+    if str(auth.get('uid') or '') != uid or not creditsvc.credit_file_current(auth):
+        return _account_changed()
+    result = await tencent.init_global_account(auth, region=region, auto_detect=auto_detect)
+    if not creditsvc.credit_file_current(auth):
+        return _account_changed()
+    if uid and result.get('ok'):
+        # 此时额度已可能变化，不能等整批完成或依赖是否另发实时余额请求。
+        creditsvc.invalidate(uid, auth_dir=auth.get('_risk_auth_dir') or config.AUTH_DIR)
+    return result
 
 
 async def init_account(
@@ -85,22 +106,18 @@ async def init_account(
             'message': '国内版账号无需国际版初始化',
         }
 
-    res = await tencent.init_global_account(
-        auth, region=region, auto_detect=auto_detect,
-    )
+    res = await init_stored_account(auth, uid, region=region, auto_detect=auto_detect)
     cooling_cleared = False
     credits_value: int | float | None = None
 
     if res.get('ok'):
-        if uid:
-            creditsvc.invalidate(uid)
         if clear_14017_cooling and is_default_group and uid:
             try:
                 cleared = await wb2api.clear_14017_cooling([uid])
                 cooling_cleared = cleared > 0
             except Exception as exc:  # noqa: BLE001
-                logger.warning('清理 14017 冷却异常 uid=%s: %s', uid[:8], exc)
-        if refresh_credits and uid:
+                logger.warning('清理 14017 冷却异常 uid=%s: %s', uid[:8], type(exc).__name__)
+        if refresh_credits and uid and creditsvc.credit_file_current(auth):
             try:
                 ok_c, val_c, _, _, _, _ = await creditsvc.get_credits(
                     auth, force=True, nickname=nickname,
@@ -108,7 +125,7 @@ async def init_account(
                 if ok_c:
                     credits_value = val_c
             except Exception as exc:  # noqa: BLE001
-                logger.warning('初始化后刷新积分异常 uid=%s: %s', uid[:8], exc)
+                logger.warning('初始化后刷新积分异常 uid=%s: %s', uid[:8], type(exc).__name__)
         if res.get('activated') or cooling_cleared:
             accountcache.clear()
 
@@ -172,7 +189,7 @@ async def init_accounts(
         nickname = str(acc.get('nickname') or '')
         try:
             raw = wb2api.read_account_file(filename, base_dir)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             return {
                 'file': filename,
                 'uid': uid,
@@ -185,13 +202,12 @@ async def init_accounts(
                 'activated': False,
                 'cooling_cleared': False,
                 'credits': None,
-                'message': f'读取账号文件失败: {exc}',
+                'message': '读取账号文件失败，请检查文件或刷新列表',
             }, None
         auth = auth_dict_from_raw(raw, base_dir, is_default_group=is_default_group)
+        auth['_credit_file'] = filename
         async with sem:
-            res = await tencent.init_global_account(
-                auth, region=region, auto_detect=auto_detect,
-            )
+            res = await init_stored_account(auth, uid, region=region, auto_detect=auto_detect)
         return {
             'file': filename,
             'uid': uid,
@@ -203,11 +219,9 @@ async def init_accounts(
 
     pairs = await asyncio.gather(*(run_one(acc) for acc in candidates))
     results: list[dict] = [item for item, _ in pairs]
-    auth_by_uid: dict[str, dict] = {
-        item['uid']: auth
-        for item, auth in pairs
-        if item.get('ok') and auth is not None and item.get('uid')
-    }
+    for item, auth in pairs:
+        if item.get('ok') and auth is not None and not creditsvc.credit_file_current(auth):
+            item.update(_account_changed())
 
     succeeded_uids = [item['uid'] for item in results if item.get('ok') and item.get('uid')]
     cooling_cleared_count = 0
@@ -224,16 +238,13 @@ async def init_accounts(
                         # 仅当 state.json 在单测中被 mock 且未实际改写时回退按数量标注
                         cleared_uid_set = set(eligible_clear[:cooling_cleared_count])
             except Exception as exc:  # noqa: BLE001
-                logger.warning('批量清理 14017 冷却异常: %s', exc)
+                logger.warning('批量清理 14017 冷却异常: %s', type(exc).__name__)
 
-    if refresh_credits and auth_by_uid:
-        async def refresh_one(item: dict) -> None:
-            uid = item['uid']
-            auth = auth_by_uid.get(uid)
-            if not auth:
-                return
-            creditsvc.invalidate(uid)
+    if refresh_credits and succeeded_uids:
+        async def refresh_one(item: dict, auth: dict) -> None:
             async with sem:
+                if not creditsvc.credit_file_current(auth):
+                    return
                 try:
                     ok_c, val_c, _, _, _, _ = await creditsvc.get_credits(
                         auth, force=True, nickname=str(item.get('nickname') or ''),
@@ -241,9 +252,10 @@ async def init_accounts(
                     if ok_c:
                         item['credits'] = val_c
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning('批量初始化后刷新积分异常 uid=%s: %s', uid[:8], exc)
+                    logger.warning('批量初始化后刷新积分异常 uid=%s: %s', item['uid'][:8], type(exc).__name__)
 
-        await asyncio.gather(*(refresh_one(it) for it in results if it.get('ok')))
+        await asyncio.gather(*(refresh_one(item, auth) for item, auth in pairs
+                               if item.get('ok') and auth is not None))
 
     for item in results:
         if item['uid'] in cleared_uid_set:
@@ -344,7 +356,7 @@ async def _loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            logger.warning('国际版 14017 自动初始化巡检异常: %s', exc)
+            logger.warning('国际版 14017 自动初始化巡检异常: %s', type(exc).__name__)
         await asyncio.sleep(_CHECK_INTERVAL_SECONDS)
 
 

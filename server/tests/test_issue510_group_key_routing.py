@@ -682,6 +682,115 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(len(self.harness.tencent_hits), 2)
         self.assertEqual(self.harness.default_upstream_hits, [])
 
+    def test_timed_failures_keep_original_deadline_on_cached_requests(self) -> None:
+        from server.services import grouppool
+
+        gid = self._create_same_instance_group('等待组', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1)
+        self._write_account(self.group_a_dir, UID_IN_GLB, realm='global')
+        key = self._create_key('cooldown', upstream_id=gid, realm='cn')
+        auth = {'Authorization': f"Bearer {key['key']}"}
+        for path, stream in (('/v1/chat/completions', True), ('/v1/chat/completions', False),
+                             ('/v1/tools/search', False)):
+            for status, code in ((429, 6004), (429, 429), (503, 503)):
+                with self.subTest(path=path, stream=stream, status=status, code=code):
+                    grouppool.reset_state()
+                    self.harness.tencent_hits.clear()
+                    self.harness.account_behaviors[UID_IN_1] = lambda *_: httpx.Response(
+                        status, headers={'Retry-After': '307'},
+                        json={'code': code, 'msg': 'unavailable', 'accessToken': 'private-credential'})
+                    search = path.endswith('search')
+                    body = {'query': 'q'} if search else {
+                        'model': 'chat', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': stream}
+                    for wanted in (status, 429 if not search and code == 6004 else 503):
+                        response = self.client.post(path, headers=auth, json=body)
+                        self.assertEqual(response.status_code, wanted, response.text)
+                        self.assertTrue(304 <= int(response.headers['retry-after']) <= 307)
+                        self.assertNotIn('private-credential', response.text)
+                        if wanted == 503:
+                            self.assertEqual(response.json()['error']['reason'], 'cooling')
+                    self.assertEqual([h['uid'] for h in self.harness.tencent_hits], [UID_IN_1])
+        self.assertEqual(self.harness.default_upstream_hits, [])
+
+    def test_definitive_auth_refusal_does_not_refresh_or_replay(self) -> None:
+        from server.services import grouppool
+
+        gid = self._create_same_instance_group('认证异常', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1, weight=20)
+        self._write_account(self.group_a_dir, UID_IN_2, weight=1)
+        key = self._create_key('reauth', upstream_id=gid, realm='cn')
+        auth = {'Authorization': f"Bearer {key['key']}"}
+        challenge = 'Bearer error="invalid_token", error_description="token revoked private-diagnostic"'
+        for stream in (False, True):
+            for status, headers, payload, want in (
+                (401, {'WWW-Authenticate': challenge}, {'requestId': 'private-id'}, 'token_revoked'),
+                (401, {}, {'msg': 'private-login'}, 'auth_rejected'),
+                (403, {}, {'code': 11140, 'msg': 'unusual activity private-user'}, 'account_restricted'),
+                (200, {}, {'code': 11140, 'displayMsg': {'zh': '账号存在异常行为'}}, 'account_restricted'),
+            ):
+                with self.subTest(stream=stream, code=want):
+                    grouppool.reset_state()
+                    self.harness.tencent_hits.clear()
+                    self.harness.account_behaviors[UID_IN_1] = lambda *_: httpx.Response(
+                        status, headers=headers, json=payload)
+                    with mock.patch.object(grouppool, '_try_refresh_account_token') as refresh:
+                        response = self.client.post('/v1/chat/completions', headers=auth, json={
+                            'model': 'chat', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': stream})
+                    self.assertEqual(response.status_code, 503, response.text)
+                    self.assertEqual(response.json()['error']['code'], want)
+                    self.assertNotIn('private-', response.text)
+                    self.assertNotIn('www-authenticate', response.headers)
+                    refresh.assert_not_called()
+                    self.assertEqual([h['uid'] for h in self.harness.tencent_hits], [UID_IN_1])
+
+    def test_channel_check_after_partial_output_is_never_replayed(self) -> None:
+        gid = self._create_same_instance_group('中途失败', self.group_a_dir)
+        self._write_account(self.group_a_dir, UID_IN_1)
+        key = self._create_key('partial', upstream_id=gid, realm='cn')
+        raw = (b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n'
+               b'data: {"code":11128,"msg":"channel verification"}\n\n')
+        self.harness.account_behaviors[UID_IN_1] = lambda *_: httpx.Response(200, content=raw)
+        result = self.client.post('/v1/chat/completions', headers={'Authorization': f"Bearer {key['key']}"},
+                                  json={'model': 'chat', 'messages': [{'role': 'user', 'content': 'hi'}]})
+        self.assertEqual(result.status_code, 502)
+        self.assertEqual(result.json()['error']['code'], 'upstream_stream_error')
+        self.assertEqual(len(self.harness.tencent_hits), 1)
+        self.assertEqual(self.harness.default_upstream_hits, [])
+
+    def test_late_refusal_after_relogin_or_file_update_does_not_disable_new_credentials(self) -> None:
+        from server.services import grouppool
+
+        gid = self._create_same_instance_group('并发重登', self.group_a_dir)
+        group = {'id': gid, 'auth_dir': str(self.group_a_dir) + '/'}
+        key = self._create_key('late-refusal', upstream_id=gid, realm='cn')
+        auth = {'Authorization': f"Bearer {key['key']}"}
+        for path, stream in (('/v1/chat/completions', True), ('/v1/chat/completions', False),
+                             ('/v1/tools/search', False)):
+            for replace in (True, False):
+                with self.subTest(path=path, stream=stream, replace=replace):
+                    grouppool.reset_state()
+                    account = self._write_account(self.group_a_dir, UID_IN_1)
+
+                    def delayed(*_):
+                        if replace:
+                            data = json.loads(account.read_text(encoding='utf-8'))
+                            data['auth']['accessToken'] = 'new-at'
+                            account.write_text(json.dumps(data), encoding='utf-8')
+                        else:
+                            grouppool.clear_local_relogin(group, UID_IN_1)
+                        return httpx.Response(401, json={'msg': 'access token revoked'})
+
+                    self.harness.account_behaviors[UID_IN_1] = delayed
+                    body = {'query': 'q'} if path.endswith('search') else {
+                        'model': 'chat', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': stream}
+                    result = self.client.post(path, headers=auth, json=body)
+                    self.assertEqual(result.status_code, 503)
+                    self.assertEqual(result.json()['error']['code'], 'account_changed')
+                    rt = grouppool._runtime_for(grouppool._group_key(group), UID_IN_1)
+                    self.assertEqual((rt.err_total, rt.in_flight, rt.cool_until), (0, 0, 0))
+                    self.assertFalse(rt.disabled)
+                    self.assertFalse(rt.auth_failure)
+
     def test_channel_check_falls_back_to_console_path_and_401_refreshes_token(self) -> None:
         """单号在 /v2 遇 11-128 渠道校验时自动切 /console；遇 401 自动用 refreshToken 续期重试。"""
         gid = self._create_same_instance_group('自愈组', self.group_a_dir)
@@ -905,10 +1014,9 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(r_ded.status_code, 200, r_ded.text)
         self.assertEqual(r_ded.json()['choices'][0]['message']['content'], 'DEDICATED_UPSTREAM_OK')
 
-    # ── 7) 401 自动续期写回本组目录 & 续期失败组内换号 ──────────────
-    def test_401_auto_refreshes_token_to_group_dir_and_falls_over_if_refresh_fails(self) -> None:
-        """组内账号遇 401(12153) 时自动用 refreshToken 续期并写回本分组目录重试成功；
-        若续期本身失败则自动故障转移到组内另一账号，绝不碰默认目录。"""
+    # ── 7) 401 自动续期写回本组目录，撤销凭证时停止请求 ──────────────
+    def test_401_refresh_writes_to_group_dir_but_revocation_stops_request(self) -> None:
+        """同一账号的会话续期可恢复，明确撤销时不能继续续期或重放。"""
         gid = self._create_same_instance_group('续期组', self.group_a_dir)
         in1_file = self._write_account(self.group_a_dir, UID_IN_1, nickname='待续期号', weight=10.0)
         self._write_account(self.group_a_dir, UID_IN_2, nickname='备用健康号', weight=0.1)
@@ -952,10 +1060,10 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         self.assertEqual(saved['auth']['refreshToken'], f'RT-REFRESHED-{UID_IN_1}')
         self.assertEqual((config.AUTH_DIR / f'workbuddy-{UID_OUT_1}.json').read_text(encoding='utf-8'), out1_before)
 
-        # 场景 B：若 IN_1 再次 401 且 refreshToken 也失效 → 自动换组内 IN_2 成功
-        self.harness.account_behaviors[f'refresh:{UID_IN_1}'] = lambda _r, _b, _p: httpx.Response(
-            401, json={'code': 12153, 'msg': 'refresh token invalid'},
-        )
+        # 场景 B：明确撤销优先于 12153。即使有备用账号也不再重试。
+        self.harness.tencent_hits.clear()
+        refresh = mock.Mock()
+        self.harness.account_behaviors[f'refresh:{UID_IN_1}'] = refresh
         self.harness.account_behaviors[UID_IN_1] = lambda _r, _b, _p: httpx.Response(
             401, json={'code': 12153, 'msg': 'token revoked'},
         )
@@ -964,8 +1072,10 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
             headers=auth,
             json={'model': 'glm-5.2', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': False},
         )
-        self.assertEqual(r2.status_code, 200, r2.text)
-        self.assertEqual(r2.json()['choices'][0]['message']['content'], f'FROM_ACCOUNT:{UID_IN_2}')
+        self.assertEqual(r2.status_code, 503, r2.text)
+        self.assertEqual(r2.json()['error']['code'], 'token_revoked')
+        refresh.assert_not_called()
+        self.assertEqual([hit['uid'] for hit in self.harness.tencent_hits], [UID_IN_1])
         self.assertEqual(self.harness.default_upstream_hits, [])
 
     # ── 8) 显式会话粘性与故障自动重绑 ─────────────────────────────────

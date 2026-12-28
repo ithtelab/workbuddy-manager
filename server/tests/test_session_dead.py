@@ -85,7 +85,7 @@ class SessionDeadTest(_IsolatedDb):
         credits.note_session_failure('u1')
         # 把置位时刻拨回 TTL 之外
         marks = credits._session_dead_raw()
-        marks['u1']['at'] = time.time() - credits._SESSION_DEAD_TTL - 1
+        marks[f'{credits.session_scope()}:u1']['at'] = time.time() - credits._SESSION_DEAD_TTL - 1
         credits._save_session_dead(marks)
         self.assertEqual(set(), credits.session_dead_uids())
 
@@ -227,7 +227,7 @@ class SessionDeadTest(_IsolatedDb):
                 await pending
 
         asyncio.run(scenario())
-        self.assertNotIn('rotated', credits._session_dead_raw())
+        self.assertNotIn(f'{credits.session_scope()}:rotated', credits._session_dead_raw())
 
     def test_overlapping_requests_do_not_confirm_a_single_incident_twice(self) -> None:
         async def delayed(_auth):
@@ -256,6 +256,49 @@ class SessionDeadTest(_IsolatedDb):
                          '清除后列表仍显示需重登（缓存未失效）')
 
     # ── 列表合并 ───────────────────────────────────────────
+    def test_upstream_auth_failures_hide_stale_balance_without_creating_a_local_warning(self):
+        for reason, expected in (
+            ('401 token revoked', 'token_revoked'),
+            ('401 token expired', 'token_expired'),
+            ('12153 session dead', 'session_dead'),
+            ('401 auth rejected', 'auth_rejected'),
+            ('account restricted by upstream (policy restriction)', 'account_restricted'),
+        ):
+            with self.subTest(reason=reason):
+                status = {'accounts': [{'uid': 'u', 'disabled': True, 'credits': 234,
+                                        'disabled_reason': reason}]}
+                row = wb2api.merge_pool_status([{'uid': 'u'}], status)[0]
+                self.assertFalse(row['needs_relogin'])
+                self.assertEqual(row['auth_status'], expected)
+                self.assertIsNone(row['credits'])
+
+    def test_known_restriction_takes_precedence_over_a_previous_relogin_warning(self):
+        credits.note_session_failure('same')
+        credits.note_session_failure('same')
+        for reason in ('account restricted by upstream (policy restriction)', '11140 request illegal'):
+            status = {'accounts': [{'uid': 'same', 'disabled': True, 'disabled_reason': reason}]}
+            row = wb2api.merge_pool_status([{'uid': 'same'}], {})[0]
+            self.assertTrue(row['needs_relogin'])
+            wb2api.merge_pool_status([row], status)
+            self.assertEqual(row['auth_status'], 'account_restricted')
+            self.assertFalse(row['needs_relogin'])
+            self.assertNotIn('重新登录', row.get('invalid_reason', ''))
+
+    def test_only_active_auth_cooling_hides_stale_credits(self):
+        current = {'uid': 'u', 'cooling': True, 'cool_reason': '401 token expired', 'credits': 77}
+        status = {'accounts': [current]}
+        row = wb2api.merge_pool_status([{'uid': 'u'}], status)[0]
+        self.assertEqual(row['auth_status'], 'token_expired')
+        self.assertIsNone(row['credits'])
+        current['cooling'] = False
+        wb2api.merge_pool_status([row], status)
+        self.assertNotIn('auth_status', row)
+        self.assertEqual(row['credits'], 77)
+        current.update(cooling=True, cool_reason='429 rate limit')
+        wb2api.merge_pool_status([row], status)
+        self.assertNotIn('auth_status', row)
+        self.assertEqual(row['credits'], 77)
+
     def test_merge_pool_status_flags_and_blanks_credits(self) -> None:
         uid = 'a' * 32
         self.addCleanup(self._reset_session_cache)
@@ -294,7 +337,7 @@ class ProbeClearsMarkTest(_IsolatedDb):
             return ok, 'ok' if ok else 'code=401'
 
         with mock.patch.object(accounts, '_group', return_value={'id': None, 'name': '默认'}), \
-             mock.patch.object(accounts, '_require_dir', return_value=Path('.')), \
+             mock.patch.object(accounts, '_require_dir', return_value=config.AUTH_DIR), \
              mock.patch.object(accounts, '_load', return_value=raw), \
              mock.patch.object(accounts.tencent, 'probe_account', fake_probe), \
              mock.patch.object(accounts, '_invalidate_account_cache'):

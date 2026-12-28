@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import shutil
+import sqlite3
 import subprocess
 import time
 import unittest
@@ -212,6 +213,7 @@ class AccountRiskTest(unittest.TestCase):
             'credits': 0,
             'message': raw_msg,
             'dedup_key': 'travel-err-1',
+            'scope': accountrisk.scope_of(config.AUTH_DIR),
         }])
         # Simulate a legacy row created before `detail` existed (empty detail)
         accountrisk.record(config.AUTH_DIR, {'uid': self.uid, 'nickname': '134****4653', 'realm': 'cn'},
@@ -353,11 +355,12 @@ class AccountRiskTest(unittest.TestCase):
 
     def test_backfill_details_uses_one_batch_query(self):
         raw = 'claim record=63955533: upstream server (http 500): {"msg":"grant credits failed"}'
+        scope = accountrisk.scope_of(config.AUTH_DIR)
         db.add_task_logs([
             {'ts': self.now, 'uid': self.uid[:8], 'kind': 'travel', 'level': 'error',
-             'credits': 0, 'message': raw, 'dedup_key': 'batch-travel'},
+             'scope': scope, 'credits': 0, 'message': raw, 'dedup_key': 'batch-travel'},
             {'ts': self.now - 1, 'uid': self.uid[:8], 'kind': 'school', 'level': 'error',
-             'credits': 0, 'message': 'school run (http 502): bad gateway', 'dedup_key': 'batch-school'},
+             'scope': scope, 'credits': 0, 'message': 'school run (http 502): bad gateway', 'dedup_key': 'batch-school'},
         ])
         account = {'uid': self.uid, 'nickname': 'risk-test', 'realm': 'cn'}
         travel_id, _ = accountrisk.record(config.AUTH_DIR, account, 'travel', 500, self.now)
@@ -373,6 +376,59 @@ class AccountRiskTest(unittest.TestCase):
         self.assertIn('bad gateway', details[school_id])
         self.assertEqual(db.query_one('SELECT detail FROM account_risk_events WHERE id=?',
                                       (travel_id,))['detail'], details[travel_id])
+
+    def test_429_is_a_status_not_a_counter_or_identifier(self):
+        from server.services import tasklog
+        lines = ['keepalive ok expires=429', 'refresh: http 401 request_id=429',
+                 'reward=429', 'refresh: http 4290', 'claim record=429: unknown failure']
+        events = [tasklog.parse_line(f'keepalive {self.uid[:8]}: {message}') for message in lines]
+        for event in events:
+            self.assertIsNone(accountrisk.classify_task(event), event)
+            event['ts'] = self.now
+        with mock.patch.object(wb2api, 'set_refresh_risk', new=mock.AsyncMock()) as pause:
+            asyncio.run(accountrisk.handle_tasks(events, directory=config.AUTH_DIR))
+            pause.assert_not_awaited()
+        self.assertEqual(self.warnings()['items'], [])
+        self.assertEqual(accountrisk.classify_task(self.event(message='refresh: HTTP/1.1 429 Too Many Requests')),
+                         ('token_refresh', 429))
+
+    def test_backfill_requires_origin_status_and_unambiguous_detail(self):
+        scope = accountrisk.scope_of(config.AUTH_DIR)
+        account = {'uid': self.uid}
+        accountrisk.record(config.AUTH_DIR, account, 'travel', 500, self.now)
+        base = {'ts': self.now, 'uid': self.uid[:8], 'kind': 'travel', 'level': 'error'}
+        db.add_task_logs([
+            {**base, 'dedup_key': 'legacy', 'message': 'http 500 legacy'},
+            {**base, 'dedup_key': 'other', 'scope': scope + '-other', 'message': 'http 500 other group'},
+            {**base, 'dedup_key': 'retry', 'scope': scope, 'message': 'http 500 — 5s 后重试(1/3)'},
+            {**base, 'dedup_key': 'wrong', 'scope': scope, 'message': 'http 502 wrong status'},
+        ])
+        self.assertEqual(self.warnings()['items'][0]['detail'], '')
+        db.add_task_logs([{**base, 'dedup_key': 'right', 'scope': scope, 'message': 'http 500 right'}])
+        self.pool['accounts'].append({'uid': self.uid[:8] + '-colliding', 'realm': 'cn'})
+        self.assertEqual(self.warnings()['items'][0]['detail'], '')
+        self.pool['accounts'].pop()
+        db.add_task_logs([{**base, 'dedup_key': 'second', 'scope': scope, 'message': 'http 500 second'}])
+        self.assertEqual(self.warnings()['items'][0]['detail'], '')
+        db.add_task_logs([{**base, 'uid': self.uid, 'dedup_key': 'full',
+                           'scope': scope, 'message': 'http 500 exact uid'}])
+        self.assertEqual(self.warnings()['items'][0]['detail'], 'http 500 exact uid')
+
+    def test_task_and_warning_details_redact_before_write_and_on_legacy_reads(self):
+        from server.services import tasklog
+        secret = 'sensitive-test-marker'
+        raw = f'http 502 Authorization: Bearer {secret}'
+        line = time.strftime('%Y/%m/%d %H:%M:%S', time.localtime(self.now)) + f' travel {self.uid[:8]}: {raw}'
+        with mock.patch.object(tasklog, '_read_logs', return_value=[line]):
+            self.assertEqual(asyncio.run(tasklog._collect_once()), (1, 1))
+        self.assertNotIn(secret, db.query_one('SELECT message FROM task_logs')['message'])
+        self.assertNotIn(secret, db.query_one('SELECT detail FROM account_risk_events')['detail'])
+        db.execute('UPDATE task_logs SET message=?', (raw,))
+        db.execute('UPDATE account_risk_events SET detail=?', (raw,))
+        self.assertNotIn(secret, str(db.list_task_logs()))
+        event, = self.warnings()['items']
+        self.assertEqual((event['ts'], event['http_status']), (self.now, 502))
+        self.assertNotIn(secret, str(event))
 
     def test_taskrun_5xx_is_info_severity(self):
         account = {'uid': self.uid, 'nickname': 'risk-test', 'realm': 'cn'}
@@ -439,3 +495,81 @@ class RetryNoiseTest(unittest.TestCase):
 
         self.assertEqual(1, len(handled), '同一批日志第二次采集不应再交给预警')
         self.assertEqual('test-fresh-only', handled[0][0]['dedup_key'])
+
+    def test_same_event_from_independent_groups_does_not_collide(self):
+        from server.services import tasklog
+        other = self.root / 'group-b'
+        other.mkdir()
+        shutil.copyfile(config.AUTH_DIR / self.filename, other / self.filename)
+        group = {'id': 2, 'name': 'B', 'container': 'wb-test-b', 'auth_dir': str(other)}
+        line = f'2026-09-12T09:00:01Z travel {self.uid[:8]}: http 500'
+        with mock.patch.object(upstreamsvc, 'list_upstreams', return_value=[group]), \
+                mock.patch.object(tasklog, '_read_logs', return_value=[line]):
+            self.assertEqual(asyncio.run(tasklog._collect_once()), (2, 2))
+            self.assertEqual(asyncio.run(tasklog._collect_once()), (2, 0))
+        expected = {accountrisk.scope_of(other), accountrisk.scope_of(config.AUTH_DIR)}
+        self.assertEqual({r['scope'] for r in db.query('SELECT scope FROM task_logs')}, expected)
+        self.assertEqual({r['scope'] for r in db.query('SELECT scope FROM account_risk_events')}, expected)
+        self.assertNotIn(str(other), str(db.list_task_logs()))
+
+    def test_group_without_one_reliable_directory_never_pauses_default(self):
+        from server.services import tasklog
+        orphan = {'container': 'wb-orphan', 'auth_dir': ''}
+        shared = {'container': 'wb-shared', 'auth_dir': str(config.AUTH_DIR)}
+        conflict = {'container': 'wb-shared', 'auth_dir': str(self.root / 'other')}
+        line = f'2026-09-12T09:00:01Z keepalive {self.uid[:8]}: http 429'
+
+        async def read(name, limit):
+            return [line] if name else []
+
+        with mock.patch.object(upstreamsvc, 'list_upstreams', return_value=[orphan, shared, conflict]), \
+                mock.patch.object(tasklog, '_read_logs', side_effect=read), \
+                mock.patch.object(accountrisk, 'handle_tasks') as handle:
+            self.assertEqual(asyncio.run(tasklog._collect_once()), (2, 2))
+            handle.assert_not_awaited()
+
+    def test_existing_legacy_key_is_not_replayed_after_upgrade(self):
+        from server.services import tasklog
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now))
+        line = f'{stamp} keepalive {self.uid[:8]}: http 429'
+        event = tasklog.parse_line(line)
+        # 使用升级前的表结构重新打开临时库，验证真实初始化、增列与旧键兼容。
+        old = self.root / 'upgrade.db'
+        conn = sqlite3.connect(str(old))
+        try:
+            conn.execute('''CREATE TABLE task_logs(
+                id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, uid TEXT, kind TEXT NOT NULL, level TEXT,
+                credits INTEGER, message TEXT, dedup_key TEXT NOT NULL UNIQUE)''')
+            conn.execute('INSERT INTO task_logs(ts, uid, kind, level, credits, message, dedup_key) '
+                         'VALUES (:ts, :uid, :kind, :level, :credits, :message, :dedup_key)', event)
+            conn.commit()
+        finally:
+            conn.close()
+        db._conn.close()
+        db._conn = None
+        config.DB_PATH = old
+        db.connect()
+        self.assertEqual(db.query_one('SELECT scope FROM task_logs')['scope'], '')
+        with mock.patch.object(tasklog, '_read_logs', return_value=[line]), \
+                mock.patch.object(accountrisk, 'handle_tasks') as handle:
+            self.assertEqual(asyncio.run(tasklog._collect_once()), (1, 0))
+            handle.assert_not_awaited()
+        self.assertEqual(len(db.list_task_logs()), 1)
+
+    def test_startup_replay_is_isolated_to_registered_source(self):
+        other = self.root / 'group-b'
+        other.mkdir()
+        shutil.copyfile(config.AUTH_DIR / self.filename, other / self.filename)
+        source = accountrisk.scope_of(other)
+        base = {'ts': self.now, 'uid': self.uid[:8], 'kind': 'travel', 'level': 'error'}
+        db.add_task_logs([
+            {**base, 'scope': source, 'dedup_key': 'good', 'message': 'http 502 second group'},
+            {**base, 'scope': '', 'dedup_key': 'legacy', 'message': 'http 500 no origin'},
+            {**base, 'scope': source + '-deleted', 'dedup_key': 'old', 'message': 'http 500 old group'},
+        ])
+        with mock.patch.object(accountrisk, '_groups', return_value=[{'auth_dir': source}]), \
+                mock.patch.object(wb2api, 'list_auth_accounts', wraps=wb2api.list_auth_accounts) as read:
+            asyncio.run(accountrisk._replay_recent_tasks())
+            read.assert_called_once_with(other.resolve())
+        row, = db.query('SELECT * FROM account_risk_events')
+        self.assertEqual((row['scope'], row['uid'], row['http_status']), (source, self.uid, 502))

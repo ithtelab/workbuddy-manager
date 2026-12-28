@@ -33,12 +33,13 @@ import logging
 import time
 import uuid
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
-from ..services import grouppool, imagebudget, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamtimeout
 from ..services.anthropic_search import (
     InvalidSearchResult,
     build_web_search_message as _build_web_search_message,
@@ -1042,14 +1043,17 @@ async def _serve_web_search(request: Request, key: dict, ip: str, model: str, ma
                 status = 503 if resp.status_code == 503 else 502
                 error = f'上游网页搜索失败（HTTP {resp.status_code}）'
                 if status == 503:
+                    retry_after = gateway._search_retry_after(resp)
                     try:
                         failure = gateway._http_failure(resp, resp.json())
                     except ValueError:
                         failure = None
-                    if failure and failure.credit_reserved:
-                        # 仅复用网关识别并脱敏的额度保护信封，不透传任意业务错误。
+                    if failure and failure.pool_error:
+                        # 仅复用网关已识别、脱敏的账号池信封。
                         doc = {'type': 'error', **failure.body}
-                        error, account = failure.text, None
+                        error = failure.text
+                        if failure.credit_reserved:
+                            account = retry_after = None
             else:
                 data = resp.json()
                 doc = _build_web_search_message(model, payload, data)
@@ -1183,7 +1187,7 @@ async def messages(request: Request):
             except Exception:  # noqa: BLE001
                 data = None
             failure = gateway._http_failure(resp, data)
-            if failure and failure.credit_reserved:
+            if failure and failure.body is not data:
                 data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
             error = failure.text[:500] if failure else None
@@ -1199,7 +1203,7 @@ async def messages(request: Request):
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
             # 客户端视角：Anthropic 客户端实际收到的报文（翻译后的形态）。
             # 与 `payload`（上游原文）是两份东西，抓包页要能对着看。
-            client_doc = {'type': 'error', **failure.body} if failure and failure.credit_reserved else None
+            client_doc = {'type': 'error', **failure.body} if failure and failure.pool_error else None
             if status_code < 400:
                 try:
                     client_doc = to_anthropic_response(
@@ -1217,7 +1221,7 @@ async def messages(request: Request):
                 trace_id=trace_id, client_response=client_doc,
             )
             if failure:
-                if failure.credit_reserved:
+                if failure.pool_error:
                     return JSONResponse(client_doc, status_code=status_code, headers=failure.headers)
                 response = _err(
                     responses._upstream_error_text(failure.body, fallback=failure.text[:500]),
@@ -1267,7 +1271,7 @@ async def messages(request: Request):
         failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
         latency = int((time.time() - started) * 1000)
         error = failure.text[:500]
-        if failure.credit_reserved:
+        if failure.pool_error:
             account_fields = gateway._account_fields(resp, failure)
             content = _error_stream({'type': 'error', **failure.body})
         else:
@@ -1300,6 +1304,7 @@ async def messages(request: Request):
         pending = ''
         translator = _StreamTranslator(model, thinking=want_thinking)
         error_text: str | None = None
+        stream_error = None
         first_token_ms: int | None = None
         # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
         # 与首字分开记，口径见 `gateway._has_data_frame` / `gateway._record`。
@@ -1315,12 +1320,11 @@ async def messages(request: Request):
         last_activity_at = time.monotonic()
 
         try:
-            async for chunk in resp.aiter_bytes():
+            async for piece in streamdecode.translated_chunks(resp):
                 if await request.is_disconnected():
                     error_text = gateway.CLIENT_DISCONNECTED
                     abort = True
                     break
-                piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 一个记首次到达、一个记最近活跃，互不覆盖。
@@ -1367,8 +1371,9 @@ async def messages(request: Request):
                     # 上游可能**中途**回一个 error 帧（形如 {"error":{...}}，没有
                     # choices）。整帧丢弃会让客户端只收到 message_start 加一个空
                     # 回答——必须显式转成 Anthropic 的 error 事件并中止。
-                    err_obj = obj.get('error')
-                    if isinstance(err_obj, dict) and not obj.get('choices'):
+                    err_obj = gateway._stream_event_error(obj)
+                    if err_obj:
+                        stream_error = err_obj
                         msg = err_obj.get('message')
                         error_text = str(msg if msg else err_obj)[:500]
                         # 上游在 error 帧里可能带 gateway_hint（并列的可执行建议，
@@ -1405,7 +1410,9 @@ async def messages(request: Request):
             if error_text:
                 err_event = _event('error', {
                     'type': 'error',
-                    'error': {'type': 'api_error', 'message': error_text},
+                    'error': {'type': 'rate_limit_error' if stream_error and
+                              stream_error['code'] == 'rate_limit_exceeded' else 'api_error',
+                              'message': error_text},
                 })
                 client_stream.feed(err_event.decode('utf-8', 'ignore'))
                 yield err_event
@@ -1415,6 +1422,9 @@ async def messages(request: Request):
             for event in translator.finish(None, force=True):
                 client_stream.feed(event.decode('utf-8', 'ignore'))
                 yield event
+        except (httpx.HTTPError, OSError):
+            error_text = '上游响应读取失败'
+            raise
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
@@ -1430,8 +1440,10 @@ async def messages(request: Request):
                     logger.warning(
                         '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
                         model, latency)
+                log_status, error_text = gateway._stream_log_result(
+                    status_code, error_text, stream_error, getattr(resp, 'wb_stream_error', ''))
                 gateway._record(
-                    key, ip, model, mapped or '', status_code,
+                    key, ip, model, mapped or '', log_status,
                     _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
@@ -1439,7 +1451,7 @@ async def messages(request: Request):
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                    path='/v1/messages', protocol='anthropic', status=status_code,
+                    path='/v1/messages', protocol='anthropic', status=log_status,
                     latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                     text=raw_stream.text(), usage=usage, error=error_text,
                     upstream_body=payload, upstream_headers=up_headers,

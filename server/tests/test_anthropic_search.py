@@ -202,6 +202,18 @@ class SearchTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.record.call_args.args[4], expected)
                 self.capture.assert_called_once()
 
+    async def test_search_cooling_keeps_wait_and_safe_reason(self):
+        for stream in (False, True):
+            self.client.post.return_value = httpx.Response(503, headers={'Retry-After': '312'},
+                json={'error': 'private diagnostic', 'code': 'no_healthy_account', 'reason': 'cooling'})
+            response = await anthropic.messages(_request(_messages(stream=stream)))
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.headers['retry-after'], '312')
+            error = (_events(response)[0] if stream else json.loads(response.body))['error']
+            self.assertEqual(error['code'], 'no_healthy_account')
+            self.assertEqual(error['reason'], 'cooling')
+            self.assertNotIn('private diagnostic', str(self.capture.call_args))
+
     async def test_binding_unavailable_and_cancelled(self):
         self.resolve.side_effect = upstreamsvc.UpstreamUnavailable('private group name')
         response = await anthropic.messages(_request(_messages(stream=True)))
@@ -365,7 +377,8 @@ class SearchTest(unittest.IsolatedAsyncioTestCase):
     async def test_local_group_search_sends_at_most_once(self):
         group = grouppool.GroupPoolClient({'auth_dir': 'offline', 'id': 92})
         self.pool.return_value.__aenter__.return_value = group
-        accounts = [{'uid': r + '12345678', 'realm': r, 'pick_weight': 1, 'expires_at': 0}
+        accounts = [{'uid': r + '12345678', 'realm': r, 'pick_weight': 1, 'expires_at': 0,
+                     'access_token': 'mock-token', 'refresh_token': ''}
                     for r in ['cn', 'global']]
         self.enterContext(patch.object(grouppool, '_load_group_accounts', return_value=accounts))
         self.enterContext(patch.object(grouppool, '_account_paused', return_value=False))
@@ -374,7 +387,7 @@ class SearchTest(unittest.IsolatedAsyncioTestCase):
         account_client = self.enterContext(patch.object(group, '_open_account_client'))
         account_client.return_value.__aenter__.return_value = self.client
         for outcome, status in (
-            (httpx.Response(401), 502), (httpx.Response(403), 502), (httpx.Response(429), 429),
+            (httpx.Response(401), 503), (httpx.Response(403), 502), (httpx.Response(429), 429),
             (httpx.Response(200, json={'code': 15001}), 429), (httpx.ConnectError('offline'), 502),
             (httpx.Response(200, text='invalid'), 502), (httpx.Response(200, json={'code': 0, 'results': []}), 200)
         ):

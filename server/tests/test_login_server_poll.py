@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import sys
 import tempfile
 import time
@@ -54,6 +55,8 @@ class LoginPollTestCase(unittest.TestCase):
         accounts_mod._login_tasks.clear()
         accounts_mod._login_regions.clear()
         accounts_mod._login_owner.clear()
+        accounts_mod._login_ready.clear()
+        accounts_mod._login_targets.clear()
         accounts_mod._provisioned_states.clear()
 
         self._tmp = tempfile.TemporaryDirectory()
@@ -75,6 +78,7 @@ class LoginPollTestCase(unittest.TestCase):
         self.accounts._login_polls.clear()
         self.accounts._login_regions.clear()
         self.accounts._login_owner.clear()
+        self.accounts._login_targets.clear()
         self.accounts._provisioned_states.clear()
         self.accounts._login_ready.clear()
         if self._db._conn is not None:
@@ -86,9 +90,14 @@ class LoginPollTestCase(unittest.TestCase):
         self._tmp.cleanup()
 
     # ── 小工具 ────────────────────────────────────────────────────────
+    def _bind(self, state: str, realm: str = 'cn') -> None:
+        self.accounts._login_owner[state] = self.accounts._login_binding(
+            _USER, self.accounts._group(None), realm)
+
     def _run_poller(self, state: str, realm: str = 'cn',
                     region: str | None = None) -> mock.Mock:
         """跑一遍真实的后台轮询（间隔压到 10ms），返回 reload 的 patch。"""
+        self._bind(state, realm)
         with mock.patch.object(self.accounts, '_LOGIN_POLL_SECONDS', 0.01), \
              mock.patch.object(tencent, 'checkin',
                                mock.AsyncMock(return_value=(0, 'ok'))), \
@@ -147,6 +156,7 @@ class BackgroundPollerTest(LoginPollTestCase):
         用 TestClient 走真实路由：前端在 1.0.71 里每 2 秒打一次，若每次都转发给
         腾讯，多窗口叠加起来就是重复调用。
         """
+        self._bind('s-done')
         self.accounts._login_polls['s-done'] = {
             'status': 'success', 'uid': 'u-bg', 'nickname': '背景账号',
             'realm': 'cn', 'updated': False, 'file': 'workbuddy-u-bg.json',
@@ -170,6 +180,7 @@ class BackgroundPollerTest(LoginPollTestCase):
 
         与上一条配成一对：只对终态短路，是这次改动的边界。
         """
+        self._bind('s-wait')
         self.accounts._login_polls['s-wait'] = {'status': 'waiting',
                                                 '_at': time.time()}
         calls: list[str] = []
@@ -197,7 +208,7 @@ class BackgroundPollerTest(LoginPollTestCase):
         self.accounts._login_polls['s-old'] = {
             'status': 'success', '_at': time.time() - self.accounts._LOGIN_RESULT_TTL - 1,
         }
-        self.accounts._login_owner['s-old'] = 'admin|'
+        self._bind('s-old')
         self.accounts._login_regions['s-old'] = 'HK'
         self.accounts._prune_login_polls()
         self.assertNotIn('s-old', self.accounts._login_polls)
@@ -212,6 +223,7 @@ class BackgroundSaveFailureRetryTest(LoginPollTestCase):
         后台轮询复用 auth_poll，因此默认继承了 issue #26 的两条语义：失败时
         保留 state（重试不该被引导去重新扫码）、且重试不重跑签到等副作用。
         """
+        self._bind('s-fail')
         tencent._state_cache['s-fail'] = (time.time(), 'cn')
 
         async def fake_poll(state, realm=None):
@@ -298,6 +310,14 @@ class DuplicateStartTest(LoginPollTestCase):
                 self.assertNotIn('state-a', self.accounts._login_tasks,
                                  '旧码的后台轮询没收掉（会一直问腾讯到超时）')
                 self.assertIn('state-b', self.accounts._login_tasks)
+                # 旧窗口允许前台补查，但不能在停止后台任务后丢掉身份校验。
+                with mock.patch.object(tencent, 'poll_login', return_value={'status': 'waiting'}) as poll:
+                    bad = await self.accounts.auth_poll('state-a', user={'username': 'other'})
+                    self.assertEqual(bad, {'status': 'invalid'})
+                    poll.assert_not_awaited()
+                    good = await self.accounts.auth_poll('state-a', user=_USER, upstream_id=0)
+                    self.assertEqual(good, {'status': 'waiting'})
+                    poll.assert_awaited_once()
                 await asyncio.sleep(0)
                 for task in list(self.accounts._login_tasks.values()):
                     task.cancel()
@@ -310,6 +330,270 @@ class DuplicateStartTest(LoginPollTestCase):
                          '后台轮询拿到的参数不对（realm/地区要传对）')
 
 
+class LoginBindingTest(LoginPollTestCase):
+    def test_foreground_and_background_share_one_login_through_revive(self) -> None:
+        state = 'simultaneous'
+        uid = _READY['uid']
+        tencent.write_auth_file({**_READY, 'access_token': 'initial'})
+
+        async def scenario():
+            poll_started, authorize = asyncio.Event(), asyncio.Event()
+            saved, finish = asyncio.Event(), asyncio.Event()
+
+            async def before_save(*_):
+                poll_started.set()
+                await authorize.wait()
+                return dict(_READY)
+
+            async def after_save(*_):
+                saved.set()
+                await finish.wait()
+                return {'ok': True, 'still_disabled': False}
+
+            with mock.patch.object(tencent, 'start_login', return_value={'state': state}), \
+                    mock.patch.object(tencent, 'poll_login', side_effect=before_save) as poll, \
+                    mock.patch.object(tencent, 'checkin', return_value=(0, 'ok')) as checkin, \
+                    mock.patch.object(tencent, 'write_auth_file', wraps=tencent.write_auth_file) as write, \
+                    mock.patch.object(self.accounts, '_revive_inline', side_effect=after_save) as revive, \
+                    mock.patch.object(self.accounts.reload, 'request_reload_or_restart') as reload:
+                await self.accounts.auth_start(body={'uid': uid}, user=_USER)
+                await poll_started.wait()
+                background = self.accounts._login_tasks[state]
+                browser = asyncio.create_task(self.accounts.auth_poll(state, user=_USER, upstream_id=0))
+                closed = asyncio.create_task(self.accounts.auth_poll(state, user=_USER))
+                await asyncio.sleep(0)
+                closed.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await closed
+                authorize.set()
+                await saved.wait()
+                self.assertNotIn(state, self.accounts._login_ready)
+                self.assertFalse(tencent.is_pending(state))
+                later = asyncio.create_task(self.accounts.auth_poll(state, user=_USER))
+                await asyncio.sleep(0)
+                self.assertFalse(later.done())
+                finish.set()
+                await background
+                out = await browser
+                self.assertTrue(out['revive']['ok'])
+                self.assertEqual(await later, out)
+                self.assertEqual(await self.accounts.auth_poll(state, user=_USER), out)
+                self.assertNotIn('_at', out)
+                self.assertNotIn('access_token', out)
+                self.assertNotIn('refresh_token', out)
+                poll.assert_awaited_once()
+                write.assert_called_once()
+                checkin.assert_awaited_once()
+                revive.assert_awaited_once()
+                reload.assert_called_once()
+                self.assertIsNone(self.accounts._login_owner[state].pending)
+
+        asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+    def test_authorization_and_terminal_result_require_same_owner_and_realm(self) -> None:
+        from server import tokensvc
+
+        state = 'principal'
+        issuer, other = [
+            {'Authorization': 'Bearer ' + tokensvc.create_token('operator', 'admin')['token']}
+            for _ in range(2)
+        ]
+        client = self._client()
+        client.cookies.clear()
+
+        def read(headers, realm='global'):
+            return client.get('/api/auth/poll', headers=headers, params={
+                'state': state, 'realm': realm, 'region': 'TW'}).json()
+
+        with mock.patch.object(tencent, 'start_login', return_value={'state': state}), \
+                mock.patch.object(self.accounts, '_poll_login_background'), \
+                mock.patch.object(tencent, 'poll_login') as poll, \
+                mock.patch.object(tokensvc, 'touch'):
+            issued = client.post('/api/auth/start', json={'realm': 'global'}, headers=issuer)
+            self.assertEqual(issued.status_code, 200)
+            for cached in (False, True):
+                if cached:
+                    self.accounts._login_polls[state] = {
+                        'status': 'success', 'uid': 'only-mine', '_at': time.time()}
+                self.assertEqual(read(other), {'status': 'invalid'})
+                self.assertEqual(read(issuer, 'cn')['status'], 'realm_mismatch')
+                self.assertNotIn(state, self.accounts._login_regions)
+            self.assertEqual(read(issuer)['uid'], 'only-mine')
+            poll.assert_not_awaited()
+
+    def test_expired_retry_is_rejected_without_a_new_start(self) -> None:
+        state = 'expired-retry'
+        self._bind(state)
+        self.accounts._login_ready[state] = (
+            dict(_READY), 'cn', '', time.time() - self.accounts._LOGIN_RESULT_TTL - 1)
+        self.accounts._login_regions[state] = 'HK'
+        self.accounts._login_targets[state] = _READY['uid']
+        self.accounts._mark_provisioned(state)
+        tencent._state_cache[state] = (time.time(), 'cn')
+        with mock.patch.object(tencent, 'write_auth_file') as write:
+            self.assertEqual(asyncio.run(self.accounts.auth_poll(state, user=_USER)), {'status': 'expired'})
+        write.assert_not_called()
+        self.assertFalse(tencent.is_pending(state))
+        for table in (self.accounts._login_ready, self.accounts._login_regions, self.accounts._login_targets,
+                      self.accounts._provisioned_states, self.accounts._login_owner):
+            self.assertNotIn(state, table)
+
+    def test_new_login_retires_prior_failed_retry_in_its_own_directory_only(self) -> None:
+        self._bind('new')
+        self._bind('prior')
+        other = {**self.accounts._group(None), 'id': 5, 'auth_dir': str(config.AUTH_DIR / 'other')}
+        self.accounts._login_owner['separate'] = self.accounts._login_binding(_USER, other, 'cn')
+        for state in ('prior', 'separate'):
+            self.accounts._login_owner[state].uid = _READY['uid']
+            self.accounts._login_ready[state] = (
+                {**_READY, 'access_token': 'previous'}, 'cn', '', time.time())
+        with mock.patch.object(tencent, 'poll_login', return_value=dict(_READY)), \
+                mock.patch.object(tencent, 'checkin', return_value=(0, 'ok')), \
+                mock.patch.object(self.accounts.reload, 'request_reload_or_restart'), \
+                mock.patch.object(self.accounts, '_schedule_revive_after_login'):
+            saved = asyncio.run(self.accounts.auth_poll('new', user=_USER))
+            self.assertEqual(saved['status'], 'success')
+            self.assertEqual(asyncio.run(self.accounts.auth_poll('prior', user=_USER)),
+                             {'status': 'invalid'})
+        self.assertEqual(list(self.accounts._login_ready), ['separate'])
+        raw = json.loads((config.AUTH_DIR / saved['file']).read_text(encoding='utf-8'))
+        self.assertEqual(raw['auth']['accessToken'], _READY['access_token'])
+
+    def test_delayed_older_authorization_never_overwrites_newer_credentials(self) -> None:
+        from fastapi import HTTPException
+
+        filename, _ = tencent.write_auth_file(dict(_READY))
+
+        async def scenario(stall):
+            entered, release = asyncio.Event(), asyncio.Event()
+            old, new, other = (stall + suffix for suffix in ('-old', '-new', '-other'))
+            for state in (old, new, other):
+                self._bind(state)
+                if state != other:
+                    self.accounts._login_targets[state] = _READY['uid']
+
+            async def pause():
+                entered.set()
+                await release.wait()
+
+            async def poll(state, realm):
+                if state == old and stall == 'token':
+                    await pause()
+                return {**_READY, 'access_token': state,
+                        'uid': _READY['uid'] if state != other else 'different-account'}
+
+            async def checkin(auth, realm):
+                if auth['access_token'] == old and stall == 'checkin':
+                    await pause()
+                return 0, 'ok'
+
+            with mock.patch.object(tencent, 'poll_login', poll), \
+                    mock.patch.object(tencent, 'checkin', checkin), \
+                    mock.patch.object(tencent, 'write_auth_file', wraps=tencent.write_auth_file) as write, \
+                    mock.patch.object(self.accounts, '_revive_inline', return_value={'ok': True}), \
+                    mock.patch.object(self.accounts, '_schedule_revive_after_login'), \
+                    mock.patch.object(self.accounts.reload, 'request_reload_or_restart'):
+                pending = asyncio.create_task(self.accounts.auth_poll(old, user=_USER))
+                await entered.wait()
+                self.assertEqual((await self.accounts.auth_poll(new, user=_USER))['status'], 'success')
+                self.assertEqual((await self.accounts.auth_poll(other, user=_USER))['status'], 'success')
+                release.set()
+                with self.assertRaises(HTTPException) as refused:
+                    await pending
+                self.assertEqual(refused.exception.status_code, 409)
+                self.assertEqual(write.call_count, 2)
+            saved = json.loads((config.AUTH_DIR / filename).read_text(encoding='utf-8'))
+            self.assertEqual(saved['auth']['accessToken'], new)
+            self.assertNotIn(old, self.accounts._login_ready)
+            self.assertNotIn(old, self.accounts._login_owner)
+
+        for step in ('token', 'checkin'):
+            with self.subTest(step=step):
+                asyncio.run(asyncio.wait_for(scenario(step), timeout=5))
+
+    def test_token_expiring_during_checkin_is_not_saved(self) -> None:
+        state = 'short-lived'
+        self._bind(state)
+        now = time.time()
+        ready = {**_READY, 'expires_at': now + 1}
+        with mock.patch.object(self.accounts, 'time', wraps=time) as clock, \
+                mock.patch.object(tencent, 'poll_login', return_value=ready), \
+                mock.patch.object(tencent, 'write_auth_file') as write:
+            clock.time.return_value = now
+
+            async def checkin(*args):
+                clock.time.return_value = now + 2
+                return 0, 'ok'
+
+            with mock.patch.object(tencent, 'checkin', checkin):
+                result = asyncio.run(self.accounts.auth_poll(state, user=_USER))
+            self.assertEqual(result, {'status': 'expired'})
+            write.assert_not_called()
+            self.assertNotIn(state, self.accounts._login_ready)
+
+    def test_login_notes_never_cache_credentials_or_authorization_state(self) -> None:
+        state = 'private-test-state'
+        ready = {**_READY_GLOBAL, 'access_token': 'private-test-access',
+                 'refresh_token': 'private-test-refresh'}
+        tencent.write_auth_file(dict(_READY_GLOBAL))
+        self._bind(state, 'global')
+        self.accounts._login_targets[state] = ready['uid']
+        with mock.patch.object(tencent, 'poll_login', return_value=ready), \
+                mock.patch.object(tencent, 'init_global_account',
+                                  return_value={'message': '请求异常 ' + ready['access_token']}), \
+                mock.patch.object(tencent, 'checkin', return_value=(-1, '异常 ' + state)), \
+                mock.patch.object(self._db, 'add_checkin_log') as log, \
+                mock.patch.object(self.accounts.reload, 'request_reload_or_restart'), \
+                mock.patch.object(self.accounts, '_revive_inline', return_value={
+                    'ok': False, 'message': '异常 ' + ready['refresh_token']}):
+            result = asyncio.run(self.accounts.auth_poll(state, user=_USER))
+        self.assertEqual(result['status'], 'success')
+        self.assertNotIn('private-test', str(result))
+        self.assertNotIn('private-test', str(self.accounts._login_polls[state]))
+        self.assertNotIn('private-test', log.call_args.args[-1])
+
+    def test_relogin_target_removed_while_checking_in_is_not_recreated(self) -> None:
+        from fastapi import HTTPException
+        state = 'removed'
+        self._bind(state)
+        self.accounts._login_targets[state] = _READY['uid']
+        filename, _ = tencent.write_auth_file(dict(_READY))
+        path = config.AUTH_DIR / filename
+
+        async def remove_target(*args):
+            path.unlink()
+            return 0, 'ok'
+
+        with mock.patch.object(tencent, 'poll_login', return_value=dict(_READY)), \
+                mock.patch.object(tencent, 'checkin', remove_target), \
+                mock.patch.object(tencent, 'write_auth_file') as write, \
+                self.assertRaises(HTTPException) as ctx:
+            asyncio.run(self.accounts.auth_poll(state, user=_USER))
+        self.assertEqual(ctx.exception.status_code, 409)
+        write.assert_not_called()
+        self.assertFalse(path.exists())
+
+    def test_nonessential_post_login_failures_do_not_replay_authorization(self) -> None:
+        state = 'bookkeeping'
+        self._bind(state)
+        with mock.patch.object(tencent, 'poll_login', return_value=dict(_READY)) as poll, \
+                mock.patch.object(tencent, 'checkin', return_value=(0, 'ok')) as checkin, \
+                mock.patch.object(self._db, 'add_checkin_log', side_effect=OSError('offline')), \
+                mock.patch.object(self._db, 'record_account_added', side_effect=OSError('offline')), \
+                mock.patch.object(self.accounts.reload, 'request_reload_or_restart', side_effect=RuntimeError), \
+                mock.patch.object(self.accounts, '_schedule_revive_after_login'), \
+                mock.patch.object(tencent, 'write_auth_file', wraps=tencent.write_auth_file) as write:
+            out = asyncio.run(self.accounts.auth_poll(state, user=_USER))
+            self.assertEqual(out['status'], 'success')
+            self.assertEqual(asyncio.run(self.accounts.auth_poll(state, user=_USER)), out)
+            saved = json.loads((config.AUTH_DIR / out['file']).read_text(encoding='utf-8'))
+            self.assertEqual(saved['account']['uid'], _READY['uid'])
+            self.assertNotIn(state, self.accounts._login_ready)
+            poll.assert_awaited_once()
+            checkin.assert_awaited_once()
+            write.assert_called_once()
+
+
 class RegionPlumbingTest(LoginPollTestCase):
     """国际版：地区登记必须在**落盘前**完成，否则聊天报 14017。
 
@@ -319,6 +603,7 @@ class RegionPlumbingTest(LoginPollTestCase):
     """
 
     def test_poller_uses_region_from_start(self) -> None:
+        self._bind('s-gl', 'global')
         order: list[str] = []
 
         async def fake_submit(auth, reg):
@@ -353,6 +638,7 @@ class RegionPlumbingTest(LoginPollTestCase):
 
     def test_poller_picks_up_region_that_arrives_later(self) -> None:
         """/auth/poll 带来的地区也要记下来给后台用（auth_start 时可能还没选）。"""
+        self._bind('s-gl2', 'global')
         self.accounts._login_regions['s-gl2'] = 'SG'
         submit = mock.AsyncMock(return_value=(True, '地区已提交（SG）'))
         reg = mock.AsyncMock(return_value=(True, '地区注册已完成'))
@@ -378,6 +664,7 @@ class RegionPlumbingTest(LoginPollTestCase):
 
     def test_poller_auto_detects_region_when_omitted(self) -> None:
         """国际版未显式选地区且尚未激活时，自动检测地区并完成激活与 trial。"""
+        self._bind('s-gl-auto', 'global')
         order: list[str] = []
         reg_results = [(False, '尚未完成地区注册'), (True, '地区注册已完成')]
 
@@ -422,6 +709,7 @@ class RegionPlumbingTest(LoginPollTestCase):
 
     def test_poll_route_remembers_region(self) -> None:
         """前端轮询带的地区要落到 state 上，供后台轮询下一轮读取。"""
+        self._bind('s-gl3', 'global')
         async def fake_poll(state, realm=None):
             return {'status': 'waiting'}
 
@@ -452,6 +740,7 @@ class SaveFailureRetryTest(LoginPollTestCase):
         return self._client().get('/api/auth/poll', params={'state': state})
 
     def test_retry_after_save_failure_still_reports_it(self) -> None:
+        self._bind('s-savefail')
         calls = {'n': 0}
 
         async def fake_poll(state, realm=None):
@@ -474,6 +763,7 @@ class SaveFailureRetryTest(LoginPollTestCase):
     def test_recovery_once_permissions_are_fixed(self) -> None:
         """修好权限后，前端再轮询一次就应当成功（提示里承诺的就是这个）。"""
         state = 's-recover'
+        self._bind(state)
         boom_then_ok = [self._BOOM]
 
         def write(account, auth_dir=None):  # noqa: ANN001

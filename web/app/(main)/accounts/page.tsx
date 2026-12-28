@@ -6,6 +6,7 @@ import {
   Gift,
   Zap,
   KeyRound,
+  QrCode,
   Pause,
   Play,
   Trash2,
@@ -52,11 +53,15 @@ import type {
 import {expiryBarPercent, expiryVisual, fmtAgo, fmtDateTime, fmtNumber, fmtRemain} from '@/lib/format';
 import {
   AVAILABILITY_GROUPS,
+  accountBalance,
   availabilityGroup,
   availabilityGroupLabelKey,
   availabilityLabelKey,
   availabilityOf,
+  availabilityTitleKey,
   canCheckin,
+  creditQueryRestricted,
+  withCreditStatus,
   isAccountBanned,
   isLongIdle,
   needsRelogin,
@@ -64,6 +69,8 @@ import {
   isDegraded,
   mergePoolStatus,
   rateLimitedModels,
+  sessionInvalid,
+  updateLiveCredits,
 } from '@/lib/account-status';
 import {
   groupCounts,
@@ -86,7 +93,7 @@ import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
-import {AddAccountDialog} from '@/components/common/accounts/AddAccountDialog';
+import {AddAccountDialog, type ReloginTarget} from '@/components/common/accounts/AddAccountDialog';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountInviteButton} from '@/components/common/accounts/AccountInviteButton';
@@ -100,6 +107,7 @@ import {AccountModelLimitsDialog} from '@/components/common/accounts/AccountMode
 import {AccountTaskDialog} from '@/components/common/accounts/AccountTaskDialog';
 import {ReloginQueueDialog} from '@/components/common/accounts/ReloginQueue';
 import {ModelProbeDialog} from '@/components/common/accounts/ModelProbeDialog';
+import {SingleAccountSummary} from '@/components/common/settings/SingleAccountField';
 import {useAuth} from '@/lib/auth-context';
 import {useRealm} from '@/lib/realm-context';
 import {useI18n} from '@/lib/i18n/provider';
@@ -177,7 +185,7 @@ export default function AccountsPage() {
   const {realm, label: realmName} = useRealm();
   const {t, tp} = useI18n();
   const {isAdmin} = useAuth();
-  const [addOpen, setAddOpen] = useState(false);
+  const [login, setLogin] = useState<{target?: ReloginTarget} | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [proxyRoutes, setProxyRoutes] = useState<string[] | null>(null);
   // 备注编辑（issue #67）：记的是**哪个账号**而不是布尔——弹窗要以该账号当前的
@@ -253,6 +261,7 @@ export default function AccountsPage() {
     if (id === groupId) return;
     creditsGeneration.current += 1;
     setReserveTarget(null);
+    setLogin(null);
     selectGroup(id);
   }
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
@@ -276,8 +285,38 @@ export default function AccountsPage() {
    */
   const [creditsFailed, setCreditsFailed] = useState(false);
   const [creditsBusy, setCreditsBusy] = useState(false);
-  // 分组切换或整组刷新后，忽略上一轮的响应，避免旧积分和错误提示串组。
+  // 即时锁用于拦截同一轮双击。切分组后，旧响应和 finally 都不能改新组状态。
   const creditsGeneration = useRef(0);
+  const creditsRequest = useRef<Set<string> | null>(null);
+
+  // 余额和来源同时替换。查询期间改了凭证或刚完成签到的账号，跳过更早发出的结果。
+  const applyCredits = useCallback((
+    data: {credits: Record<string, number | null>; meta?: Record<string, CreditsMeta>},
+    replace: boolean, pending?: Set<string>,
+  ) => {
+    const balances = updateLiveCredits(data.credits);
+    const meta = Object.fromEntries(Object.entries(data.meta ?? {}).filter(([uid, item]) =>
+      Object.hasOwn(balances, uid) || item?.auth_status === 'account_restricted'));
+    function merge<T>(prev: Record<string, T>, incoming: Record<string, T>) {
+      const next = replace ? {...incoming} : {...prev, ...incoming};
+      for (const uid of Object.keys(data.credits)) {
+        if (!Object.hasOwn(incoming, uid)) delete next[uid];
+      }
+      for (const uid of pending ?? []) {
+        if (Object.hasOwn(prev, uid)) next[uid] = prev[uid];
+        else delete next[uid];
+      }
+      return next;
+    }
+    setLiveCredits((prev) => merge(prev, balances));
+    setCreditsMeta((prev) => merge(prev, meta));
+  }, []);
+
+  const resetBalances = useCallback((uids: string[]) => {
+    if (!uids.length) return;
+    for (const uid of uids) creditsRequest.current?.add(uid);
+    applyCredits({credits: Object.fromEntries(uids.map((uid) => [uid, null]))}, false);
+  }, [applyCredits]);
 
   /**
    * 账号池 = 这一页的**主数据**，单独一个 hook。
@@ -319,7 +358,9 @@ export default function AccountsPage() {
 
   /** 账号池；`undefined` = 还没取到（首屏加载中，或它自己失败了） */
   const accounts: Account[] | undefined = values.pool?.accounts;
-  const upstream: UpstreamStatus | null = poolStatus.values.upstream ?? null;
+  // useAsyncAll 在刷新失败时保留上一次的值，旧的“在线”不能覆盖最新的禁用或失效信息。
+  const upstreamFailed = 'upstream' in poolStatus.errors;
+  const upstream: UpstreamStatus | null = upstreamFailed ? null : poolStatus.values.upstream ?? null;
   const groups = groupList.values.groups?.items ?? EMPTY_GROUPS;
   /**
    * 当前分组的元信息：manageable = 该分组配了本地账号目录（可加 / 移 / 删账号）。
@@ -329,8 +370,6 @@ export default function AccountsPage() {
     ? {name: values.pool.upstream?.name || '', manageable: values.pool.manageable !== false}
     : null;
 
-  /** 上游状态没取到 → 每个账号的状态只能标「未知」，得说一句为什么 */
-  const upstreamFailed = 'upstream' in poolStatus.errors;
   /** 分组清单没取到 → 切换条上只剩「默认分组」，看着像没有别的分组 */
   const groupsFailed = 'groups' in groupList.errors;
 
@@ -376,7 +415,8 @@ export default function AccountsPage() {
   // 首次进入应展示真实余额。服务端有 TTL 缓存，重复进入不会频繁请求。
   useEffect(() => {
     const generation = ++creditsGeneration.current;
-    setCreditsBusy(false);
+    const pending = creditsRequest.current = new Set<string>();
+    setCreditsBusy(true);
     // 换分组就换了一套账号，上一组的实时积分/缓存元信息不再适用，先清掉；
     // 否则同一个 uid 在两组的账目会串味。
     setLiveCredits({});
@@ -384,27 +424,29 @@ export default function AccountsPage() {
     setCreditsFailed(false);
     (async () => {
       try {
-        // force=false：60 秒内重复打开页面直接命中服务端缓存，
-        // 不再每次都全量请求腾讯；命中时界面会明确标注「缓存」
+        // 开发模式会连续挂载两次，先让已卸载的这一轮退出。
+        await Promise.resolve();
+        if (generation !== creditsGeneration.current) return;
         const r = await accountApi.refreshCredits(false, groupId);
         if (generation !== creditsGeneration.current) return;
-        setLiveCredits(
-          Object.fromEntries(
-            Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
-          ),
-        );
-        setCreditsMeta(r.meta ?? {});
+        applyCredits(r, true, pending);
+        if (r.failed?.length) void reload();
       } catch {
         // 这次没取到**不是**致命的：上游 /status 自带快照值，界面会照常显示并标注
         // 「上游快照」。但不能像原来那样裸吞——用户会以为快照就是当前余额。
         // 记下来，由积分列旁的一句说明如实交代（见 creditsFailed）。
         if (generation === creditsGeneration.current) setCreditsFailed(true);
+      } finally {
+        if (generation === creditsGeneration.current) {
+          creditsRequest.current = null;
+          setCreditsBusy(false);
+        }
       }
     })();
     return () => {
       creditsGeneration.current += 1;
     };
-  }, [groupId]);
+  }, [applyCredits, groupId, reload]);
 
   // 上游状态（冷却 / 成功计数等）会随时间变化，页面停留时定时刷新，
   // 否则会一直显示打开页面那一刻的旧数据。
@@ -419,64 +461,52 @@ export default function AccountsPage() {
     [reload, reloadStatus]);
   useHeartbeat(heartbeatReload, 30000);
 
-  /** 自动查询失败时按原权限重试，只有管理员主动刷新才强制查询上游。 */
-  const refreshCredits = useCallback(async (force: boolean) => {
-    const generation = ++creditsGeneration.current;
+  /** 单号与整组共享刷新逻辑。只读用户重试时仍使用缓存策略。 */
+  const refreshCredits = useCallback(async (force: boolean, file?: string) => {
+    const generation = creditsGeneration.current;
+    if (creditsRequest.current) return;
+    const pending = creditsRequest.current = new Set<string>();
     setCreditsBusy(true);
     try {
-      const r = await accountApi.refreshCredits(force, groupId);
+      const r = await accountApi.refreshCredits(force, groupId, file);
       if (generation !== creditsGeneration.current) return;
-      setCreditsFailed(false);
-      setLiveCredits(
-        Object.fromEntries(
-          Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
-        ),
-      );
-      setCreditsMeta(r.meta ?? {});
-      if (r.failed.length === 0) {
+      if (!file) setCreditsFailed(false);
+      applyCredits(r, !file, pending);
+      if (!r.failed?.length) {
         notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail', {ok: r.succeeded, total: r.total}));
       } else {
         notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail', {ok: r.succeeded, total: r.total}));
       }
+      // 积分查询可能置位或清除登录告警。只读账号列表，不再发起第二轮余额查询。
+      void reload();
     } catch (e) {
-      if (generation === creditsGeneration.current) notify.err(errText(e));
-    } finally {
-      if (generation === creditsGeneration.current) setCreditsBusy(false);
-    }
-  }, [groupId, t]);
-
-  /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
-  const refreshOneCredits = useCallback(async (file: string) => {
-    const generation = creditsGeneration.current;
-    setCreditsBusy(true);
-    try {
-      const r = await accountApi.refreshCredits(true, groupId, file);
       if (generation !== creditsGeneration.current) return;
-      const num = Object.fromEntries(
-        Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
-      );
-      setLiveCredits((prev) => ({...prev, ...num}));
-      setCreditsMeta((prev) => ({...prev, ...(r.meta ?? {})}));
-      if (r.failed.length === 0) {
-        notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail',
-          {ok: r.succeeded, total: r.total}));
-      } else {
-        notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail',
-          {ok: r.succeeded, total: r.total}));
+      // 请求整体失败同样不能让上次的“实时”标签残留。按本次查询范围回退到快照。
+      const uid = file && accounts?.find((a) => a.file === file)?.uid;
+      if (!file) {
+        applyCredits({credits: {}}, true, pending);
+        setCreditsFailed(true);
+      } else if (uid) {
+        applyCredits({credits: {[uid]: null}}, false, pending);
       }
-    } catch (e) {
-      if (generation === creditsGeneration.current) notify.err(errText(e));
+      notify.err(errText(e));
     } finally {
-      if (generation === creditsGeneration.current) setCreditsBusy(false);
+      if (generation === creditsGeneration.current) {
+        creditsRequest.current = null;
+        setCreditsBusy(false);
+      }
     }
-  }, [groupId, t]);
+  }, [accounts, applyCredits, groupId, reload, t]);
 
   /** 一键刷新所有账号的 accessToken（真的续期，末尾只重载一次上游） */
   const [refreshTokensBusy, setRefreshTokensBusy] = useState(false);
   const refreshAllTokens = useCallback(async () => {
+    const generation = creditsGeneration.current;
     setRefreshTokensBusy(true);
     try {
       const r = await accountApi.refreshAllTokens(groupId);
+      if (generation !== creditsGeneration.current) return;
+      resetBalances((r.results ?? []).filter((a) => a.ok).map((a) => a.uid));
       const counts = {ok: r.succeeded, total: r.total};
       const pending = r.succeeded > 0 && r.reload_required !== false && !r.reload_triggered;
       if (!r.total) {
@@ -506,7 +536,7 @@ export default function AccountsPage() {
     } finally {
       setRefreshTokensBusy(false);
     }
-  }, [reloadAll, groupId, t]);
+  }, [reloadAll, resetBalances, groupId, t]);
 
   /** 批量签到：逐账号记录结果 */
   const checkinAll = useCallback(async () => {
@@ -562,7 +592,8 @@ export default function AccountsPage() {
    * 规则（此前它只看 Token 有效期，于是同一个账号首页说「在线」、这里说
    * 「未加载」，用户看到自相矛盾的面板）。
    */
-  const merged = useMemo(() => mergePoolStatus(accounts ?? [], upstream), [accounts, upstream]);
+  const merged = useMemo(() => mergePoolStatus(accounts ?? [], upstream)
+    .map((a) => withCreditStatus(a, creditsMeta[a.uid])), [accounts, upstream, creditsMeta]);
 
   // 以实际执行选号的后端为准，包括 localhost 与回环地址、目录别名。
   // 旧版本未返回该字段时，仅在同址且目录明确独立时说明本地组的启停规则。
@@ -570,11 +601,13 @@ export default function AccountsPage() {
     if (groupId == null) return false;             // 默认分组自己不算
     if (typeof values.pool?.local_group_pool === 'boolean') return values.pool.local_group_pool;
     const cur = groups.find((g) => g.id === groupId);
+    if (typeof cur?.local_group_pool === 'boolean') return cur.local_group_pool;
     const def = groups.find((g) => g.is_default);
     if (!cur?.auth_dir || !def || cur.auth_dir === def.auth_dir) return false;
     const addr = String(cur.base_url || '').trim();
     return addr !== '' && addr === String(def.base_url || '').trim();
   }, [groupId, groups, values.pool?.local_group_pool]);
+  const localSingle = sharedInstance ? groups.find((g) => g.id === groupId)?.local_single_account : undefined;
 
   /**
    * 按当前版本过滤。
@@ -609,7 +642,7 @@ export default function AccountsPage() {
     () =>
       selectAccounts(visible, {q, group: statusGroup, sort, direction: sortDirection}, {
         groupOf,
-        creditOf: (a) => liveCredits[a.uid] ?? a.credits ?? null,
+        creditOf: (a) => accountBalance(a, liveCredits) ?? null,
         orderRank: (a) => {
           const i = manualOrder.indexOf(a.uid);
           return i < 0 ? null : i;
@@ -649,6 +682,7 @@ export default function AccountsPage() {
     () => visible.filter((a) => selectedUids.has(a.uid)),
     [visible, selectedUids],
   );
+  const batchEnableBlocked = selectedAccounts.some((a) => isAccountBanned(a) || sessionInvalid(a));
   /** 当前筛选结果里已选中的数量——决定「选择全部筛选结果」按钮是否还需要出现。 */
   const selectedFilteredCount = useMemo(
     () => filtered.filter((a) => selectedUids.has(a.uid)).length,
@@ -880,18 +914,16 @@ export default function AccountsPage() {
     return () => { alive = false; };
   }, [isAdmin, groupId]);
 
-  /** 封禁账号的「解禁出路」提示：按上游管理接口开关是否已开启，如实告知。 */
-  const reloginHint =
-    adminApiEnabled === false
-      ? t('accounts.disabledQueueHintAdminOff')
-      : t('accounts.disabledQueueHint');
+  function disabledHint(a: Account) {
+    return t(availabilityTitleKey('disabled', a) ?? 'accounts.badgeDisabledTitle');
+  }
 
   /** 执行单账号操作（签到 / 测活 / 刷新 / 删除），成功后同步底栏计数 */
   async function run(
     file: string,
     fn: () => Promise<unknown>,
     okMsg: string,
-    preferOkMsg = false,
+    options: {preferOkMsg?: boolean; resetBalance?: boolean} = {},
   ) {
     const generation = creditsGeneration.current;
     setBusyFile(file);
@@ -908,24 +940,21 @@ export default function AccountsPage() {
         return;
       }
       const ok = res.ok !== false;
-      // 签到 / 测活会带回**刚问到**的实时积分与到期时间。
-      //
-      // 写进 `liveCredits`（渲染时优先取的那一份）而不是账号列表里的 `credits`：
-      // 后者是上游 `/status` 的快照位，`renderCredits` 只在没有实时值时才用它。
-      // 原来写进快照位，等于写了一个**看不见的值**（实时值一存在就被盖住），
-      // 而且两个值的语义本来就不同——一个是我刚问到的，一个是上游按小时刷的。
       const uid = generation === creditsGeneration.current
         ? accounts?.find((a) => a.file === file)?.uid : undefined;
-      if (typeof res.credits === 'number' && uid) {
-        setLiveCredits((prev) => ({...prev, [uid]: res.credits as number}));
+      if (uid && (res.credits !== undefined || (ok && options.resetBalance))) {
+        // “今日已签”也可能返回空的 expiries。没有数值就不能把旧缓存标成实时。
+        if (typeof res.credits === 'number' && Number.isFinite(res.credits)) {
+          creditsRequest.current?.add(uid);
+          applyCredits({
+            credits: {[uid]: res.credits},
+            meta: {[uid]: {cached: false, cache_age: null, expiries: res.expiries ?? []}},
+          }, false);
+        } else {
+          resetBalances([uid]);
+        }
       }
-      if (uid && res.expiries) {
-        setCreditsMeta((prev) => ({
-          ...prev,
-          [uid]: {...prev[uid], cached: false, cache_age: null, expiries: res.expiries},
-        }));
-      }
-      const message = res.message && !(ok && preferOkMsg) ? tp(res.message) : okMsg;
+      const message = res.message && !(ok && options.preferOkMsg) ? tp(res.message) : okMsg;
       (ok ? notify.ok : notify.err)(message);
       await reloadAll();
       window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
@@ -939,7 +968,7 @@ export default function AccountsPage() {
   /** 批量停用 / 启用（issue #553）：后端逐账号执行，末尾只重载一次上游。 */
   async function runBatchDisabled(disabled: boolean) {
     const targets = [...selectedAccounts];
-    if (!targets.length || batchBusy) return;
+    if (!targets.length || batchBusy || (!disabled && batchEnableBlocked)) return;
     setBatchBusy(true);
     try {
       const r = await accountApi.batchSetDisabled(
@@ -1045,22 +1074,15 @@ export default function AccountsPage() {
     }
   }
 
-  /**
-   * 扫码登录成功后的收尾（「添加账户」与「重登」**共用**这一份）。
-   *
-   * 为什么不能只刷一次：落盘之后还有两步收尾 —— 上游热加载收录新凭证、
-   * 系统禁用的账号再走一次 revive。它们都是后台进行的，前端立刻刷新拿到的
-   * 仍是旧快照（账号还标着已停用），于是那一行会一直挂在重登队列里，直到
-   * 30 秒心跳才挪走。补几次延迟刷新，让它在收尾完成后尽快落到界面上。
-   *
-   * 两条路共用一份：以前「重登」会补刷、「添加账户」只刷一次，同一件事在两处
-   * 表现不同 —— 用户看到的就是「重登能清掉、添加账户清不掉」。
-   */
-  function handleLoginSuccess() {
-    reloadAll();
-    [3000, 8000, 15000].forEach((ms) => {
-      window.setTimeout(() => reloadAll(), ms);
-    });
+  /** 添加账号和重登成功后都要等上游读取新凭证。 */
+  const loginCheck = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(loginCheck.current), [groupId]);
+  function handleLoginSuccess(uid?: string) {
+    if (uid) resetBalances([uid]);
+    void reloadAll();
+    // 合并短时间内多次重登。等待文件重载和列表缓存到期后仅核对一次。
+    window.clearTimeout(loginCheck.current);
+    loginCheck.current = window.setTimeout(heartbeatReload, 6500);
   }
 
   /** 账号状态徽章（表格与移动端卡片共用）。
@@ -1081,7 +1103,7 @@ export default function AccountsPage() {
       // 移动端没有 hover，原因在下方卡片里直接铺一行小字（见移动端卡片区）。
       const tipLines = [
         reason ? t('accounts.disabledReason', {reason}) : null,
-        isAccountBanned(a) ? t('accounts.bannedHint') : isAdmin ? reloginHint : null,
+        disabledHint(a),
       ].filter(Boolean) as string[];
       return (
         <Tooltip>
@@ -1108,20 +1130,28 @@ export default function AccountsPage() {
         <Badge
           variant="secondary"
           className="rounded-full text-muted-foreground"
-          title={t('accounts.badgeDisabledByPanelTitle')}
+          title={t(availabilityTitleKey(tier, a) ?? 'accounts.badgeDisabledByPanelTitle')}
         >
           {label}
         </Badge>
       );
     }
     if (tier === 'needsRelogin') {
-      // 先刷新令牌，确认授权失效再重新扫码。明确的账号限制另有提示。
+      const title = availabilityTitleKey(tier, a);
       return (
         <Badge
           variant="secondary"
           className="rounded-full text-rose-600 dark:text-rose-400"
-          title={t('accounts.badgeNeedsReloginTitle')}
+          title={title ? t(title) : undefined}
         >
+          {label}
+        </Badge>
+      );
+    }
+    if (tier === 'creditRestricted') {
+      return (
+        <Badge variant="outline" className="max-w-full whitespace-normal rounded-full text-amber-600 dark:text-amber-400"
+          title={t('accounts.creditRestrictedTitle')}>
           {label}
         </Badge>
       );
@@ -1139,7 +1169,7 @@ export default function AccountsPage() {
         <Badge
           variant="secondary"
           className="rounded-full text-muted-foreground"
-          title={t('accounts.badgeManualDisabledTitle') + (reason ? nl + reason : '')}
+          title={t(availabilityTitleKey(tier, a) ?? 'accounts.badgeManualDisabledTitle') + (reason ? nl + reason : '')}
         >
           {label}
         </Badge>
@@ -1174,11 +1204,12 @@ export default function AccountsPage() {
       const missing: string[] = [];
       // 枚举分隔符跟随语言：中文用「、」，拉丁语系用「, 」
       const sep = t('common.listSeparator');
-      for (const m of a.rate_limited_models ?? []) {
-        const r = m.reason ?? '';
-        (r.startsWith('11102') ? missing : limited).push(m.model);
+      for (const m of rateLimitedModels(a)) {
+        (m.reason.startsWith('11102') ? missing : limited).push(m.model);
       }
+      const reasonKey = availabilityTitleKey(tier, a);
       const tip = [
+        reasonKey ? t(reasonKey) : '',
         // 降权要**排在剩余时间前面**：它是「为什么在冷却」的答案，而剩余时间
         // 只是「还要等多久」。先给原因，用户才知道该等还是该去查这个号。
         isDegraded(a)
@@ -1299,24 +1330,10 @@ export default function AccountsPage() {
    *  「确实没积分」，不该报警。
    */
   function renderBalance(a: Account) {
-    // 「需重登」优先于任何余额：实时值可能是失效前查到的旧数，单账号刷新失败
-    // 时也不会被删掉；继续展示数字会让人以为账号还能用（2026-11-28 审查）。
-    if (a.needs_relogin) {
-      if (availabilityOf(a) !== 'needsRelogin') {
-        return <span className="text-xs text-muted-foreground">—</span>;
-      }
-      return (
-        <span
-          className="text-xs text-rose-600 dark:text-rose-400"
-          title={t('accounts.badgeNeedsReloginTitle')}
-        >
-          {t('accounts.badgeNeedsRelogin')}
-        </span>
-      );
-    }
-    // 优先用刚查到的实时值，其次上游 /status 的快照值
+    // 认证失效后旧快照与实时余额都不可信，具体原因已由状态徽章说明。
+    if (sessionInvalid(a)) return <span className="text-xs text-muted-foreground">—</span>;
     const live = liveCredits[a.uid];
-    const value = live ?? a.credits;
+    const value = accountBalance(a, liveCredits);
     if (value === null || value === undefined) {
       return (
         <span className="text-xs text-muted-foreground" title={t('accounts.creditsNoneTitle')}>
@@ -1458,6 +1475,9 @@ export default function AccountsPage() {
   }
 
   function renderExpiry(a: Account) {
+    if (sessionInvalid(a)) {
+      return <span className="text-xs text-muted-foreground">{t('accounts.sessionInvalid')}</span>;
+    }
     if (a.expires_at <= 0) {
       return <div className="w-[150px] text-[11px] text-muted-foreground">{t('metric.unknown')}</div>;
     }
@@ -1516,10 +1536,16 @@ export default function AccountsPage() {
     // 注意自动禁用**不算**——它的账号文件仍被上游加载、凭证仍然有效，测试/刷新
     // 恰恰是排查它为什么坏的手段（用户就是靠「连通性测试通过」确认凭证没问题的）。
     const off = paused || viaBit;
-    // 「停用 / 启用」开关显示哪一面：三种「不在池里」都算。此前漏了自动禁用，
-    // 于是被禁用的号按钮显示成「停用」，点一下反而给**已被禁用**的号再加一层
-    // manual_disabled（越弄越糟），而真正需要的「启用」根本没有入口。
-    const stopped = paused || viaBit || autoDisabled;
+    // 上游限制或凭证失效时，“启用”无法恢复接单。保留手动停用入口，
+    // 让用户可明确撤下固定账号，登录和启停仍是两个独立动作。
+    const restricted = isAccountBanned(a);
+    const invalid = sessionInvalid(a);
+    const protectedHold = restricted || invalid;
+    const stopped = off || (autoDisabled && !protectedHold);
+    const blockedEnable = stopped && protectedHold;
+    const toggleHint = blockedEnable
+      ? restricted ? disabledHint(a) : t(availabilityTitleKey('needsRelogin', a) ?? 'accounts.badgeNeedsReloginTitle')
+      : stopped ? t('accounts.enableTitle') : t(protectedHold ? 'accounts.manualStopTitle' : 'accounts.disableTitle');
     const hasClearableState =
       a.cooling === true ||
       rateLimitedModels(a).length > 0 ||
@@ -1629,19 +1655,19 @@ export default function AccountsPage() {
             </Button>
             <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md" title={t('accounts.refreshToken')} disabled={busy}
               onClick={() => run(a.file, () => accountApi.refresh(a.file, groupId),
-                                 t('accounts.refreshDone'))}>
+                                 t('accounts.refreshDone'), {resetBalance: true})}>
               <KeyRound className="h-3.5 w-3.5" />
             </Button>
             {/* 单号刷新积分（issue #432）：账号多时只想更新这一个号的余额，
                 不必为它把整池都打一遍上游。 */}
             <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md"
-              title={t('accounts.refreshOneCredits')} disabled={busy}
-              onClick={() => void refreshOneCredits(a.file)}>
+              title={t('accounts.refreshOneCredits')} disabled={busy || creditsBusy}
+              onClick={() => void refreshCredits(true, a.file)}>
               <Coins className="h-3.5 w-3.5" />
             </Button>
           </>
         )}
-        {!paused && hasClearableState && (
+        {!paused && !protectedHold && hasClearableState && (
           <ConfirmDialog
             title={t('accounts.forceClearCoolingTitle')}
             description={t('accounts.forceClearCoolingDesc')}
@@ -1651,7 +1677,7 @@ export default function AccountsPage() {
               a.file,
               () => accountApi.clearCooling(a.file, groupId),
               t('accounts.forceClearCoolingDone'),
-              true,
+              {preferOkMsg: true},
             )}
             trigger={
               <Button
@@ -1696,6 +1722,21 @@ export default function AccountsPage() {
             <FolderInput className="h-3.5 w-3.5" />
           </Button>
         )}
+        {off && a.uid && !restricted && !creditQueryRestricted(a) && (invalid || paused || a.is_expired) && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 rounded-md"
+            title={t('accounts.reloginQueueRelogin')}
+            aria-label={t('addAccount.reloginTitle', {name: a.nickname || a.uid})}
+            disabled={busy}
+            onClick={() => setLogin({target: {
+              uid: a.uid, nickname: a.nickname, file: a.file, realm: a.realm ?? 'cn', panel_disabled: paused,
+            }})}
+          >
+            <QrCode className="h-3.5 w-3.5" />
+          </Button>
+        )}
         <Button
           variant="ghost"
           size="icon"
@@ -1703,12 +1744,11 @@ export default function AccountsPage() {
             'h-7 w-7 rounded-md ' +
             (stopped ? 'text-emerald-600 hover:text-emerald-600' : 'text-amber-600 hover:text-amber-600')
           }
-          title={isAccountBanned(a) ? t('accounts.bannedHint') : stopped ? t('accounts.enableTitle') : t('accounts.disableTitle')}
-          disabled={busy || isAccountBanned(a)}
+          title={toggleHint}
+          aria-label={toggleHint}
+          disabled={busy || blockedEnable}
           onClick={() => run(
             a.file,
-            // 传 `stopped` 的反面：自动禁用的号点这里会走「启用」，后端在启用路径上
-            // 会一并解除系统禁用位（调上游的 revive）——这正是它此前缺的入口。
             () => accountApi.setDisabled(a.file, !stopped, groupId),
             // 文案如实反映用的是哪种机制：状态位停用后任务照常，改名停用则全停。
             stopped ? t('accounts.enabled')
@@ -1810,7 +1850,7 @@ export default function AccountsPage() {
           confirmText={t('accounts.delete')}
           destructive
           onConfirm={() => run(a.file, () => accountApi.remove(a.file, groupId),
-                               t('accounts.deleted'))}
+                               t('accounts.deleted'), {resetBalance: true})}
           trigger={
             <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md text-red-500 hover:text-red-600" title={t('accounts.delete')}>
               <Trash2 className="h-3.5 w-3.5" />
@@ -1961,7 +2001,7 @@ export default function AccountsPage() {
               <UploadAccountsButton upstreamId={groupId} groups={groups} onSuccess={reloadAll} />
             )}
             {isAdmin && (
-              <Button size="sm" className="rounded-full" onClick={() => setAddOpen(true)}>
+              <Button size="sm" className="rounded-full" onClick={() => setLogin({})}>
                 <Plus />
                 {t('accounts.addAccount')}
               </Button>
@@ -2008,10 +2048,11 @@ export default function AccountsPage() {
                 key={g.id}
                 variant={groupId === g.id ? 'default' : 'outline'}
                 size="sm"
-                className="rounded-full"
+                className="max-w-full rounded-full"
+                title={g.name}
                 onClick={() => setGroupId(g.id as number)}
               >
-                {g.name}
+                <span className="truncate">{g.name}</span>
                 {!g.enabled ? t('accounts.groupDisabledSuffix') : ''}
               </Button>
             ))}
@@ -2043,7 +2084,7 @@ export default function AccountsPage() {
           )}
       </div>
       {groupInfo && !groupInfo.manageable && groupId != null && (
-        <p className="px-1 text-[11px] leading-4 text-muted-foreground">
+        <p className="px-1 text-xs leading-5 text-muted-foreground">
           {t('accounts.groupNoDir', {name: groupInfo.name})}
         </p>
       )}
@@ -2054,10 +2095,10 @@ export default function AccountsPage() {
           <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
           <div className="min-w-0 space-y-1">
             <div className="text-xs font-medium">{t('accounts.sharedInstanceTitle')}</div>
-            <p className="text-[11px] leading-4 text-muted-foreground">
+            <p className="text-xs leading-5 text-muted-foreground">
               {t('accounts.sharedInstanceHint')}
             </p>
-            <Link href="/settings" className="inline-block text-[11px] text-blue-500 hover:underline">
+            <Link href="/settings/upstream" className="inline-block text-xs text-foreground underline underline-offset-4">
               {t('accounts.sharedInstanceAction')}
             </Link>
           </div>
@@ -2084,6 +2125,8 @@ export default function AccountsPage() {
           onRetry={creditsBusy ? undefined : () => void refreshCredits(false)}
         />
       )}
+
+      <SingleAccountSummary upstream={upstream} realm={realm} expected={localSingle} />
 
       {/* 账号池：首屏还没取到就渲染骨架，取不到就给错误态 + 重试。
           ⚠️ 判据是「有没有数据」而不是「请求在不在飞」（见 lib/async-state 的
@@ -2208,8 +2251,8 @@ export default function AccountsPage() {
             size="sm"
             className="h-7 rounded-full text-xs"
             onClick={() => void runBatchDisabled(false)}
-            disabled={batchBusy}
-            title={t('accounts.batchEnableTitle')}
+            disabled={batchBusy || batchEnableBlocked}
+            title={t(batchEnableBlocked ? 'accounts.batchEnableBlocked' : 'accounts.batchEnableTitle')}
           >
             <Play className="h-3.5 w-3.5" />
             {t('accounts.batchEnable')}
@@ -2241,6 +2284,9 @@ export default function AccountsPage() {
           >
             {t('accounts.batchClear')}
           </Button>
+          {batchEnableBlocked && (
+            <span className="text-xs text-muted-foreground">{t('accounts.batchEnableBlocked')}</span>
+          )}
         </section>
       )}
 
@@ -2251,8 +2297,8 @@ export default function AccountsPage() {
         <div className="divide-y divide-border/40 md:hidden">
           {paged.rows.map((a) => (
             <div key={a.file} className="space-y-2.5 px-3.5 py-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-[1_1_9rem] items-center gap-2.5">
                   {isAdmin && (
                     <input
                       type="checkbox"
@@ -2287,24 +2333,27 @@ export default function AccountsPage() {
                     )}
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
                   {renderSkipTasksBadge(a)}
                   {renderStatus(a)}
                   {renderModelLimit(a)}
                 </div>
               </div>
 
-              {/* 封禁原因直接铺出来：移动端没有 hover，title 提示不可见（用户实测反馈）。
-                  管理员额外给出解禁出路 —— 与桌面端徽章的悬停提示同一套文案。 */}
-              {availabilityOf(a) === 'disabled' && (a.disabled_reason || isAdmin) && (
-                <div className="text-[11px] leading-4 text-rose-600 dark:text-rose-400">
-                  {a.disabled_reason
-                    ? t('accounts.disabledReason', {reason: disabledReasonText(a)})
-                    : t('accounts.badgeDisabled')}
-                  {isAdmin && (
-                    <span className="text-muted-foreground"> · {isAccountBanned(a) ? t('accounts.bannedHint') : reloginHint}</span>
-                  )}
+              {/* 移动端没有悬停提示，直接显示恢复办法。 */}
+              {(availabilityOf(a) === 'disabled' || isAccountBanned(a)) && (
+                <div className="break-words text-xs leading-5 text-destructive">
+                  {a.disabled_reason && <span>{t('accounts.disabledReason', {reason: disabledReasonText(a)})} </span>}
+                  <span className="text-muted-foreground">{disabledHint(a)}</span>
                 </div>
+              )}
+              {creditQueryRestricted(a) && !isAccountBanned(a) && (
+                <p className="text-xs leading-5 text-muted-foreground">{t('accounts.creditRestrictedTitle')}</p>
+              )}
+              {sessionInvalid(a) && (
+                <p className="text-xs leading-5 text-muted-foreground">
+                  {t(availabilityTitleKey('needsRelogin', a) ?? 'accounts.badgeNeedsReloginTitle')}
+                </p>
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -2414,9 +2463,7 @@ export default function AccountsPage() {
                     {renderStatus(a)}
                   </div>
                   {/* 状态与模型受限入口分行显示，详情点击展开。 */}
-                  {renderModelLimit(a) && (
-                    <div className="mt-1 max-w-full">{renderModelLimit(a)}</div>
-                  )}
+                  <div className="mt-1 max-w-full empty:hidden">{renderModelLimit(a)}</div>
                 </TableCell>
                 <TableCell>{renderCredits(a)}</TableCell>
                 <TableCell>{renderExpiry(a)}</TableCell>
@@ -2445,7 +2492,7 @@ export default function AccountsPage() {
             className="flex flex-col items-center justify-center py-16 text-center"
           >
             {isAdmin && (
-              <Button className="mt-4 rounded-full" onClick={() => setAddOpen(true)}>
+              <Button className="mt-4 rounded-full" onClick={() => setLogin({})}>
                 <Plus />
                 {t('accounts.addAccount')}
               </Button>
@@ -2513,8 +2560,13 @@ export default function AccountsPage() {
         </Link>
       </div>
 
-      <AddAccountDialog open={addOpen} onOpenChange={setAddOpen}
-                        onSuccess={handleLoginSuccess} upstreamId={groupId} />
+      <AddAccountDialog
+        open={login !== null}
+        onOpenChange={(open) => { if (!open) setLogin(null); }}
+        target={login?.target ?? null}
+        onSuccess={handleLoginSuccess}
+        upstreamId={groupId}
+      />
       <ReloginQueueDialog
         open={queueOpen}
         onOpenChange={setQueueOpen}

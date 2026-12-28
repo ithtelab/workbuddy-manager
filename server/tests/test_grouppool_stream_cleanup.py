@@ -129,6 +129,49 @@ class GroupStreamCleanupTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((client.stream.closed, client.closed), (1, 1))
         self.assertEqual((self.runtime.in_flight, self.runtime.err_total), (0, 0))
 
+    async def test_business_error_after_heartbeat_or_output_is_not_success(self):
+        for prefix in (b': heartbeat\n\n', b'event: error\n',
+                       b'data: {"choices":[{"delta":{"content":"test"}}]}\n\n'):
+            with self.subTest(prefix=prefix):
+                self.runtime.model_blocks.clear()
+                self.runtime.err_total = 0
+                client = _Client(fail_close=False)
+                event = b'data: {"error":{"code":6004,"message":"too many requests"}}\n\n'
+
+                async def chunks():
+                    yield prefix
+                    for byte in event:
+                        yield bytes([byte])
+                    yield b'data: [DONE]\n\n'
+
+                client.stream.aiter_bytes = chunks
+                response = await self._request(client)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(await response.aread(), prefix + event + b'data: [DONE]\n\n')
+                self.assertEqual(self.runtime.success_count, 0)
+                self.assertEqual(self.runtime.err_total, 1)
+                self.assertIn('chat', self.runtime.model_blocks)
+                self.assertIn('6004', response.wb_stream_error)
+                self.assertEqual(self.runtime.in_flight, 0)
+                self.assertEqual((client.stream.closed, client.closed), (1, 1))
+
+    async def test_stream_started_before_relogin_does_not_update_new_generation(self):
+        for tail in (b'data: [DONE]\n\n', b'data: {"error":{"code":"token_revoked"}}\n\n'):
+            client = _Client(fail_close=False)
+
+            async def chunks():
+                yield b': heartbeat\n\n'
+                grouppool.clear_local_relogin(self.pool.upstream, 'a')
+                self.runtime.consecutive_fails = 2
+                yield tail
+
+            client.stream.aiter_bytes = chunks
+            response = await self._request(client)
+            self.assertEqual(await response.aread(), b': heartbeat\n\n' + tail)
+            self.assertEqual(self.runtime.consecutive_fails, 2)
+            self.assertFalse(self.runtime.disabled)
+            self.assertEqual((self.runtime.err_total, self.runtime.success_count, self.runtime.in_flight), (0, 0, 0))
+
     async def test_prefetch_is_bounded_and_does_not_drop_the_overflow(self):
         prefix = b'data: '
         body = b'x' * 65536

@@ -9,11 +9,13 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import config, security, upstreamsvc
@@ -22,6 +24,8 @@ from ..iputil import client_ip
 from . import gateway
 
 router = APIRouter(prefix='/api/playground', tags=['playground'])
+logger = logging.getLogger(__name__)
+_SSE_LINE_LIMIT = 8 * 1024 * 1024
 
 
 class ChatIn(BaseModel):
@@ -53,6 +57,25 @@ def _qualified_model(model: str, realm: str) -> str:
     return m
 
 
+async def _close_upstream(client, resp=None) -> None:
+    """断线也要归还连接。单个资源的清理异常不能中断另一项清理和记账。"""
+    with gateway._shielded_cleanup():
+        for resource in (resp, client):
+            if resource is None or getattr(resource, 'is_closed', False) is True:
+                continue
+            try:
+                await resource.aclose()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('测试台关闭上游连接失败（%s）', type(exc).__name__)
+
+
+def _tokens(value: object) -> int:
+    """上游异常用量字段不应让清理或日志写入失败。"""
+    if isinstance(value, str) and len(value) <= 18 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else 0
+
+
 @router.post('/chat')
 async def chat(body: ChatIn, request: Request, user: dict = Depends(security.require_admin)):
     """转发一次对话到上游。
@@ -82,47 +105,74 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         # 让上游在末帧返回 usage（含 credit），界面据此显示本次消耗
         payload['stream_options'] = {'include_usage': True}
 
-    headers = gateway._upstream_headers(upstream)
-    url = f'{upstream["base_url"]}/v1/chat/completions'
+    def record(status: int, error: str | None, usage: dict | None = None,
+               first_token: int | None = None, **account_fields) -> None:
+        # 测试台无对外密钥，记录实际用量与上游终态。
+        usage = usage or {}
+        gateway._record(
+            None, ip, model_sent, '', status,
+            _tokens(usage.get('prompt_tokens')), _tokens(usage.get('completion_tokens')),
+            int((time.time() - started) * 1000), request.headers.get('user-agent'),
+            error, body.stream, usage=usage, first_token=first_token, **account_fields,
+        )
 
-    client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
+    client = None
     try:
+        headers = gateway._upstream_headers(upstream)
+        url = f'{upstream["base_url"]}/v1/chat/completions'
+        client = config.http_client(upstreamtimeout.read_timeout_seconds(), connect=5)
         req = client.build_request('POST', url, json=payload, headers=headers)
         resp = await client.send(req, stream=True)
+    except asyncio.CancelledError:
+        await _close_upstream(client)
+        record(499, gateway.CLIENT_DISCONNECTED, account_expected=False)
+        raise
     except Exception as exc:  # noqa: BLE001
-        await client.aclose()
-        gateway._record(
-            None, ip, model_sent, '', 502, 0, 0,
-            int((time.time() - started) * 1000),
-            request.headers.get('user-agent'), str(exc), body.stream,
-        )
-        raise HTTPException(status_code=502, detail=f'上游不可用：{exc}') from exc
+        await _close_upstream(client)
+        record(502, gateway._upstream_diagnostic(exc, upstream),
+               account_expected=gateway._account_expected_after_error(exc))
+        raise HTTPException(status_code=502, detail='上游不可用，请检查上游连接') from None
 
-    if not body.stream:
+    if resp.status_code >= 400:
+        # 共用网关的限量读取、脱敏和错误映射。该函数已负责关闭响应和客户端。
+        try:
+            failure = await gateway._read_http_failure(resp, client)
+        except asyncio.CancelledError:
+            record(resp.status_code, gateway.CLIENT_DISCONNECTED)
+            raise
+        except Exception:  # noqa: BLE001 - 读取或关闭异常不能泄露响应内容
+            record(resp.status_code, '上游错误响应读取失败')
+            raise HTTPException(status_code=resp.status_code, detail='上游错误响应读取失败') from None
+        record(failure.status, failure.text, **gateway._account_fields(resp, failure))
+        return failure.openai_response()
+
+    content_type = resp.headers.get('content-type', 'text/event-stream')
+    if not body.stream or content_type.partition(';')[0].strip().lower() == 'application/json':
+        # 即使请求流式，某些上游也会返回 HTTP 200 的 JSON 业务错误。
         try:
             raw = await resp.aread()
-        finally:
-            await resp.aclose()
-            await client.aclose()
-        # 非流式同样要记账（否则测试台的这部分开销查不到）
-        usage: dict = {}
-        try:
             parsed = json.loads(raw)
-            if isinstance(parsed, dict) and isinstance(parsed.get('usage'), dict):
-                usage = parsed['usage']
+            if not isinstance(parsed, dict):
+                raise ValueError('invalid response')
+            event = gateway._stream_event_error(parsed)
+            if not event and (not isinstance(parsed.get('choices'), list) or parsed.get('error')):
+                # 未知的错误封套可能包含请求头或调试字段，不能作为成功对话透传。
+                raise ValueError('invalid chat completion')
+        except asyncio.CancelledError:
+            record(resp.status_code, gateway.CLIENT_DISCONNECTED)
+            raise
         except Exception:  # noqa: BLE001
-            pass
-        # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段都在这一份里
-        gateway._record(
-            None, ip, model_sent, '', resp.status_code,
-            int(usage.get('prompt_tokens') or 0),
-            int(usage.get('completion_tokens') or 0),
-            int((time.time() - started) * 1000),
-            request.headers.get('user-agent'), None, False,
-            usage=usage,
-        )
-        return StreamingResponse(iter([raw]), media_type='application/json',
-                                 status_code=resp.status_code)
+            record(502, '上游未返回有效的对话响应')
+            raise HTTPException(status_code=502, detail='上游未返回有效的对话响应') from None
+        finally:
+            await _close_upstream(client, resp)
+        if event:
+            status, detail = gateway._stream_log_result(resp.status_code, None, event)
+            record(status, detail)
+            return gateway._oai_error(event['message'][:320], status, 'api_error', event['code'])
+        usage = parsed.get('usage') if isinstance(parsed.get('usage'), dict) else {}
+        record(resp.status_code, None, usage=usage, **gateway._account_fields(resp))
+        return Response(raw, media_type='application/json', status_code=resp.status_code)
 
     async def gen():
         """转发 SSE，并在收尾时记录日志与用量。
@@ -133,37 +183,59 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         因此仍可区分「测试台调用」与「某个密钥的调用」。
         """
         usage: dict = {}
-        pending = ''
+        pending = bytearray()
+        decoder = gateway._sse_decoder()
+        errors: list[dict] = []
         error_text: str | None = None
         first_token_ms: int | None = None
-        try:
-            async for chunk in resp.aiter_bytes():
-                if resp.status_code >= 400:
-                    pending += chunk.decode('utf-8', errors='ignore')
-                    if len(pending) > 4000:
-                        error_text = pending[:500]
-                    yield chunk
-                    continue
-                pending += chunk.decode('utf-8', errors='ignore')
-                pending, saw_content = gateway._scan_sse(pending, usage)
+        disconnected = getattr(request, 'is_disconnected', None)
+
+        def scan(chunk: bytes) -> None:
+            """按字节限制未结束的单行，按完整行识别错误和用量，不重写透传内容。"""
+            nonlocal first_token_ms, error_text
+            offset = 0
+            while offset < len(chunk):
+                end = chunk.find(b'\n', offset)
+                stop = len(chunk) if end < 0 else end
+                if len(pending) + stop - offset > _SSE_LINE_LIMIT:
+                    error_text = '上游响应异常：数据流单行超限'
+                    pending.clear()
+                    return
+                pending.extend(chunk[offset:stop])
+                if end < 0:
+                    return
+                pending.extend(b'\n')
+                _, saw_content = gateway._scan_sse(decoder.decode(pending), usage, errors)
+                pending.clear()
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
-                yield chunk
-        finally:
-            await resp.aclose()
-            await client.aclose()
-            gateway._record(
-                None, ip, model_sent, '', resp.status_code,
-                int(usage.get('prompt_tokens') or 0),
-                int(usage.get('completion_tokens') or 0),
-                int((time.time() - started) * 1000),
-                request.headers.get('user-agent'), error_text, True,
-                usage=usage,
-                first_token=first_token_ms,
-            )
+                offset = end + 1
 
-    return StreamingResponse(gen(), status_code=resp.status_code,
-                             media_type=resp.headers.get('content-type', 'text/event-stream'))
+        try:
+            async for chunk in resp.aiter_bytes():
+                if disconnected and await disconnected():
+                    error_text = gateway.CLIENT_DISCONNECTED
+                    break
+                if not error_text:
+                    scan(chunk)
+                yield chunk
+            else:
+                if pending:
+                    scan(b'\n')
+        except (asyncio.CancelledError, GeneratorExit):
+            error_text = error_text or gateway.CLIENT_DISCONNECTED
+            raise
+        except Exception:  # noqa: BLE001 - 已开流，不把上游异常正文拼进流或日志
+            error_text = '上游响应读取失败'
+            raise RuntimeError(error_text) from None
+        finally:
+            await _close_upstream(client, resp)
+            status, detail = gateway._stream_log_result(
+                resp.status_code, error_text, errors[0] if errors else None,
+                getattr(resp, 'wb_stream_error', ''))
+            record(status, detail, usage=usage, first_token=first_token_ms, **gateway._account_fields(resp))
+
+    return StreamingResponse(gen(), status_code=resp.status_code, media_type=content_type)
 
 
 @router.get('/models')

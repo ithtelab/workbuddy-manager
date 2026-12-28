@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,6 +16,13 @@ from server.routers import anthropic, gateway, responses
 
 
 class AccountTransportTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # 即使请求日志写入已打桩，网关仍要读取抓包和超时设置。
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(config, 'DB_PATH', root / 'transport.db'))
+        self.enterContext(mock.patch.object(db, '_conn', None))
+        self.addCleanup(db.connect().close)
+
     def test_error_classification_preserves_uncertain_sent_requests(self) -> None:
         for kind in (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             with self.subTest(kind=kind.__name__):

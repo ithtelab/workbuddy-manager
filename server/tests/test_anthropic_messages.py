@@ -569,6 +569,66 @@ class ModelListShapeTest(unittest.TestCase):
             self.assertNotIn('max_tokens', model)
             self.assertNotIn('effort', model.get('capabilities', {}))
 
+    def test_malformed_nested_metadata_is_not_a_public_capability(self) -> None:
+        from server.routers.gateway import _as_anthropic_models
+        out = _as_anthropic_models({'data': [
+            {'id': 'ok', 'created': 1, 'supports_images': False,
+             'modalities': {'input': ['text', 'image', 'text', {'internal': 'private'}],
+                            'secret': 'private', 'output': ['text', 'private']},
+             'reasoning_supported_efforts': ['off', 'private', 'off', {}],
+             'max_tokens': 10**40, 'name': {'secret': 'private'}},
+            {'id': 'bad-date', 'created': 10**40},
+            {'id': {'secret': 'private'}},
+        ]})
+        self.assertNotIn('private', json.dumps(out))
+        self.assertEqual(len(out['data']), 2)
+        model, other = out['data']
+        self.assertEqual(model['modalities'], {'input': ['text'], 'output': ['text']})
+        self.assertFalse(model['capabilities']['thinking']['supported'])
+        self.assertNotIn('max_tokens', model)
+        self.assertEqual(model['created_at'], '1970-01-01T00:00:01Z')
+        self.assertEqual(other['created_at'], '1970-01-01T00:00:00Z')
+
+    def test_model_endpoint_keeps_scope_and_unknown_capabilities(self) -> None:
+        import asyncio
+        from unittest import mock
+        import httpx
+        from fastapi import Request
+        from server.routers import gateway
+
+        def reply(request):
+            return httpx.Response(200, json={'data': [
+                {'id': 'cn:chat', 'created': 'unknown', 'context_length': 64000,
+                 'max_output_tokens': 8192, 'supported_reasoning_levels': [{'effort': 'high'}]},
+                {'id': 'global:omitted', 'context_length': 900000},
+            ]})
+
+        def listing(headers):
+            req = Request({'type': 'http', 'headers': headers})
+            client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+            with mock.patch.object(gateway, '_authorize', return_value=({'realm': 'cn'}, '', None)), \
+                 mock.patch.object(gateway, '_upstream_for', return_value=({'base_url': 'http://local'}, None)), \
+                 mock.patch.object(gateway, '_upstream_headers', return_value={}), \
+                 mock.patch.object(gateway.grouppool, 'upstream_client', return_value=client), \
+                 mock.patch.object(gateway.upstreamsvc, 'uses_local_group_pool', return_value=False), \
+                 mock.patch.object(gateway, '_drop_models_outside_catalog', side_effect=lambda data, _: data), \
+                 mock.patch.object(gateway, '_record') as record:
+                response = asyncio.run(gateway.list_models(req))
+            record.assert_called_once()
+            self.assertEqual(response.status_code, 200)
+            payload = json.loads(response.body)
+            self.assertEqual([m['id'] for m in payload['data']], ['chat'])
+            return payload['data'][0]
+
+        native = listing([(b'anthropic-version', b'2023-06-01')])
+        compat = listing([])
+        self.assertEqual(native['max_input_tokens'], compat['context_length'])
+        self.assertEqual(native['max_tokens'], compat['max_output_tokens'])
+        self.assertTrue(native['capabilities']['effort']['high']['supported'])
+        self.assertNotIn('image_input', native['capabilities'])
+        self.assertEqual(compat['modalities'], {'input': ['text']})
+        self.assertNotIn('capabilities', compat)
+
     def test_unrecognized_shape_passes_through(self) -> None:
         """认不出的结构原样返回——不在看不懂的响应上动手脚。"""
         from server.routers.gateway import _as_anthropic_models

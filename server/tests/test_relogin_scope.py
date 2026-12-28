@@ -35,7 +35,7 @@ from fastapi import HTTPException  # noqa: E402
 
 from server import config, upstreamsvc  # noqa: E402
 from server.routers import accounts  # noqa: E402
-from server.services import tencent, wb2api  # noqa: E402
+from server.services import realm, tencent, wb2api  # noqa: E402
 
 USER = {'username': 'admin', 'role': 'admin'}
 UID = 'aa11bb22-cc33-44dd'
@@ -67,12 +67,15 @@ class _Base(unittest.TestCase):
         self._orig = config.AUTH_DIR
         config.AUTH_DIR = self.auth_dir
         self.group = upstreamsvc.default_upstream()
+        accounts._login_owner.clear()
         accounts._login_targets.clear()
         accounts._login_polls.clear()
         accounts._login_ready.clear()
         accounts._provisioned_states.clear()
 
     def tearDown(self) -> None:
+        for state in list(accounts._login_owner):
+            accounts._forget_login(state)
         accounts._login_targets.clear()
         accounts._login_polls.clear()
         accounts._login_ready.clear()
@@ -82,6 +85,15 @@ class _Base(unittest.TestCase):
 
 
 class ReloginTargetTest(_Base):
+    def test_matches_legacy_flat_file_and_ignores_malformed_auth(self) -> None:
+        (self.auth_dir / 'workbuddy-bad.json').write_text(
+            json.dumps({'account': {'uid': UID}, 'auth': 'not-a-dict'}), encoding='utf-8')
+        name = 'workbuddy-legacy.json.disabled'
+        raw = {'uid': UID, 'accessToken': 'placeholder', 'realm': 'global', 'nickname': 'legacy'}
+        (self.auth_dir / name).write_text(json.dumps(raw), encoding='utf-8')
+        target = accounts._relogin_target(UID, self.group)
+        self.assertEqual((name, 'global', True), (target['file'], target['realm'], target['panel_disabled']))
+
     def test_finds_account_and_its_realm(self) -> None:
         """目标账号按 **uid** 找，版本取它自己的 —— 不是界面上那个开关。"""
         (self.auth_dir / f'workbuddy-{UID}.json').write_text(
@@ -118,7 +130,8 @@ class AuthStartTargetTest(_Base):
             coro.close()
             return None
 
-        with mock.patch.object(tencent, 'start_login', fake_start), \
+        with mock.patch.object(config, 'account_proxy', return_value=None), \
+             mock.patch.object(tencent, 'start_login', fake_start), \
              mock.patch.object(accounts.asyncio, 'create_task', no_task):
             out = asyncio.run(accounts.auth_start(
                 realm='cn', region=None, upstream_id=None, uid=None,
@@ -139,6 +152,14 @@ class AuthStartTargetTest(_Base):
             self._start({'uid': 'not-here'})
         self.assertEqual(ctx.exception.status_code, 404)
 
+    def test_routing_override_does_not_change_stored_relogin_realm(self) -> None:
+        (self.auth_dir / f'workbuddy-{UID}.json').write_text(
+            json.dumps(_doc(UID, realm='global')), encoding='utf-8')
+        with mock.patch.object(realm, 'global_enabled', return_value=False):
+            out, calls = self._start({'uid': UID, 'realm': 'cn'})
+        self.assertEqual(calls, ['global'])
+        self.assertEqual(out['target']['realm'], 'global')
+
 
 class AuthPollMismatchTest(_Base):
     """轮询阶段：扫到别的账号时**不落盘、不供给**，并如实报出来。"""
@@ -146,6 +167,7 @@ class AuthPollMismatchTest(_Base):
     def _poll(self, ready: dict, *, state: str = 'st-1') -> dict:
         (self.auth_dir / f'workbuddy-{UID}.json').write_text(
             json.dumps(_doc(UID)), encoding='utf-8')
+        accounts._login_owner[state] = accounts._login_binding(USER, self.group, 'cn')
         accounts._login_targets[state] = UID
         checkin = mock.AsyncMock(return_value=(0, 'ok'))
 
@@ -154,7 +176,10 @@ class AuthPollMismatchTest(_Base):
 
         with mock.patch.object(tencent, 'poll_login', fake_poll), \
              mock.patch.object(tencent, 'checkin', checkin), \
-             mock.patch.object(accounts, '_save_and_finish') as save:
+             mock.patch.object(accounts.db, 'add_checkin_log'), \
+             mock.patch.object(accounts, '_revive_inline', return_value={'ok': True}), \
+             mock.patch.object(accounts, '_save_and_finish',
+                               return_value={'status': 'success', 'uid': UID}) as save:
             out = asyncio.run(accounts.auth_poll(
                 state=state, realm=None, region=None, upstream_id=None, user=USER))
         return out, save, checkin
@@ -185,6 +210,7 @@ class AuthPollReloginReviveTest(_Base):
     def _poll(self, revive: dict) -> dict:
         (self.auth_dir / f'workbuddy-{UID}.json').write_text(
             json.dumps(_doc(UID)), encoding='utf-8')
+        accounts._login_owner['st-2'] = accounts._login_binding(USER, self.group, 'cn')
         accounts._login_targets['st-2'] = UID
 
         async def fake_poll(state, realm=None):
@@ -195,6 +221,7 @@ class AuthPollReloginReviveTest(_Base):
 
         with mock.patch.object(tencent, 'poll_login', fake_poll), \
              mock.patch.object(tencent, 'checkin', mock.AsyncMock(return_value=(0, 'ok'))), \
+             mock.patch.object(accounts.db, 'add_checkin_log'), \
              mock.patch.object(accounts, '_save_and_finish',
                                return_value={'status': 'success', 'uid': UID}), \
              mock.patch.object(accounts, '_revive_inline', fake_revive):

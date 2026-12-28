@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import config
+from .logsafe import has_credentials, redact_log_error, redact_log_text
 
 logger = logging.getLogger('workbuddy.db')
 
@@ -387,7 +389,8 @@ CREATE TABLE IF NOT EXISTS task_logs (
   level     TEXT NOT NULL DEFAULT 'ok',
   credits   INTEGER NOT NULL DEFAULT 0,
   message   TEXT,
-  dedup_key TEXT NOT NULL UNIQUE
+  dedup_key TEXT NOT NULL UNIQUE,
+  scope     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_task_logs_ts ON task_logs(ts);
 
@@ -506,6 +509,9 @@ CREATE TABLE IF NOT EXISTS upstreams (
   auth_dir   TEXT    NOT NULL DEFAULT '',
   -- 该分组上游实例的容器名（可选）：面板「重启该分组」按它 docker restart。
   container  TEXT    NOT NULL DEFAULT '',
+  -- 仅同址独立目录分组使用。运行状态只由调度器维护，不随分组配置对外返回。
+  local_single_account INTEGER NOT NULL DEFAULT 0,
+  local_pin_state TEXT NOT NULL DEFAULT '{}',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -934,6 +940,8 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # 分组上游实例的容器名（可选）：面板的「重启」用 `docker restart <name>`。
     # 空 = 从面板重启该分组时明确报错；绝不猜一个名字去重启别的服务。
     ('upstreams', 'container', "TEXT NOT NULL DEFAULT ''"),
+    ('upstreams', 'local_single_account', 'INTEGER NOT NULL DEFAULT 0'),
+    ('upstreams', 'local_pin_state', "TEXT NOT NULL DEFAULT '{}'"),
     # 积分额度与已用量（issue #27）。存量密钥为 0/0 = **不限积分**，行为不变。
     #
     # 为什么要在 token 之外单独记一笔：两者**不成比例** —— 同样 1M token，
@@ -1029,6 +1037,8 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('usage_hourly', 'cache_hit_tokens', 'INTEGER NOT NULL DEFAULT 0'),
     ('usage_hourly', 'cache_miss_tokens', 'INTEGER NOT NULL DEFAULT 0'),
     ('usage_hourly', 'cost', 'REAL'),
+    # 旧日志没有可核验的账号目录，不根据 uid 猜测其来源。
+    ('task_logs', 'scope', "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -1578,8 +1588,9 @@ def add_task_logs(entries: list[dict]) -> int:
             str(e.get('kind') or ''),
             str(e.get('level') or 'ok'),
             int(e.get('credits') or 0),
-            str(e.get('message') or '')[:500],
+            redact_log_text(e.get('message')),
             str(e.get('dedup_key') or ''),
+            str(e.get('scope') or ''),
         )
         for e in entries
     ]
@@ -1587,8 +1598,8 @@ def add_task_logs(entries: list[dict]) -> int:
         conn = connect()
         before = conn.total_changes
         conn.executemany(
-            'INSERT OR IGNORE INTO task_logs(ts, uid, kind, level, credits, message, dedup_key) '
-            'VALUES(?, ?, ?, ?, ?, ?, ?)',
+            'INSERT OR IGNORE INTO task_logs(ts, uid, kind, level, credits, message, dedup_key, scope) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
             rows,
         )
         conn.commit()
@@ -1813,6 +1824,7 @@ def _request_log_cost(fields: dict) -> float | None:
 def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
     """在给定连接上插入一条请求日志；调用方负责事务与提交。"""
     protocol = str(fields.get('protocol') or 'chat')
+    account = fields.get('account')
     settled = fields.get('settled')
     if settled is None:
         settled = 0 if protocol == 'video' and fields.get('task_id') else 1
@@ -1828,8 +1840,9 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
          fields.get('latency_ms'), fields.get('first_token_ms'),
          fields.get('first_frame_ms'), fields.get('ua'),
-         fields.get('error'), fields.get('stream'), fields.get('credit'),
-         fields.get('realm'), fields.get('account'), fields.get('cache_hit_tokens'),
+         redact_log_error(fields.get('error')), fields.get('stream'), fields.get('credit'),
+         fields.get('realm'), clean_account_label(account) if account is not None else None,
+         fields.get('cache_hit_tokens'),
          fields.get('cache_miss_tokens'), fields.get('cache_write_tokens'),
          fields.get('effort'), fields.get('channel'), _request_log_cost(fields),
          fields.get('account_expected'), protocol, _clean(fields.get('task_id'), 256),
@@ -1974,7 +1987,7 @@ def attach_video_task(*, reservation_id: str, key_id: int, task_id: str,
             conn.execute(
                 'UPDATE video_task_reservations SET task_id = ?, task_status = ?, '
                 'settled = 1, error = ? WHERE id = ?',
-                (tid, _clean(task_status, 32), _clean(error, 500) if error else None, rid))
+                (tid, _clean(task_status, 32), redact_log_error(error or None), rid))
             if exists is not None:
                 # 上游极端情况下重复返回同一 task_id：保留旧账，不重开 pending。
                 _release_video_token_locked(conn, int(key_id), rid)
@@ -2010,7 +2023,7 @@ def release_video_reservation(reservation_id: str, key_id: int,
             cur = conn.execute(
                 'UPDATE video_task_reservations SET settled = 1, error = ?, '
                 "task_status = 'submission_failed' WHERE id = ? AND key_id = ? AND settled = 0",
-                (_clean(error, 500), rid, int(key_id)))
+                (redact_log_text(error), rid, int(key_id)))
             changed = bool(cur.rowcount)
             if changed:  # 对账读取后可能已收到回执，此时预留由任务结算释放。
                 _release_video_token_locked(conn, int(key_id), rid)
@@ -2112,11 +2125,11 @@ def settle_video_request_log(**fields: object) -> bool:
                                                             or row['model'] or fields.get('model')),
                     'status': fields.get('status') if fields.get('status') is not None else row['status'],
                     'latency_ms': fields.get('latency_ms') if fields.get('latency_ms') is not None else row['latency_ms'],
-                    'error': fields.get('error'),
+                    'error': redact_log_error(fields.get('error')),
                     'prompt_tokens': fields.get('prompt_tokens') or 0,
                     'completion_tokens': fields.get('completion_tokens') or 0,
                     'credit': fields.get('credit'),
-                    'account': fields.get('account') or row['account'],
+                    'account': clean_account_label(fields.get('account') or row['account']) or None,
                     'task_status': _clean(fields.get('task_status'), 32) or row['task_status'],
                     'settled': 1,
                 }
@@ -2188,7 +2201,7 @@ def update_video_task_status(key_id: int, task_id: str, task_status: str,
                 "UPDATE request_logs SET task_status = ?, error = ? "
                 "WHERE key_id = ? AND task_id = ? AND COALESCE(protocol, 'chat') = 'video' "
                 "AND COALESCE(settled, 0) = 0",
-                (_clean(task_status, 32), _clean(error, 500) if error else None, key_id,
+                (_clean(task_status, 32), redact_log_error(error or None), key_id,
                  _clean(task_id, 256)),
             )
             conn.commit()
@@ -2210,7 +2223,7 @@ def record_video_task_error(key_id: int, task_id: str, error: str | None) -> int
             cur = conn.execute(
                 "UPDATE request_logs SET error = ? WHERE key_id = ? AND task_id = ? "
                 "AND COALESCE(protocol, 'chat') = 'video'",
-                (_clean(error, 500) if error else None, key_id, _clean(task_id, 256)),
+                (redact_log_error(error or None), key_id, _clean(task_id, 256)),
             )
             conn.commit()
             return int(cur.rowcount)
@@ -2284,11 +2297,11 @@ def settle_studio_video_log(**fields: object) -> bool:
                     'ts': fields.get('ts') or int(time.time()),
                     'status': fields.get('status') if fields.get('status') is not None else row['status'],
                     'latency_ms': fields.get('latency_ms') if fields.get('latency_ms') is not None else row['latency_ms'],
-                    'error': fields.get('error'),
+                    'error': redact_log_error(fields.get('error')),
                     'prompt_tokens': fields.get('prompt_tokens') or 0,
                     'completion_tokens': fields.get('completion_tokens') or 0,
                     'credit': fields.get('credit'),
-                    'account': fields.get('account') or row['account'],
+                    'account': clean_account_label(fields.get('account') or row['account']) or None,
                     'task_status': _clean(fields.get('task_status'), 32) or row['task_status'],
                     'settled': 1,
                 }
@@ -2318,7 +2331,7 @@ def update_studio_video_status(task_id: str, task_status: str,
                 "UPDATE request_logs SET task_status = ?, error = ? "
                 "WHERE key_id IS NULL AND task_id = ? AND COALESCE(protocol, 'chat') = 'video' "
                 "AND COALESCE(settled, 0) = 0",
-                (_clean(task_status, 32), _clean(error, 500) if error else None,
+                (_clean(task_status, 32), redact_log_error(error or None),
                  _clean(task_id, 256)),
             )
             conn.commit()
@@ -2452,13 +2465,18 @@ def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, entry: di
             params += (entry['task_id'],)
     else:
         scope, params = "COALESCE(r.protocol, 'chat') NOT IN ('image', 'video')", ()
+        if no_account and entry.get('status'):
+            # 503 未选号不能抢走同秒 401 失败行的账号。旧采集事件没有状态，
+            # 仍按原先的时间和模型匹配。
+            scope += ' AND r.status = ?'
+            params += (entry['status'],)
     for condition, args in _account_model_queries(model, media=media):
         rows = conn.execute(
             'SELECT r.id, r.account, r.latency_ms, r.completion_tokens, ABS(r.ts - ?) AS distance '
             'FROM request_logs r '
             'WHERE COALESCE(r.account_expected, 1) = 1 '
             f'  AND r.ts BETWEEN ? AND ? AND {condition} AND {scope} '
-            + ('  AND r.account IS NULL AND COALESCE(r.status, 0) <> 200 '
+            + ('  AND r.account IS NULL AND COALESCE(r.status, 0) NOT BETWEEN 200 AND 299 '
                if no_account else '')
             # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
             # 未建立关联的历史已填行保留，保护升级首次采集不串填。
@@ -2510,6 +2528,20 @@ def _lagging_row(conn: sqlite3.Connection, ts: int, model: str, tok: int,
     return None
 
 
+def clean_account_label(value: object) -> str:
+    """回填和直接写入共用。长昵称仅截昵称，保留筛选、聚合所需的 (uid8)。"""
+    label = str(value or '')
+    if len(label) > 64:
+        tail = re.search(r'\([A-Za-z0-9_-]{4,16}\)\Z', label[-18:])
+        if tail:
+            # 先检查完整值，以免截断后把凭据片段误认成 UID。
+            if has_credentials(label):
+                return '[redacted]'
+            suffix = tail.group(0)
+            label = label[:64 - len(suffix)] + suffix
+    return redact_log_text(label, 64)
+
+
 def _account_event_id(entry: dict, ts: int, model: str, account: str) -> str:
     """同一来源的同一条日志只能消费一次；兼容旧调用方的三字段条目。"""
     event = entry.get('event_id') or json.dumps([ts, model, account], ensure_ascii=False)
@@ -2539,7 +2571,7 @@ def attach_request_accounts(entries: Iterable[dict]) -> int:
     filled = 0
     for e in entries:
         ts = e.get('ts')
-        acct = _clean(e.get('account'), 64)
+        acct = clean_account_label(e.get('account'))
         # bool 是 int 的子类：`ts=True` 会当成「1970-01-01 00:00:01」，虽然只会
         # 匹配到空窗（几乎没有这种行），但没有时间戳就不该参与匹配。
         if not isinstance(ts, int) or isinstance(ts, bool) or not acct:
@@ -2604,8 +2636,8 @@ def mark_no_account_requests(entries: Iterable[dict]) -> int:
       · 它以「未回填」的身份参与就近匹配，把邻行真正的账号抢过来。
 
     匹配规则与回填完全一致（同模型、±3 秒、最近者、并列按耗时消歧），只多两条
-    收紧，方向都是「宁可漏标，不可标错」：只认还没回填的行；不认 200 行——成功的
-    请求一定经过了账号，上游不会把它记成 `-`，200 行却还没回填只说明它的事件
+    收紧，方向都是「宁可漏标，不可标错」：只认还没回填的行；不认 2xx 行——成功的
+    请求一定经过了账号，上游不会把它记成 `-`，2xx 行却还没回填只说明它的事件
     还没处理到。
 
     标记与事件消费同一事务提交。否则重复采集时精确行已退出候选，原来的事件
@@ -2746,7 +2778,7 @@ def list_task_logs(
             'kind': r['kind'],
             'level': r['level'],
             'credits': r['credits'],
-            'message': r['message'],
+            'message': redact_log_text(r['message']),
         }
         for r in rows
     ]

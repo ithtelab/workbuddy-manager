@@ -49,10 +49,14 @@ export interface Account {
   /** 来自 workbuddy2api /status 的运行时字段，可能为空 */
   healthy?: boolean | null;
   disabled?: boolean | null;
-  /** 被上游禁用时的原因（如 11140 request illegal 需重新登录）；空串表示未给出 */
+  /** 来自上游的停用原因。手动停用、凭证失效和政策限制分别处理。 */
   disabled_reason?: string | null;
+  auth_status?: 'token_revoked' | 'token_expired' | 'account_restricted' | 'session_dead' | 'auth_rejected' | null;
+  /** 本次查询受限。独立于账号池的禁用状态。 */
+  creditRestricted?: boolean;
   in_flight?: number | null;
   cooling?: boolean | null;
+  cool_reason?: string | null;
   /** 冷却剩余秒数（上游权威值：可能是上游明说的重置时刻，也可能是有界退避）；null = 未在冷却 */
   cool_remaining_sec?: number | null;
   /**
@@ -286,6 +290,7 @@ export interface PoolCounts {
 export interface SingleAccountSlot {
   uid?: string;
   state: 'idle' | 'ready' | 'busy' | 'cooling' | 'reauth' | 'paused' | 'unavailable';
+  reason?: 'cooling' | 'model_cooling' | 'credit_exhausted' | 'reauth' | 'paused' | 'restricted' | 'busy' | 'empty' | 'upstream_unreachable' | 'unavailable';
   until?: string;
 }
 
@@ -576,6 +581,10 @@ export interface UpstreamEndpoint {
    * 空串 = 该分组只用于密钥转发，不管账号。默认分组 = 部署时的 WB_AUTH_DIR。
    */
   auth_dir: string;
+  /** 与默认组共用地址，由面板直接调度独立目录中的账号。 */
+  local_group_pool?: boolean;
+  /** 仅适用于本地独立分组。默认组由配套上游配置。 */
+  local_single_account?: boolean;
   /**
    * 该分组上游实例的容器名（可选）：面板「重启该分组」按它 docker restart。
    * 空串 = 不能从面板重启（账号文件的增删改由上游热加载自动收录）。
@@ -1248,6 +1257,7 @@ export interface CreditExpiry {
 
 /** 积分查询来源：实时查询 or 命中 60 秒缓存 */
 export interface CreditsMeta {
+  auth_status?: 'account_restricted' | null;
   cached: boolean;
   cache_age: number | null;
   message?: string;

@@ -28,6 +28,8 @@ from . import wb2api
 
 # docker --timestamps 前缀
 _DOCKER_TS = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+(.*)$', re.S)
+# 原生上游和重定向到文件的 systemd 服务使用 Go log 默认的本地日期/时钟。
+_GO_TS = re.compile(r'^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s+')
 
 _KINDS = 'travel|activity|checkin|keepalive|user-resource'
 
@@ -151,8 +153,7 @@ def _event(ts: int, kind: str, uid: str, level: str, credits: int, message: str)
         'level': level,
         'credits': credits,
         'message': message,
-        # 同一条容器日志行的时间戳精确到纳秒，配合内容即可唯一标识，
-        # 因此反复采集不会重复入库
+        # 保留旧版键用于升级去重，采集器入库前再加来源维度。
         'dedup_key': hashlib.sha1(f'{ts}|{kind}|{uid}|{message}'.encode('utf-8')).hexdigest(),
     }
 
@@ -311,6 +312,12 @@ def parse_line(line: str) -> dict | None:
         body = m_ts.group(2)
     else:
         body = raw
+        local_ts = _GO_TS.match(raw)
+        if local_ts:
+            try:
+                ts = int(datetime.strptime(local_ts.group(1), '%Y/%m/%d %H:%M:%S').timestamp())
+            except (ValueError, OverflowError, OSError):
+                pass  # 不使用采集时间替代，避免把旧记录当作新故障。
 
     # 脚本类任务（开学季 / 夜猫）：`<kind>: ok (...)` 与 `WARN: <kind> (...): err`
     # 先判——它们的 kind 不在 _KINDS 里，不会被下面的形态误吞；
@@ -583,37 +590,48 @@ async def _read_logs(name: str | None, limit: int) -> list[str]:
 
 async def _collect_once(limit: int = TAIL_LINES) -> tuple[int, int]:
     """读一次所有上游容器的日志并入库，返回 (解析到的任务行数, 新增条数)。"""
+    from . import accountrisk
+
     auth_dir_by_container: dict[str, Path | None] = {}
     for upstream in upstreamsvc.list_upstreams(include_default=False):
         cname = str(upstream.get('container') or '').strip()
         raw_dir = str(upstream.get('auth_dir') or '').strip()
-        if cname and cname not in auth_dir_by_container:
-            auth_dir_by_container[cname] = Path(raw_dir) if raw_dir else None
+        if cname:
+            directory = Path(raw_dir).resolve() if raw_dir else None
+            if auth_dir_by_container.setdefault(cname, directory) != directory:
+                # 多个目录登记了同一个容器，不能任选一组触发暂停。
+                auth_dir_by_container[cname] = None
 
-    grouped_events: list[tuple[Path | None, list[dict]]] = []
-    events: list[dict] = []
+    events: list[tuple[str, str, dict]] = []
+    keys: set[str] = set()
     for name in _log_containers():
         lines = await _read_logs(name, limit)
-        parsed = parse_lines(lines)
-        if parsed:
-            auth_dir = config.AUTH_DIR if name is None else auth_dir_by_container.get(name)
-            grouped_events.append((auth_dir, parsed))
-            events.extend(parsed)
+        auth_dir = config.AUTH_DIR if name is None else auth_dir_by_container.get(name)
+        scope = accountrisk.scope_of(auth_dir) if auth_dir else ''
+        source = scope or f'container:{name}'
+        for event in parse_lines(lines):
+            old_key = event['dedup_key']
+            key = hashlib.sha256(f'{source}\0{old_key}'.encode()).hexdigest()
+            keys.update((key, old_key))
+            events.append((scope, key, event))
     if not events:
         return 0, 0
     # 先算出「这一批里哪些是新增行」，只把新增行交给预警分类器（issue #405）：
     # 否则容器日志尾部 3000 行里的历史失败/重试行每 30 秒被重放一次，
     # 用户确认或删除记录后，下一轮又会原样重建。
-    keys = [str(e.get('dedup_key') or '') for e in events]
-    known = await asyncio.to_thread(db.existing_task_log_keys, keys)
-    fresh_keys = {k for k in keys if k and k not in known}
-    added = await asyncio.to_thread(db.add_task_logs, events)
-    from . import accountrisk
-    for auth_dir, parsed in grouped_events:
-        fresh = [e for e in parsed
-                 if str(e.get('dedup_key') or '') in fresh_keys]
-        if fresh:
-            await accountrisk.handle_tasks(fresh, directory=auth_dir)
+    known = await asyncio.to_thread(db.existing_task_log_keys, list(keys))
+    inserts, grouped = [], {}
+    for scope, key, event in events:
+        # 旧版行无法确认来源，但不能在升级后重复计入收益或重放暂停。
+        if event['dedup_key'] in known or key in known:
+            continue
+        known.add(key)
+        inserts.append({**event, 'scope': scope, 'dedup_key': key})
+        if scope:
+            grouped.setdefault(scope, []).append(event)
+    added = await asyncio.to_thread(db.add_task_logs, inserts)
+    for scope, fresh in grouped.items():
+        await accountrisk.handle_tasks(fresh, directory=Path(scope))
     return len(events), added
 
 
@@ -628,7 +646,8 @@ async def _loop() -> None:
                 'error': '',
             })
         except Exception as exc:  # noqa: BLE001
-            _last.update({'at': int(time.time()), 'error': str(exc)[:200]})
+            _last.update({'at': int(time.time()), 'parsed': 0, 'added': 0,
+                          'error': type(exc).__name__})
         await asyncio.sleep(_POLL_SECONDS)
 
 

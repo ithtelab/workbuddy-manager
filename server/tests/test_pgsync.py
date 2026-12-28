@@ -647,6 +647,12 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
         cfg = self._cfg()
         self.db.execute('INSERT INTO account_notes(uid, note, updated_at) '
                         'VALUES(?, ?, ?)', ('pg-roundtrip', 'before', 1))
+        # 独立组恢复配置时应同时恢复绑定和等待期限，避免提前发出请求。
+        state = json.dumps({'cn': {'owner': 'a' * 64, 'file': 'b' * 64, 'epoch': 'c' * 32,
+                                   'until': 4102444800, 'reason': '429 rate limit'}})
+        self.db.execute('INSERT INTO upstreams(name, base_url, auth_dir, local_single_account, '
+                        'local_pin_state, created_at, updated_at) VALUES(?, ?, ?, 1, ?, 1, 1)',
+                        ('pg-pin', config.WB2API_BASE, str(config.DATA_DIR / 'pin'), state))
         self.db.execute('INSERT INTO settings(key, value) VALUES(?, ?)',
                         ('model_map', '{"pg": "x"}'))
         self.db.execute('INSERT INTO settings(key, value) VALUES(?, ?)',
@@ -658,6 +664,7 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
         self.assertNotIn('api_tokens', exported['tables'])
 
         self.db.execute('DELETE FROM account_notes WHERE uid = ?', ('pg-roundtrip',))
+        self.db.execute("DELETE FROM upstreams WHERE name = 'pg-pin'")
         self.db.execute("DELETE FROM settings WHERE key = 'model_map'")
         self.db.execute("UPDATE settings SET value = '\"https://local-kept\"' "
                         "WHERE key = 'github_mirror'")
@@ -667,6 +674,9 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
                                 ('pg-roundtrip',))
         self.assertIsNotNone(row, '数据表应随恢复回来')
         self.assertEqual(row['note'], 'before')
+        row = self.db.query_one("SELECT local_single_account, local_pin_state FROM upstreams WHERE name = 'pg-pin'")
+        self.assertIsNotNone(row)
+        self.assertEqual(tuple(row), (1, state))
         row = self.db.query_one("SELECT value FROM settings WHERE key = 'model_map'")
         self.assertIsNotNone(row, '白名单里的业务配置应随恢复回来')
         self.assertEqual(json.loads(row['value']), {'pg': 'x'})

@@ -162,6 +162,47 @@ test('read-only view distinguishes pending reload, old upstream, connection loss
   assert.match(text(), /singleAccount.ready/);
 });
 
+test('disabling checks the runtime once after reload and stops when the switch is applied', async t => {
+  const {api, control, click, save, text, refresh} = await mount(t, {single_account: true});
+  const checks = [];
+  const schedule = window.setTimeout.bind(window);
+  window.setTimeout = (fn, ms) => ms === 6000 ? checks.push(fn) : schedule(fn, ms);
+  await click(control());
+  await save();
+  assert.equal(control().checked, false);
+  assert.equal(checks.length, 1);
+  assert.equal(text(), undefined);
+  await act(async () => checks.shift()());
+  assert.equal(text(), 'singleAccount.stillEnabled');
+  api.status = {connected: true, single_account: {enabled: false}};
+  await refresh();
+  assert.equal(text(), undefined);
+  const reads = api.reads;
+  await refresh();
+  assert.equal(api.reads, reads);
+});
+
+test('protected slots show explicit reasons and only future recovery times, with short IDs', async t => {
+  const future = '2099-12-24T18:00:00Z';
+  const status = {connected: true, single_account: {
+    enabled: true,
+    cn: {uid: '12345678private', state: 'unavailable', reason: 'restricted', until: future},
+    global: {state: 'paused', until: future},
+  }};
+  const {api, text, refresh} = await mount(t, {single_account: true}, false, status);
+  assert.match(text(), /12345678singleAccount.restricted/);
+  assert.doesNotMatch(text(), /private/);
+  assert.equal(document.querySelectorAll('time').length, 1);
+  api.status = {connected: true, single_account: {
+    enabled: true,
+    global: {state: 'paused', until: '2021-01-01'},
+    cn: {state: 'unavailable', reason: 'empty'},
+  }};
+  await refresh();
+  assert.match(text(), /singleAccount.empty/);
+  assert.equal(document.querySelector('time'), null);
+});
+
 test('a failed config refresh keeps confirmed save, late status cannot re-enable polling', async t => {
   const {api, control, click, text, save, refresh} = await mount(t, {single_account: true});
   let finish;
