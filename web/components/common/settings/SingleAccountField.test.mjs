@@ -119,6 +119,8 @@ test('default off, drafts do not poll, structured save sends only changed fields
   const {api, control, click, save, advanced, text, refresh} = await mount(t, {credit_floor: 100});
   assert.equal(control().checked, false);
   assert.equal(control().labels[0].textContent, '单账号接单');
+  assert.equal(document.getElementById(control().getAttribute('aria-labelledby')), control().labels[0]);
+  assert.ok(document.getElementById(control().getAttribute('aria-describedby')));
   await click(control());
   await refresh();
   assert.equal(api.reads, 0);

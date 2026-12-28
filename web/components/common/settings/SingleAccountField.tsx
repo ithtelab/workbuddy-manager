@@ -124,10 +124,11 @@ export function SingleAccountField({label, description, checked, saved, disabled
     <div className="col-span-full min-w-0 rounded-2xl bg-background/80 p-3 text-xs leading-5 sm:p-4">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <label className="cursor-pointer text-sm font-medium" htmlFor={id}>{label}</label>
+          <label id={id + '-label'} className="cursor-pointer text-sm font-medium" htmlFor={id}>{label}</label>
           <p id={id + '-desc'} className="mt-1 text-muted-foreground">{description}</p>
         </div>
-        <Switch id={id} aria-describedby={id + '-desc'} checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
+        <Switch id={id} aria-labelledby={id + '-label'} aria-describedby={id + '-desc'}
+          checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
       </div>
       {(checked || saved) && <p className="mt-1 text-muted-foreground">{t('singleAccount.protection')}</p>}
       {checked !== saved && <p className="mt-2 font-medium">{t(checked ? 'singleAccount.saveToEnable' : 'singleAccount.saveToDisable')}</p>}
