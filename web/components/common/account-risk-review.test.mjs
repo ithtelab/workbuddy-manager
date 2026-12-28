@@ -50,6 +50,7 @@ async function setup(t, api, isAdmin = true) {
     'next/navigation': {usePathname: () => window.location.pathname},
     'next/link': {default: 'a'},
     '@/lib/settings-tabs': load('../../lib/settings-tabs.ts', {}),
+    '@/lib/model-prompts': load('../../lib/model-prompts.ts', {}),
     '@/lib/upstream-schedule': load('../../lib/upstream-schedule.ts', {}),
     '@/lib/async-state': load('../../lib/async-state.ts', {}), '@/lib/reload-state': {},
     '@/lib/i18n': {t: label, tp: label},

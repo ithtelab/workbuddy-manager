@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useState} from 'react';
 import Link from 'next/link';
 import {
   Settings as SettingsIcon,
@@ -33,6 +33,8 @@ import {t as tGlobal, tp as tpGlobal} from '@/lib/i18n';
 import {RichText} from '@/lib/i18n/rich-text';
 import {settingsApi, upstreamApi, errText} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
+import {ModelPromptRules} from '@/components/settings/ModelPromptRules';
+import {confirmedPrompt, encodeRules, promptSnapshot, sameRules, type PromptRow} from '@/lib/model-prompts';
 import {UpstreamEndpoints} from '@/components/settings/UpstreamEndpoints';
 import {AccountRiskReview} from '@/components/common/accounts/AccountRiskWarnings';
 import {hoursToText, parseHours} from '@/lib/upstream-schedule';
@@ -65,6 +67,7 @@ import {WatchdogPanel} from '@/components/common/settings/WatchdogPanel';
 import {WeComPanel} from '@/components/common/settings/WeComPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
+import {SingleAccountField} from '@/components/common/settings/SingleAccountField';
 import {RELOAD_SCHEDULED_EVENT} from '@/lib/reload-state';
 import {CopyButton} from '@/components/ui/copy-button';
 import {Button} from '@/components/ui/button';
@@ -232,6 +235,13 @@ const COOLDOWN_FIELDS: Field[] = [
 
 const POOL_FIELDS: Field[] = [
   {
+    key: 'single_account',
+    kind: 'bool',
+    label: '单账号接单',
+    desc: '国内版和国际版各选一个账号。同一版本的新请求共用该账号，切换会话或模型也不变。',
+    def: false,
+  },
+  {
     key: 'cross_realm',
     kind: 'select',
     label: '跨域负载均衡',
@@ -395,9 +405,6 @@ const PROMPT_FIELDS: Field[] = [
     label: '系统提示词模式',
     desc: 'passthrough：原样透传客户端传来的 system 消息；custom：网关用自有提示词替换它；'
       + 'append：两者并用——在开头连续的 system/developer 块之后插入网关 system，既有消息逐字不动',
-    caution:
-      '默认 passthrough 会把下游的 system prompt 原样送给上游。若你依赖网关自己的提示词来稳定行为（或避免 system 指纹被判异常），请改为 custom；'
-      + '若既要保留客户端原始 system、又要网关的提示词生效，用 append。',
     options: [
       {value: 'passthrough', label: 'passthrough（透传客户端 system，默认）'},
       {value: 'append', label: 'append（保留客户端 system，其后插入网关提示词）'},
@@ -410,7 +417,7 @@ const PROMPT_FIELDS: Field[] = [
     kind: 'text',
     label: '自定义提示词文件',
     desc: '在 custom 与 append 模式下生效，必须填写上游容器内可读的提示词文件路径',
-    caution: '路径必须存在于上游容器内且可读；留空会使用极短的中性兜底提示词。写错会导致上游启动失败、反代不可用。',
+    caution: '全局追加或替换需要上游可读的文件路径。按模型设置时可直接填写正文。请勿填写密钥。',
     placeholder: '/app/data/prompt-custom.txt',
     def: '',
   },
@@ -666,10 +673,15 @@ const GROUPS: GroupDef[] = [
 
 type FieldValue = boolean | number | string;
 
-function defaultValues(fields: Field[]): Record<string, FieldValue> {
-  const out: Record<string, FieldValue> = {};
-  for (const f of fields) out[f.key] = f.kind === 'hours' ? hoursToText(f.def) : f.def;
-  return out;
+type Fields = Record<string, FieldValue>;
+type PromptSnapshot = ReturnType<typeof promptSnapshot>;
+type Draft = {initial: Fields; fields: Fields; prompt?: PromptSnapshot; rows?: PromptRow[]};
+type JsonDraft = {text: string; prompt?: PromptSnapshot; single?: boolean};
+
+function without<T extends object>(value: T, key: keyof T) {
+  const next = {...value};
+  delete next[key];
+  return next;
 }
 
 /** 从配置中取出某个分组的已知字段（缺失或类型不符时回退到默认值） */
@@ -873,7 +885,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   }, []);
 
   /** 配置：null = 还没取到（首屏加载中，或它自己失败了）。**不要**用假默认值兜底 */
-  const cfg: UpstreamConfig | null = values.cfg ?? null;
+  // 回读仅覆盖这次确认写入的段。其他段可能已脱敏或省略，不能用它们重置配置。
+  const [readback, setReadback] = useState<{before?: UpstreamConfig; after: UpstreamConfig} | null>(null);
+  const cfg: UpstreamConfig | null =
+    readback && readback.before === values.cfg ? readback.after : values.cfg ?? null;
   const users: UserItem[] = values.users ?? [];
   /**
    * 用户列表**从未**取到（首屏那次就失败了，所以 values 里始终没有它）。
@@ -906,41 +921,50 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     setExpiryDaily(getExpiryDailyGroup());
   }, []);
 
-  /** 可视化表单状态 */
-  const [form, setForm] = useState<Record<Group, Record<string, FieldValue>>>({
-    prompt: defaultValues(PROMPT_FIELDS),
-    cooldown: defaultValues(COOLDOWN_FIELDS),
-    pool: defaultValues(POOL_FIELDS),
-    features: defaultValues(FEATURES_FIELDS),
-    session: defaultValues(SESSION_FIELDS),
-    server: defaultValues(SERVER_FIELDS),
-    upstream: defaultValues(UPSTREAM_FIELDS),
-    global: defaultValues(GLOBAL_FIELDS),
-    admin: defaultValues(ADMIN_FIELDS),
-  });
-  /** 加载时的原始值，用于只提交改动过的项 */
-  const original = useRef<Record<Group, Record<string, FieldValue>>>({
-    prompt: defaultValues(PROMPT_FIELDS),
-    cooldown: defaultValues(COOLDOWN_FIELDS),
-    pool: defaultValues(POOL_FIELDS),
-    features: defaultValues(FEATURES_FIELDS),
-    session: defaultValues(SESSION_FIELDS),
-    server: defaultValues(SERVER_FIELDS),
-    upstream: defaultValues(UPSTREAM_FIELDS),
-    global: defaultValues(GLOBAL_FIELDS),
-    admin: defaultValues(ADMIN_FIELDS),
-  });
-  /** 高级模式（直接编辑 JSON） */
+  // 每个草稿保留开始编辑时的原值。刷新或保存其他组时，只更新没有编辑的组。
+  const prompt = useMemo(() => promptSnapshot(cfg), [cfg]);
+  const [drafts, setDrafts] = useState<Partial<Record<Group, Draft>>>({});
   const [advanced, setAdvanced] = useState(false);
-  const [schedText, setSchedText] = useState('');
-  const [coolText, setCoolText] = useState('');
-  const [poolText, setPoolText] = useState('');
-  const [featText, setFeatText] = useState('');
-  const [sessText, setSessText] = useState('');
-  const [promptText, setPromptText] = useState('');
-  const [serverText, setServerText] = useState('');
-  const [upText, setUpText] = useState('');
-  const [globalText, setGlobalText] = useState('');
+  const [jsonDrafts, setJsonDrafts] = useState<Partial<Record<WireSection, JsonDraft>>>({});
+  const [promptSave, setPromptSave] = useState(0);
+  const [promptNotice, setPromptNotice] = useState('');
+  const latest = useMemo(() => {
+    const fields = {} as Record<Group, Fields>;
+    for (const group of GROUPS) {
+      // reasoning_as_content 是上游顶层键，界面上与 features 放在同一组。
+      const source = group.id === 'features' ? {...cfg?.features, reasoning_as_content: cfg?.reasoning_as_content}
+        : group.id === 'prompt' ? prompt.global : cfg?.[group.section];
+      fields[group.id] = pickValues(group.fields, source);
+    }
+    return fields;
+  }, [cfg, prompt]);
+  const form = {...latest};
+  for (const group of GROUPS) {
+    form[group.id] = drafts[group.id]?.fields ?? latest[group.id];
+  }
+  const modelRules = drafts.prompt?.rows ?? prompt.rows;
+  const promptBlocked = prompt.invalid || !prompt.revision;
+  const promptConflict = !!drafts.prompt && drafts.prompt.prompt?.revision !== prompt.revision;
+  const jsonConflict = !!jsonDrafts.prompt && jsonDrafts.prompt.prompt?.revision !== prompt.revision;
+
+  function jsonText(section: WireSection) {
+    return jsonDrafts[section]?.text ?? JSON.stringify(section === 'prompt' ? prompt.global : cfg?.[section] ?? {}, null, 2);
+  }
+
+  function editJson(section: WireSection, text: string) {
+    setJsonDrafts(prev => ({
+      ...prev,
+      [section]: {
+        ...(prev[section] ?? {
+          prompt: section === 'prompt' ? prompt : undefined,
+          single: section === 'pool' ? latest.pool.single_account === true : undefined,
+        }),
+        text,
+      },
+    }));
+  }
+
+  const schedText = jsonText('schedule');
 
   const [mapAlias, setMapAlias] = useState('');
   const [mapTarget, setMapTarget] = useState('');
@@ -950,58 +974,31 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const [upstashForm, setUpstashForm] = useState({url: '', token: ''});
   const [upstashBusy, setUpstashBusy] = useState(false);
 
-  /**
-   * 配置到达（首屏取到 / 手动刷新 / 保存后重取）时，把表单重置为服务端的值。
-   *
-   * 依赖 `cfg` 的**引用**而不是 `values`：刷新失败时 useAsyncAll 把上一次的值合并
-   * 回来，`cfg` 仍是同一个对象，于是不会把用户正在编辑的内容冲掉。
-   *
-   * `available === false` 表示「配置读到了、但上游连不上」——那份配置本身仍是可读的，
-   * 只是所有写入路径都被 `upstreamReady` 禁掉；此时不重置表单（与改造前一致）。
-   */
   useEffect(() => {
     if (!cfg || cfg.available === false) return;
-    const picked = {
-      prompt: pickValues(PROMPT_FIELDS, cfg.prompt),
-      cooldown: pickValues(COOLDOWN_FIELDS, cfg.cooldown),
-      pool: pickValues(POOL_FIELDS, cfg.pool),
-      // reasoning_as_content 在上游是**顶层**键（不在 features 段里），
-      // 但界面上跟其它功能开关放一组更自然。这里把顶层值并进视图，
-      // 保存时再由 saveGroup 提到顶层（见 TOP_LEVEL_KEYS）。
-      features: pickValues(FEATURES_FIELDS, {
-        ...cfg.features,
-        reasoning_as_content: cfg.reasoning_as_content,
-      }),
-      session: pickValues(SESSION_FIELDS, cfg.session_sticky),
-      server: pickValues(SERVER_FIELDS, cfg.server),
-      upstream: pickValues(UPSTREAM_FIELDS, cfg.upstream),
-      global: pickValues(GLOBAL_FIELDS, cfg.global),
-      admin: pickValues(ADMIN_FIELDS, cfg.admin),
-    };
-    setForm(picked);
-    original.current = {
-      prompt: {...picked.prompt},
-      cooldown: {...picked.cooldown},
-      pool: {...picked.pool},
-      features: {...picked.features},
-      session: {...picked.session},
-      server: {...picked.server},
-      upstream: {...picked.upstream},
-      global: {...picked.global},
-      admin: {...picked.admin},
-    };
-    setSchedText(JSON.stringify(cfg.schedule ?? {}, null, 2));
-    setCoolText(JSON.stringify(cfg.cooldown ?? {}, null, 2));
-    setPoolText(JSON.stringify(cfg.pool ?? {}, null, 2));
-    setFeatText(JSON.stringify(cfg.features ?? {}, null, 2));
-    setSessText(JSON.stringify(cfg.session_sticky ?? {}, null, 2));
-    setPromptText(JSON.stringify(cfg.prompt ?? {}, null, 2));
-    setServerText(JSON.stringify(cfg.server ?? {}, null, 2));
-    setUpText(JSON.stringify(cfg.upstream ?? {}, null, 2));
-    setGlobalText(JSON.stringify(cfg.global ?? {}, null, 2));
-    // url 可回显；token 不回显明文，留空表示不修改
     setUpstashForm({url: cfg.upstash?.url || '', token: ''});
   }, [cfg]);
+
+  // 配套上游每 5 秒检查一次。只在保存后查询一次，不把保存成功表述成已生效。
+  useEffect(() => {
+    if (!promptSave || !isAdmin) return;
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const status = await upstreamApi.status();
+        if (!active) return;
+        if (!status?.connected) setPromptNotice('offline');
+        else if (status.prompt_reload_error === true) setPromptNotice('reloadFailed');
+        else if (status.prompt_reload !== true) setPromptNotice('unsupported');
+      } catch {
+        if (active) setPromptNotice('offline');
+      }
+    }, 6000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [promptSave, isAdmin]);
 
   /**
    * 上游模型列表。
@@ -1039,11 +1036,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
   /** 保存 Upstash 配置（token 留空表示保持原值） */
   function reportSaved(saved: UpstreamConfig, title: string) {
+    if (saved?.reload_scheduled) window.dispatchEvent(new Event(RELOAD_SCHEDULED_EVENT));
     if (saved?.reload_hint) {
       notify.warn(t('settings.savedManualStep'), saved.reload_hint);
       return;
     }
-    if (saved?.reload_scheduled) window.dispatchEvent(new Event(RELOAD_SCHEDULED_EVENT));
     notify.ok(title, saved?.reload_scheduled ? t('settings.applying') : undefined);
   }
 
@@ -1070,23 +1067,108 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     }
   }
 
+  function editGroup(group: Group, change: (draft: Draft) => Draft) {
+    setDrafts(prev => {
+      const next = change(prev[group] ?? {
+        fields: latest[group], initial: latest[group],
+        ...(group === 'prompt' && {prompt, rows: prompt.rows}),
+      });
+      const changed = Object.keys(next.fields).some(k => next.fields[k] !== next.initial[k]) ||
+        (next.prompt && !sameRules(next.rows ?? [], next.prompt.rows));
+      return changed ? {...prev, [group]: next} : without(prev, group);
+    });
+  }
+
   function setField(group: Group, key: string, value: FieldValue) {
-    setForm((prev) => ({...prev, [group]: {...prev[group], [key]: value}}));
+    editGroup(group, draft => ({...draft, fields: {...draft.fields, [key]: value}}));
   }
 
-  /** 是否有未保存的改动 */
-  function isDirty(group: Group): boolean {
-    const cur = form[group];
-    const org = original.current[group];
-    return Object.keys(cur).some((k) => cur[k] !== org[k]);
+  function resetGroup(group: Group) {
+    setDrafts(prev => without(prev, group));
   }
 
-  /** 只提交改动过的字段，避免覆盖其他未展示的配置项 */
+  /** 表单和高级 JSON 都带上开始编辑时的版本。只有本次提交的草稿可以在确认后清除。 */
+  async function saveSection(body: Record<string, unknown>, before: {prompt?: PromptSnapshot; single?: boolean}) {
+    const pool = body.pool;
+    const single = pool && typeof pool === 'object' && 'single_account' in pool
+      ? pool.single_account
+      : undefined;
+    if (single !== undefined) {
+      if (typeof single !== 'boolean') {
+        notify.err(t('singleAccount.booleanRequired'));
+        return false;
+      }
+      body.expected_single_account = before.single;
+    }
+    const changedPrompt = body.prompt as Record<string, unknown> | undefined;
+    if (changedPrompt) {
+      if (promptBlocked || !before.prompt?.revision) {
+        notify.err(t('modelPrompts.unreadable'));
+        return false;
+      }
+      if (before.prompt.revision !== prompt.revision) {
+        notify.err(t('modelPrompts.conflict'));
+        return false;
+      }
+      body.expected_prompt_revision = before.prompt.revision;
+    }
+    let saved: UpstreamConfig;
+    try {
+      saved = await settingsApi.saveUpstream(body);
+    } catch (error) {
+      if (changedPrompt && (error as {response?: {status?: number}})?.response?.status === 409) {
+        notify.err(t('modelPrompts.conflict'));
+        await reload();
+        return false;
+      }
+      throw error;
+    }
+    if (single !== undefined && saved?.pool?.single_account !== single) {
+      notify.err(t('singleAccount.readbackFailed'));
+      await reload();
+      return false;
+    }
+    if (changedPrompt && before.prompt) {
+      if (!confirmedPrompt(before.prompt, changedPrompt, saved)) {
+        notify.err(t('modelPrompts.readbackFailed'));
+        await reload();
+        return false;
+      }
+      setPromptNotice('');
+      setPromptSave(n => n + 1);
+    }
+    if (changedPrompt || (pool && saved?.pool)) {
+      const after = {...cfg};
+      if (pool && saved.pool) after.pool = saved.pool;
+      if (changedPrompt) {
+        after.prompt = saved.prompt;
+        after.prompt_revision = saved.prompt_revision;
+        after.prompt_invalid = false;
+      }
+      setReadback({before: values.cfg, after});
+    }
+    reportSaved(saved, t('settings.saved'));
+    await reload();
+    return true;
+  }
+
+  /** 只提交改过的字段。模型规则为完整集合，删除最后一条时显式提交空对象。 */
   async function saveGroup(group: Group) {
-    const cur = form[group];
-    const org = original.current[group];
-    const patch: Record<string, boolean | number | number[] | string> = {};
-    // 顶层键单独收：它们不属于任何段，必须放在请求体根上
+    const draft = drafts[group];
+    if (!draft) {
+      notify.info(t('settings.noChanges'));
+      return;
+    }
+    const {fields: cur, initial: org} = draft;
+    const patch: Record<string, unknown> = {};
+    if (draft.prompt && draft.rows && !sameRules(draft.rows, draft.prompt.rows)) {
+      try {
+        patch.models = encodeRules(draft.rows, t);
+      } catch (error) {
+        notify.err(errText(error));
+        return;
+      }
+    }
     const topPatch: Record<string, boolean | number | number[] | string> = {};
     for (const k of Object.keys(cur)) {
       if (cur[k] === org[k]) continue;
@@ -1099,19 +1181,14 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       }
       (TOP_LEVEL_KEYS.has(k) ? topPatch : patch)[k] = w.value;
     }
-    if (!Object.keys(patch).length && !Object.keys(topPatch).length) {
-      notify.info(t('settings.noChanges'));
-      return;
-    }
     setBusy(true);
     try {
       const def = GROUPS.find((g) => g.id === group);
       const body: Record<string, unknown> = {...topPatch};
-      // 段内有改动时才带该段：只改顶层键时不要顺手回写整段
       if (Object.keys(patch).length) body[def?.section ?? group] = patch;
-      const saved = await settingsApi.saveUpstream(body);
-      reportSaved(saved, t('settings.saved'));
-      await reload();
+      if (await saveSection(body, {prompt: draft.prompt, single: org.single_account === true})) {
+        setDrafts(prev => prev[group] === draft ? without(prev, group) : prev);
+      }
     } catch (e) {
       notify.err(errText(e));
     } finally {
@@ -1119,11 +1196,6 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     }
   }
 
-  function resetGroup(group: Group) {
-    setForm((prev) => ({...prev, [group]: {...original.current[group]}}));
-  }
-
-  /** 高级模式：直接保存 JSON（字段名即上游 config.json 的段名） */
   async function saveJson(field: WireSection, text: string) {
     let parsed: unknown;
     try {
@@ -1136,11 +1208,17 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       notify.err(t('settings.jsonNotObject'));
       return;
     }
+    if (field === 'prompt' && Object.keys(parsed).some(k => k !== 'mode' && k !== 'file')) {
+      notify.err(t('modelPrompts.globalOnly'));
+      return;
+    }
     setBusy(true);
     try {
-      const saved = await settingsApi.saveUpstream({[field]: parsed});
-      reportSaved(saved, t('settings.saved'));
-      await reload();
+      const draft = jsonDrafts[field];
+      const before = draft ?? {prompt, single: latest.pool.single_account === true};
+      if (await saveSection({[field]: parsed}, before)) {
+        setJsonDrafts(prev => prev[field] === draft ? without(prev, field) : prev);
+      }
     } catch (e) {
       notify.err(errText(e));
     } finally {
@@ -1181,6 +1259,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
             onClick={() => {
               reload();
               loadModels(false);
+              if (promptNotice) {
+                setPromptNotice('');
+                setPromptSave(n => n + 1);
+              }
             }}
           >
             <RefreshCw />
@@ -1414,9 +1496,10 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
           {/* 可视化设置卡片 */}
           {GROUPS.map((g) => {
-            const dirty = isDirty(g.id);
+            const dirty = !!drafts[g.id];
+            const disabled = !isAdmin || busy || !upstreamReady || (g.id === 'prompt' && promptBlocked);
             return (
-              <div key={g.id} className="rounded-[20px] bg-muted px-3.5 py-3">
+              <div key={g.id} data-setting={g.id} className="rounded-[20px] bg-muted px-3.5 py-3">
                 <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-sm font-medium">{tp(g.title)}</div>
@@ -1440,7 +1523,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                       size="sm"
                       variant={dirty ? 'default' : 'outline'}
                       className="rounded-full"
-                      disabled={!isAdmin || busy || !upstreamReady}
+                      disabled={disabled || (g.id === 'prompt' && promptConflict)}
                       onClick={() => saveGroup(g.id)}
                     >
                       <Save className="h-3.5 w-3.5" />
@@ -1449,21 +1532,40 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                   </div>
                 </div>
 
+                {g.id === 'prompt' && isAdmin && upstreamReady && (promptBlocked || promptConflict || promptNotice) && (
+                  <p role="alert" className="mb-2 rounded-xl bg-background/60 px-3 py-2 text-xs leading-5 text-amber-700 dark:text-amber-400">
+                    {promptBlocked ? t('modelPrompts.unreadable') : promptConflict ? t('modelPrompts.conflict')
+                      : t(`modelPrompts.${promptNotice}`)}
+                  </p>
+                )}
                 {/* 宽屏两列：开关与它对应的时刻/数值字段天然成对，行数减半 */}
                 <div className="grid grid-cols-1 gap-1.5 xl:grid-cols-2">
                   {g.fields.map((f) => {
+                    if (g.id === 'pool' && f.key === 'single_account') {
+                      return (
+                        <SingleAccountField
+                          key={f.key}
+                          label={tp(f.label)}
+                          description={tp(f.desc)}
+                          checked={form.pool.single_account === true}
+                          saved={upstreamReady && cfg.pool?.single_account === true}
+                          disabled={disabled}
+                          onCheckedChange={(v) => setField('pool', f.key, v)}
+                        />
+                      );
+                    }
                     const err = fieldError(f, form[g.id][f.key]);
                     const caution = 'caution' in f ? f.caution : undefined;
                     return (
                       <div
                         key={f.key}
-                        className="flex items-center justify-between gap-3 rounded-2xl bg-background/60 px-3 py-2"
+                        className={`flex min-w-0 justify-between gap-3 rounded-2xl bg-background/60 px-3 py-2 ${f.kind === 'select' || f.kind === 'text' ? 'flex-col sm:flex-row sm:items-center' : 'items-center'}`}
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-medium">{tp(f.label)}</div>
                           <RichText
                             className="mt-0.5 block text-[11px] leading-4 text-muted-foreground"
-                            text={tp(f.desc)}
+                            text={f.key === 'cross_realm' && form.pool.single_account ? t('singleAccount.realmHint') : tp(f.desc)}
                           />
                           {f.kind !== 'bool' && err && (
                             <div className="mt-0.5 text-[10px] leading-3 text-destructive">{err}</div>
@@ -1474,7 +1576,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                           <Switch
                             aria-label={tp(f.label)}
                             checked={!!form[g.id][f.key]}
-                            disabled={!isAdmin || !upstreamReady}
+                            disabled={disabled}
                             onCheckedChange={(v) => setField(g.id, f.key, v)}
                           />
                         ) : f.kind === 'num' ? (
@@ -1485,7 +1587,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                               max={f.max}
                               step={f.step ?? 1}
                               value={String(form[g.id][f.key] ?? f.def)}
-                              disabled={!isAdmin || !upstreamReady}
+                              disabled={disabled}
                               onChange={(e) => {
                                 const n = Number(e.target.value);
                                 setField(g.id, f.key, Number.isFinite(n) ? n : f.def);
@@ -1502,15 +1604,18 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                         ) : f.kind === 'select' ? (
                           <Select
                             value={String(form[g.id][f.key] ?? f.def)}
-                            disabled={!isAdmin || !upstreamReady}
+                            disabled={disabled}
                             onValueChange={(v) => setField(g.id, f.key, v)}
                           >
-                            <SelectTrigger className="h-8 w-[168px] shrink-0 bg-background text-xs" aria-label={tp(f.label)}>
-                              <SelectValue />
+                            <SelectTrigger className="h-8 w-full shrink-0 bg-background text-xs sm:w-44" aria-label={tp(f.label)}>
+                              <SelectValue>
+                                {f.key === 'cross_realm' ? t(`singleAccount.mode.${String(form[g.id][f.key] ?? f.def)}`)
+                                  : g.id === 'prompt' ? t(`modelPrompts.${String(form[g.id][f.key] ?? f.def)}`) : undefined}
+                              </SelectValue>
                             </SelectTrigger>
-                            <SelectContent>
+                            <SelectContent className="max-w-[calc(100vw-1rem)] sm:max-w-sm">
                               {f.options.map((o) => (
-                                <SelectItem key={o.value} value={o.value} className="text-xs">
+                                <SelectItem key={o.value} value={o.value} className="whitespace-normal break-words text-xs">
                                   {tp(o.label)}
                                 </SelectItem>
                               ))}
@@ -1519,19 +1624,20 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                         ) : f.kind === 'text' ? (
                           <Input
                             value={String(form[g.id][f.key] ?? '')}
-                            disabled={!isAdmin || !upstreamReady}
+                            disabled={disabled}
+                            aria-label={tp(f.label)}
                             placeholder={f.placeholder ? tp(f.placeholder) : undefined}
                             onChange={(e) => setField(g.id, f.key, e.target.value)}
                             className={
                               'h-8 shrink-0 bg-background text-xs ' +
-                              (caution ? 'w-56' : 'w-40') +
+                              (caution ? 'w-full sm:w-56' : 'w-full sm:w-40') +
                               (err ? ' border-destructive' : '')
                             }
                           />
                         ) : (
                           <Input
                             value={String(form[g.id][f.key] ?? '')}
-                            disabled={!isAdmin || !upstreamReady}
+                            disabled={disabled}
                             placeholder={f.kind === 'hours' ? '9, 21' : '600s'}
                             onChange={(e) => setField(g.id, f.key, e.target.value)}
                             className={
@@ -1545,6 +1651,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                     );
                   })}
                 </div>
+
+                {g.id === 'prompt' && isAdmin && (
+                  <ModelPromptRules rows={modelRules}
+                    onChange={rows => editGroup('prompt', draft => ({...draft, rows}))}
+                    models={models} disabled={disabled} />
+                )}
 
                 {/* 危险项警示：填错会导致上游启动失败，单独占一行说明 */}
                 {g.fields.some((f) => 'caution' in f && f.caution) && (
@@ -1734,132 +1846,50 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                     disabled={!isAdmin || !upstreamReady}
                     value={upstreamReady ? schedText : ''}
                     placeholder={upstreamReady ? undefined : t('settings.cfgNotLoaded')}
-                    onChange={(e) => setSchedText(e.target.value)}
+                    onChange={(e) => editJson('schedule', e.target.value)}
                     className="bg-background font-mono text-xs"
                   />
                 </div>
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="font-mono text-[11px] text-muted-foreground">cooldown</div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 rounded-full text-[11px]"
-                      disabled={!isAdmin || busy || !upstreamReady}
-                      onClick={() => saveJson('cooldown', coolText)}
-                    >
-                      {t('common.save')}
-                    </Button>
-                  </div>
-                  <Textarea
-                    rows={8}
-                    spellCheck={false}
-                    disabled={!isAdmin || !upstreamReady}
-                    value={upstreamReady ? coolText : ''}
-                    placeholder={upstreamReady ? undefined : t('settings.cfgNotLoaded')}
-                    onChange={(e) => setCoolText(e.target.value)}
-                    className="bg-background font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="font-mono text-[11px] text-muted-foreground">features</div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 rounded-full text-[11px]"
-                      disabled={!isAdmin || busy || !upstreamReady}
-                      onClick={() => saveJson('features', featText)}
-                    >
-                      {t('common.save')}
-                    </Button>
-                  </div>
-                  <Textarea
-                    rows={8}
-                    spellCheck={false}
-                    disabled={!isAdmin || !upstreamReady}
-                    value={upstreamReady ? featText : ''}
-                    placeholder={upstreamReady ? undefined : t('settings.cfgNotLoaded')}
-                    onChange={(e) => setFeatText(e.target.value)}
-                    className="bg-background font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="font-mono text-[11px] text-muted-foreground">session_sticky</div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 rounded-full text-[11px]"
-                      disabled={!isAdmin || busy || !upstreamReady}
-                      onClick={() => saveJson('session_sticky', sessText)}
-                    >
-                      {t('common.save')}
-                    </Button>
-                  </div>
-                  <Textarea
-                    rows={8}
-                    spellCheck={false}
-                    disabled={!isAdmin || !upstreamReady}
-                    value={upstreamReady ? sessText : ''}
-                    placeholder={upstreamReady ? undefined : t('settings.cfgNotLoaded')}
-                    onChange={(e) => setSessText(e.target.value)}
-                    className="bg-background font-mono text-xs"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="font-mono text-[11px] text-muted-foreground">pool</div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 rounded-full text-[11px]"
-                      disabled={!isAdmin || busy || !upstreamReady}
-                      onClick={() => saveJson('pool', poolText)}
-                    >
-                      {t('common.save')}
-                    </Button>
-                  </div>
-                  <Textarea
-                    rows={8}
-                    spellCheck={false}
-                    disabled={!isAdmin || !upstreamReady}
-                    value={upstreamReady ? poolText : ''}
-                    placeholder={upstreamReady ? undefined : t('settings.cfgNotLoaded')}
-                    onChange={(e) => setPoolText(e.target.value)}
-                    className="bg-background font-mono text-xs"
-                  />
-                </div>
-                {([
-                  ['prompt', promptText, setPromptText],
-                  ['server', serverText, setServerText],
-                  ['upstream', upText, setUpText],
-                  ['global', globalText, setGlobalText],
-                ] as const).map(([name, val, setter]) => (
-                  <div key={name} className="space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="font-mono text-[11px] text-muted-foreground">{name}</div>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-7 rounded-full text-[11px]"
-                        disabled={!isAdmin || busy || !upstreamReady}
-                        onClick={() => saveJson(name, val)}
-                      >
-                        {t('common.save')}
-                      </Button>
+                {(['cooldown', 'features', 'session_sticky', 'pool', 'prompt', 'server', 'upstream', 'global'] as const).map(name => {
+                  const disabled = !isAdmin || busy || !upstreamReady || (name === 'prompt' && promptBlocked);
+                  const conflict = name === 'prompt' && jsonConflict;
+                  const val = jsonText(name);
+                  return (
+                    <div key={name} className="min-w-0 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <div className="font-mono text-[11px] text-muted-foreground">{name}</div>
+                        <div className="flex gap-1">
+                          {jsonDrafts[name] && (
+                            <Button size="sm" variant="ghost" className="h-7 rounded-full text-xs" disabled={busy}
+                              onClick={() => setJsonDrafts(prev => without(prev, name))}>
+                              {t('settings.revert')}
+                            </Button>
+                          )}
+                          <Button size="sm" variant="outline" className="h-7 rounded-full text-xs"
+                            disabled={disabled || conflict} onClick={() => saveJson(name, val)}>
+                            {t('common.save')}
+                          </Button>
+                        </div>
+                      </div>
+                      <Textarea
+                        rows={8}
+                        aria-label={name}
+                        spellCheck={false}
+                        disabled={disabled}
+                        value={upstreamReady ? val : ''}
+                        placeholder={upstreamReady ? undefined : t('settings.cfgNotLoaded')}
+                        onChange={(e) => editJson(name, e.target.value)}
+                        className="bg-background font-mono text-xs"
+                      />
+                      {name === 'prompt' && isAdmin && (
+                        <p className="text-xs leading-5 text-muted-foreground">
+                          {promptBlocked ? t('modelPrompts.unreadable') : conflict ? t('modelPrompts.conflict')
+                            : t('modelPrompts.globalOnly')}
+                        </p>
+                      )}
                     </div>
-                    <Textarea
-                      rows={8}
-                      spellCheck={false}
-                      disabled={!isAdmin || !upstreamReady}
-                      value={upstreamReady ? val : ''}
-                      placeholder={upstreamReady ? undefined : t('settings.cfgNotLoaded')}
-                      onChange={(e) => setter(e.target.value)}
-                      className="bg-background font-mono text-xs"
-                    />
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

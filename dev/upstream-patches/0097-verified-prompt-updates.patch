@@ -1,0 +1,857 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index 0f369315aa8be7d5975fc57da94f5e88460e1441..c9afd0d6a18e4429c19fe9b333a625c643f002d3 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -2,6 +2,7 @@
+ package main
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
+ 	"fmt"
+ 	"log"
+@@ -10,6 +11,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"time"
++	"unicode/utf8"
+ 
+ 	"workbuddy2api/internal/config"
+ 	"workbuddy2api/internal/prompt"
+@@ -149,16 +151,7 @@ type Config struct {
+ 		SanitizeExtraRewrites [][2]string `json:"sanitize_extra_rewrites"`
+ 	} `json:"features"`
+ 
+-	Prompt struct {
+-		// Mode passthrough（默认）= 透传客户端原始 system（降级重试仍会切到 Degraded）；
+-		// custom = 网关用自有系统提示词替换客户端 system/developer（显式配置仍可覆盖回替换）；
+-		// append = 两者并用：开头连续 system/developer 块后插网关 system，既有消息逐字不动（issue #129）。
+-		Mode string `json:"mode"` // "custom" / "append" / "passthrough"
+-		// File 提示词文件路径；空 = 中性兜底 prompt.Degraded（issue #498 起不再内置人设）；
+-		// 路径非空但不可读 → 启动报错（fail fast，避免静默回落到兜底文本）。
+-		File   string       `json:"file"`
+-		Models prompt.Rules `json:"models,omitempty"`
+-	} `json:"prompt"`
++	Prompt promptConfig `json:"prompt"`
+ 
+ 	// PromptText 解析后的系统提示词文本（custom/append 模式使用）。
+ 	PromptText string `json:"-"`
+@@ -309,6 +302,9 @@ func decodeConfig(raw []byte) (*Config, error) {
+ 		if err := validateSingleAccount(raw); err != nil {
+ 			return nil, err
+ 		}
++		if err := validatePromptShape(raw, "config"); err != nil {
++			return nil, err
++		}
+ 	}
+ 	applyEnv(c)
+ 	if err := c.normalize(); err != nil {
+@@ -620,6 +616,76 @@ func (c *Config) normalize() error {
+ 	return c.normalizePrompt()
+ }
+ 
++type promptConfig struct {
++	// passthrough（默认）保留客户端 system，custom 替换，append 追加。
++	Mode   string       `json:"mode"`
++	File   string       `json:"file"`
++	Models prompt.Rules `json:"models,omitempty"`
++}
++
++// encoding/json 会忽略字符串上的 null、按大小写折叠匹配结构体字段，
++// 并合并重复对象。启动和热重载都须在安装新规则前排除这些歧义。
++// 只展开提示词段，模型 ID 按原样区分大小写，旧配置的无关字段继续忽略。
++func validatePromptShape(raw []byte, section string) error {
++	if section == "prompt" && !utf8.Valid(raw) {
++		return fmt.Errorf("prompt: expected UTF-8")
++	}
++	dec := json.NewDecoder(bytes.NewReader(raw))
++	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
++		return fmt.Errorf("%s: expected an object", section)
++	}
++	seen := make(map[string]bool)
++	for dec.More() {
++		token, err := dec.Token()
++		if err != nil {
++			return err
++		}
++		key := token.(string) // 已通过完整 JSON 解析，此处是对象的键。
++		var value json.RawMessage
++		if err := dec.Decode(&value); err != nil {
++			return err
++		}
++		next := ""
++		switch section {
++		case "config":
++			if !strings.EqualFold(key, "prompt") {
++				continue
++			}
++			if key != "prompt" {
++				return fmt.Errorf("prompt: expected lowercase field name")
++			}
++			next = "prompt"
++		case "prompt":
++			switch key {
++			case "models":
++				next = "prompt.models"
++			case "mode", "file":
++			default:
++				if strings.EqualFold(key, "models") || strings.EqualFold(key, "mode") || strings.EqualFold(key, "file") {
++					return fmt.Errorf("prompt: expected lowercase field names")
++				}
++				continue
++			}
++		case "prompt.models":
++			next = "prompt.models.*"
++		case "prompt.models.*":
++			if key != "mode" && key != "text" {
++				return fmt.Errorf("prompt.models: expected only mode and text")
++			}
++		}
++		if seen[key] || bytes.Equal(value, []byte("null")) {
++			return fmt.Errorf("%s: duplicate or null prompt field", section)
++		}
++		seen[key] = true
++		if next != "" {
++			if err := validatePromptShape(value, next); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
+ // normalizePrompt 校验 prompt.mode 并按 file 加载提示词文本（custom/append 模式）。
+ //
+ // mode 非法（非 custom/append/passthrough）启动报错，避免静默回落到某一分支；
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 0d3b2ea3b119b50a0e69e8eaa41b0cb5de78be85..be626e97f34cac1a3cf2e9f6e70b331e80758b0f 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -283,6 +283,7 @@ func main() {
+ 		PromptMode:               cfg.Prompt.Mode,
+ 		PromptText:               cfg.PromptText,
+ 		ModelRules:               &modelRules,
++		PromptReload:             *cfgPath != "",
+ 		// global realm 开关（handler 侧第三道闸：modelList 据此决定是否列 global 名单）。
+ 		GlobalEnabled: cfg.Global.Enabled,
+ 		// 模型白名单/黑名单：聊天、模型列表与媒体入口共用同一判定。
+diff --git a/cmd/server/model_prompts_test.go b/cmd/server/model_prompts_test.go
+index c136c4f691bb4611ba08df30772b8da7097a9597..bedf44d4718f899a480d060a5a3fd7991683afb0 100644
+--- a/cmd/server/model_prompts_test.go
++++ b/cmd/server/model_prompts_test.go
+@@ -5,11 +5,15 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"testing"
++	"time"
+ 
++	"workbuddy2api/internal/pool"
+ 	"workbuddy2api/internal/prompt"
+ )
+ 
+ func TestModelPromptsReload(t *testing.T) {
++	t.Setenv("WB2A_PROMPT_MODE", "")
++	t.Setenv("WB2A_PROMPT_FILE", "")
+ 	path := filepath.Join(t.TempDir(), "config.json")
+ 	var rules prompt.ModelRules
+ 	w := promptWatcher{target: &rules}
+@@ -18,7 +22,7 @@ func TestModelPromptsReload(t *testing.T) {
+ 		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+ 			t.Fatal(err)
+ 		}
+-		if (w.refresh(path) == nil) != want {
++		if (w.refresh(path) == nil) != want || rules.ReloadFailed() == want {
+ 			t.Fatal("unexpected reload result")
+ 		}
+ 	}
+@@ -54,7 +58,7 @@ func TestGlobalPromptReload(t *testing.T) {
+ 	}
+ 	check := func(wantErr bool, mode, text, override string) {
+ 		t.Helper()
+-		if err := w.refresh(path); (err != nil) != wantErr {
++		if err := w.refresh(path); (err != nil) != wantErr || rules.ReloadFailed() != wantErr {
+ 			t.Fatalf("refresh: %v", err)
+ 		}
+ 		for _, id := range []string{"other", "model"} {
+@@ -83,6 +87,10 @@ func TestGlobalPromptReload(t *testing.T) {
+ 	check(false, "custom", "NEW", "")
+ 	write(second, "EDITED")
+ 	check(false, "custom", "EDITED", "")
++	write(second, "  \n")
++	check(true, "custom", "EDITED", "")
++	write(second, "EDITED")
++	check(false, "custom", "EDITED", "")
+ 	write(path, `{"prompt":`)
+ 	check(true, "custom", "EDITED", "")
+ 	if err := os.Remove(second); err != nil {
+@@ -91,3 +99,122 @@ func TestGlobalPromptReload(t *testing.T) {
+ 	write(path, `{"prompt":{"mode":"passthrough"}}`)
+ 	check(false, "passthrough", "", "")
+ }
++
++func TestPromptReloadDetectsSameSizeAndTime(t *testing.T) {
++	t.Setenv("WB2A_PROMPT_MODE", "")
++	t.Setenv("WB2A_PROMPT_FILE", "")
++	dir := t.TempDir()
++	path, file := filepath.Join(dir, "config.json"), filepath.Join(dir, "prompt.txt")
++	var rules prompt.ModelRules
++	w := promptWatcher{target: &rules}
++	stamp := time.Unix(1700000000, 0)
++	write := func(name, data string) {
++		t.Helper()
++		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Chtimes(name, stamp, stamp); err != nil {
++			t.Fatal(err)
++		}
++	}
++	config := func(text string) string {
++		return fmt.Sprintf(`{"pool":{"single_account":true},"prompt":{"mode":"append","file":%q,"models":{"x":{"mode":"custom","text":%q}}}}`, file, text)
++	}
++	check := func(failed bool, global, model string) {
++		t.Helper()
++		if err := w.refresh(path); (err != nil) != failed || rules.ReloadFailed() != failed {
++			t.Fatalf("refresh=%v status=%v", err, rules.ReloadFailed())
++		}
++		if mode, got := rules.Resolve("global:y", "y", "", ""); mode != "append" || got != global {
++			t.Fatalf("global got %q %q", mode, got)
++		}
++		if mode, got := rules.Resolve("cn:x", "x", "", ""); mode != "custom" || got != model {
++			t.Fatalf("override got %q %q", mode, got)
++		}
++	}
++	write(file, "AA")
++	write(path, config("XX"))
++	check(false, "AA", "XX")
++	check(false, "AA", "XX")
++	write(file, "BB")
++	check(false, "BB", "XX")
++	write(path, config("YY"))
++	check(false, "BB", "YY")
++	write(file, "  ")
++	write(path, config("ZZ"))
++	check(true, "BB", "YY")
++	write(file, "CC")
++	check(false, "CC", "ZZ")
++	write(path, `{"pool":{"single_account":null},"prompt":{"models":{}}}`)
++	check(true, "CC", "ZZ")
++	if err := os.Remove(path); err != nil {
++		t.Fatal(err)
++	}
++	check(true, "CC", "ZZ")
++	write(path, config("ZZ"))
++	check(false, "CC", "ZZ")
++}
++
++func TestPromptConfigRejectsAmbiguousFields(t *testing.T) {
++	t.Setenv("WB2A_PROMPT_MODE", "")
++	t.Setenv("WB2A_PROMPT_FILE", "")
++	for i, raw := range []string{
++		`{"Prompt":{}}`, `{"prompt":null}`, `{"prompt":{},"prompt":{}}`,
++		`{"prompt":{"Mode":"append"}}`, `{"prompt":{"mode":null}}`,
++		`{"prompt":{"mode":"append","mode":"custom"}}`,
++		`{"prompt":{"file":null}}`, `{"prompt":{"FILE":""}}`,
++		`{"prompt":{"models":null}}`, `{"prompt":{"MODELS":{}}}`,
++		`{"prompt":{"models":{},"models":{}}}`,
++		`{"prompt":{"models":{"a":null}}}`,
++		`{"prompt":{"models":{"a":{"mode":"passthrough"},"\u0061":{"mode":"passthrough"}}}}`,
++		`{"prompt":{"models":{"a":{"mode":"passthrough","text":null}}}}`,
++		`{"prompt":{"models":{"a":{"mode":"passthrough","Text":""}}}}`,
++		`{"prompt":{"models":{"a":{"mode":"append","text":"A","text":"B"}}}}`,
++		`{"prompt":{"models":{"a":{"mode":"custom","text":"A","file":"b"}}}}`,
++		"{\"prompt\":{\"models\":{\"a\":{\"mode\":\"append\",\"text\":\"\xff\"}}}}",
++	} {
++		if _, err := decodeConfig([]byte(raw)); err == nil {
++			t.Errorf("unexpectedly accepted invalid config %d", i)
++		}
++	}
++	raw := `{"prompt":{"mode":" PASSTHROUGH ","old":true,"models":{"a":{"mode":"append","text":"A"},"A":{"mode":"passthrough"}}},"legacy":null}`
++	cfg, err := decodeConfig([]byte(raw))
++	if err != nil || cfg.Prompt.Mode != "passthrough" || len(cfg.Prompt.Models) != 2 {
++		t.Fatalf("legacy keys or case-sensitive model IDs rejected: %v", err)
++	}
++}
++
++func TestPromptAndSingleAccountReloadValidateSameConfig(t *testing.T) {
++	dir := t.TempDir()
++	path, file := filepath.Join(dir, "config.json"), filepath.Join(dir, "env.txt")
++	if err := os.WriteFile(file, []byte("environment"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("WB2A_PROMPT_MODE", "append")
++	t.Setenv("WB2A_PROMPT_FILE", file)
++	p := pool.New("")
++	defer p.Close()
++	var single singleAccountWatch
++	var rules prompt.ModelRules
++	w := promptWatcher{target: &rules}
++	check := func(raw string, enabled, failed bool, override string) {
++		t.Helper()
++		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
++			t.Fatal(err)
++		}
++		single.poll(path, p)
++		if err := w.refresh(path); (err != nil) != failed || p.SingleAccountEnabled() != enabled {
++			t.Fatalf("refresh=%v single=%t", err, p.SingleAccountEnabled())
++		}
++		if m, v := rules.Resolve("y", "y", "", ""); m != "append" || v != "environment" {
++			t.Fatal("environment precedence lost")
++		}
++		if m, v := rules.Resolve("x", "x", "", ""); m != "custom" || v != override {
++			t.Fatal("override changed unexpectedly")
++		}
++	}
++	check(`{"pool":{"single_account":true},"prompt":{"mode":"passthrough","models":{"x":{"mode":"custom","text":"A"}}}}`, true, false, "A")
++	check(`{"pool":{"single_account":false},"prompt":{"models":null}}`, true, true, "A")
++	check(`{"pool":{"single_account":null},"prompt":{"models":{}}}`, true, true, "A")
++	check(`{"pool":{"single_account":false},"prompt":{"models":{"x":{"mode":"custom","text":"B"}}}}`, false, false, "B")
++}
+diff --git a/cmd/server/prompt_reload.go b/cmd/server/prompt_reload.go
+index 11e7735fe94e649624ec05d787a8f7e3c30c98ce..ba709526b13bf1e1ad58b19b6db2af3e896e022b 100644
+--- a/cmd/server/prompt_reload.go
++++ b/cmd/server/prompt_reload.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"crypto/sha256"
+ 	"log"
+ 	"os"
+ 	"time"
+@@ -12,45 +13,40 @@ const promptWatchInterval = 5 * time.Second
+ 
+ // 只监听当前使用的文件。独立于代理表，修改提示词正文不会重建线路连接池。
+ type promptWatcher struct {
+-	config, file os.FileInfo
+-	filePath     string
+-	target       *prompt.ModelRules
++	last   [sha256.Size]byte
++	cfg    promptConfig
++	text   string
++	target *prompt.ModelRules
+ }
+ 
+-func samePromptFile(a, b os.FileInfo) bool {
+-	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+-}
+-
+-func (w *promptWatcher) refresh(path string) error {
+-	config, err := os.Stat(path)
++func (w *promptWatcher) refresh(path string) (err error) {
++	// 即使恢复到上一版完全相同的内容，也要清除失败提示。
++	defer func() { w.target.SetReloadFailed(err != nil) }()
++	raw, err := os.ReadFile(path)
+ 	if err != nil {
+ 		return err
+ 	}
+-	var file os.FileInfo
+-	if w.filePath != "" {
+-		// 旧文件即使已删除，也允许 config.json 切换到新文件或透传。
+-		file, _ = os.Stat(w.filePath)
+-	}
+-	if samePromptFile(config, w.config) && (w.filePath == "" || samePromptFile(file, w.file)) {
+-		return nil
+-	}
+-	// 沿用启动时的环境变量优先级、模式校验和文件加载。失败不更新
+-	// 时间戳，下轮自动重试，即使只是补上了之前缺失的文件。
+-	cfg, err := Load(path)
+-	if err != nil {
+-		return err
+-	}
+-	nextPath := ""
+-	if cfg.Prompt.Mode != "passthrough" {
+-		nextPath = cfg.Prompt.File
+-	}
+-	if nextPath != w.filePath {
+-		// 只缓存读取前取得的元数据，首次切换路径后再复核一次。
+-		file = nil
++	// 原地编辑可能保留文件长度和时间。配置变化时直接解析这次读取的
++	// 内容，全部校验成功才一起更新，旧文件已被删除也能切换到新路径。
++	sum := sha256.Sum256(raw)
++	if w.cfg.Mode == "" || sum != w.last {
++		cfg, err := decodeConfig(raw)
++		if err != nil {
++			return err
++		}
++		w.cfg, w.text, w.last = cfg.Prompt, cfg.PromptText, sum
++	} else {
++		if w.cfg.Mode == "passthrough" || w.cfg.File == "" {
++			return nil
++		}
++		text, err := prompt.Load(w.cfg.Mode, w.cfg.File)
++		if err != nil || text == w.text {
++			return err
++		}
++		w.text = text
+ 	}
+-	w.target.Store(cfg.Prompt.Mode, cfg.PromptText, cfg.Prompt.Models)
+-	w.config, w.filePath, w.file = config, nextPath, file
+-	log.Printf("系统提示词已热重载：模式=%s，模型规则=%d", cfg.Prompt.Mode, len(cfg.Prompt.Models))
++	w.target.Store(w.cfg.Mode, w.text, w.cfg.Models)
++	log.Printf("系统提示词已热重载：模式=%s，模型规则=%d", w.cfg.Mode, len(w.cfg.Models))
+ 	return nil
+ }
+ 
+diff --git a/internal/prompt/open_linux_test.go b/internal/prompt/open_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..64024946664946f64edb69fde6cff18b076f6b5a
+--- /dev/null
++++ b/internal/prompt/open_linux_test.go
+@@ -0,0 +1,35 @@
++package prompt
++
++import (
++	"os"
++	"path/filepath"
++	"syscall"
++	"testing"
++	"time"
++)
++
++func TestPromptRejectsFIFOWithoutBlocking(t *testing.T) {
++	dir := t.TempDir()
++	pipe, link := filepath.Join(dir, "pipe"), filepath.Join(dir, "current")
++	if err := syscall.Mkfifo(pipe, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(pipe, link); err != nil {
++		t.Fatal(err)
++	}
++	for _, path := range []string{pipe, link} {
++		done := make(chan error, 1)
++		go func() {
++			_, err := Load("custom", path)
++			done <- err
++		}()
++		select {
++		case err := <-done:
++			if err == nil {
++				t.Fatal("accepted a FIFO as a prompt file")
++			}
++		case <-time.After(3 * time.Second):
++			t.Fatal("prompt reload blocked on a FIFO")
++		}
++	}
++}
+diff --git a/internal/prompt/open_other.go b/internal/prompt/open_other.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2deb38d97ffd226d94158b40fd3bcc275a0fab48
+--- /dev/null
++++ b/internal/prompt/open_other.go
+@@ -0,0 +1,7 @@
++//go:build !unix
++
++package prompt
++
++import "os"
++
++const promptReadFlags = os.O_RDONLY
+diff --git a/internal/prompt/open_unix.go b/internal/prompt/open_unix.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1669749198a000192208d664889636eab381b4e9
+--- /dev/null
++++ b/internal/prompt/open_unix.go
+@@ -0,0 +1,11 @@
++//go:build unix
++
++package prompt
++
++import (
++	"os"
++	"syscall"
++)
++
++// 初始检查与打开之间若被替换为管道，不能让监听器等待读写的另一端。
++const promptReadFlags = os.O_RDONLY | syscall.O_NONBLOCK
+diff --git a/internal/prompt/prompt.go b/internal/prompt/prompt.go
+index 0d885feb50c71f276b7d859ab27a440c9f1daa03..bbd0b336b4c9e2bae29b7b1b86c3b71e1a1b50ca 100644
+--- a/internal/prompt/prompt.go
++++ b/internal/prompt/prompt.go
+@@ -12,10 +12,13 @@
+ package prompt
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"os"
+ 	"strings"
++	"unicode/utf8"
+ )
+ 
+ // Degraded 降级提示词：误报处理用，刻意极简中性。
+@@ -28,6 +31,8 @@ import (
+ // 以前回落到内置的 15 KB 人设，既不中性、又随二进制分发）。
+ const Degraded = "You are a helpful assistant. Respond in the user's language, follow the user's instructions, and be direct and concise."
+ 
++const maxPromptBytes = 1 << 20
++
+ // Load 按 mode 与 file 加载系统提示词文本。
+ //   - file 非空 → 读文件（不存在/读失败返回 error，调用方 fail fast）；
+ //   - file 空 → 返回中性兜底 Degraded（不再有内置人设文本，issue #498）。
+@@ -38,10 +43,37 @@ func Load(mode, file string) (string, error) {
+ 	if strings.TrimSpace(file) == "" {
+ 		return Degraded, nil
+ 	}
+-	raw, err := os.ReadFile(file)
++	// ConfigMap 等部署会把路径链接到实际的文本文件。允许这类路径，
++	// 但必须在打开前、打开后与读完时均为同一个普通文件。
++	before, err := os.Stat(file)
++	if err != nil {
++		return "", fmt.Errorf("prompt file %s: %w", file, err)
++	}
++	if !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > maxPromptBytes {
++		return "", fmt.Errorf("prompt file %s: expected a non-empty regular file up to 1 MiB", file)
++	}
++	f, err := os.OpenFile(file, promptReadFlags, 0)
++	if err != nil {
++		return "", fmt.Errorf("prompt file %s: %w", file, err)
++	}
++	defer f.Close()
++	unchanged := func(info os.FileInfo) bool {
++		return info.Mode().IsRegular() && os.SameFile(before, info) &&
++			info.Size() == before.Size() && info.ModTime().Equal(before.ModTime())
++	}
++	if actual, err := f.Stat(); err != nil || !unchanged(actual) {
++		return "", fmt.Errorf("prompt file %s: changed while opening", file)
++	}
++	raw, err := io.ReadAll(io.LimitReader(f, maxPromptBytes+1))
+ 	if err != nil {
+ 		return "", fmt.Errorf("prompt file %s: %w", file, err)
+ 	}
++	if after, err := os.Stat(file); err != nil || !unchanged(after) || int64(len(raw)) != before.Size() {
++		return "", fmt.Errorf("prompt file %s: changed while reading", file)
++	}
++	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || len(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\ufeff")))) == 0 {
++		return "", fmt.Errorf("prompt file %s: expected non-blank UTF-8 text without NUL", file)
++	}
+ 	return string(raw), nil
+ }
+ 
+diff --git a/internal/prompt/rules.go b/internal/prompt/rules.go
+index a02ed08627dd0eb3352c58a7c6707ec0d597a13b..af2c1713fe079e79bf817feaea8eddb438924f52 100644
+--- a/internal/prompt/rules.go
++++ b/internal/prompt/rules.go
+@@ -2,9 +2,11 @@ package prompt
+ 
+ import (
+ 	"fmt"
++	"maps"
+ 	"strings"
+ 	"sync/atomic"
+ 	"unicode"
++	"unicode/utf8"
+ )
+ 
+ // A missing rule inherits the global prompt. An explicit passthrough opts out.
+@@ -21,7 +23,8 @@ func (rules Rules) Validate() error {
+ 	}
+ 	size := 0
+ 	for id, r := range rules {
+-		if len(id) == 0 || len(id) > 256 || strings.ContainsRune(id, 0) || strings.IndexFunc(id, unicode.IsSpace) >= 0 {
++		if len(id) == 0 || len(id) > 256 || !utf8.ValidString(id) ||
++			strings.IndexFunc(id, unicode.IsControl) >= 0 || strings.IndexFunc(id, unicode.IsSpace) >= 0 {
+ 			return fmt.Errorf("prompt.models: invalid model ID")
+ 		}
+ 		switch r.Mode {
+@@ -30,7 +33,7 @@ func (rules Rules) Validate() error {
+ 				return fmt.Errorf("prompt.models: passthrough does not take text")
+ 			}
+ 		case "append", "custom":
+-			if strings.TrimSpace(r.Text) == "" || len(r.Text) > 65536 || strings.ContainsRune(r.Text, 0) {
++			if strings.TrimSpace(r.Text) == "" || len(r.Text) > 65536 || !utf8.ValidString(r.Text) || strings.ContainsRune(r.Text, 0) {
+ 				return fmt.Errorf("prompt.models: expected 1..65536 bytes of text")
+ 			}
+ 		default:
+@@ -51,10 +54,23 @@ type snapshot struct {
+ 	models Rules
+ }
+ 
+-type ModelRules struct{ current atomic.Pointer[snapshot] }
++type ModelRules struct {
++	current      atomic.Pointer[snapshot]
++	reloadFailed atomic.Bool
++}
+ 
+ func (m *ModelRules) Store(mode, text string, rules Rules) {
+-	m.current.Store(&snapshot{global: Rule{Mode: mode, Text: text}, models: rules})
++	// 只在更新时复制。调用方随后重用 map 不会改变已发布的规则，也不会与请求并发读写。
++	m.current.Store(&snapshot{global: Rule{Mode: mode, Text: text}, models: maps.Clone(rules)})
++}
++
++// ReloadFailed 仅暴露上一次重载是否失败，不向状态接口传递路径或正文。
++func (m *ModelRules) ReloadFailed() bool {
++	return m != nil && m.reloadFailed.Load()
++}
++
++func (m *ModelRules) SetReloadFailed(failed bool) {
++	m.reloadFailed.Store(failed)
+ }
+ 
+ func (m *ModelRules) Resolve(requested, bare, mode, text string) (string, string) {
+diff --git a/internal/prompt/rules_test.go b/internal/prompt/rules_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dce25c787ab42bcb0faf62ee32e2afe0e66ab78c
+--- /dev/null
++++ b/internal/prompt/rules_test.go
+@@ -0,0 +1,124 @@
++package prompt
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++)
++
++func TestPromptFileLimits(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "system.txt")
++	write := func(text string) {
++		t.Helper()
++		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, text := range []string{"", " \n\t", "\ufeff ", "a\x00b", "\xff", strings.Repeat("x", maxPromptBytes+1)} {
++		write(text)
++		if _, err := Load("custom", path); err == nil {
++			t.Errorf("accepted invalid prompt file of length %d", len(text))
++		}
++	}
++	for _, name := range []string{dir, os.DevNull} {
++		if _, err := Load("append", name); err == nil {
++			t.Errorf("accepted a special file: %s", name)
++		}
++	}
++	want := strings.Repeat("文", maxPromptBytes/3) + "\n"
++	write(want)
++	if got, err := Load("custom", path); err != nil || got != want {
++		t.Fatalf("1 MiB UTF-8 prompt did not round-trip: %v, size=%d", err, len(got))
++	}
++	t.Run("mounted file", func(t *testing.T) {
++		link := filepath.Join(dir, "current")
++		if err := os.Symlink(path, link); err != nil {
++			t.Skipf("symlinks not available: %v", err)
++		}
++		if got, err := Load("append", link); err != nil || got != want {
++			t.Fatalf("link to regular file: %v", err)
++		}
++	})
++}
++
++func TestModelRuleLimits(t *testing.T) {
++	invalid := []Rules{
++		{"": {Mode: "passthrough"}},
++		{"m\x1b": {Mode: "passthrough"}},
++		{"m\u3000": {Mode: "passthrough"}},
++		{strings.Repeat("字", 86): {Mode: "passthrough"}},
++		{"m": {Mode: "unknown"}},
++		{"m": {Mode: "passthrough", Text: "extra"}},
++		{"m": {Mode: "custom", Text: "\x00"}},
++		{"m": {Mode: "append", Text: "\xff"}},
++		{"m": {Mode: "append", Text: strings.Repeat("字", 21846)}},
++	}
++	for i, rules := range invalid {
++		if rules.Validate() == nil {
++			t.Errorf("accepted invalid rule %d", i)
++		}
++	}
++	rules := Rules{}
++	for i := 0; i < 256; i++ {
++		rule := Rule{Mode: "passthrough"}
++		if i < 16 {
++			rule = Rule{Mode: "custom", Text: strings.Repeat("x", 65536)}
++		}
++		rules[fmt.Sprint(i)] = rule
++	}
++	if err := rules.Validate(); err != nil {
++		t.Fatal(err)
++	}
++	rules["256"] = Rule{Mode: "passthrough"}
++	if rules.Validate() == nil {
++		t.Fatal("accepted 257 rules")
++	}
++	delete(rules, "256")
++	rules["16"] = Rule{Mode: "append", Text: "!"}
++	if rules.Validate() == nil {
++		t.Fatal("accepted more than 1 MiB")
++	}
++}
++
++func TestModelRulesPublishImmutableSnapshots(t *testing.T) {
++	var rules ModelRules
++	source := Rules{"m": {Mode: "custom", Text: "model"}}
++	rules.Store("append", "global", source)
++	delete(source, "m")
++	if mode, text := rules.Resolve("cn:m", "m", "", ""); mode != "custom" || text != "model" {
++		t.Fatal("caller mutation changed the published snapshot")
++	}
++	// 两个快照解析同一模型只能分别得到 custom/model 和 append/global。
++	// 头一个快照的全局值与第二个快照的规则不能混用。
++	start := make(chan struct{})
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			<-start
++			for j := 0; j < 1000; j++ {
++				mode, text := rules.Resolve("cn:m", "m", "", "")
++				if !(mode == "custom" && text == "model" || mode == "append" && text == "global") {
++					t.Errorf("inconsistent snapshot %q %q", mode, text)
++					return
++				}
++				_ = rules.ReloadFailed()
++			}
++		}()
++	}
++	close(start)
++	for i := 0; i < 1000; i++ {
++		source["m"] = Rule{Mode: "custom", Text: "model"}
++		rules.Store("passthrough", "", source)
++		rules.SetReloadFailed(true)
++		delete(source, "m")
++		rules.Store("append", "global", source)
++		rules.SetReloadFailed(false)
++	}
++	wg.Wait()
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 4a3a3d398dbb7940332e965843739488e14609fa..5675ed67017305b7c9442133a8d9f4144870d555 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -59,6 +59,8 @@ type Config struct {
+ 	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
+ 	PromptText string
+ 	ModelRules *prompt.ModelRules
++	// PromptReload 仅在已启动配置文件监听时为真。运行状态只公开能力和失败标记。
++	PromptReload bool
+ 
+ 	// CrossRealm 裸模型跨域负载均衡模式："off"（默认，裸名走 cn）/ "merge"（双域合池）/ "cn_first"（国内优先溢出国际）。
+ 	CrossRealm string
+@@ -329,13 +331,15 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+ 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
+ 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
+ 	writeJSON(w, http.StatusOK, map[string]any{
+-		"accounts":       h.cfg.Pool.List(),
+-		"single_account": h.cfg.Pool.SingleStatus(),
+-		"total":          total,
+-		"healthy":        healthy,
+-		"cooling":        cooling,
+-		"disabled":       disabled,
+-		"in_flight_full": inFlightFull,
++		"accounts":            h.cfg.Pool.List(),
++		"single_account":      h.cfg.Pool.SingleStatus(),
++		"prompt_reload":       h.cfg.PromptReload && h.cfg.ModelRules != nil,
++		"prompt_reload_error": h.cfg.PromptReload && h.cfg.ModelRules != nil && h.cfg.ModelRules.ReloadFailed(),
++		"total":               total,
++		"healthy":             healthy,
++		"cooling":             cooling,
++		"disabled":            disabled,
++		"in_flight_full":      inFlightFull,
+ 		"realm_totals": map[string]map[string]int{
+ 			"cn":     countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("cn")),
+ 			"global": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
+diff --git a/internal/server/prompt_status_test.go b/internal/server/prompt_status_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ef48f59d10101629c1734518882b7f90f6b82b9
+--- /dev/null
++++ b/internal/server/prompt_status_test.go
+@@ -0,0 +1,92 @@
++package server
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/prompt"
++)
++
++// The panel can discover the watcher and its health without ever seeing
++// filenames, rule keys, or text through the read-only status endpoint.
++func TestPromptWatcherStatus(t *testing.T) {
++	var rules prompt.ModelRules
++	rules.Store("custom", "private-default", prompt.Rules{"private-key": {Mode: "custom", Text: "private-body"}})
++	p := testPoolWith(reserveAuth("alpha001", 0))
++	h := NewHandler(Config{Pool: p, ModelRules: &rules, PromptReload: true})
++	check := func(wantEnabled, wantFailed bool) {
++		t.Helper()
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/status", nil))
++		var state map[string]any
++		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &state) != nil ||
++			state["prompt_reload"] != wantEnabled || state["prompt_reload_error"] != wantFailed ||
++			strings.Contains(w.Body.String(), "private-") {
++			t.Fatalf("unexpected watcher state or disclosure, HTTP %d", w.Code)
++		}
++	}
++	check(true, false)
++	rules.SetReloadFailed(true)
++	check(true, true)
++	rules.SetReloadFailed(false)
++	check(true, false)
++	h = NewHandler(Config{Pool: p, ModelRules: &rules})
++	check(false, false)
++	h = NewHandler(Config{Pool: p})
++	check(false, false)
++}
++
++func TestSingleAccountAndModelPromptReload(t *testing.T) {
++	a, b := reserveAuth("alpha001", 0), reserveAuth("bravo002", 0)
++	p := testPoolWith(a, b)
++	p.SetSingleAccount(true)
++	var rules prompt.ModelRules
++	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
++	orig := up.HTTP.Transport
++	var sent string
++	up.HTTP.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
++		raw, err := io.ReadAll(req.Body)
++		if err != nil {
++			return nil, err
++		}
++		sent = string(raw)
++		req.Body = io.NopCloser(strings.NewReader(sent))
++		return orig.RoundTrip(req)
++	})
++	h := NewHandler(Config{Pool: p, Upstream: up, ModelRules: &rules, PromptReload: true})
++	rules.Store("append", "DEFAULT_MARK", prompt.Rules{
++		"glm-5.2":    {Mode: "append", Text: "BASE_MARK"},
++		"cn:glm-5.2": {Mode: "custom", Text: "CN_MARK"},
++	})
++	var chosen string
++	check := func(model, want string, keepClient bool) {
++		t.Helper()
++		sent = ""
++		body := `{"model":"` + model + `","messages":[{"role":"system","content":"CLIENT_MARK"},{"role":"user","content":"USER_MARK"}]}`
++		w := postWithReserve(h, "/v1/chat/completions", body)
++		if w.Code != 200 || !strings.Contains(sent, "USER_MARK") ||
++			strings.Contains(sent, "CLIENT_MARK") != keepClient {
++			t.Fatalf("unexpected result for %s, HTTP %d", model, w.Code)
++		}
++		for _, key := range []string{"DEFAULT_MARK", "BASE_MARK", "CN_MARK", "EDIT_MARK"} {
++			if (strings.Contains(sent, key) != (key == want)) || strings.Count(sent, key) > 1 {
++				t.Fatalf("wrong rule selected for %s (%s)", model, key)
++			}
++		}
++		slot := p.SingleStatus().CN
++		if slot.UID == "" || chosen != "" && slot.UID != chosen {
++			t.Fatal("prompt update changed the selected account")
++		}
++		chosen = slot.UID
++	}
++	check("cn:glm-5.2", "CN_MARK", false)
++	check("glm-5.2", "BASE_MARK", true)
++	check("cn:glm-5.3-flash", "DEFAULT_MARK", true)
++	rules.Store("passthrough", "", prompt.Rules{"glm-5.2": {Mode: "append", Text: "EDIT_MARK"}})
++	check("cn:glm-5.2", "EDIT_MARK", true)
++	check("cn:glm-5.3-flash", "", true)
++}

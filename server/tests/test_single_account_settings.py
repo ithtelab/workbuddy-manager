@@ -1,0 +1,222 @@
+"""固定账号开关的读写、热加载、权限和旧上游兼容性。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+
+from server import config, security
+from server.routers import accounts, settings
+from server.services import wb2api
+
+
+_SETTINGS = '/api/settings/upstream'
+_STATUS = '/api/upstream/status'
+
+
+class SingleAccountSettingsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(tmp) / 'config.json'
+        self.enterContext(patch.multiple(
+            config, UPSTREAM_CONFIG=self.path, WB2API_MODE='native',
+            WB2API_CONFIG_MOUNT='auto', WB2API_BASE='http://default.test', WB2API_KEY=''))
+        self.write({'api_key': 'private', 'pool': {'max_in_flight': 2, 'extra': 1}})
+        self.audit = self.enterContext(patch.object(security, 'audit'))
+        self.restart = self.enterContext(patch.object(settings.reload, 'request_restart', return_value=True))
+        self.control = self.enterContext(patch.object(settings.updater, 'can_control_docker', return_value=False))
+        self.mount = self.enterContext(patch.object(settings.reload, '_proxy_config_mount', return_value='unknown'))
+        self.calls = []
+        self.upstream = {'single_account': {
+            'enabled': False, 'cn': {'state': 'idle'}, 'global': {'state': 'idle'},
+        }}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            self.calls.append((str(request.url), request.headers.get('Authorization')))
+            return httpx.Response(200, json=self.upstream)
+
+        def client(*args, **kwargs) -> httpx.AsyncClient:
+            return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+        self.enterContext(patch.object(config, 'http_client', client))
+        self.user = {'username': 'operator', 'role': 'admin'}
+        self.token = False
+
+        def current(request: Request) -> dict:
+            if self.token:
+                request.state.token_id = 10
+            return self.user
+
+        app = FastAPI()
+        app.include_router(settings.router)
+        app.include_router(accounts.router)
+        app.dependency_overrides[security.current_user] = current
+        self.client = self.enterContext(TestClient(app))
+
+    def write(self, data: dict) -> None:
+        self.path.write_text(json.dumps(data), encoding='utf-8')
+
+    def read(self) -> dict:
+        return json.loads(self.path.read_text(encoding='utf-8'))
+
+    def save(self, value: object, **extra) -> httpx.Response:
+        return self.client.post(_SETTINGS, json={'pool': {'single_account': value}, **extra})
+
+    def test_default_is_off_without_materializing_or_contacting_upstream(self) -> None:
+        for cfg in ({}, {'pool': {'max_in_flight': 1}}):
+            self.write(cfg)
+            response = self.client.get(_SETTINGS)
+            self.assertIs(response.json()['pool']['single_account'], False)
+            self.assertEqual(self.read(), cfg)
+        self.assertEqual(self.calls, [])
+
+    def test_session_admin_roundtrip_preserves_unrelated_fields_without_restart(self) -> None:
+        for value in (True, False):
+            result = self.save(value, expected_single_account=not value)
+            self.assertEqual(result.status_code, 200)
+            self.assertIs(result.json()['pool']['single_account'], value)
+            self.assertIs(self.client.get(_SETTINGS).json()['pool']['single_account'], value)
+            self.assertFalse(result.json()['reload_scheduled'])
+            self.assertNotIn('reload_hint', result.json())
+            self.assertNotIn('_single_account_only', result.json())
+            self.assertNotIn('private', result.text)
+            audit = self.audit.call_args.args[-1]
+            self.assertIn(f'pool.single_account={value}', audit)
+            self.assertNotIn('expected_single_account', audit)
+            self.assertEqual(self.read(), {'api_key': 'private', 'pool': {
+                'max_in_flight': 2, 'extra': 1, 'single_account': value}})
+            self.upstream['single_account']['enabled'] = value
+        self.assertEqual(self.calls, [('http://default.test/status', 'Bearer private')] * 2)
+        self.restart.assert_not_called()
+        self.control.assert_not_called()
+        self.audit.assert_called()
+
+    def test_invalid_patch_does_not_write_reload_or_audit(self) -> None:
+        before = self.path.read_bytes()
+        for bad in (None, 0, 1, -1, 1.0, 'true', 'false', [], {}):
+            for resp in (self.save(bad), self.save(True, expected_single_account=bad)):
+                with self.subTest(value=bad):
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn('single_account', resp.text)
+        for body in ({'pool': []}, {'pool': {'SINGLE_ACCOUNT': 1}},
+                     {'pool': {'single_ACCOUNT': True, 'single_account': False}},
+                     {'expected_single_account': False}):
+            self.assertEqual(self.client.post(_SETTINGS, json=body).status_code, 400)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.calls, [])
+        self.audit.assert_not_called()
+        self.restart.assert_not_called()
+
+    def test_old_editor_conflict_keeps_current_config(self) -> None:
+        self.assertEqual(self.save(True).status_code, 200)
+        self.audit.reset_mock()
+        self.calls.clear()
+        before = self.path.read_bytes()
+        conflict = self.save(False, expected_single_account=False, schedule={'checkin_hours': [9]})
+        self.assertEqual(conflict.status_code, 409)
+        self.assertIn('刷新', conflict.text)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.audit.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.restart.assert_not_called()
+
+    def test_optimistic_check_is_in_same_lock_as_write(self) -> None:
+        def update(_: int) -> str:
+            try:
+                wb2api.save_upstream_config({
+                    'pool': {'single_account': True}, 'expected_single_account': False})
+            except wb2api.UpstreamConfigConflict:
+                return 'stale'
+            return 'ok'
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(update, range(2)), ['stale', 'ok'])
+        self.assertIs(self.read()['pool']['single_account'], True)
+
+    def test_full_section_edit_uses_actual_change_for_reload(self) -> None:
+        config.WB2API_MODE = 'docker'
+        config.WB2API_CONFIG_MOUNT = 'directory'
+        body = {'pool': {'single_account': True, 'max_in_flight': 2, 'extra': 1}}
+        self.assertFalse(self.client.post(_SETTINGS, json=body).json()['reload_scheduled'])
+        self.control.assert_not_called()
+        self.mount.assert_not_called()
+        self.restart.assert_not_called()
+        self.control.return_value = True
+        body['pool']['max_in_flight'] = 3
+        self.assertTrue(self.client.post(_SETTINGS, json=body).json()['reload_scheduled'])
+        self.restart.assert_called_once()
+        self.assertEqual(self.read()['pool']['max_in_flight'], 3)
+        response = self.client.post(_SETTINGS, json={'pool': {'max_in_flight': 4}})
+        self.assertIs(response.json()['pool']['single_account'], True)
+
+    def test_single_file_mount_reports_manual_or_schedules_restart(self) -> None:
+        config.WB2API_MODE = 'docker'
+        config.WB2API_CONFIG_MOUNT = 'file'
+        result = self.save(True).json()
+        self.assertFalse(result['reload_scheduled'])
+        self.assertIn('重启', result['reload_hint'])
+        self.restart.assert_not_called()
+        self.control.return_value = True
+        result = self.save(False).json()
+        self.assertTrue(result['reload_scheduled'])
+        self.assertNotIn('reload_hint', result)
+        self.restart.assert_called_once()
+
+    def test_unknown_mount_never_claims_success_or_restarts(self) -> None:
+        config.WB2API_MODE = 'docker'
+        saved = self.save(True).json()
+        self.assertFalse(saved['reload_scheduled'])
+        self.assertIn('挂载', saved['reload_hint'])
+        self.mount.assert_called_once()
+        self.restart.assert_not_called()
+
+    def test_legacy_or_unreachable_upstream_never_claims_success(self) -> None:
+        for old in ({}, {'single_account': {}}, {'single_account': {'enabled': 1}}):
+            self.upstream = old
+            response = self.save(True).json()
+            self.assertTrue(response['pool']['single_account'])
+            self.assertIn('升级', response['reload_hint'])
+            self.assertFalse(response['reload_scheduled'])
+        with patch.object(wb2api, 'get_status', side_effect=asyncio.TimeoutError):
+            response = self.save(False).json()
+            self.assertIn('连接', response['reload_hint'])
+            self.assertFalse(response['reload_scheduled'])
+        self.restart.assert_not_called()
+
+    def test_viewer_reads_runtime_independently_of_disk_and_cannot_save(self) -> None:
+        self.user['role'] = 'viewer'
+        self.upstream = {'single_account': {
+            'enabled': True, 'cn': {'uid': '12345678', 'state': 'cooling',
+                                   'until': '2026-12-28T06:00:00Z'},
+            'global': {'state': 'reauth', 'uid': 'abcdefgh'}}}
+        self.assertIs(self.client.get(_SETTINGS).json()['pool']['single_account'], False)
+        self.assertEqual(self.client.get(_STATUS).json()['single_account'], self.upstream['single_account'])
+        self.upstream = {'accounts': []}
+        self.assertNotIn('single_account', self.client.get(_STATUS).json())
+        self.assertEqual(self.save(True).status_code, 403)
+        self.user['role'] = 'admin'
+        self.token = True
+        self.assertEqual(self.save(True).status_code, 403)
+        self.assertNotIn('single_account', self.read()['pool'])
+        self.restart.assert_not_called()
+        self.audit.assert_not_called()
+
+    def test_runtime_status_uses_only_selected_group(self) -> None:
+        other = {'id': 2, 'base_url': 'https://other.test', 'api_key': 'other-key'}
+        with patch.object(accounts.upstreamsvc, 'get_upstream', return_value=other):
+            response = self.client.get(_STATUS, params={'upstream_id': 2})
+        self.assertEqual(response.json()['single_account'], self.upstream['single_account'])
+        self.assertEqual(self.calls, [('https://other.test/status', 'Bearer other-key')])
+        local = {'id': 3, 'base_url': config.WB2API_BASE, 'auth_dir': str(self.path.parent / 'other')}
+        with patch.object(accounts.upstreamsvc, 'get_upstream', return_value=local), \
+                patch.object(accounts.grouppool, 'group_pool_status', return_value={'healthy': 1}):
+            self.assertEqual(self.client.get(_STATUS, params={'upstream_id': 3}).json(), {'healthy': 1})
+        self.assertEqual(len(self.calls), 1)

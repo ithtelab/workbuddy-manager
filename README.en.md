@@ -4,7 +4,7 @@
 
 **Management console for Tencent CodeBuddy account pools · OpenAI-compatible gateway**
 
-A web console for [`workbuddy2api`](https://github.com/Sliverkiss/workbuddy2api): QR onboarding, scheduled check-in and keep-alive, per-group key distribution, IP and model allowlists, request logs and usage stats; the upstream source ships inside the release package (MIT) — see the [deployment guide](deploy/README.md#〇上游源码从哪来随发布包分发) for migration.
+WorkBuddy Manager provides QR onboarding, scheduled check-ins and keep-alives, per-group keys, IP and model allowlists, request logs and usage statistics. This repository maintains both the web console and its paired `workbuddy2api` server. The [release package](https://github.com/ithtelab/workbuddy-manager/releases/latest) includes the server source under the MIT license. See the [deployment guide](deploy/README.md#〇上游源码从哪来随发布包分发) for installation and migration.
 
 ![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
@@ -88,11 +88,13 @@ upstream repo is gone, and its source is now maintained here.
 - **Account groups** — several pools side by side; lists, check-in and keys stay per-group
 - **Credits & expiry** — live balance, graded colouring, countdown for soon-to-expire credits
 - **Credit reserve** — optionally reserve a balance per account. At or below that amount, only chat models with a verified zero multiplier can run. The final charge may exceed the reserve.
+- **Single-account mode** — optionally use one account per region across models and sessions. The console shows the active account, cooldown and sign-in status. [Scope and handoff conditions](docs/features.md#账号管理)
 - **Task history** — check-in / travel / activity / keep-alive results and credit flow, paged
 
 ### Gateway (`/v1`)
 
 - **Claude Code web search** — supports standalone search requests and streaming results within the key’s assigned account group and region.
+- **[Per-model system prompts](docs/model-prompts.md)** — append, replace or pass through the client's system prompt. Changes apply to new requests.
 
 - **OpenAI compatible** — standard SDKs connect directly; streaming and non-streaming
 - **Key distribution** — per-key realm, expiry, IP count, IP / model allowlists and quota
@@ -345,9 +347,8 @@ release notes, and creates a Release with the archives attached.
 - [**LINUX DO**](https://linux.do) — the community where this project is published and discussed
 - [**linux-do/cdk**](https://github.com/linux-do/cdk) (MIT) — design tokens and floating
   dock component; this project's UI follows its visual language
-- [**Sliverkiss/workbuddy2api**](https://github.com/Sliverkiss/workbuddy2api) — the account
-  pool and OpenAI-compatible proxy underneath (MIT; its source is distributed with
-  this project's releases)
+- **Sliverkiss/workbuddy2api** — the original account pool and OpenAI-compatible proxy.
+  Our releases include the paired server source with the original copyright notice and MIT license.
 - [**lbjlaq/Antigravity-Manager**](https://github.com/lbjlaq/Antigravity-Manager) — feature
   reference for the console
 
