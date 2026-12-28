@@ -1288,11 +1288,67 @@ async def list_models(request: Request):
         return _unavailable_response()
 
 
+def _anthropic_model_metadata(m: dict) -> dict:
+    """从已过滤的模型清单映射能力，同时保留兼容客户端读取的上游字段。"""
+    meta = {k: m[k] for k in ('image_generation', 'video_generation', 'supports_images')
+            if isinstance(m.get(k), bool)}
+    if isinstance(m.get('modalities'), dict):
+        meta['modalities'] = m['modalities']
+    # 生图 / 视频没有聊天预算，不把通用兜底值当成可用的对话能力。
+    if meta.get('image_generation') or meta.get('video_generation'):
+        return meta
+
+    for src, dst in (('context_length', 'max_input_tokens'), ('max_output_tokens', 'max_tokens')):
+        value = m.get(src)
+        if type(value) is int and value > 0:
+            meta[src] = meta[dst] = value
+        native = m.get(dst)
+        if type(native) is int and native > 0:
+            meta[dst] = native
+
+    caps = {}
+    inputs = meta.get('modalities', {}).get('input')
+    if 'supports_images' in meta:
+        caps['image_input'] = {'supported': meta['supports_images']}
+    elif isinstance(inputs, list):
+        caps['image_input'] = {'supported': 'image' in inputs}
+
+    raw = m.get('reasoning_supported_efforts')
+    efforts = [e for e in raw if isinstance(e, str) and e] if isinstance(raw, list) else []
+    levels = m.get('supported_reasoning_levels')
+    if not efforts and isinstance(levels, list):
+        efforts = [v['effort'] for v in levels if isinstance(v, dict)
+                   and isinstance(v.get('effort'), str) and v['effort']]
+    # 显式关闭推理时，忽略旧清单中残留的档位。
+    thinking = m.get('supports_reasoning')
+    if efforts and thinking is not False:
+        meta['reasoning_supported_efforts'] = efforts
+        meta['supported_reasoning_levels'] = [{'effort': e} for e in efforts]
+        if m.get('reasoning_default_effort') in efforts:
+            meta['reasoning_default_effort'] = m['reasoning_default_effort']
+        # 与 anthropic._reasoning_effort 接受的 output_config.effort 一致。
+        names = ('low', 'medium', 'high', 'xhigh', 'max')
+        caps['effort'] = {'supported': any(e in efforts for e in names),
+                          **{e: {'supported': e in efforts} for e in names}}
+
+    if efforts or isinstance(thinking, bool):
+        supported = thinking is not False
+        meta['supports_reasoning'] = supported
+        caps['thinking'] = {'supported': supported, 'types': {
+            'enabled': {'supported': supported},
+            'adaptive': {'supported': supported},
+        }}
+    if caps:
+        meta['capabilities'] = caps
+    return meta
+
+
 def _as_anthropic_models(payload: object) -> object:
     """把 OpenAI 形状的模型列表翻成 Anthropic 的形状。
 
     两边都叫 `/v1/models`，结构却完全不同：Anthropic 是
-    `{data:[{type:"model", id, display_name, created_at}], has_more, first_id, last_id}`。
+    `{data:[{type:"model", id, display_name, created_at, ...}], has_more, first_id, last_id}`。
+    已知的上下文、输出上限和能力跟随条目返回，缺失的字段不猜测。
     Claude Code 按这个结构解析，形状不对会直接报错——所以只能在**同一个路径上
     按请求头分流**（用 `anthropic-version` 区分），而不能各注册一个路由
     （FastAPI 里先注册的会赢，另一个永远收不到请求）。
@@ -1309,6 +1365,7 @@ def _as_anthropic_models(payload: object) -> object:
             'display_name': str(m.get('name') or m.get('id') or ''),
             # 协议要求 ISO8601；上游给的是 created(epoch)，缺省时用纪元起点占位
             'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(m.get('created') or 0)),
+            **_anthropic_model_metadata(m),
         }
         for m in items
         if isinstance(m, dict) and m.get('id')
