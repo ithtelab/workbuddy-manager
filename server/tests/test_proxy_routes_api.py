@@ -21,7 +21,7 @@ from threading import Barrier
 from unittest import mock
 
 import yaml
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from server import config, db, security
@@ -659,6 +659,38 @@ class DockerProxyReloadWorkerTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(reload._worker, timeout=5)
         self.assertTrue(reload.state()['last_ok'])
         self.assertEqual(reload.state()['restart_count'], 2)
+
+
+class ProxyDailyProbeApiTest(_Base):
+    def test_daily_probe_requires_explicit_opt_in_and_persists_without_changing_routes(self):
+        endpoint = '/api/settings/proxy-probe'
+        original = self.cfg.read_bytes()
+        with mock.patch.object(proxyroutes, 'probe_route') as outbound:
+            self.assertIs(self.client.get('/api/proxy-routes').json()['probe_daily'], False)
+            for invalid in ({}, {'enabled': None}, {'enabled': 1}, {'enabled': 'false'}):
+                self.assertEqual(self.client.put(endpoint, json=invalid).status_code, 400)
+            self.assertIs(self.client.get('/api/proxy-routes').json()['probe_daily'], False)
+            for value in (True, True, False):
+                response = self.client.put(endpoint, json={'enabled': value})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json(), {'enabled': value})
+                self.assertIs(db.get_setting('proxy_probe_daily'), value)
+                self.assertIs(self.client.get('/api/proxy-routes').json()['probe_daily'], value)
+        outbound.assert_not_called()
+        self.assertEqual(self.cfg.read_bytes(), original)
+
+    def test_daily_probe_rejects_api_tokens_and_viewers(self):
+        def by_token(request: Request):
+            request.state.token_id = 42
+            return ADMIN
+
+        overrides = self.client.app.dependency_overrides
+        del overrides[security.require_session_admin]
+        for auth in (by_token, lambda: {'username': 'viewer', 'role': 'viewer'}):
+            overrides[security.current_user] = auth
+            response = self.client.put('/api/settings/proxy-probe', json={'enabled': True})
+            self.assertEqual(response.status_code, 403)
+            self.assertIs(db.get_setting('proxy_probe_daily', False), False)
 
 
 class ProxySettingsApiTest(_Base):

@@ -6,14 +6,20 @@ import {createRoot} from 'react-dom/client';
 import * as runtime from 'react/jsx-runtime';
 import {JSDOM} from 'jsdom';
 import ts from 'typescript';
+import {groupAccountProxies} from '../../lib/account-proxy-groups.ts';
+import {regionLabel} from '../../lib/proxy-regions.ts';
 
 // 挂载真实弹窗逻辑，只有外部接口、时钟和展示控件替换为可控对象。
 // 每一个请求都独立结算，重现先后顺序反转，不靠 sleep 碰运气。
-const source = readFileSync(new URL('./accounts/AddAccountDialog.tsx', import.meta.url), 'utf8');
-const code = ts.transpileModule(source, {
-  fileName: 'AddAccountDialog.tsx',
-  compilerOptions: {jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
-}).outputText;
+function compile(fileName) {
+  const source = readFileSync(new URL('./accounts/' + fileName, import.meta.url), 'utf8');
+  return ts.transpileModule(source, {
+    fileName,
+    compilerOptions: {jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022},
+  }).outputText;
+}
+const code = compile('AddAccountDialog.tsx');
+const optionsCode = compile('AccountProxyOptions.tsx');
 
 async function mount(t) {
   const dom = new JSDOM('<div id="root"></div>', {pretendToBeVisual: true});
@@ -53,7 +59,13 @@ async function mount(t) {
       errText: e => e.message,
     },
     '@/lib/toast': {notify: {ok: () => events.push('toast')}},
-    '@/lib/i18n/provider': {useT: () => (key, params) => params?.want ? key + ':' + params.want : key},
+    '@/lib/i18n/provider': {
+      useT: () => (key, params) => params?.want ? key + ':' + params.want : key,
+      useI18n: () => ({locale: 'en', t: key => key}),
+    },
+    '@/lib/account-proxy-groups': {groupAccountProxies},
+    '@/lib/proxy-regions': {regionLabel},
+    './AccountProxyOptions': {},
     '@/lib/realm-context': {useRealm: () => ({realm, label: realm})},
     '@/components/animate-ui/radix/dialog': {
       Dialog: ({open, children}) => open ? children : null,
@@ -65,12 +77,17 @@ async function mount(t) {
       Select: ({value, disabled, onValueChange, children}) => React.createElement('select', {
         value, disabled, onChange: event => onValueChange(event.target.value),
       }, children),
-      SelectContent: box, SelectItem: 'option', SelectTrigger: empty,
+      SelectContent: box, SelectTrigger: empty, SelectLabel: empty,
+      SelectGroup: ({children}) => React.createElement('optgroup', {
+        label: children[0].props.children,
+      }, children[1]),
+      SelectItem: ({textValue, children, ...props}) => React.createElement('option', props, textValue ?? children),
     },
     'lucide-react': {Loader2: empty, AlertTriangle: empty, ExternalLink: empty, CheckCircle2: empty},
     'qrcode.react': {QRCodeSVG: empty},
   };
   const out = {};
+  new Function('require', 'exports', optionsCode)(name => modules[name], modules['./AccountProxyOptions']);
   new Function('require', 'exports', code)(name => modules[name], out);
   window.addEventListener('workbuddy-manager:accounts-changed', () => events.push('changed'));
   const render = ({version = 'cn', mark = 'current', ...props} = {}) => act(async () => {
@@ -174,6 +191,30 @@ test('closing cancels the success timer and reopening never exposes a previous l
   await act(async () => starts[2].reject(new Error('old error')));
   assert.equal(document.querySelector('a').href, 'https://example.test/fourth');
   assert.doesNotMatch(document.body.textContent, /old error/);
+});
+
+test('exit groups preserve the selected route and do not change the account registration region', async t => {
+  const {render, routes, starts} = await mount(t);
+  await render({version: 'global'});
+  await act(async () => routes[0].resolve({
+    routes: ['jp-a', 'unknown', 'jp-b'], default: '', regions: {'jp-a': 'JP', 'jp-b': 'jp'},
+  }));
+  const [proxy, registration] = document.querySelectorAll('select');
+  assert.equal(proxy.value, 'default');
+  const groups = [...proxy.querySelectorAll('optgroup')];
+  assert.equal(groups.length, 2);
+  assert.match(groups[0].label, /Japan \(JP\)/);
+  assert.equal(groups[1].label, 'settings.proxyRegionUnknown');
+  assert.deepEqual([...groups[0].children].map(x => x.value), ['route:jp-a', 'route:jp-b']);
+  await act(async () => {
+    registration.value = 'HK';
+    registration.dispatchEvent(new Event('change', {bubbles: true}));
+  });
+  await act(async () => {
+    proxy.value = 'route:jp-b';
+    proxy.dispatchEvent(new Event('change', {bubbles: true}));
+  });
+  assert.deepEqual(starts.at(-1).args, ['global', undefined, 'HK', 'jp-b', undefined]);
 });
 
 test('region, proxy and uid identify a request, nickname and callback changes do not', async t => {

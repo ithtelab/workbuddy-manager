@@ -353,7 +353,7 @@ export interface ProxyRoute {
   /** 绑了 ≥3 台时的风控提示（同一个出口 IP 上的号容易被上游按 IP 聚类） */
   shared_warning?: boolean;
   /** 上次测试的结果（面板里记着） */
-  probe?: {ok: boolean; ms: number; at: number; exit_ip?: string; error?: string} | null;
+  probe?: ProxyProbe | null;
 }
 
 export interface RouteAccount {
@@ -380,6 +380,7 @@ export interface RouteBindingsResponse {
 }
 
 export interface ProxyRouteList {
+  probe_daily?: boolean;
   routes: ProxyRoute[];
   default: string;
   schemes: string[];
@@ -391,10 +392,15 @@ export interface ProxyRouteList {
 export interface ProxyProbe {
   ok: boolean;
   ms: number;
+  /** 上一次保存的检测时间（Unix 秒）。全局出口的即时检测不写历史。 */
+  at?: number;
   exit_ip?: string;
+  country?: string;
+  city?: string;
+  org?: string;
   exit_info?: string;
   error?: string;
-  /** 失败时的可行动提示（协议/端口/认证/规则），原始 error 仍保留 */
+  /** 失败时的处理建议（协议 / 端口 / 认证 / 规则） */
   hint?: string;
 }
 

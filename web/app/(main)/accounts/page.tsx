@@ -99,6 +99,8 @@ import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {AddAccountDialog, type ReloginTarget} from '@/components/common/accounts/AddAccountDialog';
+import {AccountProxyOptions} from '@/components/common/accounts/AccountProxyOptions';
+import {groupAccountProxies} from '@/lib/account-proxy-groups';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountInviteButton} from '@/components/common/accounts/AccountInviteButton';
@@ -206,6 +208,8 @@ export default function AccountsPage() {
   const [confirmingLogins, setConfirmingLogins] = useState(new Map<string, symbol | null>());
   const [queueOpen, setQueueOpen] = useState(false);
   const [proxyRoutes, setProxyRoutes] = useState<string[] | null>(null);
+  const [proxyRegions, setProxyRegions] = useState<Record<string, string>>();
+  const proxyGroups = useMemo(() => groupAccountProxies(proxyRoutes ?? [], proxyRegions), [proxyRoutes, proxyRegions]);
   // 备注编辑（issue #67）：记的是**哪个账号**而不是布尔——弹窗要以该账号当前的
   // 备注为初值，否则会拿上一个账号的内容去保存。
   const [noteTarget, setNoteTarget] = useState<Account | null>(null);
@@ -1562,7 +1566,9 @@ export default function AccountsPage() {
   useEffect(() => {
     let active = true;
     accountApi.proxies().then((data) => {
-      if (active) setProxyRoutes(data.routes);
+      if (!active) return;
+      setProxyRoutes(data.routes);
+      setProxyRegions(data.regions);
     }).catch((error) => { if (active) notify.err(errText(error)); });
     return () => { active = false; };
   }, []);
@@ -1602,9 +1608,9 @@ export default function AccountsPage() {
         <SelectContent>
           <SelectItem value="default">{t('accounts.proxyDirect')}</SelectItem>
           <SelectItem value="__direct__">{t('accounts.proxyDirectOnly')}</SelectItem>
-          {a.proxy && !(proxyRoutes ?? []).includes(a.proxy) &&
+          {!direct && a.proxy && !(proxyRoutes ?? []).includes(a.proxy) &&
             <SelectItem value={`route:${a.proxy}`}>{a.proxy} ({t('accounts.proxyMissing')})</SelectItem>}
-          {(proxyRoutes ?? []).map((route) => <SelectItem key={route} value={`route:${route}`}>{route}</SelectItem>)}
+          <AccountProxyOptions groups={proxyGroups} />
         </SelectContent>
       </Select>
     );

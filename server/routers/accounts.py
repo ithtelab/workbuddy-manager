@@ -25,7 +25,7 @@ from ..iputil import client_ip
 from ..logsafe import redact_log_text
 from ..services import (
     accountcache, accountorder, accountrisk, checkinstatus, creditqueue, credits as creditsvc, dailyplan, desktopswitch,
-    globalinit, grouppool, modelcatalog, modelpromotions, officialusage, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
+    globalinit, grouppool, modelcatalog, modelpromotions, officialusage, proxyroutes, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.creditreserve import (
     CreditReserveConflict, load_account_json, validate_account_keys, validate_credit_reserve,
@@ -747,8 +747,18 @@ def _account_file_operation():
 
 
 @router.get('/proxies')
-def available_proxies(user: dict = Depends(security.current_user)) -> dict:
-    return {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
+def available_proxies(request: Request, regions: bool = False,
+                      user: dict = Depends(security.current_user)) -> dict:
+    routes = config.proxy_routes()
+    result = {'routes': sorted(routes), 'default': config.DEFAULT_ACCOUNT_PROXY}
+    # 选线路只需要地区。旧客户端、只读用户和 API Token 仍只拿到线路名。
+    if (regions and user.get('role') == 'admin'
+            and getattr(request.state, 'token_id', None) is None):
+        result['regions'] = {
+            name: probe['country'] for name, probe in proxyroutes.health(routes).items()
+            if name in routes and probe.get('ok') and probe.get('country')
+        }
+    return result
 
 
 @router.put('/accounts/{filename}/proxy')

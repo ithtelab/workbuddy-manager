@@ -1,6 +1,8 @@
 'use client';
 
-import {useLayoutEffect, useRef, useState} from 'react';
+import {useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {AccountProxyOptions} from './AccountProxyOptions';
+import {groupAccountProxies} from '@/lib/account-proxy-groups';
 import {QRCodeSVG} from 'qrcode.react';
 import {notify} from '@/lib/toast';
 import {useT} from '@/lib/i18n/provider';
@@ -156,6 +158,8 @@ export function AddAccountDialog({
   const [selectedRegion, setSelectedRegion] = useState<{scope: string; code: string} | null>(null);
   const [proxy, setProxy] = useState<string | undefined>(undefined);
   const [proxyRoutes, setProxyRoutes] = useState<string[]>([]);
+  const [proxyRegions, setProxyRegions] = useState<Record<string, string>>();
+  const proxyGroups = useMemo(() => groupAccountProxies(proxyRoutes, proxyRegions), [proxyRoutes, proxyRegions]);
   const [routesReady, setRoutesReady] = useState(false);
   const [routeError, setRouteError] = useState('');
   const [authUrl, setAuthUrl] = useState('');
@@ -194,6 +198,7 @@ export function AddAccountDialog({
   useLayoutEffect(() => {
     setRoutesReady(false);
     setProxyRoutes([]);
+    setProxyRegions(undefined);
     setRouteError('');
     if (!open) {
       setSelectedRegion(null);
@@ -210,6 +215,7 @@ export function AddAccountDialog({
         const data = await accountApi.proxies();
         if (!active) return;
         setProxyRoutes(data.routes);
+        setProxyRegions(data.regions);
         setProxy(data.default || '');
       } catch (error) {
         if (!active) return;
@@ -473,7 +479,7 @@ export function AddAccountDialog({
                   <SelectItem value="default">{t('accounts.proxyDirect')}</SelectItem>
                   {proxy && !proxyRoutes.includes(proxy) &&
                     <SelectItem value={`route:${proxy}`}>{proxy} ({t('accounts.proxyMissing')})</SelectItem>}
-                  {proxyRoutes.map((route) => <SelectItem key={route} value={`route:${route}`}>{route}</SelectItem>)}
+                  <AccountProxyOptions groups={proxyGroups} />
                 </SelectContent>
               </Select>
             </div>
