@@ -10,7 +10,7 @@
 #   sudo bash deploy/install.sh --skip-upstream  # 已自备 workbuddy2api
 #   sudo bash deploy/install.sh --enable-desktop-switch   # 启用 WorkBuddy 桌面端账号切换
 #   sudo bash deploy/install.sh --skip-desktop-switch    # 不启用桌面端账号切换（默认）
-#   sudo bash APP_DIR=/opt/custom bash deploy/install.sh
+#   sudo APP_DIR=/opt/custom UPSTREAM_PORT=7980 bash deploy/install.sh  # 指定安装目录和宿主端口
 #
 # 上游源码从哪来（按优先级）：
 #   1) 发布包里自带的 upstream/             官方 Release 已内嵌，离线可装
@@ -56,6 +56,10 @@ ok()    { printf '\033[1;32m[✓]\033[0m %s\n' "$*"; }
 warn()  { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 die()   { printf '\033[1;31m[✗]\033[0m %s\n' "$*" >&2; exit 1; }
 step()  { printf '\n\033[1;36m══ %s\033[0m\n' "$*"; }
+
+for port in "$UPSTREAM_PORT" "$MANAGER_PORT"; do
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || die "端口必须是 1 到 65535 的整数"
+done
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -203,18 +207,15 @@ else
 
   cd "$UPSTREAM_DIR"
 
-  # 上游端口只绑回环：面板与它在同一台机器（或同一 docker 网络）上访问，
-  # 不需要对公网暴露 7863。compose 模板写的是 "7863:7863"（所有网卡），这里
-  # 统一改成 "127.0.0.1:7863:7863"，与更新器的端口收敛（enforce_local_bind）
-  # 同一口径。改不动时不阻断安装，但会明说。
+  # UPSTREAM_PORT 只改宿主端口。容器内的 listen 与健康检查仍用 7863。
+  # 与升级共用同一套规则，避免重新同步时恢复默认端口或误改其他服务。
   if [ -f "${UPSTREAM_DIR}/docker-compose.yml" ]; then
-    sed -i "s#- \"${UPSTREAM_PORT}:${UPSTREAM_PORT}\"#- \"127.0.0.1:${UPSTREAM_PORT}:${UPSTREAM_PORT}\"#" "${UPSTREAM_DIR}/docker-compose.yml" 2>/dev/null || true
-    sed -i "s#- ${UPSTREAM_PORT}:${UPSTREAM_PORT}#- \"127.0.0.1:${UPSTREAM_PORT}:${UPSTREAM_PORT}\"#" "${UPSTREAM_DIR}/docker-compose.yml" 2>/dev/null || true
-    if grep -q "127.0.0.1:${UPSTREAM_PORT}:${UPSTREAM_PORT}" "${UPSTREAM_DIR}/docker-compose.yml"; then
-      ok "上游端口已收敛为 127.0.0.1:${UPSTREAM_PORT}（不对公网暴露）"
-    else
-      warn "未能自动收敛上游端口，请手工把 compose 的端口映射改为 127.0.0.1:${UPSTREAM_PORT}:${UPSTREAM_PORT}"
-    fi
+    [ ! -L "${UPSTREAM_DIR}/docker-compose.yml" ] || die "请使用常规 docker-compose.yml 文件"
+    WB_UPSTREAM_DIR="$UPSTREAM_DIR" WB_UPSTREAM_PORT="$UPSTREAM_PORT" WB_UPSTREAM_BIND=127.0.0.1 \
+      "$PY" -I -B - "$SRC_DIR/deploy/update.py" <<'PYEOF'
+import runpy, sys
+runpy.run_path(sys.argv[1])['enforce_local_bind']()
+PYEOF
   fi
 
   # 生成配置：绝不覆盖已有 config.json（含 api_key 与账号状态）
@@ -334,6 +335,7 @@ info "注册 systemd 服务"
 sed -e "s#/opt/workbuddy-manager#${APP_DIR}#g" \
     -e "s#--port 7864#--port ${MANAGER_PORT}#g" \
     -e "s#WB_MANAGER_PORT=7864#WB_MANAGER_PORT=${MANAGER_PORT}#g" \
+    -e "/^Environment=WB2API_BASE=/a Environment=WB_UPSTREAM_PORT=${UPSTREAM_PORT}" \
     -e "s#WB2API_BASE=http://127.0.0.1:7863#WB2API_BASE=http://127.0.0.1:${UPSTREAM_PORT}#g" \
     -e "s#WB_AUTH_DIR=/opt/workbuddy2api/auths#WB_AUTH_DIR=${UPSTREAM_DIR}/auths#g" \
     -e "s#WB_UPSTREAM_CONFIG=/opt/workbuddy2api/config.json#WB_UPSTREAM_CONFIG=${UPSTREAM_DIR}/config.json#g" \

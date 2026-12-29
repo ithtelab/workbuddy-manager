@@ -4,7 +4,7 @@ import {useId, useState} from 'react';
 import {ChevronDown, X} from 'lucide-react';
 import {Popover, PopoverContent, PopoverTrigger} from '@/components/ui/popover';
 import {useT} from '@/lib/i18n/provider';
-import {fmtCreditDetail, fmtDate, fmtDateTime} from '@/lib/format';
+import {fmtCreditAmount, fmtCreditDetail, fmtDate, fmtDateTime} from '@/lib/format';
 import {useNow} from '@/lib/use-now';
 import type {CreditExpiry} from '@/lib/types';
 import {groupExpiriesByDay} from '@/lib/display-prefs';
@@ -47,13 +47,13 @@ function Countdown({items, dailyGroup, badgeByDay}: {
         ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
         : 'bg-muted text-muted-foreground';
 
-  const total = fmtCreditDetail(expiries.reduce((sum, e) => sum + e.amount, 0));
-  const title = t('credit.expiryTipTitle', {total});
+  const total = expiries.reduce((sum, e) => sum + e.amount, 0);
+  const title = t('credit.expiryTipTitle', {total: fmtCreditAmount(total)});
   const tip = dailyGroup ? days : expiries;
   const note = t('credit.expiryTipNote', {time: fmtDateTime(next.at)});
   // 短列表可直接悬停阅读。触屏和长列表都能点击查看完整的可滚动明细。
   const preview = tip.slice(0, 12).map(e =>
-    `${fmtCreditDetail(e.amount)} · ${dailyGroup ? fmtDate(e.at) : fmtDateTime(e.at)}`);
+    `${fmtCreditAmount(e.amount)} · ${dailyGroup ? fmtDate(e.at) : fmtDateTime(e.at)}`);
   if (tip.length > preview.length) preview.push('…');
   const grouped = dailyGroup && !breakdown;
 
@@ -61,18 +61,19 @@ function Countdown({items, dailyGroup, badgeByDay}: {
     <Popover open={open} onOpenChange={value => { setOpen(value); setBreakdown(false); }}>
       <PopoverTrigger asChild>
         <button type="button"
-          className={`inline-flex min-h-6 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-4 tabular-nums hover:ring-1 hover:ring-current focus-visible:outline-2 focus-visible:outline-ring ${cls}`}
+          className={`inline-block min-h-6 min-w-0 max-w-full rounded-xl px-1.5 py-0.5 text-start text-[11px] font-medium leading-4 tabular-nums whitespace-normal [overflow-wrap:anywhere] hover:ring-1 hover:ring-current focus-visible:outline-2 focus-visible:outline-ring ${cls}`}
           title={[title, ...preview, '', note].join('\n')}
         >
-          {fmtCreditDetail(next.amount)} · {countdownText(t, left)}
-          <ChevronDown aria-hidden className="size-3 shrink-0" />
+          {fmtCreditAmount(next.amount)} · {countdownText(t, left)}
+          <ChevronDown aria-hidden className="ms-0.5 inline-block size-3" />
         </button>
       </PopoverTrigger>
       {open && (
         <PopoverContent align="start" sideOffset={6} collisionPadding={12} aria-labelledby={id}
           className="flex max-h-[var(--radix-popover-content-available-height)] w-[min(21rem,calc(100vw-2rem))] flex-col gap-2 overflow-auto p-3">
           <div className="flex items-center justify-between gap-2">
-            <h3 id={id} className="text-sm font-semibold tabular-nums">{title}</h3>
+            <h3 id={id} className="min-w-0 text-sm font-semibold tabular-nums [overflow-wrap:anywhere]"
+              title={fmtCreditDetail(total)}>{title}</h3>
             <button type="button" aria-label={t('common.close')} onClick={() => setOpen(false)}
               className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted">
               <X aria-hidden className="size-4" />
@@ -93,8 +94,11 @@ function Countdown({items, dailyGroup, badgeByDay}: {
           <ul className="max-h-[min(48dvh,20rem)] min-h-16 divide-y divide-border/60 overflow-y-auto overscroll-contain pe-1 text-xs tabular-nums">
             {(grouped ? days : expiries).map((e, index) => (
               <li key={`${e.at}:${index}`} className="flex items-center justify-between gap-2 py-2">
-                <span className="text-muted-foreground">{grouped ? fmtDate(e.at) : fmtDateTime(e.at)}</span>
-                <span className="break-all text-end font-medium">{fmtCreditDetail(e.amount)}</span>
+                <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+                  {grouped ? fmtDate(e.at) : fmtDateTime(e.at)}
+                </span>
+                <span className="min-w-0 text-end font-medium [overflow-wrap:anywhere]"
+                  title={fmtCreditDetail(e.amount)}>{fmtCreditAmount(e.amount)}</span>
               </li>
             ))}
           </ul>

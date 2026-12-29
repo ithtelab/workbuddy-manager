@@ -126,11 +126,15 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_threshold_uses_unrounded_live_balance_for_each_attempt(self):
         self.balance['a'] = 100.00000001
-        self.assertEqual((await tencent.fetch_credits(self.auth))[1], 100)
+        # #622 查询结果保留真实精度。两次在界面上都显示为 100，消费仍须逐次核验。
+        self.assertEqual((await tencent.fetch_credits(self.auth))[1], 100.00000001)
         self.assertEqual((await self._chat()).status_code, 200)
         self.balance['a'] = 100
         self._blocked(await self._chat())
-        self.assertEqual(sum(r.url.path == '/billing/meter/get-user-resource-summary' for r in self.calls), 3)
+        self.balance['a'] = 99.99999999
+        self._blocked(await self._chat())
+        self.assertEqual(sum(r.url.path == '/billing/meter/get-user-resource-summary' for r in self.calls), 4)
+        self.assertEqual(sum(r.url.path.endswith('/chat/completions') for r in self.calls), 1)
 
     async def test_grouped_summary_admits_paid_chat_and_rechecks_frozen_balance(self):
         auth = self._write(reserve=50)

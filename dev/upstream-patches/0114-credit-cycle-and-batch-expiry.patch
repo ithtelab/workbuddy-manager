@@ -1,0 +1,633 @@
+diff --git a/internal/upstream/credit_cycle_test.go b/internal/upstream/credit_cycle_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..31c713fcbb147034891a891e7e8f171a1a3b591d
+--- /dev/null
++++ b/internal/upstream/credit_cycle_test.go
+@@ -0,0 +1,282 @@
++package upstream
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"slices"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++const (
++	cnMonthly     = "TCACA_code_008_cfWoLwvjU4"
++	globalMonthly = "TCACA_code_035_ArVxJcGDsm"
++	globalReward  = "TCACA_code_037_WxOD3MpI2o"
++	globalCheckin = "TCACA_code_053_E7ena9i4Ov"
++)
++
++// 使用固定回包和模拟时刻，不依赖测试运行当天是否临近月底。
++func TestCreditCycleEndAndResourceValidity(t *testing.T) {
++	const early = 1798732799 // 2026-12-31 23:59:59 +08:00
++	const late = 2033562418
++	for _, tc := range []struct {
++		code            string
++		cycle, resource int64
++		want            int64
++	}{
++		{cnMonthly, early, late, early},
++		{globalMonthly, early, late, early},
++		{globalReward, early, late, early},
++		{"TCACA_code_003_FAnt7lcmRT", late, early, early},
++		{cnMonthly, 0, late, 0},
++		{globalMonthly, 0, late, 0},
++		// 一次性奖励和加油包的计量周期早于可用期，不能提前作废。
++		{globalCheckin, early, late, late},
++		{fixtureFree, early, late, late},
++		{"TCACA_code_036_lupO5WgNdG", early, late, late},
++		{"unknown", early, late, late},
++	} {
++		for _, kind := range []string{"packages", "accounts"} {
++			row := json.RawMessage(fmt.Sprintf(`{"PackageCode":%q,"CycleCapacityRemainPrecise":"236.79","CycleEndTime":%d,"DeductionEndTime":%d,"ExpiredTime":%d}`, tc.code, tc.cycle, tc.resource*1000, early-200))
++			items, err := resourceItems(resourcePage{kind: kind, rows: []json.RawMessage{row}}, "u")
++			if err != nil || len(items) != 1 {
++				t.Fatalf("%s %s: %v", kind, tc.code, err)
++			}
++			got := items[0].expiry
++			if tc.want == 0 && !got.IsZero() || tc.want != 0 && got.Unix() != tc.want {
++				t.Errorf("%s %+v got %v", kind, tc, got)
++			}
++		}
++	}
++}
++
++func TestCreditRecurringDatesSkipPlaceholders(t *testing.T) {
++	const early = 1798732799 // 2026-12-31 23:59:59 +08:00
++	const late = 2033562418
++	for _, tc := range []struct {
++		code, outer, inner string
++		want               int64
++	}{
++		{cnMonthly, `"CycleEndTime":"1","DeductionEndTime":2033562418000`, `"CycleEndTime":12345678901`, 0},
++		{globalMonthly, `"CycleEndTime":"0000000001"`, `"CycleEndTime":"2026-12-31 23:59:59"`, early},
++		{globalReward, `"CycleEndTime":"12345678901","DeductionEndTime":2033562418`, `"CycleEndTime":"1798732799000"`, early},
++		{cnMonthly, `"CycleEndTime":2033562418,"DeductionEndTime":"1","ExpiredTime":1609459200`, `"DeductionEndTime":"2026-12-31T15:59:59Z"`, early},
++		{globalMonthly, `"CycleEndTime":2033562418,"ExpiredTime":"12345678901"`, `"DeductionEndTime":2,"ExpiredTime":1798732799`, early},
++		{globalReward, `"CycleEndTime":2033562418,"DeductionEndTime":1`, `"CycleEndTime":1798732799,"ExpiredTime":2`, late},
++		{globalReward, `"CycleEndTime":1,"DeductionEndTime":1798732799`, `"CycleEndTime":"2026-02-29"`, early},
++	} {
++		f, err := decodeResource(json.RawMessage(fmt.Sprintf(`{"PackageCode":%q,%s,"SlicePeriodUsageDetails":[{%s}]}`, tc.code, tc.outer, tc.inner)))
++		if err != nil {
++			t.Fatal(err)
++		}
++		period, err := f.singlePeriod("u")
++		if err != nil {
++			t.Fatal(err)
++		}
++		for source, at := range map[string]time.Time{
++			"summary": f.packageExpiry(tc.code, period, true),
++			"detail":  f.packageExpiry(tc.code, period, false),
++			"legacy":  f.accountExpiry(period),
++		} {
++			if tc.want == 0 && !at.IsZero() || tc.want != 0 && at.Unix() != tc.want {
++				t.Errorf("%s %+v got %v", source, tc, at)
++			}
++		}
++	}
++}
++
++func TestCreditYearBoundaryByVerifiedBatches(t *testing.T) {
++	for _, tc := range []struct {
++		code, domain, host, count string
++		monthly                   int64
++		mismatch                  bool
++	}{
++		{cnMonthly, "www.codebuddy.cn", "cn.invalid", "2", 500, false},
++		{globalMonthly, "www.workbuddy.ai", "global.invalid", `"2"`, 100, false},
++		{globalMonthly, "www.workbuddy.ai", "global.invalid", `"2"`, 100, true},
++	} {
++		calls := 0
++		c := testClient(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if r.URL.Host != tc.host || r.Header.Get("X-User-Id") != "u" {
++				t.Fatalf("unexpected billing request %s", r.URL)
++			}
++			switch r.URL.Path {
++			case resourceSummaryPath:
++				return jsonResp(200, fmt.Sprintf(`{"code":0,"data":{"Packages":[
++					{"PackageCode":%q,"CycleRemainCapacity":%d,"CycleEndTime":"1","DeductionEndTime":2033562418000},
++					{"PackageCode":%q,"CycleRemainCapacity":60,"CycleEndTime":"2027-01-01 08:00:00","TotalCount":%s}
++				]}}`, tc.code, tc.monthly, fixtureFree, tc.count)), nil
++			case "/billing/meter/get-user-resource-free-packages":
++				var body struct{ PackageCodes []string }
++				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !slices.Equal(body.PackageCodes, []string{fixtureFree, tc.code}) {
++					t.Fatalf("wrong detail codes %+v", body)
++				}
++				next := "30"
++				if tc.mismatch {
++					next = "30.00000001"
++				}
++				return jsonResp(200, fmt.Sprintf(`{"code":0,"data":{"PageNumber":"1","PageSize":"200","TotalPages":"1","TotalCount":"4","HasMore":false,"Accounts":[
++					{"PackageCode":%q,"CycleCapacityRemainPrecise":"%d","CycleEndTime":"2026-12-31 23:59:59","DeductionEndTime":2033562418000},
++					{"PackageCode":%q,"CycleCapacityRemain":30,"CycleEndTime":"2026-12-31T12:00:00Z"},
++					{"PackageCode":%q,"CycleCapacityRemainPrecise":%q,"CycleEndTime":"2027-01-01 08:00:00"},
++					{"PackageCode":"unlisted","CycleCapacityRemain":500,"CycleEndTime":"2026-12-31 22:59:59"}
++				]}}`, tc.code, tc.monthly, fixtureFree, fixtureFree, next)), nil
++			}
++			t.Fatalf("unexpected lookup: %s", r.URL.Path)
++			return nil, nil
++		})
++		c.BillingBaseCN = "https://cn.invalid"
++		c.BillingBaseGlobal = "https://global.invalid"
++		c.GlobalEnabled = true
++		a := &auth.Auth{UID: "u", AccessToken: "fixture", Domain: tc.domain}
++		remain, err := c.UserResource(a)
++		if remain != tc.monthly+60 || err != nil || calls != 1 {
++			t.Fatalf("summary changed: %d %d %v", remain, calls, err)
++		}
++		resp, err := c.personalResources(a, 72*time.Hour)
++		if err != nil || calls != 3 || resp.summary.remain != (tc.monthly+60)*reserveSummaryScale {
++			t.Fatalf("case %+v: got %v calls=%d err=%v", tc, resp, calls, err)
++		}
++		now := time.Date(2026, 12, 29, 20, 0, 0, 0, softRateResetLoc)
++		var buckets CreditBuckets
++		for _, p := range resp.summary.dated {
++			buckets.addExpiry(now, now.Add(72*time.Hour), p.expiry, p.remain/reserveSummaryScale)
++		}
++		expected := CreditBuckets{Expiring: tc.monthly + 60, FirstDayAmount: tc.monthly + 30, FirstExpiryAt: 1798718400}
++		if tc.mismatch {
++			expected = CreditBuckets{Expiring: tc.monthly, FirstDayAmount: tc.monthly, FirstExpiryAt: 1798732799}
++		}
++		if buckets != expected {
++			t.Errorf("%+v got %+v want %+v", tc, buckets, expected)
++		}
++	}
++}
++
++func TestCreditPackageDetailsStayInCategory(t *testing.T) {
++	free := []string{"TCACA_code_001_PqouKr6QWV", "TCACA_code_006_DbXS0lrypC", globalMonthly, globalReward, "TCACA_code_039_KRcQj7wUat", "TCACA_code_040_mi9rCYg46x", globalCheckin}
++	paid := []string{"TCACA_code_003_FAnt7lcmRT", "TCACA_code_005_maRGyrHhw1", "TCACA_code_036_lupO5WgNdG", "TCACA_code_043_6oIkxT7Z0S"}
++	calls := 0
++	c := testClient(func(r *http.Request) (*http.Response, error) {
++		calls++
++		var packages []map[string]any
++		key := "Accounts"
++		var codes []string
++		switch r.URL.Path {
++		case resourceSummaryPath:
++			codes = append(slices.Clone(paid), free...)
++			key = "Packages"
++		case "/billing/meter/get-user-resource-paid-packages":
++			codes = paid
++		case "/billing/meter/get-user-resource-free-packages":
++			codes = free
++		default:
++			t.Fatalf("unexpected lookup %s", r.URL.Path)
++		}
++		if key == "Accounts" {
++			var body struct {
++				PackageCodes  []string
++				NeedRenewInfo bool
++			}
++			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !slices.Equal(body.PackageCodes, codes) || body.NeedRenewInfo != (calls == 2) {
++				t.Fatalf("call %d: %+v", calls, body)
++			}
++			// 明细可能包含汇总里没有的国内月包，不能据此增加可用余额。
++			packages = append(packages, map[string]any{"PackageCode": cnMonthly, "CycleCapacityRemain": 500, "CycleEndTime": "2026-12-31 23:59:59"})
++		}
++		for _, code := range codes {
++			p := map[string]any{"PackageCode": code, "CycleRemainCapacity": 20}
++			if key == "Accounts" {
++				p["CycleEndTime"] = "2026-12-31 23:59:59"
++			}
++			packages = append(packages, p)
++		}
++		payload, err := json.Marshal(map[string]any{key: packages})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return jsonResp(200, `{"code":0,"data":`+string(payload)+`}`), nil
++	})
++	resp, err := c.personalResources(&auth.Auth{UID: "u", AccessToken: "fixture"}, time.Hour)
++	if err != nil || calls != 3 || len(resp.summary.dated) != 11 || resp.summary.remain != 220*reserveSummaryScale {
++		t.Fatalf("unverified category: calls=%d result=%+v err=%v", calls, resp, err)
++	}
++}
++
++func TestCreditOneOffPositivePrecisionRequiresEmptyCycle(t *testing.T) {
++	for _, tc := range []struct {
++		kind          string
++		cycle, fields string
++		want          int64
++	}{
++		{"accounts", `"CycleCapacitySize":0`, `"CapacitySizePrecise":"100","CapacityRemainPrecise":"60","CapacityUsedPrecise":"40"`, 60},
++		{"packages", `"CycleCapacitySize":0`, `"CapacitySizePrecise":"100","CapacityRemainPrecise":"60"`, 0},
++		{"accounts", `"CycleCapacitySize":100`, `"CapacitySizePrecise":"100","CapacityRemainPrecise":"60"`, 0},
++		{"accounts", `"CycleCapacitySize":0,"CycleCapacityRemain":5`, `"CapacitySizePrecise":"100","CapacityRemainPrecise":"60"`, 0},
++		{"accounts", `"CycleCapacitySize":0`, `"CapacitySize":100,"CapacityRemainPrecise":"60"`, 0},
++		{"accounts", `"CycleCapacitySize":0`, `"CapacitySizePrecise":100,"CapacityRemain":60`, 0},
++	} {
++		row := json.RawMessage(fmt.Sprintf(`{"PackageCode":%q,"CycleCapacityRemainPrecise":"0",%s,%s}`, globalCheckin, tc.cycle, tc.fields))
++		r, err := resourceItems(resourcePage{kind: tc.kind, rows: []json.RawMessage{row}}, "u")
++		if err != nil || len(r) != 1 || r[0].remain != tc.want*reserveSummaryScale {
++			t.Errorf("%+v got %+v %v", tc, r, err)
++		}
++	}
++	for _, bad := range []string{
++		`"CapacitySizePrecise":"100","CapacityRemainPrecise":"oops"`,
++		`"CapacitySizePrecise":"100","CapacityRemainPrecise":"101"`,
++		`"CapacitySizePrecise":"100","CapacityRemainPrecise":"60","CapacityUsedPrecise":"41"`,
++		`"CapacitySizePrecise":"100","CapacityRemainPrecise":"60","CycleCapacityUsed":false`,
++	} {
++		row := json.RawMessage(fmt.Sprintf(`{"PackageCode":%q,"CycleCapacityRemainPrecise":"0",%s}`, globalCheckin, bad))
++		if _, err := resourceItems(resourcePage{kind: "accounts", rows: []json.RawMessage{row}}, "u"); err == nil {
++			t.Errorf("accepted invalid one-off detail %s", bad)
++		}
++	}
++}
++
++func TestCreditStringPageOnlyForCompleteDetail(t *testing.T) {
++	for _, fields := range []string{
++		`"TotalCount":"2"`, `"TotalCount":"01","HasMore":true`, `"PageNumber":"1"`,
++		`"PageNumber":"2","PageSize":"1","TotalCount":"1"`, `"TotalCount":"1","PageSize":"0"`,
++		`"TotalPages":"2"`, `"TotalCount":true`, `"TotalCount":"00000000001"`,
++		`"TotalCount":"1.0"`, `"TotalCount":"1e0"`, `"TotalCount":"+1"`, `"TotalCount":" 1"`,
++	} {
++		raw := json.RawMessage(`{"Accounts":[{}],` + fields + `}`)
++		if _, err := resourceList(raw, "u", "", true); err == nil {
++			t.Errorf("accepted partial or invalid detail %s", fields)
++		}
++	}
++	for _, key := range []string{"Packages", "Accounts"} {
++		raw := json.RawMessage(fmt.Sprintf(`{%q:[{}],"TotalCount":"1"}`, key))
++		if _, err := resourceList(raw, "u", "", false); err == nil {
++			t.Errorf("accepted string page in summary %s", key)
++		}
++	}
++}
++
++func TestLegacyCreditCycleAndResourceExpiry(t *testing.T) {
++	for _, tc := range []struct {
++		code                  string
++		cycle, resource, want int64
++	}{
++		{cnMonthly, 1798732799, 2033562418, 1798732799},
++		{globalMonthly, 2033562418, 1798732799, 1798732799},
++		{globalMonthly, 0, 2033562418, 0},
++		{fixtureFree, 2033562418, 1798732799, 2033562418},
++		{"new-code", 2033562418, 1798732799, 2033562418},
++	} {
++		raw := json.RawMessage(fmt.Sprintf(`{"PackageCode":%q,"CycleEndTime":%d,"DeductionEndTime":%d}`, tc.code, tc.cycle, tc.resource))
++		f, err := decodeResource(raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		at := f.accountExpiry(nil)
++		if tc.want == 0 && !at.IsZero() || tc.want != 0 && at.Unix() != tc.want {
++			t.Errorf("%+v got %v", tc, at)
++		}
++	}
++}
+diff --git a/internal/upstream/expiry_window_test.go b/internal/upstream/expiry_window_test.go
+index 4b37d84b8d54c44c14ed71881cfc3e708136a56d..ebbaf5b2875817b813055f7b8e3cc44c8a5cca14 100644
+--- a/internal/upstream/expiry_window_test.go
++++ b/internal/upstream/expiry_window_test.go
+@@ -160,7 +160,13 @@ func TestExpiryLegacyAccountFallback(t *testing.T) {
+ 		{"inner fallback", fmt.Sprintf(`"ExpiredTime":0,"SlicePeriodUsageDetails":[{"ExpiredTime":%d}]`, first.Unix()), true},
+ 		{"outer cycle first", fmt.Sprintf(`"CycleEndTime":"%s","DeductionEndTime":%d`, first.Format(packageEndLayout), later.Unix()), true},
+ 		{"outer cycle expired", fmt.Sprintf(`"CycleEndTime":"2020-01-01 00:00:00","ExpiredTime":%d`, first.Unix()), false},
+-		{"numeric cycle ignored", fmt.Sprintf(`"CycleEndTime":%d`, first.Unix()), false},
++		// #622：旧 Accounts 也会返回秒、毫秒或带时区的周期截止，不能丢掉跨年前的批次。
++		{"cycle seconds", fmt.Sprintf(`"CycleEndTime":%d`, first.Unix()), true},
++		{"cycle millis", fmt.Sprintf(`"CycleEndTime":"%d"`, first.UnixMilli()), true},
++		{"cycle ISO", fmt.Sprintf(`"CycleEndTime":"%s"`, first.UTC().Format(time.RFC3339)), true},
++		{"short placeholder", fmt.Sprintf(`"CycleEndTime":1,"ExpiredTime":%d`, first.Unix()), true},
++		{"padded placeholder", fmt.Sprintf(`"CycleEndTime":"0000000001","ExpiredTime":%d`, first.Unix()), true},
++		{"ambiguous units", fmt.Sprintf(`"CycleEndTime":"12345678901","ExpiredTime":%d`, first.Unix()), true},
+ 		{"multiple periods", fmt.Sprintf(`"SlicePeriodUsageDetails":[{"ExpiredTime":%d},{"ExpiredTime":%d}]`, first.Unix(), later.Unix()), false},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+diff --git a/internal/upstream/resource_summary.go b/internal/upstream/resource_summary.go
+index a53ee2d4b7bf6d80421d426bc194853f6ece4c65..c67bfd8be4e0b85ce1d752fa46a1fc50e7d69c42 100644
+--- a/internal/upstream/resource_summary.go
++++ b/internal/upstream/resource_summary.go
+@@ -16,22 +16,53 @@ import (
+ 	"workbuddy2api/internal/auth"
+ )
+ 
+-const resourceSummaryPath = "/billing/meter/get-user-resource-summary"
++const (
++	resourceSummaryPath = "/billing/meter/get-user-resource-summary"
++	resourcePaidPath    = "/billing/meter/get-user-resource-paid-packages"
++	resourceFreePath    = "/billing/meter/get-user-resource-free-packages"
++)
+ 
+ var errResourceUnknown = errors.New("billing data could not be verified")
+ 
+ // ErrUnlimitedEnterprise 表示该企业账号没有数值额度，不能作为零余额回写。
+ var ErrUnlimitedEnterprise = errors.New("enterprise quota is unlimited")
+ 
+-// 仅在缺失到期且需要分桶时，按汇总中出现的商品编号补查相应批次。
+-// 新商品不依赖此表即可参与汇总。每一类最多一次请求，失败不再切换端点。
+-var resourceCategories = map[string]string{
+-	"TCACA_code_002_AkiJS3ZHF5": "paid", "TCACA_code_009_0XmEQc2xOf": "paid",
+-	"TCACA_code_023_4xbGhMrE6q": "paid", "TCACA_code_026_BaESVICNoi": "paid",
+-	"TCACA_code_027_0FCGVA6vSa": "paid", "TCACA_code_038_OhvqZtiPKr": "paid",
+-	"TCACA_code_007_nzdH5h4Nl0": "free", "TCACA_code_008_cfWoLwvjU4": "free",
+-	"TCACA_code_028_NtpWi0jzXs": "free", "TCACA_code_029_6wCGEWquYy": "free",
+-	"TCACA_code_030_BjSt89qTvr": "free",
++type expiryRule uint8
++
++const (
++	resourceFirst expiryRule = iota // 奖励、加油包和未识别的套餐沿用原有截止顺序
++	cycleCapped                     // 取本期结束和资源截止中更早的一个
++	monthlyCycle                    // 免费月包仅有多年有效的资源截止时，无法确定本期截止
++)
++
++// 只为汇总中出现且需要分桶的套餐补查批次。每类最多一次，查询失败不切换端点。
++// 未知商品照常参与余额汇总，不根据金额推测商品类型或月底日期。
++var resourceCategories = map[string]struct {
++	path string
++	rule expiryRule
++}{
++	"TCACA_code_001_PqouKr6QWV": {resourceFreePath, cycleCapped},
++	"TCACA_code_002_AkiJS3ZHF5": {resourcePaidPath, cycleCapped},
++	"TCACA_code_003_FAnt7lcmRT": {resourcePaidPath, cycleCapped},
++	"TCACA_code_005_maRGyrHhw1": {resourcePaidPath, cycleCapped},
++	"TCACA_code_006_DbXS0lrypC": {resourceFreePath, resourceFirst},
++	"TCACA_code_007_nzdH5h4Nl0": {resourceFreePath, resourceFirst},
++	"TCACA_code_008_cfWoLwvjU4": {resourceFreePath, monthlyCycle},
++	"TCACA_code_009_0XmEQc2xOf": {resourcePaidPath, resourceFirst},
++	"TCACA_code_023_4xbGhMrE6q": {resourcePaidPath, cycleCapped},
++	"TCACA_code_026_BaESVICNoi": {resourcePaidPath, cycleCapped},
++	"TCACA_code_027_0FCGVA6vSa": {resourcePaidPath, cycleCapped},
++	"TCACA_code_028_NtpWi0jzXs": {resourceFreePath, resourceFirst},
++	"TCACA_code_029_6wCGEWquYy": {resourceFreePath, resourceFirst},
++	"TCACA_code_030_BjSt89qTvr": {resourceFreePath, resourceFirst},
++	"TCACA_code_035_ArVxJcGDsm": {resourceFreePath, monthlyCycle},
++	"TCACA_code_036_lupO5WgNdG": {resourcePaidPath, resourceFirst},
++	"TCACA_code_037_WxOD3MpI2o": {resourceFreePath, cycleCapped},
++	"TCACA_code_038_OhvqZtiPKr": {resourcePaidPath, resourceFirst},
++	"TCACA_code_039_KRcQj7wUat": {resourceFreePath, cycleCapped},
++	"TCACA_code_040_mi9rCYg46x": {resourceFreePath, cycleCapped},
++	"TCACA_code_043_6oIkxT7Z0S": {resourcePaidPath, cycleCapped},
++	"TCACA_code_053_E7ena9i4Ov": {resourceFreePath, resourceFirst},
+ }
+ 
+ // 先按八位小数定点求和，最后一次性转成现有整数接口的单位。
+@@ -95,7 +126,38 @@ type resourcePage struct {
+ 	source json.RawMessage
+ }
+ 
+-func resourceList(raw json.RawMessage, uid, enterpriseID string) (resourcePage, error) {
++func resourceCount(raw json.RawMessage, allowString bool) (uint64, bool) {
++	value := string(raw)
++	if allowString && len(raw) > 0 && raw[0] == '"' {
++		if json.Unmarshal(raw, &value) != nil || len(value) > 10 {
++			return 0, false
++		}
++	}
++	n, err := strconv.ParseUint(value, 10, 64)
++	return n, err == nil
++}
++
++// 只有批次明细响应允许字符串页码。所有分页标志仍须证明这是完整的单页。
++func (f resourceFields) completePage(size int, detail bool) bool {
++	if (f.get("pagenumber", "pagesize") != nil && f.get("totalcount", "totalpages", "hasmore") == nil) ||
++		(f["hasmore"] != nil && string(f["hasmore"]) != "false") {
++		return false
++	}
++	for key, want := range map[string]int{"totalcount": size, "pagenumber": 1, "totalpages": 1} {
++		if raw := f[key]; raw != nil {
++			if n, ok := resourceCount(raw, detail); !ok || n != uint64(want) {
++				return false
++			}
++		}
++	}
++	if raw := f["pagesize"]; raw != nil {
++		n, ok := resourceCount(raw, detail)
++		return ok && n >= uint64(max(1, size)) && n <= math.MaxInt
++	}
++	return true
++}
++
++func resourceList(raw json.RawMessage, uid, enterpriseID string, detail bool) (resourcePage, error) {
+ 	if !validBillingFields(context.Background(), raw, false) {
+ 		return resourcePage{}, errResourceUnknown
+ 	}
+@@ -131,19 +193,9 @@ func resourceList(raw json.RawMessage, uid, enterpriseID string) (resourcePage,
+ 		if list := page[kind]; list != nil {
+ 			var rows []json.RawMessage
+ 			if enterpriseID != "" || page.get("data", "response") != nil || json.Unmarshal(list, &rows) != nil || rows == nil ||
+-				(page.get("pagenumber", "pagesize") != nil && page.get("totalcount", "totalpages", "hasmore") == nil) ||
+-				(page["totalcount"] != nil && string(page["totalcount"]) != strconv.Itoa(len(rows))) ||
+-				(page["hasmore"] != nil && string(page["hasmore"]) != "false") ||
+-				(page["pagenumber"] != nil && string(page["pagenumber"]) != "1") ||
+-				(page["totalpages"] != nil && string(page["totalpages"]) != "1") {
++				!page.completePage(len(rows), detail && kind == "accounts") {
+ 				break
+ 			}
+-			if rawSize := page["pagesize"]; rawSize != nil {
+-				size, err := strconv.Atoi(string(rawSize))
+-				if err != nil || size < max(1, len(rows)) {
+-					break
+-				}
+-			}
+ 			return resourcePage{kind, rows, raw}, nil
+ 		}
+ 		if page["data"] != nil && page["response"] != nil {
+@@ -204,7 +256,7 @@ func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (r
+ 	if resp.StatusCode != http.StatusOK {
+ 		return resourcePage{}, errResourceUnknown
+ 	}
+-	return resourceList(raw, account.UID, account.EnterpriseID)
++	return resourceList(raw, account.UID, account.EnterpriseID, path == resourcePaidPath || path == resourceFreePath)
+ }
+ 
+ // 企业 credit 是已用额度。无限额没有可加总的数值，调用方应保持未知。
+@@ -240,7 +292,7 @@ func (c *Client) enterpriseResources(a *auth.Auth, soon time.Duration) (*userRes
+ 	return &userResourceResp{summary: &totals}, nil
+ }
+ 
+-func resourceExpiry(raw json.RawMessage) time.Time {
++func resourceExpiry(raw json.RawMessage, strictEpoch bool) time.Time {
+ 	value := string(raw)
+ 	if len(raw) > 0 && raw[0] == '"' {
+ 		if json.Unmarshal(raw, &value) != nil {
+@@ -252,6 +304,10 @@ func resourceExpiry(raw json.RawMessage) time.Time {
+ 		if len(value) > 13 || value[0] == '+' || n <= 0 {
+ 			return time.Time{}
+ 		}
++		// 周期包和旧 Accounts 外层周期仅接受秒或毫秒时间戳，避免占位值阻断补查。
++		if strictEpoch && (value[0] == '0' || (len(value) != 10 && len(value) != 13)) {
++			return time.Time{}
++		}
+ 		if n >= 1e12 {
+ 			n /= 1000
+ 		}
+@@ -268,13 +324,17 @@ func resourceExpiry(raw json.RawMessage) time.Time {
+ 	return t
+ }
+ 
++func (f resourceFields) expiry(slice resourceFields, keys ...string) time.Time {
++	return f.firstExpiry(slice, false, keys...)
++}
++
+ // 空值、0 或无效时间不能遮住后续有效字段。同名优先使用外层，
+ // 已经过期的真实时间仍然有效，不能跳过它把余额计入未来批次。
+-func (f resourceFields) expiry(slice resourceFields, keys ...string) time.Time {
++func (f resourceFields) firstExpiry(slice resourceFields, strictEpoch bool, keys ...string) time.Time {
+ 	for _, key := range keys {
+ 		for _, raw := range []json.RawMessage{f[key], slice[key]} {
+ 			if raw != nil {
+-				if at := resourceExpiry(raw); at.Unix() > 0 && at.Unix() < 253402214400 {
++				if at := resourceExpiry(raw, strictEpoch); at.Unix() > 0 && at.Unix() < 253402214400 {
+ 					return at
+ 				}
+ 			}
+@@ -295,19 +355,75 @@ func (f resourceFields) singlePeriod(uid string) (resourceFields, error) {
+ 	return period, nil
+ }
+ 
+-// 旧 Accounts 的有效外层 UTC+8 墙钟优先。仅缺失或占位时才读取其他日期。
++func (rule expiryRule) deadline(f, period resourceFields, legacy bool) time.Time {
++	recurring := rule != resourceFirst
++	// 旧 Accounts 未明确按周期计费时仍优先取外层 CycleEndTime。
++	var cycle time.Time
++	if legacy && !recurring {
++		if outer := f.firstExpiry(nil, true, "cycleendtime"); !outer.IsZero() {
++			return outer
++		}
++		cycle = period.expiry(nil, "cycleendtime")
++	} else {
++		cycle = f.firstExpiry(period, recurring, "cycleendtime")
++	}
++	if cycle.IsZero() && rule == monthlyCycle {
++		return time.Time{}
++	}
++	resource := f.firstExpiry(period, recurring, "deductionendtime", "expiredtime")
++	if resource.IsZero() || (recurring && !cycle.IsZero() && cycle.Before(resource)) {
++		return cycle
++	}
++	return resource
++}
++
+ func (f resourceFields) accountExpiry(period resourceFields) time.Time {
+-	var raw string
+-	if value := f["cycleendtime"]; value != nil && json.Unmarshal(value, &raw) == nil {
+-		at, err := time.ParseInLocation(packageEndLayout, strings.TrimSpace(raw), softRateResetLoc)
+-		if err == nil && at.Unix() > 0 && at.Unix() < 253402214400 {
+-			return at
++	var code string
++	_ = json.Unmarshal(f["packagecode"], &code)
++	return resourceCategories[code].rule.deadline(f, period, true)
++}
++
++// 多条同码明细可能跨月、跨年，汇总中的某个截止无法代表它们全部。
++func (f resourceFields) packageExpiry(code string, period resourceFields, summary bool) time.Time {
++	category := resourceCategories[code]
++	if summary && category.path != "" {
++		if n, ok := resourceCount(f["totalcount"], true); ok && n > 1 && n <= 9_999_999_999 {
++			return time.Time{}
+ 		}
+ 	}
+-	if at := f.expiry(period, "deductionendtime", "expiredtime"); !at.IsZero() {
+-		return at
++	return category.rule.deadline(f, period, false)
++}
++
++// 一次性包明细有时显式返回全零周期。仅接受自身有精确正容量和正余额的整包，
++// 仍须经过后续容量、用量和同码汇总核对，不能用更大的整包余额覆盖有效周期。
++func (f resourceFields) oneOffDetail() (bool, error) {
++	for _, key := range []string{"capacitysizeprecise", "capacityremainprecise"} {
++		if f[key] == nil {
++			return false, nil
++		}
++		n, err := reserveSummaryAmount(f[key])
++		if err != nil {
++			return false, errResourceUnknown
++		}
++		if n == 0 {
++			return false, nil
++		}
+ 	}
+-	return period.expiry(nil, "cycleendtime")
++	for _, key := range []string{"cyclecapacityremainprecise", "cycleremaincapacity", "cyclecapacityremain",
++		"cyclecapacitysizeprecise", "cycletotalcapacity", "cyclecapacitysize",
++		"cyclecapacityusedprecise", "cycleusedcapacity", "cyclecapacityused"} {
++		if f[key] == nil {
++			continue
++		}
++		n, err := reserveSummaryAmount(f[key])
++		if err != nil {
++			return false, errResourceUnknown
++		}
++		if n != 0 {
++			return false, nil
++		}
++	}
++	return true, nil
+ }
+ 
+ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+@@ -352,6 +468,7 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 			return nil, errResourceUnknown
+ 		}
+ 		seen[strings.ToLower(p.code)] = true
++		p.expiry = f.packageExpiry(p.code, slice, page.kind == "packages")
+ 		for k, v := range slice {
+ 			if f[k] == nil {
+ 				f[k] = v
+@@ -365,6 +482,15 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 		if err != nil || frozen > 0 && (size == nil || used == nil || remain == nil) {
+ 			return nil, errResourceUnknown
+ 		}
++		if page.kind == "accounts" && remain != nil && frozen == 0 && zeroResourceField(remain) && zeroResourceField(size) && zeroResourceField(used) {
++			oneOff, err := f.oneOffDetail()
++			if err != nil {
++				return nil, err
++			}
++			if oneOff {
++				remain = nil
++			}
++		}
+ 		for _, prefix := range []string{"capacity", "sliceperiodcapacity"} {
+ 			if remain != nil || !zeroResourceField(size) || !zeroResourceField(used) {
+ 				break
+@@ -403,7 +529,6 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 			return nil, errResourceUnknown
+ 		}
+ 		sum += p.remain
+-		p.expiry = f.expiry(slice, "deductionendtime", "expiredtime", "cycleendtime")
+ 		items = append(items, p)
+ 	}
+ 	if len(page.rows) > 0 && len(items) == 0 {
+@@ -495,10 +620,10 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
+ 			}
+ 		}
+ 	}
+-	for _, kind := range []string{"paid", "free"} {
++	for _, path := range []string{resourcePaidPath, resourceFreePath} {
+ 		var codes []string
+ 		for code := range missing {
+-			if resourceCategories[code] == kind {
++			if resourceCategories[code].path == path {
+ 				codes = append(codes, code)
+ 			}
+ 		}
+@@ -507,7 +632,7 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
+ 		}
+ 		sort.Strings(codes)
+ 		body := map[string]any{"PageNumber": 1, "PageSize": 200, "Status": []int{0, 3}, "PackageCodes": codes}
+-		if kind == "paid" {
++		if path == resourcePaidPath {
+ 			body["NeedRenewInfo"] = true
+ 		} else {
+ 			body["SlicePeriodStartTime"], body["SlicePeriodEndTime"] = freeSlicePeriod(time.Now())
+@@ -515,7 +640,7 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
+ 		if !current() {
+ 			return nil, errResourceUnknown
+ 		}
+-		page, err := c.resourcePage(a, "/billing/meter/get-user-resource-"+kind+"-packages", body)
++		page, err := c.resourcePage(a, path, body)
+ 		if err != nil {
+ 			return nil, err
+ 		}

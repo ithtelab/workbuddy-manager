@@ -42,6 +42,7 @@ import {
   expiryBarPercent,
   expiryVisual,
   fmtCompact,
+  fmtCreditAmount,
   fmtCreditDetail,
   fmtDate,
   fmtDateTime,
@@ -65,6 +66,7 @@ import {
   sessionInvalid,
   tagGroup,
   updateLiveCredits,
+  upstreamStatusIssue,
   withCreditStatus,
   type AvailabilityTier,
   type GroupedAccount,
@@ -658,12 +660,20 @@ export default function DashboardPage() {
                 </>
               ) : (
                 <>
-                  <span className="inline-flex flex-wrap items-baseline gap-1.5">
-                    <span>{creditTotals.known ? fmtNumber(creditTotals.available) : '—'}</span>
+                  <span className="inline-flex min-w-0 flex-wrap items-baseline gap-1.5">
+                    <span className="min-w-0 [overflow-wrap:anywhere]"
+                      title={creditTotals.known
+                        ? `${t('dashboard.creditAvailabilityHint')}\n${fmtCreditDetail(creditTotals.available)}`
+                        : undefined}>
+                      {creditTotals.known ? fmtCreditAmount(creditTotals.available) : '—'}
+                    </span>
                     <CreditCountdown expiries={scopedExpiries} dailyGroup={dailyGroup} badgeByDay={dailyGroup} />
                   </span>
-                  <span className="text-xs font-medium tracking-normal text-muted-foreground">
-                    {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtNumber(creditTotals.unavailable) : '—'}
+                  <span className="text-xs font-medium tracking-normal text-muted-foreground [overflow-wrap:anywhere]"
+                    title={creditTotals.known
+                      ? `${t('dashboard.creditAvailabilityHint')}\n${fmtCreditDetail(creditTotals.unavailable)}`
+                      : undefined}>
+                    {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtCreditAmount(creditTotals.unavailable) : '—'}
                   </span>
                   {creditTotals.unknown > 0 && (
                     <span className="text-[11px] font-normal tracking-normal text-muted-foreground">
@@ -685,7 +695,7 @@ export default function DashboardPage() {
                   : expiryShown.length
                     ? t(dailyGroup ? 'dashboard.creditsExpiryDaily' : 'dashboard.creditsExpiry', {
                         time: dailyGroup ? fmtDate(expiryShown[0].at) : fmtDateTime(expiryShown[0].at),
-                        amount: fmtCreditDetail(expiryShown[0].amount),
+                        amount: fmtCreditAmount(expiryShown[0].amount),
                       })
                     : t('dashboard.creditsCovered', {count: creditTotals.known, n: creditTotals.known}),
             creditsPending
@@ -1087,7 +1097,7 @@ export default function DashboardPage() {
                     </span>
                     <span
                       className={
-                        'text-xs font-medium tabular-nums ' +
+                        'min-w-0 text-xs font-medium tabular-nums [overflow-wrap:anywhere] ' +
                         (typeof balance !== 'number'
                           ? 'text-muted-foreground'
                           : balance <= 0
@@ -1096,11 +1106,11 @@ export default function DashboardPage() {
                               ? 'text-amber-600 dark:text-amber-400'
                               : 'text-foreground')
                       }
-                      title={t('metric.credits')}
+                      title={typeof balance === 'number' ? `${t('metric.credits')}\n${fmtCreditDetail(balance)}` : t('metric.credits')}
                     >
                       {typeof balance === 'number'
                         ? t('metric.creditAmount',
-                            {n: fmtNumber(balance), count: Math.round(balance)})
+                            {n: fmtCreditAmount(balance), count: Math.round(balance)})
                         : ''}
                     </span>
                   </div>
@@ -1149,6 +1159,7 @@ function UpstreamBlock({
   }
   const pool = poolTotals(up, realm);
   const editionAccounts = slice.accounts.filter((a) => (a.realm ?? 'cn') === realm);
+  const statusIssue = upstreamStatusIssue(up, editionAccounts);
   const unavailable = editionAccounts.length > 0 && editionAccounts.every(isRealmUnavailable);
   const rows: [string, string | number][] = [
     // 账号类计数按当前版本（上游 realm_totals）；粘性会话与 Redis
@@ -1183,12 +1194,12 @@ function UpstreamBlock({
           <span className="font-medium tabular-nums">{String(v)}</span>
         </div>
       ))}
-      {pool.globalOnly && !up.error && (
+      {pool.globalOnly && !statusIssue && (
         <p className="text-xs text-muted-foreground">
           {t('dashboard.globalTotalsNote')}
         </p>
       )}
-      {up.error && <p className="text-xs break-words text-destructive">{up.error}</p>}
+      {statusIssue && <p className="text-xs break-words text-destructive">{t(statusIssue)}</p>}
     </>
   );
 }

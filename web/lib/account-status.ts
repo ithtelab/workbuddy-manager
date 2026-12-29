@@ -54,6 +54,44 @@ export type AvailabilityTier =
   | 'notLoaded'
   | 'online';
 
+function poolUid(row: Record<string, unknown>): string {
+  if (!row || typeof row !== 'object') return '';
+  const raw = 'uid' in row ? row.uid : row.UID;
+  if (typeof raw !== 'string' && !Number.isSafeInteger(raw)) return '';
+  const uid = String(raw);
+  const realm = 'realm' in row ? row.realm : row.Realm;
+  if (uid.trim() !== uid || ('UID' in row && String(row.UID) !== uid)
+      || (realm != null && (typeof realm !== 'string' || realm.trim() !== realm))
+      || ('Realm' in row && realm !== row.Realm)) return '';
+  const stamp = row.refresh_succeeded_at;
+  if ('refresh_succeeded_at' in row && (typeof stamp !== 'number' || !Number.isSafeInteger(stamp)
+      || stamp < 0 || stamp > 253402300799)) return '';
+  return uid;
+}
+
+function completeCount(upstream: UpstreamStatus, rows: unknown[]): boolean {
+  return !('total' in upstream) || upstream.total === rows.length;
+}
+
+/** #623 状态接口即使返回 HTTP 200 也可能未连接。不要显示上游原始错误或凭据。 */
+export function upstreamStatusIssue(upstream: UpstreamStatus | null, accounts: Account[]): string | null {
+  switch (upstream?.status_error) {
+    case 'unauthorized': return 'accounts.upstreamUnauthorized';
+    case 'not_found': return 'accounts.upstreamNotFound';
+    case 'unreachable': return 'accounts.upstreamUnreachable';
+    case 'timeout': return 'accounts.upstreamTimeout';
+    case 'unavailable': return 'accounts.upstreamUnavailable';
+    case 'invalid_response': return 'accounts.upstreamInvalidResponse';
+    case 'incomplete': return 'accounts.upstreamIncomplete';
+  }
+  if (upstream?.connected !== true) return 'accounts.upstreamStatusFailed';
+  if (!Array.isArray(upstream.accounts) || !completeCount(upstream, upstream.accounts)
+      || upstream.accounts.some(row => !poolUid(row))) {
+    return 'accounts.upstreamIncomplete';
+  }
+  return accounts.some(a => a.poolUnknown && a.poolSessionMismatch) ? 'accounts.upstreamSessionMismatch' : null;
+}
+
 /**
  * 把上游 `/status` 的账号池状态合并进本地账号列表。
  *
@@ -71,10 +109,10 @@ export function mergePoolStatus(
   const pool = new Map<string, Map<string, Record<string, unknown>>>();
   const rows = upstream?.connected === true && Array.isArray(upstream.accounts) ? upstream.accounts : null;
   const ambiguous = new Set(rows && Array.isArray(upstream?.ambiguous_uids) ? upstream.ambiguous_uids : []);
-  let poolKnown = rows !== null;
+  let poolKnown = rows !== null && upstream !== null && upstream.status_error !== 'incomplete'
+    && completeCount(upstream, rows);
   for (const item of rows ?? []) {
-    const raw = item?.uid ?? item?.UID;
-    const uid = typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim() : '';
+    const uid = poolUid(item);
     if (!uid) {
       poolKnown = false;
       continue;
@@ -102,7 +140,7 @@ export function mergePoolStatus(
     }
     if (p && typeof p.refresh_succeeded_at === 'number' && typeof a.refresh_succeeded_at === 'number'
         && p.refresh_succeeded_at !== a.refresh_succeeded_at) {
-      return {...a, in_pool: undefined, poolUnknown: true};
+      return {...a, in_pool: undefined, poolUnknown: true, poolSessionMismatch: true};
     }
     if (!p && !poolKnown) return {...a, in_pool: undefined, poolUnknown: true};
     // in_pool 由**本次这份上游快照**判定，而不是沿用后端那个标记：
@@ -544,7 +582,7 @@ export function availabilityTitleKey(tier: AvailabilityTier, a?: Account): strin
     case 'cooling':
       return authCooling(a) ? 'accounts.badgeAuthCoolingTitle' : null;
     case 'unknown':
-      return 'accounts.badgeUnknownTitle';
+      return a?.poolSessionMismatch ? 'accounts.upstreamSessionMismatch' : 'accounts.badgeUnknownTitle';
     case 'neverSucceeded':
       return 'accounts.badgeNeverSucceededTitle';
     case 'notLoaded':

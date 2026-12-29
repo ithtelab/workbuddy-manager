@@ -591,6 +591,128 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
         credits.invalidate()
         self.assertFalse(credits._cache)
 
+    async def test_registered_totals_keep_precision_in_each_billing_scope(self):
+        self.values.update({'': 0.99999999, 'orgA': 100.00000001})
+        for gid, value in ((1, 0.99999999), (2, 100.00000001)):
+            self.assertEqual(await self.read(gid), (value, False))
+        for gid, path, value in ((1, self.a, 0.99999999), (2, self.b, 100.00000001)):
+            self.assertEqual(await self.read(gid), (value, True))
+            members = balance._local_members(str(path), 'merged')
+            self.assertEqual(balance._snapshot_total(members, str(path)), value)
+        self.assertEqual(self.fetch.await_count, 2)
+        self.assertEqual(self.logs, [])
+
+    async def test_strict_summary_never_hides_or_renews_display_expiries(self):
+        auth = {'uid': 'same', 'realm': 'cn', 'access_token': 'fixture'}
+        strict = dict(auth, _strict_credits=True)
+        requests = []
+
+        def send(request):
+            requests.append(request.url.path)
+            return httpx.Response(200, json={'code': 0, 'data': {'Packages': [{
+                'PackageCode': 'fixture', 'CycleTotalCapacity': 500, 'CycleUsedCapacity': 0,
+                'CycleRemainCapacity': 500, 'CapacityUnit': 'credits',
+                'CycleEndTime': '2099-12-31 23:59:59',
+            }]}})
+
+        with mock.patch.object(tencent, 'fetch_credits', self.real_fetch), \
+                mock.patch.object(tencent, '_account_http_client', side_effect=lambda *_:
+                                  httpx.AsyncClient(transport=httpx.MockTransport(send))), \
+                mock.patch.object(credits, 'time') as clock:
+            clock.time.return_value = 100
+            display = await credits.get_credits(auth)
+            self.assertEqual(display[:2], (True, 500))
+            self.assertEqual(display[-1][0]['amount'], 500)
+            baseline = self.settings[credits._SNAP_KEY]
+            clock.time.return_value = 140
+            checked = await credits.get_credits(strict, force=True)
+            self.assertEqual((checked[1], checked[3], checked[-1]), (500, False, []))
+            self.assertEqual((await credits.get_credits(auth))[3:], (True, 40, display[-1]))
+            self.assertEqual(self.settings[credits._SNAP_KEY], baseline)
+            clock.time.return_value = 161
+            self.assertFalse((await credits.get_credits(strict))[3])
+            self.assertIsNone(credits.cached_credits('same', scope=credits._billing_scope(auth)))
+            self.assertEqual((await credits.get_credits(auth))[3:], (False, None, display[-1]))
+        self.assertEqual(requests, ['/billing/meter/get-user-resource-summary'] * 4)
+        self.assertEqual(self.logs, [])
+
+    async def test_strict_balance_or_session_change_evicts_only_its_own_display_entry(self):
+        auth = {'uid': 'same', 'access_token': 'first', 'realm': 'cn'}
+        other = dict(auth, enterprise_id='orgA')
+        scope = credits._billing_scope(auth)
+        await credits.get_credits(auth)
+        await credits.get_credits(other)
+        baseline = self.settings[credits._SNAP_KEY]
+        self.values[''] = 75
+        strict = dict(auth, _strict_credits=True)
+        result = await credits.get_credits(strict)
+        self.assertEqual((result[1], result[3]), (75, False))
+        self.assertEqual(baseline, self.settings[credits._SNAP_KEY])
+        self.assertIsNone(credits.cached_credits('same', scope=scope))
+        self.assertTrue((await credits.get_credits(other))[3])
+        self.assertFalse((await credits.get_credits(auth))[3])
+        await credits.get_credits(dict(strict, access_token='changed'), force=True)
+        self.assertIsNone(credits.cached_credits('same', scope=scope))
+        self.assertTrue((await credits.get_credits(other))[3])
+
+    async def test_strict_and_display_race_cannot_return_other_kind_of_balance(self):
+        auth = {'uid': 'same', 'access_token': 'first', 'realm': 'cn'}
+        strict = dict(auth, _strict_credits=True)
+        for first, second in ((auth, strict), (strict, auth)):
+            credits.invalidate()
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def send(request):
+                if not entered.is_set():
+                    entered.set()
+                    await release.wait()
+                if request.get('_strict_credits'):
+                    return True, 42.001, 'ok', []
+                return True, 42, 'ok', [{'at': 3000, 'amount': 42}]
+
+            self.fetch.side_effect = send
+            slow = asyncio.create_task(credits.get_credits(first, force=True))
+            await asyncio.wait_for(entered.wait(), 2)
+            fast = await credits.get_credits(second, force=True)
+            release.set()
+            self.assertTrue(fast[0])
+            self.assertFalse((await slow)[0])
+            self.assertFalse(credits._pending_checks)
+
+    async def test_projection_belongs_to_one_read_and_is_not_cached_as_expiry(self):
+        auth = {'uid': 'same', 'realm': 'global', 'access_token': 'fixture'}
+        early, late = 1798732799, 1798819199
+        self.settings[credits._SNAP_KEY] = {
+            'same': {'credits': 60, 'at': 50, 'packages': [[late, 60]],
+                     'billing_scope': credits._billing_scope(auth)},
+        }
+        dates = [{'at': at, 'amount': 30, 'created': 0} for at in (early, late)]
+        calls = []
+
+        def send(request):
+            name = request.url.path.rsplit('-', 1)[-1]
+            calls.append(name)
+            code = 'TCACA_code_007_nzdH5h4Nl0'
+            if name == 'summary':
+                data = {'Packages': [{'PackageCode': code, 'CycleRemainCapacity': 60,
+                                      'TotalCount': 2, 'ExpiredTime': late}]}
+            else:
+                data = {'Accounts': [{'PackageCode': code, 'CycleRemainCapacity': 30, 'CycleEndTime': at}
+                                     for at in (late, early)]}
+            return httpx.Response(200, json={'code': 0, 'data': data})
+
+        with mock.patch.object(tencent, 'fetch_credits', self.real_fetch), \
+                mock.patch.object(tencent, '_account_http_client', side_effect=lambda *_:
+                                  httpx.AsyncClient(transport=httpx.MockTransport(send))):
+            for force in (True, False, True):
+                result = await credits.get_credits(auth, force=force)
+                self.assertEqual(result[3], not force)
+                self.assertEqual(result[-1], dates)
+        self.assertNotIn('_credit_projection', auth)
+        self.assertEqual(calls, ['summary', 'packages'] * 2)
+        self.assertEqual(self.logs, [])
+        self.assertEqual(credits._load_snapshot()['same']['packages'], [[early, 30, 0], [late, 30, 0]])
+
     async def test_runtime_realm_override_does_not_merge_bills(self):
         a = {'uid': 'same', 'realm': 'global', 'access_token': 'fake-global'}
         await credits.get_credits(a)

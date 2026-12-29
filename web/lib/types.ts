@@ -117,6 +117,8 @@ export interface Account {
    * 加载它」。混为一谈会把正常账号误报成文件损坏（实测确认过这个误报）。
    */
   poolUnknown?: boolean;
+  /** 两端给出的最近一次续期时间不同，本轮不能合并会话状态。 */
+  poolSessionMismatch?: boolean;
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
   /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
@@ -169,7 +171,7 @@ export interface AccountsResponse {
   accounts: Account[];
   /** 已从上游同步到运行时状态的账号数 */
   pool_synced?: number;
-  /** 上游是否可达 */
+  /** 已取得完整的上游账号名单，个别账号仍可能在等待会话同步。 */
   pool_available?: boolean;
   /** 是否由面板直接管理同址分组的独立账号池。 */
   local_group_pool?: boolean;
@@ -299,6 +301,8 @@ export interface SingleAccountSlot {
 export interface UpstreamStatus {
   ambiguous_uids?: string[];
   connected: boolean;
+  /** #623 展示固定类别，不直接回显上游错误文本。 */
+  status_error?: 'unauthorized' | 'not_found' | 'unreachable' | 'timeout' | 'unavailable' | 'invalid_response' | 'incomplete';
   /** 仅配套上游提供。加载失败时本轮保留上一份规则。 */
   prompt_reload?: boolean;
   prompt_reload_error?: boolean;

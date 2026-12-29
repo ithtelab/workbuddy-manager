@@ -28,6 +28,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import time
 from typing import Any
 
@@ -39,6 +41,37 @@ TTL_SECONDS = 4.0
 # 每个分组只保留最新一份：目录 mtime 一变 key 就变了，旧 key 由 put 时清理，
 # 避免频繁增删账号时缓存无限增长。
 _cache: dict[tuple[Any, ...], tuple[float, dict]] = {}
+
+# 仅供账号列表和状态页共用正在读取的同一份 /status，不把读完的状态提供给下一轮。
+# 出站请求、账号变更和权限检查仍自行查证，不使用这里的结果。
+_pending: dict[tuple[Any, ...], asyncio.Task[dict]] = {}
+_versions: dict[object, object] = {}
+
+
+def version(group_id: object) -> object:
+    """账号变更后，已在途的旧响应不能再次填充列表缓存。"""
+    return _versions.setdefault(group_id, object())
+
+
+async def live_status(group: dict, api_key: str) -> dict:
+    from . import wb2api
+
+    key = (group.get('id'), asyncio.get_running_loop(), group['base_url'], str(group.get('auth_dir') or ''),
+           hashlib.sha256(api_key.encode()).digest())
+    task = _pending.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(wb2api.get_status(base_url=group['base_url'], api_key=api_key))
+        _pending[key] = task
+
+        def cleanup(finished: asyncio.Task) -> None:
+            if _pending.get(key) is finished:
+                _pending.pop(key)
+            if not finished.cancelled():
+                finished.exception()  # 所有读者都关闭页面时也要回收异常。
+
+        task.add_done_callback(cleanup)
+    # 其中一个 HTTP 客户端断开不能取消另一个仍在等待的读取。
+    return await asyncio.shield(task)
 
 
 def get(key: tuple[Any, ...]) -> dict | None:
@@ -70,14 +103,20 @@ def put(key: tuple[Any, ...], payload: dict) -> None:
 
 def invalidate(group_id: object) -> None:
     """清掉某个分组的缓存。`group_id` 用分组 id（默认分组是 None），不是请求参数。"""
+    _versions.pop(group_id, None)
     for key in list(_cache):
         if key and key[0] == group_id:
             _cache.pop(key, None)
+    for key in list(_pending):
+        if key[0] == group_id:
+            _pending.pop(key, None)
 
 
 def clear() -> None:
     """清空全部缓存（分组增删改等跨分组动作后使用）。"""
     _cache.clear()
+    _pending.clear()
+    _versions.clear()
 
 
 def stats() -> dict:
