@@ -1029,6 +1029,7 @@
     "rowError": "오류",
     "troubleshooting": "문제 해결 방법",
     "copyDiagnosis": "민감 정보 제외 진단 복사",
+    "viewDiagnosis": "민감 정보 제외 진단 보기 (수동 복사 가능)",
     "retryAfter": "요청 당시 권장 대기 시간은 {seconds}초입니다.",
     "hintModelBusy": "요청 당시 모델이 혼잡했습니다. 연결 테스트 결과는 테스트 시점의 상태만 반영합니다. 서비스 안내에 따라 잠시 후 다시 시도하세요.",
     "hintUpstreamRate": "상위 서비스에서 요청 빈도를 제한했습니다. 동시 요청 수를 줄이고 안내된 시간만큼 기다리세요.",

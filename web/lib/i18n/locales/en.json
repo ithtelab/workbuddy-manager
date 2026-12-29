@@ -1059,6 +1059,7 @@
     "rowError": "Error",
     "troubleshooting": "Troubleshooting",
     "copyDiagnosis": "Copy redacted diagnostics",
+    "viewDiagnosis": "View redacted diagnostics (manual copy)",
     "retryAfter": "Suggested wait at the time of the request was {seconds} seconds.",
     "hintModelBusy": "The model was busy during this request. A probe only reflects availability at the time of the test. Follow the provider’s retry guidance.",
     "hintUpstreamRate": "The upstream service limited the request rate. Reduce concurrency and wait as instructed.",
