@@ -124,6 +124,63 @@ test('diagnostics use an allowlist of historical data, including the legacy trun
   assert.doesNotMatch(session.summary, /private|token_revoked|restricted|retry_after/);
 });
 
+test('stream errors distinguish the opening HTTP status from the terminal failure', () => {
+  for (const [status, code, message, hint] of [
+    [429, 'rate_limit_exceeded', '6004: model rate limit', 'hintModelRate'],
+    [429, 'rate_limit_exceeded', '6020: waiting in queue', 'hintQueue'],
+    [503, 'no_healthy_account', 'private', 'hintRestricted'],
+  ]) {
+    const event = {code, message, reason: status === 503 ? 'restricted' : undefined, retry_after: 92};
+    const row = {stream: true, status, error: JSON.stringify({error: event, http_status: 200})};
+    const diagnosis = requestLogDiagnosis(row);
+    const summary = JSON.parse(diagnosis.summary);
+    assert.equal(diagnosis.hint, 'logs.' + hint);
+    assert.equal(diagnosis.openingStatus, 200);
+    assert.equal(summary.http, 200);
+    assert.equal(summary.terminal_status, status);
+    assert.equal(summary.retry_after, status === 429 ? 92 : undefined);
+    assert.doesNotMatch(diagnosis.summary, /private/);
+    if (hint === 'hintQueue') assert.ok(summary.codes.includes('6020'));
+    const direct = requestLogDiagnosis({...row, stream: false});
+    assert.equal(direct.openingStatus, undefined);
+    assert.equal(JSON.parse(direct.summary).http, status);
+    for (const bad of [{http_status: '200'}, {http_status: 202}, {metadata: {http_status: 200}},
+      {http_status: 200, error: {code: 'unknown'}}, {http_status: 200, choices: []}]) {
+      const res = requestLogDiagnosis({...row, error: JSON.stringify({error: event, ...bad})});
+      assert.equal(res.openingStatus, undefined);
+      assert.equal(JSON.parse(res.summary).terminal_status, undefined);
+    }
+  }
+});
+
+test('the gateway wait takes precedence over an older nested provider wait', () => {
+  const message = JSON.stringify({code: 14003, msg: 'too many requests', retry_policy: {retry_after: 30}});
+  const error = JSON.stringify({error: {code: 'rate_limit_exceeded', retry_after: 10800, message}});
+  const result = requestLogDiagnosis({status: 429, stream: true, error});
+  assert.equal(result.retryAfter, 10800);
+  assert.equal(JSON.parse(result.summary).retry_after, 10800);
+  assert.equal(requestLogHint(429, '{"error":{"code":"6020"}}'), 'logs.hintQueue');
+  const queued = requestLogDiagnosis({stream: true, status: 429,
+    error: '{"error":{"code":"upstream_queue","retry_after":12},"http_status":200}'});
+  assert.deepEqual([queued.openingStatus, queued.retryAfter, queued.hint], [200, 12, 'logs.hintQueue']);
+  assert.equal(requestLogHint(429, '{"metadata":{"code":6020}}'), 'logs.hintRateUnknown');
+  assert.equal(requestLogHint(503, '{"error":{"code":6020}}'), 'logs.hintUnavailable');
+});
+
+test('single-account rate summaries name the affected scope without inventing a business code', () => {
+  for (const [reason, hint] of [['model_cooling', 'hintModelRate'], ['cooling', 'hintCooling']]) {
+    const error = JSON.stringify({error: {code: 'rate_limit_exceeded', reason, retry_after: 190,
+      message: 'The active account is rate limited. Please wait before retrying.'}});
+    const diagnosis = requestLogDiagnosis({status: 429, stream: true, error});
+    assert.equal(diagnosis.hint, 'logs.' + hint);
+    const summary = JSON.parse(diagnosis.summary);
+    assert.equal(summary.reason, reason);
+    assert.equal(summary.retry_after, 190);
+    assert.deepEqual(summary.codes, ['rate_limit_exceeded']);
+  }
+  assert.equal(requestLogHint(429, '{"error":{"code":"rate_limit_exceeded","reason":"restricted"}}'), 'logs.hintRateUnknown');
+});
+
 test('untrusted or missing fields cannot supply codes, identifiers or a waiting time', () => {
   const bad = 'private';
   const row = {ts: Infinity, realm: bad, latency_ms: bad, stream: bad, status: 503, account: null};

@@ -1320,6 +1320,7 @@ async def messages(request: Request):
     async def gen():
         usage: dict = {}
         pending = ''
+        events = streamdecode.SSEEvents(MAX_SSE_BUFFER)
         translator = _StreamTranslator(model, thinking=want_thinking)
         error_text: str | None = None
         stream_error = None
@@ -1373,18 +1374,14 @@ async def messages(request: Request):
                 # usage 与首字延迟因此在本循环内自行提取。
                 while '\n' in pending:
                     line, pending = pending.split('\n', 1)
-                    line = line.strip()
-                    if not line.startswith('data:'):
+                    parsed = events.line(line)
+                    if events.overflow:
+                        error_text = '上游响应异常：数据流事件超限'
+                        abort = True
+                        break
+                    if not parsed:
                         continue
-                    raw = line[5:].strip()
-                    if not raw or raw == '[DONE]':
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
+                    obj, _ = parsed
 
                     # 上游可能**中途**回一个 error 帧（形如 {"error":{...}}，没有
                     # choices）。整帧丢弃会让客户端只收到 message_start 加一个空
@@ -1398,7 +1395,7 @@ async def messages(request: Request):
                         # 上游 StreamHint 变体的产物）。拼在 message 后面一起发给
                         # 客户端——SSE 的 error 事件只有 message 一个字段位，
                         # 丢掉它等于让「该怎么办」这句建议消失。
-                        mid_hint = None if err_obj.get('type') == 'rate_limit_error' else gateway._error_hint(obj)
+                        mid_hint = None if err_obj.get('type') else gateway._error_hint(obj)
                         if mid_hint:
                             error_text = f'{error_text}（{mid_hint}）'[:500]
                         abort = True
@@ -1415,7 +1412,7 @@ async def messages(request: Request):
                     if translator.saw_content and first_token_ms is None:
                         first_token_ms = int((time.time() - started) * 1000)
 
-                if abort:
+                if abort or events.done:
                     break
 
             # 收尾。**顺序要紧**：error 必须发在 message_stop **之前**。
@@ -1428,9 +1425,9 @@ async def messages(request: Request):
             if error_text:
                 err_event = _event('error', {
                     'type': 'error',
-                    'error': {'type': 'rate_limit_error' if stream_error and
-                              stream_error['code'] == 'rate_limit_exceeded' else 'api_error',
-                              'message': error_text, **gateway._rate_fields(stream_error)},
+                    'error': {'type': (stream_error or {}).get('type', 'api_error'),
+                              'code': (stream_error or {}).get('code', 'upstream_error'),
+                              'message': error_text, **gateway._stream_error_fields(stream_error)},
                 })
                 client_stream.feed(err_event.decode('utf-8', 'ignore'))
                 yield err_event

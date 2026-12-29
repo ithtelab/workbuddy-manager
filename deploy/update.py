@@ -68,9 +68,21 @@ def _default_install_dir() -> Path:
     return here.parent.parent
 
 
+def _legacy_systemd_port() -> str:
+    """v2.19.0 及更早的安装器只把宿主端口写进了 systemd 的 WB2API_BASE。"""
+    # 只迁移旧单元生成的回环直连地址。容器 DNS、反代和显式绑定各有自己的端口。
+    mode = (os.environ.get('WB_RUN_MODE') or 'auto').strip().lower()
+    if mode != 'systemd' and not (mode in ('host', 'auto') and os.environ.get('INVOCATION_ID')):
+        return ''
+    if os.environ.get('WB_UPSTREAM_HEALTH_URL') or os.environ.get('WB_UPSTREAM_BIND'):
+        return ''
+    match = re.fullmatch(r'http://127\.0\.0\.1:([1-9][0-9]{0,4})', os.environ.get('WB2API_BASE', ''))
+    return match[1] if match and int(match[1]) <= 65535 else ''
+
+
 INSTALL_DIR = Path(os.environ.get('WB_INSTALL_DIR') or _default_install_dir())
 UPSTREAM_DIR = Path(os.environ.get('WB_UPSTREAM_DIR') or '/opt/workbuddy2api')
-_host_port = os.environ.get('WB_UPSTREAM_PORT') or '7863'
+_host_port = os.environ.get('WB_UPSTREAM_PORT') or _legacy_systemd_port() or '7863'
 if not re.fullmatch(r'[1-9][0-9]{0,4}', _host_port) or int(_host_port) > 65535:
     raise ValueError('WB_UPSTREAM_PORT 必须是 1 到 65535 的整数')
 UPSTREAM_PORT = int(_host_port)
@@ -762,6 +774,9 @@ def _upstream_compose(src: Path, dst: Path, rep: Reporter) -> tuple[bytes, Path]
     return packaged.encode('utf-8'), src
 
 
+_REBUILD_REQUIRED = '.wb-rebuild-required'
+
+
 def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
     """把发布包内自带的上游源码同步进 `UPSTREAM_DIR`（保留用户数据与定制）。
 
@@ -796,7 +811,10 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
         rep.log('检测到上游目录是 git 部署：外部仓库已停更，本次按发布包内源码同步；'
                 '本地 git 历史不再作为更新来源', 'warn')
 
-    skip_top = {'config.json', 'auths', 'data'}
+    skip_top = {'config.json', 'auths', 'data', _REBUILD_REQUIRED}
+    retry = UPSTREAM_DIR / _REBUILD_REQUIRED
+    if retry.is_symlink() or (retry.exists() and not retry.is_file()):
+        raise RuntimeError(f'上游重建标记不是常规文件，请检查 {retry}')
     changed = 0
     added = 0
     root = UPSTREAM_DIR.resolve()
@@ -826,6 +844,12 @@ def _sync_bundled_upstream(src: Path, rep: Reporter) -> int:
                 changed += 1
             else:
                 added += 1
+            if changed + added == 1 and not retry.is_file():
+                # 标识相同时，先记录本轮仍需重建，再改动第一个文件。标记写入失败
+                # 就保留原文件，重试时仍能从文件差异发现尚未应用的变更。
+                want = _upstream_marker(src)
+                if not want or want == _upstream_marker(UPSTREAM_DIR):
+                    retry.touch(exist_ok=False)
             dst.parent.mkdir(parents=True, exist_ok=True)
             _replace_upstream_file(dst, content, mode_from)
         except (OSError, UnicodeError) as exc:
@@ -882,9 +906,10 @@ def _write_upstream_marker(src: Path, rep: Reporter) -> bool:
     return True
 
 
-def update_upstream(rep: Reporter) -> None:
+def update_upstream(rep: Reporter) -> bool:
     """同步发布包内自带的上游源码，并在有变化时重建容器。
 
+    未能重建或保存运行标识时返回 False，允许继续安装管理端。
     上游已由本项目维护，没有独立的远端仓库/分支；无论本地目录是不是 git
     部署，包内 `upstream/` 都是唯一更新源。管理端与上游共用同一次下载与
     解压（`--target both` 不会下两遍）。
@@ -905,7 +930,11 @@ def update_upstream(rep: Reporter) -> None:
     # 一个标记了事（issue #526）。
     want = _upstream_marker(src)
     pending = bool(want) and want != _upstream_marker(UPSTREAM_DIR)
-    if changed or pending:
+    # 旧 systemd 仅修正 Compose 端口时，包和本机的源码标识可能本来就相同。
+    # 这时若重建中断，下次重试不能只看磁盘文件是否一致。
+    retry = UPSTREAM_DIR / _REBUILD_REQUIRED
+    synced = True
+    if changed or pending or (retry.is_file() and (src / 'docker-compose.yml').is_file()):
         # 写入前已收敛端口，重建前再次核对磁盘上的配置。
         enforce_local_bind(rep)
         if changed:
@@ -920,13 +949,26 @@ def update_upstream(rep: Reporter) -> None:
                     '若容器仍是旧版本或服务无法连通，请检查容器日志和上游地址后重试。', 'error')
             raise
         if rebuilt:
-            _write_upstream_marker(src, rep)
+            synced = _write_upstream_marker(src, rep)
+            if synced and retry.is_file():
+                retry.unlink(missing_ok=True)
         else:
+            synced = False
             rep.log('上游容器未重建，上游标识保持旧值（面板会继续提示'
                     '「随包上游与本机不一致」）；修好后重试更新即可。', 'warn')
     else:
         rep.log('上游源码与包内一致，无需重建')
     _clear_version_cache(rep)
+    return synced
+
+
+def _sync_release_upstream(rep: Reporter) -> None:
+    # 「更新管理端」也可能因随包网关变更而触发重建。两条入口都在重启前
+    # 落下未完成状态，避免管理端换版成功后掩盖上游仍未生效的事实。
+    if update_upstream(rep) is False:
+        rep.state['upstream_pending'] = True
+        rep.log('上游更新未完成。请按上方日志处理后重试「全部更新」，'
+                '即使管理端已是同一版本也可重试。', 'error')
 
 
 def _mem_available_kb() -> int:
@@ -1501,12 +1543,18 @@ def _compose_cmd(rep: Reporter | None = None) -> list[str] | None:
 
 def _gateway_health(response) -> int | None:
     """#623 从 /healthz 确认网关进程已启动。不能把反代错误页当成就绪回执。"""
+    def unique_fields(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError('重复的网关健康字段')
+        return values
+
     if response.status not in (200, 503):
         return None
     body = response.read(4097)
     if len(body) > 4096:
         return None
-    data = json.loads(body)
+    data = json.loads(body, object_pairs_hook=unique_fields)
     if not isinstance(data, dict):
         return None
     healthy, total = data.get('healthy'), data.get('total')
@@ -1521,7 +1569,7 @@ def _gateway_health(response) -> int | None:
     return response.status
 
 
-def wait_health(url: str, tries: int, rep: Reporter) -> int | None:
+def wait_health(url: str, tries: int, rep: Reporter | None = None) -> int | None:
     """只返回已核实的网关响应码，启动超时返回 None。"""
     for attempt in range(tries):
         try:
@@ -1886,7 +1934,7 @@ def _cleanup_release_cache() -> None:
         _release_tmp = None
 
 
-def swap_dir(incoming: Path, target: Path) -> None:
+def swap_dir(incoming: Path, target: Path, *, work_dir: Path | None = None) -> None:
     """用 incoming 目录**原子替换** target（同目录 staging + os.replace）。
 
     为什么不能 rmtree + copytree：复制中途失败（磁盘满、权限、被杀）会留下不完整的
@@ -1897,8 +1945,9 @@ def swap_dir(incoming: Path, target: Path) -> None:
     （发布包解压出来的那份），不能是增量。
     """
     target = Path(target)
-    old = target.with_name(target.name + '.old')
-    staging = target.with_name(target.name + '.new')
+    parent = work_dir or target.parent
+    old = parent / (target.name + '.old')
+    staging = parent / (target.name + '.new')
     # 清理上次中断留下的残留（它们已不可信）
     for stale in (old, staging):
         shutil.rmtree(stale, ignore_errors=True)
@@ -1972,7 +2021,9 @@ def update_manager(rep: Reporter) -> None:
         local_up_id = (UPSTREAM_DIR / '.upstream-id').read_text(encoding='utf-8').strip()
     except OSError:
         pass
-    if new_up_id and new_up_id != local_up_id:
+    # --target both 已在同一进程里尝试过重建。不能因为本轮未能重建或写入标识
+    # 就立刻再运行一次 compose，尤其是在低配机器上。
+    if new_up_id and new_up_id != local_up_id and not rep.state.get('upstream_pending'):
         if WB2API_MODE != 'docker':
             rep.log('随包上游标识与本机不一致或本机标识缺失。保留自管上游，'
                     '请按原部署方式检查并手动更新上游。', 'warn')
@@ -1981,7 +2032,7 @@ def update_manager(rep: Reporter) -> None:
                     '上游保持现状。', 'warn')
         else:
             rep.log(f'本次发布包含上游更新（{new_up_id[:12]}），先同步上游并重建容器…', 'warn')
-            update_upstream(rep)
+            _sync_release_upstream(rep)
 
     new_server = new_root / 'server'
     new_web_out = new_root / 'web' / 'out'
@@ -2104,7 +2155,7 @@ def _restart_after_install(rep: Reporter) -> None:
         # 杀掉，新进程会核对运行版本再清掉这条提示（#595）。
         rep.state.update(restart_required=True, restart_requested_at=time.time(),
                          step='新代码已就位，等待服务重启')
-    rep.finish(True)
+    rep.finish(not rep.state.get('upstream_pending'))
     if container:
         # 容器：置退出标记后结束自己，由 compose 的 restart 策略用新代码拉起。
         # 不能只 return——那时更新进程会正常退出，而**管理端主进程仍在跑旧代码**
@@ -2114,7 +2165,8 @@ def _restart_after_install(rep: Reporter) -> None:
     if host_service:
         if restarted:
             rep.state['restart_required'] = False
-            rep.step('更新完成（服务已重启）')
+            rep.step('管理端已重启，上游更新未完成' if rep.state.get('upstream_pending')
+                     else '更新完成（服务已重启）')
         else:
             rep.step('新代码已就位，等待手动重启')
 
@@ -2338,9 +2390,10 @@ def main() -> int:
     ok = True
     try:
         if args.target in ('upstream', 'both'):
-            update_upstream(rep)
+            _sync_release_upstream(rep)
         if args.target in ('manager', 'both'):
             update_manager(rep)
+        ok = not rep.state.get('upstream_pending')
     except BaseException as exc:  # noqa: BLE001
         # KeyboardInterrupt（控制台 Ctrl+C/关窗）、SystemExit 等 BaseException
         # 也要捕获并留下终态：只捕 Exception 的话中断会直接穿出去，
@@ -2353,7 +2406,7 @@ def main() -> int:
         ok = False
     finally:
         # 收尾兜底：任何退出路径都必须把终态落盘。正常成功路径已在
-        # update_manager 内 rep.finish(True) 写过（running=false），这里
+        # update_manager 内 rep.finish(...) 写过（running=false），这里
         # 幂等跳过；其余情形（含中断）在此补写 ok=false，绝不留悬空状态。
         if rep.state.get('running'):
             rep.finish(ok)

@@ -608,25 +608,45 @@ def merge_pool_status(accounts: list[dict], status: dict,
 
     # 有些旧网关只给 UID。目录里有多个版本或企业时，不应把这条状态分给所有人。
     owners: dict[str, set[tuple[str, str]]] = {}
+    matches: dict[tuple[str, str], int] = {}
     for row in accounts:
         owners.setdefault(row['uid'], set()).add((
             row.get('realm') or 'cn', str(row.get('enterprise_id') or '')))
+        if not row.get('disabled_by_panel'):
+            matches[(row['uid'], row.get('realm') or 'cn')] = 0
+
+    # 先按网关明确给出的文件、企业和登录时间筛选。剩余多个活动副本仍匹配同一行时，
+    # 不能把一个成员当成多次入池，也不能按文件名顺序选一个来显示其余额。
+    candidates = []
+    for a in accounts:
+        uid = a['uid']
+        versions = pool.get(uid, {})
+        identity = (uid, a.get('realm') or 'cn')
+        p = versions.get(identity[1])
+        if not p and len(versions) == 1 and len(owners[uid]) == 1:
+            p = versions.get('')
+        conflict = (uid in conflicts or (bool(versions) and not p)
+                    or (isinstance(p, LocalPoolAccount) and not p.matches(a))
+                    or (p is not None and 'enterprise_id' in p
+                        and str(p.get('enterprise_id') or '') != str(a.get('enterprise_id') or '')))
+        if (p and 'refresh_succeeded_at' in p and 'refresh_succeeded_at' in a
+                and p['refresh_succeeded_at'] != a['refresh_succeeded_at']):
+            # 网关仍在热加载，暂时不能把上一次登录的拒绝或余额归给新凭证。
+            p = None
+        if a.get('disabled_by_panel') and identity in matches:
+            p = None
+        if p and not conflict and not a.get('disabled_by_panel'):
+            matches[identity] += 1
+        candidates.append((a, identity, p, conflict))
 
     from .credits import billing_restricted, session_scope
     # 要实际发送请求的批次可传刚核对过凭证代次的记录，不复用列表展示的短缓存。
     dead = _session_dead_cached(auth_dir) if session_dead is None else session_dead
     owner = session_scope(auth_dir)
     inactive_auth = (status or {}).get('inactive_auth')
-    for a in accounts:
+    for a, identity, p, conflict in candidates:
         uid = a['uid']
-        versions = pool.get(uid, {})
-        p = versions.get(a.get('realm') or 'cn')
-        if not p and len(versions) == 1 and len(owners[uid]) == 1:
-            p = versions.get('')
-        if (uid in conflicts or (versions and not p)
-                or (isinstance(p, LocalPoolAccount) and not p.matches(a))
-                or (p and 'enterprise_id' in p
-                    and str(p.get('enterprise_id') or '') != str(a.get('enterprise_id') or ''))):
+        if conflict or (p and matches.get(identity, 0) > 1):
             a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
                      invalid_reason_code='ambiguous_identity',
                      invalid_reason='同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件')
@@ -634,11 +654,8 @@ def merge_pool_status(accounts: list[dict], status: dict,
                           'cool_reason', 'cool_remaining_sec', 'refresh_risk', 'active_credit_reserve'):
                 a.pop(field, None)
             continue
-        if (p and 'refresh_succeeded_at' in p and 'refresh_succeeded_at' in a
-                and p['refresh_succeeded_at'] != a['refresh_succeeded_at']):
-            # 网关仍在热加载，暂时不能把上一次登录的拒绝或余额归给新凭证。
-            p = None
-        a['in_pool'] = p is not None
+        paused_file = a.get('disabled_by_panel') is True
+        a['in_pool'] = p is not None and not paused_file
         # 面板先读本地文件，上游重启后可能才读到新的开关。任一端尚未放行时都不能
         # 使用该凭证。这里不改停用、冷却或登录失败记录，恢复时重新合并。
         was_unavailable = a.get('realm_unavailable') is True
@@ -653,7 +670,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
                                       and supports_checkin(a.get('realm', 'cn')))
         # 配置值与上游已加载的值分开显示。旧版上游未回报时不能猜成 0。
         a.pop('active_credit_reserve', None)
-        if p and 'credit_reserve' in p:
+        if p and not paused_file and 'credit_reserve' in p:
             try:
                 a['active_credit_reserve'] = validate_credit_reserve(p['credit_reserve'])
             except ValueError:
@@ -665,7 +682,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
         if a.get('needs_relogin') and a.get('invalid_reason') == _RELOGIN_REASON:
             a['invalid_reason'] = ''
         a.pop('auth_status', None)
-        inactive = (inactive_auth.get(a['uid']) if not versions and a.get('disabled_by_panel')
+        inactive = (inactive_auth.get(a['uid']) if uid not in pool and paused_file
                     and isinstance(inactive_auth, dict) else None)
         if isinstance(inactive, str) and inactive in AUTH_REASONS:
             a['auth_status'] = inactive
@@ -694,6 +711,15 @@ def merge_pool_status(accounts: list[dict], status: dict,
             a['credits'] = None
             if not a.get('invalid_reason'):
                 a['invalid_reason'] = _RELOGIN_REASON
+        if paused_file:
+            # 改名与热加载之间仍可能收到旧行。明确的认证失败和保护性暂停仍须阻止单号签到，
+            # 但不能把旧余额、冷却或请求计数作为停用文件的运行状态。
+            a['credits'] = None
+            if p:
+                a['disabled'] = p.get('disabled') is True
+                a['disabled_reason'] = str(p.get('disabled_reason') or '') if a['disabled'] else ''
+                a['refresh_risk'] = p.get('refresh_risk')
+            p = None
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。

@@ -338,7 +338,11 @@ class RebuildResultTest(unittest.TestCase):
             self.mod._docker_unusable_hint.return_value = reason
             self.mod.update_manager.reset_mock()
             with self.subTest(reason=reason), mock.patch.object(sys, 'argv', ['update.py', '--target', 'both']):
-                self.assertEqual(self.mod.main(), 0)
+                # 管理端仍可升级，但明确要求更新两者时不能把跳过上游报成成功。
+                self.assertEqual(self.mod.main(), 1)
+                state = json.loads(self.mod.STATUS_FILE.read_text(encoding='utf-8'))
+                self.assertFalse(state['ok'])
+                self.assertTrue(state['upstream_pending'])
                 self.assertEqual(self.mod._upstream_marker(self.mod.UPSTREAM_DIR), OLD_ID)
                 self.mod.update_manager.assert_called_once()
         self.mod.wait_upstream_ready.assert_not_called()
@@ -415,6 +419,7 @@ class GatewayReadinessTest(unittest.TestCase):
                     (200, '', b'<html>Login</html>', None),
                     (200, 'another-service', live, None),
                     (200, '', b'{"service":"other","healthy":1,"total":2}', None),
+                    (200, '', b'{"healthy":0,"healthy":1,"total":2}', None),
                     (200, '', live + b' ' * 4096, None),
                     (302, '', b'', None),
                     (502, 'workbuddy2api', live, None),

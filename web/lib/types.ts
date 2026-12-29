@@ -119,6 +119,8 @@ export interface Account {
   poolUnknown?: boolean;
   /** 两端给出的最近一次续期时间不同，本轮不能合并会话状态。 */
   poolSessionMismatch?: boolean;
+  /** 同一分组多个文件共用 UID，只能按文件版本归属实时余额。 */
+  requireCreditRevision?: boolean;
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
   /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
@@ -1448,6 +1450,8 @@ export interface UpdateStatus {
   ok: boolean | null;
   /** 文件已就位，服务仍待重启。旧版更新器不返回此字段。 */
   restart_required?: boolean;
+  /** 管理端已更新，网关未完成重建或标识未同步。 */
+  upstream_pending?: boolean;
   version_mismatch?: boolean;
   step: string;
   logs: UpdateLogLine[];

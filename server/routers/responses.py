@@ -1988,6 +1988,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
 
     async def gen():
         pending = ''
+        events = streamdecode.SSEEvents(MAX_SSE_BUFFER)
         translator = _StreamTranslator(
             model, resp_id, custom_tool_names=custom_tool_names, bridge=bridge,
             defer_finish=True, request=body)
@@ -2035,18 +2036,13 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
 
                 while '\n' in pending:
                     line, pending = pending.split('\n', 1)
-                    line = line.strip()
-                    if not line.startswith('data:'):
+                    parsed = events.line(line)
+                    if events.overflow:
+                        error_text = '上游响应异常：数据流事件超限'
+                        break
+                    if not parsed:
                         continue
-                    raw = line[5:].strip()
-                    if not raw or raw == '[DONE]':
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
+                    obj, _ = parsed
 
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
                     err_obj = gateway._stream_event_error(obj, getattr(resp, 'headers', None))
@@ -2057,7 +2053,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         # 带上上游的 gateway_hint（可执行建议）。收尾时以
                         # response.failed 的 error.message 发给客户端，那里只有
                         # 一个 message 字段位，丢掉它就等于建议消失。
-                        mid_hint = None if err_obj.get('type') == 'rate_limit_error' else gateway._error_hint(obj)
+                        mid_hint = None if err_obj.get('type') else gateway._error_hint(obj)
                         if mid_hint:
                             error_text = f'{error_text}（{mid_hint}）'[:500]
                         break
@@ -2069,7 +2065,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     if translator.saw_content and first_token_ms is None:
                         first_token_ms = int((time.time() - started) * 1000)
 
-                if error_text:
+                if error_text or events.done:
                     break
 
             if error_text:
@@ -2085,7 +2081,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         'model': model,
                         'output': translator.items,
                         'error': {'code': stream_error['code'] if stream_error else 'upstream_error',
-                                  'message': error_text, **gateway._rate_fields(stream_error)},
+                                  'message': error_text, **gateway._stream_error_fields(stream_error)},
                     },
                 })
                 client_stream.feed(failed_event.decode('utf-8', 'ignore'))

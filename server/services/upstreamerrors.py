@@ -63,6 +63,10 @@ def pool_error(status: int, data: object) -> dict | None:
     return None
 
 
+def pool_wait_allowed(error: dict) -> bool:
+    return error['code'] == 'refresh_busy' or error.get('reason') in ('cooling', 'model_cooling', 'busy')
+
+
 def _token_signal(text: str, explicit: bool = False) -> str:
     if not explicit and not re.search(
         r'\b(?:(?:access|refresh|invalid|bearer)[ _-]?token|credentials?|'
@@ -269,6 +273,30 @@ _MODEL_BUSY = re.compile(
     r'^(?:model busy|this model is currently saturated|模型繁忙)(?:$|[.,;:!。，；：！])', re.I)
 
 
+def _codes(node: dict) -> set[str]:
+    return {str(node[k]).strip() for k in ('code', 'errCode', 'error_code') if k in node}
+
+
+def chat_code(node: dict, fallback=None):
+    """保留显式 code，仅在两个别名无歧义时才兼容 errCode / error_code。"""
+    if 'code' in node:
+        return node['code']
+    if 'errCode' in node and 'error_code' in node and len(_codes(node)) != 1:
+        return fallback
+    code = node.get('errCode', node.get('error_code'))
+    return code if type(code) in (str, int) else fallback
+
+
+def chat_failure(event: dict) -> bool:
+    """只信任失败信封本身。正常回答、显式成功或嵌在 data 里的示例不参与判断。"""
+    if event.get('choices') or event.get('success') is True:
+        return False
+    if event.get('error'):
+        return True
+    code = chat_code(event)
+    return type(code) in (int, str) and str(code).strip().lower() not in ('', '0', '200', 'ok', 'success')
+
+
 def _rate_node(data: object) -> dict | None:
     """只展开一层旧网关的 error.message。不扫描请求回显、模型回答或任意字符串。"""
     if isinstance(data, str):
@@ -276,21 +304,17 @@ def _rate_node(data: object) -> dict | None:
             data = json.loads(data)
         except (ValueError, RecursionError):
             return None
-    if not isinstance(data, dict) or data.get('choices'):
+    if not isinstance(data, dict) or data.get('choices') or data.get('success') is True:
         return None
     source = data['error'] if isinstance(data.get('error'), dict) else data
-
-    def codes(node: dict) -> set[str]:
-        return {str(node[k]).strip() for k in ('code', 'errCode', 'error_code') if k in node}
-
-    if source is not data and codes(data) - {'', '0', '200', '400', '429', '14003'}:
+    if source is not data and _codes(data) - {'', '0', '200', '400', '429', '14003'}:
         return None
     for more in (data.get('data'), data.get('extError'), source.get('data')):
-        if isinstance(more, dict) and codes(more) - {'', '0', '200', '14003'}:
+        if isinstance(more, dict) and _codes(more) - {'', '0', '200', '14003'}:
             return None
     if any(node.get('reason') not in (None, '', 'model_busy') for node in (data, source)):
         return None
-    keys = codes(source)
+    keys = _codes(source)
     if keys == {'rate_limit_exceeded'} and source.get('reason') == 'model_busy':
         return source
     message = source.get('message')
@@ -300,11 +324,11 @@ def _rate_node(data: object) -> dict | None:
             nested = json.loads(message)
         except (ValueError, RecursionError):
             return None
-        if (not isinstance(nested, dict) or nested.get('choices')
+        if (not isinstance(nested, dict) or nested.get('choices') or nested.get('success') is True
                 or nested.get('reason') not in (None, '', 'model_busy')):
             return None
         source = nested
-        keys = codes(source)
+        keys = _codes(source)
     return source if keys == {'14003'} else None
 
 
@@ -341,6 +365,73 @@ def provider_rate_error(reason: str, wait: int | None) -> dict:
     return error
 
 
+def rate_error(status: int, data: dict, headers) -> dict | None:
+    """握手和流式终态共用。只读取明确的限流信封，不查看正常输出或诊断元数据。"""
+    if (not (200 <= status < 300 or status in (400, 429))
+            or data.get('choices') or data.get('success') is True):
+        return None
+    if rate := provider_rate(data):
+        raw = json.dumps(data)
+        if not auth_signal(status, raw):
+            return provider_rate_error(rate, retry_seconds(headers, raw))
+        return None
+    source = data['error'] if isinstance(data.get('error'), dict) else data
+    codes = _codes(source)
+    code = next(iter(codes)) if len(codes) == 1 else ''
+    if code not in ('429', '6004', '6020', 'rate_limit_exceeded', 'upstream_queue'):
+        return None
+    if status == 400 and code in ('6020', 'upstream_queue'):
+        return None
+    if source is not data and _codes(data) - {'', '0', '200', '400', '429', code}:
+        return None
+    if (any(node.get('reason') not in (None, '', 'cooling', 'model_cooling') for node in (data, source))
+            or auth_signal(status, json.dumps(data))):
+        return None
+    # 旧网关把业务错误放在 error.message，独立分组则返回固定的 6004 摘要。
+    inner = {}
+    message = source.get('message')
+    if source is not data and code in ('429', 'rate_limit_exceeded'):
+        if message == '6004: model rate limit':
+            code = '6004'
+        elif isinstance(message, str) and message.lstrip().startswith('{'):
+            try:
+                nested = json.loads(message)
+            except (ValueError, RecursionError):
+                nested = None
+            if isinstance(nested, dict) and not nested.get('choices') and not nested.get('success'):
+                keys = _codes(nested)
+                if len(keys) == 1 and keys <= {'429', '6004', '6020'}:
+                    code, inner = next(iter(keys)), nested
+    wait = retry_seconds(headers)
+    if not wait:
+        # 网关将可信 HTTP 等待写回流中错误，其优先级高于更早的业务策略。
+        direct = _positive(source.get('retry_after'))
+        if 0 < direct <= _DAY:
+            wait = direct
+    if not wait:
+        wait = _structured_wait(data, source, inner)
+        if not wait and code == '6004':
+            text = (inner or source).get('msg') or (inner or source).get('message')
+            if isinstance(text, str) and not text.lstrip().startswith(('{', '[', '"')):
+                wait = clock_wait(text)
+    if code == '6004':
+        detail = '6004: 当前模型已达到请求频率限制'
+    elif code in ('6020', 'upstream_queue'):
+        detail = '6020: 上游请求排队中'
+    elif source.get('reason') == 'model_cooling':
+        detail = '当前模型正在冷却'
+    else:
+        detail = '429: 上游请求过于频繁'
+    detail += f'，请 {wait} 秒后再试。' if wait else '，请稍后再试。'
+    name = 'upstream_queue' if code == 'upstream_queue' else 'rate_limit_exceeded'
+    error = {'type': 'rate_limit_error', 'code': name, 'message': detail}
+    if source.get('reason') in ('cooling', 'model_cooling'):
+        error['reason'] = source['reason']
+    if wait:
+        error['retry_after'] = wait
+    return error
+
+
 _RESET_CLOCK = re.compile(
     r'(?:将在|reset(?:s)?\s+at)\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})'
     r'(?:\s*(UTC|GMT|Z)(?:\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?)?', re.I)
@@ -349,6 +440,12 @@ _RESET_CLOCK = re.compile(
 def _positive(value: object) -> int:
     text = str(value).strip()
     return int(text) if re.fullmatch(r'[0-9]{1,15}', text) else 0
+
+
+def _structured_wait(*nodes: object) -> int | None:
+    waits = (_positive(obj.get('retry_after')) for node in nodes if isinstance(node, dict)
+             for obj in (node, node.get('retry_policy')) if isinstance(obj, dict))
+    return max((wait for wait in waits if 0 < wait <= _DAY), default=None)
 
 
 def clock_wait(text: str | None, now: float | None = None) -> int | None:
@@ -405,11 +502,11 @@ def retry_seconds(headers, text: str = '', *, now: float | None = None) -> int |
         if (source := _rate_node(data)) is not None:
             # #617 旧网关把整个业务错误序列化到 error.message。只取其等待字段，
             # 不从元数据或任意文本里的时钟猜测模型恢复时间。
-            nodes = (data, data.get('error'), source)
-            waits = (_positive(obj.get('retry_after')) for node in nodes if isinstance(node, dict)
-                     for obj in (node, node.get('retry_policy')) if isinstance(obj, dict))
-            return max((wait for wait in waits if 0 < wait <= _DAY), default=None)
-        sources = [data, data.get('retry_policy'), data.get('data'), data.get('error')]
+            return _structured_wait(data, data.get('error'), source)
+        error = data.get('error')
+        sources = [data, data.get('retry_policy'), data.get('data'), error]
+        if isinstance(error, dict):
+            sources.append(error.get('retry_policy'))
         for obj in sources:
             if isinstance(obj, dict):
                 wait = _positive(obj.get('retry_after'))

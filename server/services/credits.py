@@ -128,7 +128,7 @@ def restricted_message(message: str) -> bool:
 
 def _clear_restriction(key: tuple[str, str]) -> None:
     if _restrictions.pop(key, None) is not None:
-        accountcache.clear()
+        accountcache.invalidate_billing()
 
 
 # 余额快照持久化在 settings 表，重启后仍能继续比对
@@ -684,7 +684,7 @@ def _save_session_dead(marks: dict) -> None:
     except Exception:  # noqa: BLE001
         pass
     try:
-        accountcache.clear()
+        accountcache.invalidate_billing()
     except Exception:  # noqa: BLE001
         pass
 
@@ -1001,7 +1001,7 @@ async def _query_credits(
                         if not 0 <= now - record.at <= TTL_SECONDS:
                             _restrictions.pop(old, None)
                     _restrictions[key] = _Restriction(now, _credit_identity(auth), auth.get('_credit_file') or '', session)
-                    accountcache.clear()
+                    accountcache.invalidate_billing()
                 elif _is_upstream_401(message) and not _locally_expired(auth):
                     note_session_failure(uid, directory, session=session)
                 invalidate(uid, auth_dir=directory)

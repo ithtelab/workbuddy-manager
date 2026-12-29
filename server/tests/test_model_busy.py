@@ -300,7 +300,7 @@ class LocalModelBusyTest(SingleGroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.chat()).status_code, 200)
         self.assertEqual(self.calls, ['aaa-long-uid', 'aaa-long-uid'])
 
-    async def test_aggregated_partial_output_preserves_only_explicit_model_busy(self):
+    async def test_aggregated_partial_output_scopes_only_explicit_busy_to_model(self):
         upstreamsvc.update_upstream(self.group['id'], {'local_single_account': False})
         self.client = grouppool.GroupPoolClient(upstreamsvc.get_upstream(self.group['id']))
         for event, wait in (
@@ -321,8 +321,9 @@ class LocalModelBusyTest(SingleGroupFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('private-', result.text)
                 error = result.json()['error']
                 if wait is None:
-                    self.assertEqual((result.status_code, error['code']), (502, 'upstream_stream_error'))
-                    self.assertNotIn('retry-after', result.headers)
+                    self.assertEqual((result.status_code, error['code']), (429, 'rate_limit_exceeded'))
+                    self.assertNotIn('reason', error)
+                    self.assertIn(int(result.headers['retry-after']), (14, 15))
                     self.assertFalse(grouppool._model_busy_until)
                     continue
                 self.assertEqual(result.status_code, 429)

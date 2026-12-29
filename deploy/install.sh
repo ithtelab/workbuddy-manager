@@ -31,6 +31,8 @@ set -euo pipefail
 APP_DIR="${APP_DIR:-/opt/workbuddy-manager}"
 UPSTREAM_DIR="${UPSTREAM_DIR:-/opt/workbuddy2api}"
 UPSTREAM_SRC="${UPSTREAM_SRC:-}"
+REQUESTED_UPSTREAM_PORT="${UPSTREAM_PORT:-}"
+REQUESTED_MANAGER_PORT="${MANAGER_PORT:-}"
 UPSTREAM_PORT="${UPSTREAM_PORT:-7863}"
 MANAGER_PORT="${MANAGER_PORT:-7864}"
 PY="${PY:-/usr/bin/python3}"
@@ -57,8 +59,11 @@ warn()  { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 die()   { printf '\033[1;31m[✗]\033[0m %s\n' "$*" >&2; exit 1; }
 step()  { printf '\n\033[1;36m══ %s\033[0m\n' "$*"; }
 
+valid_port() {
+  [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]
+}
 for port in "$UPSTREAM_PORT" "$MANAGER_PORT"; do
-  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || die "端口必须是 1 到 65535 的整数"
+  valid_port "$port" || die "端口必须是 1 到 65535 的整数"
 done
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -94,6 +99,42 @@ PYVER="$("$PY" -c 'import sys;print("%d.%d"%sys.version_info[:2])')"
 "$PY" -c 'import sys;sys.exit(0 if sys.version_info>=(3,9) else 1)' \
   || die "Python 版本过低（需 ≥3.9，当前 ${PYVER}）"
 ok "Python ${PYVER}"
+
+# 重跑安装或启用桌面切换时，保留本安装目录由脚本生成的端口。
+# 只比对固定字段，绝不执行单元或 .env 的内容。重复值、非标准命令和反代地址不推断。
+reuse_service_ports() {
+  local unit=/etc/systemd/system/workbuddy-web.service
+  local manager command args base previous published
+  [ -d "$APP_DIR" ] && [ -f "$unit" ] && [ ! -L "$unit" ] || return 0
+  [ "$(sed -n '/^WorkingDirectory=/p' "$unit")" = "WorkingDirectory=$APP_DIR" ] || return 0
+  [ "$(sed -n '/^EnvironmentFile=/p' "$unit")" = "EnvironmentFile=-$APP_DIR/.env" ] || return 0
+  manager="$(sed -n '/^Environment=WB_MANAGER_PORT=/p' "$unit")"
+  manager="${manager#Environment=WB_MANAGER_PORT=}"
+  valid_port "$manager" || return 0
+  command="$(sed -n '/^ExecStart=/p' "$unit")"
+  args="-m uvicorn server.main:app --host 127.0.0.1 --port $manager"
+  [[ "$command" = "ExecStart=/usr/bin/python3 $args" ||
+     "$command" = "ExecStart=$APP_DIR/venv/bin/python $args" ]] || return 0
+  if [ -z "$REQUESTED_MANAGER_PORT" ]; then
+    MANAGER_PORT="$manager"
+    info "沿用已有管理端端口 ${MANAGER_PORT}"
+  fi
+  [ "$(sed -n '/^Environment=WB_UPSTREAM_CONFIG=/p' "$unit")" = "Environment=WB_UPSTREAM_CONFIG=$UPSTREAM_DIR/config.json" ] || return 0
+  base="$(sed -n '/^Environment=WB2API_BASE=/p' "$unit")"
+  previous="${base#Environment=WB2API_BASE=http://127.0.0.1:}"
+  valid_port "$previous" || return 0
+  # v2.19.0 的单元只有回环地址。新单元的两个端口必须一致。
+  published="$(sed -n '/^Environment=WB_UPSTREAM_PORT=/p' "$unit")"
+  [[ -z "$published" || "$published" = "Environment=WB_UPSTREAM_PORT=$previous" ]] || return 0
+  if [ -z "$REQUESTED_UPSTREAM_PORT" ]; then
+    UPSTREAM_PORT="$previous"
+    info "沿用已有上游端口 ${UPSTREAM_PORT}"
+  elif [ "$UPSTREAM_PORT" != "$previous" ] && [ -f "$UPSTREAM_DIR/config.json" ]; then
+    warn "面板将改连上游端口 ${UPSTREAM_PORT}，本次不会重建已有上游。若网关仍发布在 ${previous}，面板将无法连接。"
+    warn "请在 Compose 或 1Panel 中核对宿主端口映射并按原部署方式更新网关，或使用 UPSTREAM_PORT=${previous} 重装管理端。"
+  fi
+}
+reuse_service_ports
 
 # 安装包摘要提示（不判断、不阻断）────────────────────────────
 # 本脚本运行时包**已经在磁盘上**了，所以它拦不住「装了一个别处来的包」——
@@ -135,17 +176,16 @@ check_port "$MANAGER_PORT" "管理端"
 # ── 1. 安装上游 workbuddy2api ─────────────────────────────
 step "1/4 上游 workbuddy2api"
 
+HEALTH_STATUS=""
 if [ "$SKIP_UPSTREAM" -eq 1 ]; then
   info "按参数要求跳过（--skip-upstream）"
 elif [ "$HAVE_DOCKER" -eq 0 ]; then
   warn "无 Docker，跳过上游安装。请自行部署 workbuddy2api 于 :${UPSTREAM_PORT}"
 elif [ -f "${UPSTREAM_DIR}/config.json" ]; then
   ok "已存在上游部署（${UPSTREAM_DIR}），保留现有配置与账号"
-  if [ -d "${UPSTREAM_DIR}/.git" ]; then
-    info "如需升级上游：cd ${UPSTREAM_DIR} && git pull && ${COMPOSE} up -d --build"
-  fi
-  # 确保容器在运行
-  ( cd "$UPSTREAM_DIR" && $COMPOSE up -d ) >/dev/null 2>&1 || \
+  info "本次只启动已有上游。如需同步随包上游，请在面板「系统更新」中执行「全部更新」。"
+  # 确保容器在运行，重装管理端时不重建已有上游。
+  ( cd "$UPSTREAM_DIR" && $COMPOSE up -d --no-recreate ) >/dev/null 2>&1 || \
     warn "上游容器启动失败，请检查：cd ${UPSTREAM_DIR} && ${COMPOSE} logs"
 else
   info "未检测到上游部署，开始安装到 ${UPSTREAM_DIR}"
@@ -155,10 +195,17 @@ else
   #   2) 发布包内自带的 upstream/（唯一官方来源）
   #   3) 目标目录里已有完整的上游源码（老部署复用）
   # 不再从外部 git 仓库克隆：上游已由本项目维护，随管理端 Release 分发。
+  FRESH_BUNDLE=0
   if [ -z "$UPSTREAM_SRC" ]; then
-    BUNDLED="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/upstream"
+    BUNDLED="$SRC_DIR/upstream"
     if [ -f "${BUNDLED}/docker-compose.yml" ]; then
       UPSTREAM_SRC="$BUNDLED"
+      if [ -f "$BUNDLED/.upstream-id" ] && [ ! -L "$BUNDLED/.upstream-id" ] &&
+         [ ! -e "$UPSTREAM_DIR/docker-compose.yml" ] && [ ! -e "$UPSTREAM_DIR/.upstream-id" ] &&
+         [ ! -L "$UPSTREAM_DIR/.upstream-id" ] && [ ! -e "$UPSTREAM_DIR/.wb-rebuild-required" ] &&
+         [ ! -L "$UPSTREAM_DIR/.wb-rebuild-required" ]; then
+        FRESH_BUNDLE=1
+      fi
       info "使用发布包内自带的上游源码：${BUNDLED}"
     elif [ -f "${UPSTREAM_DIR}/docker-compose.yml" ]; then
       info "沿用 ${UPSTREAM_DIR} 里已有的上游源码"
@@ -207,6 +254,11 @@ else
 
   cd "$UPSTREAM_DIR"
 
+  # 全新安装随包网关时，复制源码不等于构建成功。失败后仍可在面板重试。
+  if [ "$FRESH_BUNDLE" -eq 1 ]; then
+    mv .upstream-id .wb-rebuild-required
+  fi
+
   # UPSTREAM_PORT 只改宿主端口。容器内的 listen 与健康检查仍用 7863。
   # 与升级共用同一套规则，避免重新同步时恢复默认端口或误改其他服务。
   if [ -f "${UPSTREAM_DIR}/docker-compose.yml" ]; then
@@ -248,14 +300,21 @@ PYEOF
   $COMPOSE up -d --build
 
   info "等待上游就绪…"
-  for i in $(seq 1 60); do
-    if curl -sf -m 3 "http://127.0.0.1:${UPSTREAM_PORT}/healthz" >/dev/null 2>&1; then
-      ok "上游已就绪（http://127.0.0.1:${UPSTREAM_PORT}）"
-      break
-    fi
-    [ "$i" -eq 60 ] && warn "等待超时，请查看：cd ${UPSTREAM_DIR} && ${COMPOSE} logs"
-    sleep 2
-  done
+  # 新安装尚未添加账号，网关会返回带身份和计数的 503。与升级共用校验，
+  # 既不白等空池，也不把反代登录页或普通 503 当成网关启动成功。
+  HEALTH_STATUS="$("$PY" -I -B - "$SRC_DIR/deploy/update.py" "http://127.0.0.1:${UPSTREAM_PORT}/healthz" <<'PYEOF'
+import runpy, sys
+print(runpy.run_path(sys.argv[1])['wait_health'](sys.argv[2], 60))
+PYEOF
+)"
+  case "$HEALTH_STATUS" in
+    200) ok "上游已就绪（http://127.0.0.1:${UPSTREAM_PORT}）" ;;
+    503) warn "上游已启动，账号池暂时无法接单。请在面板添加账号或检查账号状态。" ;;
+    *) warn "未能确认上游启动，请查看：cd ${UPSTREAM_DIR} && ${COMPOSE} logs" ;;
+  esac
+  if [ "$FRESH_BUNDLE" -eq 1 ] && [[ "$HEALTH_STATUS" = 200 || "$HEALTH_STATUS" = 503 ]]; then
+    mv .wb-rebuild-required .upstream-id
+  fi
 fi
 
 # ── 2. 安装管理端 ─────────────────────────────────────────
@@ -279,7 +338,14 @@ else
   ok "已创建服务账号 workbuddy（uid 10001）"
 fi
 
-if [ "${SRC_DIR}" != "${APP_DIR}" ]; then
+if [ ! "${SRC_DIR}" -ef "${APP_DIR}" ]; then
+  # 外部发布包重装时，不能用旧前端来掩盖发布包不完整。
+  if [ -f "${SRC_DIR}/.version" ] && [ ! -f "${SRC_DIR}/web/out/index.html" ] && [ ! -f "${SRC_DIR}/web/package.json" ]; then
+    die "发布包缺少 web/out/index.html，请检查发布包是否完整"
+  fi
+  for target in "${APP_DIR}/web" "${APP_DIR}/web/out" "${APP_DIR}/.version"; do
+    [ ! -L "$target" ] || die "重装目标是符号链接，请核对路径：${target}"
+  done
   info "同步代码到 ${APP_DIR}"
   cp -r "${SRC_DIR}/server" "${APP_DIR}/"
   cp -r "${SRC_DIR}/deploy" "${APP_DIR}/"
@@ -292,16 +358,25 @@ fi
 
 # 静态前端：优先用发布包内的 web/out；否则尝试本地构建
 mkdir -p "${APP_DIR}/web"
-if [ -f "${APP_DIR}/web/out/index.html" ]; then
+if [ "${SRC_DIR}" -ef "${APP_DIR}" ] && [ -f "${APP_DIR}/web/out/index.html" ]; then
   ok "已包含构建好的前端（web/out）"
-elif [ -d "${SRC_DIR}/web/out" ]; then
-  cp -r "${SRC_DIR}/web/out" "${APP_DIR}/web/"
-  ok "已复制前端产物"
+elif [ -f "${SRC_DIR}/web/out/index.html" ]; then
+  # 与一键更新一样，先完整复制再替换。使用独立的暂存目录，避免触碰已有备份。
+  "$PY" -I -B - "$SRC_DIR/deploy/update.py" "$SRC_DIR/web/out" "$APP_DIR/web/out" <<'PYEOF'
+import runpy, sys, tempfile
+from pathlib import Path
+target = Path(sys.argv[3])
+with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+    runpy.run_path(sys.argv[1])['swap_dir'](Path(sys.argv[2]), target, work_dir=Path(staging))
+PYEOF
+  ok "已同步发布包前端"
 elif [ -f "${SRC_DIR}/web/package.json" ]; then
   warn "未找到前端产物，尝试本地构建"
   if command -v npm >/dev/null 2>&1; then
     ( cd "${SRC_DIR}/web" && npm ci && npm run build:export )
-    cp -r "${SRC_DIR}/web/out" "${APP_DIR}/web/"
+    if [ ! "${SRC_DIR}" -ef "${APP_DIR}" ]; then
+      cp -r "${SRC_DIR}/web/out" "${APP_DIR}/web/"
+    fi
     ok "前端构建完成"
   else
     die "需要 Node.js 构建前端；或下载 Release 包（内含已构建的 web/out）"
@@ -311,10 +386,11 @@ else
 fi
 
 # 写入版本标记（供界面显示当前版本）
+if [ ! "${SRC_DIR}" -ef "${APP_DIR}" ] && [ -f "${SRC_DIR}/.version" ]; then
+  cp "${SRC_DIR}/.version" "${APP_DIR}/.version"
+fi
 if [ -f "${APP_DIR}/.version" ]; then
   ok "版本标记：$(cat "${APP_DIR}/.version")"
-elif [ -f "${SRC_DIR}/.version" ]; then
-  cp "${SRC_DIR}/.version" "${APP_DIR}/.version"
 fi
 
 info "安装 Python 依赖"
@@ -473,7 +549,10 @@ POLKIT
 fi
 
 systemctl daemon-reload
-systemctl enable --now workbuddy-web >/dev/null 2>&1
+systemctl enable workbuddy-web >/dev/null 2>&1
+# enable --now 不会让已经运行的管理端重新加载新代码和端口。
+info "启动或重启管理端 workbuddy-web"
+systemctl restart workbuddy-web
 
 # 等初始密码那几行真正出现在日志里，而不是死等固定秒数。
 #
@@ -505,16 +584,48 @@ systemctl is-active --quiet workbuddy-web && ok "服务已启动" || {
 # ── 3. 验证 ───────────────────────────────────────────────
 step "3/4 验证"
 
-if curl -sf -m 5 "http://127.0.0.1:${MANAGER_PORT}/api/healthz" >/dev/null 2>&1; then
-  ok "管理端 http://127.0.0.1:${MANAGER_PORT} 可访问"
-else
-  warn "管理端未响应，请查看：journalctl -u workbuddy-web -n 50"
-fi
+# 管理端 /healthz 即使连不上网关也会返回 200。每个端点只查一次，
+# 只信本机管理端的明确布尔值，不跟随跳转，也不把响应正文写到终端。
+panel_probe() {
+  curl -q --noproxy '*' -s -m 5 --max-filesize 4096 -w '\n%{http_code}' \
+    "http://127.0.0.1:${MANAGER_PORT}$1" | "$PY" -I -B -c '
+import json, sys
 
-if curl -sf -m 5 "http://127.0.0.1:${MANAGER_PORT}/healthz" >/dev/null 2>&1; then
-  ok "已连通上游（$(curl -s -m 5 http://127.0.0.1:${MANAGER_PORT}/healthz)）"
+def unique(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+body, _, status = sys.stdin.buffer.read(4101).rpartition(b"\n")
+if status != b"200" or len(body) > 4096:
+    sys.exit(1)
+try:
+    data = json.loads(body.decode("utf-8"), object_pairs_hook=unique)
+except (ValueError, RecursionError):
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("service") != "workbuddy-manager":
+    sys.exit(1)
+flag = data.get(sys.argv[1])
+if type(flag) is not bool:
+    sys.exit(1)
+print("ready" if flag else "unavailable")
+' "$2"
+}
+
+if MANAGER_STATUS="$(panel_probe /api/healthz ok)" && [ "$MANAGER_STATUS" = ready ]; then
+  ok "管理端 http://127.0.0.1:${MANAGER_PORT} 可访问"
+  if ! GATEWAY_STATUS="$(panel_probe /healthz upstream_ok)"; then
+    warn "未能核实管理端返回的网关状态，请检查管理端日志和网关地址"
+  elif [ "$GATEWAY_STATUS" = ready ]; then
+    ok "管理端已连通上游，网关健康检查通过"
+  elif [ "$HEALTH_STATUS" = 503 ]; then
+    warn "网关启动时已响应，当前仍未就绪。请先检查账号池和网关状态"
+  else
+    warn "管理端报告上游暂不可用，请检查网关连接和账号池状态"
+  fi
 else
-  warn "管理端暂时读不到上游状态；确认上游容器在运行后刷新页面即可"
+  warn "未能确认管理端已就绪，请查看：journalctl -u workbuddy-web -n 50"
 fi
 
 # ── 4. 完成 ───────────────────────────────────────────────

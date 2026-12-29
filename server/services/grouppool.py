@@ -43,7 +43,7 @@ import anyio
 import httpx
 
 from .. import config, db, upstreamsvc
-from . import credits as creditsvc, grouppin, realm as realmsvc, renew, spendguard, tencent, upstreamerrors, wb2api
+from . import credits as creditsvc, grouppin, realm as realmsvc, renew, spendguard, streamdecode, tencent, upstreamerrors, wb2api
 from .creditreserve import conflicted_uids, load_account_json, validate_credit_reserve
 from .filelock import file_lock
 
@@ -1504,6 +1504,16 @@ def _first_event_failure(
     """首个 SSE 错误事件必须按其结构化业务字段定性，不能把后续正常内容当成错误描述。"""
     if raw.lstrip().startswith('data:'):
         raw = raw.lstrip()[5:].splitlines()[0].strip()
+    if 'no_healthy_account' in raw:
+        try:
+            pool = upstreamerrors.pool_error(503, json.loads(raw))
+        except (ValueError, RecursionError):
+            pool = None
+        if pool and pool['code'] == 'no_healthy_account':
+            # 池状态不是当前凭证被撤销的证据，不能改写账号登录状态。
+            wait = upstreamerrors.retry_seconds(headers, raw if upstreamerrors.pool_wait_allowed(pool) else '')
+            return {'kind': 'no_retry', 'reason': 'pool_error', 'response': _unavailable(
+                pool['reason'], label, time.time() + wait if wait else None)}
     if upstreamerrors.provider_rate(raw):
         return _failure_outcome(gkey, uid, bare_model, 200, code, message, raw, path, label,
                                 headers=headers, attempt=attempt)
@@ -1958,9 +1968,15 @@ class GroupPoolClient:
                     outcome = _first_event_failure(
                         gkey, uid, bare_model, s_code, str(stream_err.get('message') or ''),
                         s_raw, path, label, headers=resp.headers, attempt=attempt)
-                    if not stream_err.get('partial') or outcome.get('reason') == 'model_busy':
+                    if not stream_err.get('partial'):
                         return outcome
-                    # 部分输出后禁止任何重放。明确的模型繁忙已是 no_retry，保留其等待信息。
+                    # 已明确拒绝的请求绝不重放。保留结构化的频控、认证或池状态，
+                    # 其它中断仍按 502 处理，不能把生成的部分回答当成一次成功。
+                    if outcome['kind'] == 'no_retry':
+                        failure = outcome['response']
+                        if (failure.status_code == 429 or outcome.get('reason') == 'pool_error'
+                                or failure.json()['error']['code'] in upstreamerrors.GATEWAY_MESSAGES):
+                            return outcome
                     return {
                         'kind': 'no_retry',
                         'response': _oai_err_response(
@@ -2017,6 +2033,11 @@ class GroupPoolClient:
             except anyio.get_cancelled_exc_class():
                 await _close_group_stream(resp, client)
                 raise
+            except _IncompleteFirstEvent:
+                await _close_group_stream(resp, client)
+                return {'kind': 'no_retry', 'response': _oai_err_response(
+                    '上游首个数据事件未完整接收，未重放请求。', 502, err_type='upstream_error',
+                    code='upstream_stream_error', account_label=label)}
             except StopAsyncIteration:
                 await _close_group_stream(resp, client)
                 return _failure_outcome(gkey, uid, bare_model, 502, 'empty_stream', '',
@@ -2056,11 +2077,15 @@ class GroupPoolClient:
                 # （自造帧会引入重编码/兼容风险，客户端应按 EOF 收尾）。
                 observer = _StreamErrorObserver()
 
-                def observe(chunk: bytes) -> None:
-                    if out_resp.wb_stream_error:
+                def observe(chunk: bytes, *, eof: bool = False) -> None:
+                    if out_resp.wb_stream_error or observer.events.done:
                         return
                     event = observer.feed(chunk)
                     if event is None:
+                        # Messages / Responses 在 [DONE] 所在块就停止读取，须在交付前
+                        # 登记一次。没有结束帧时只有自然 EOF 才算成功，取消不算。
+                        if observer.events.done or eof:
+                            _note_success(gkey, uid, attempt)
                         return
                     code, msg, raw = event
                     result = _first_event_failure(gkey, uid, bare_model, code, msg, raw, path, label,
@@ -2078,17 +2103,18 @@ class GroupPoolClient:
                     async for chunk in byte_iter:
                         observe(chunk)
                         yield chunk
-                    observe(b'\n')
-                    if not out_resp.wb_stream_error:
-                        _note_success(gkey, uid, attempt)
+                    observe(b'\n', eof=True)
                 finally:
                     await _close_resources()
 
+            # 已开流的拒绝无法补写 HTTP 头。仅将校验过的等待交给协议翻译层。
+            wait = upstreamerrors.retry_seconds(resp.headers)
             out_resp = _GroupResponse(
                 200,
                 headers={
                     'content-type': resp.headers.get('content-type', 'text/event-stream'),
                     GROUP_ACCOUNT_HEADER: label,
+                    **({'retry-after': str(wait)} if wait else {}),
                 },
                 byte_stream=_stream_bytes(),
                 closer=_close_resources,
@@ -2401,26 +2427,71 @@ async def _close_group_stream(resp: httpx.Response | None, client: httpx.AsyncCl
         logger.warning('分组流式连接关闭失败（%s）', type(exc).__name__)
 
 
-async def _read_initial_data(chunks: AsyncIterator[bytes]) -> bytes:
-    """首行 data: 或 JSON 业务拒绝被传输层拆开时补读，不能把半个 JSON 当作成功开流。
+class _IncompleteFirstEvent(Exception):
+    """首个 SSE 对象已开始但中途断流，不能重发可能已产生用量的请求。"""
 
-    完整行和保活帧立即转交网关。最多预读到首行结束或 64 KiB，已读字节完整
+
+_LINE_END = re.compile(rb'[\r\n]')
+
+
+async def _read_initial_data(chunks: AsyncIterator[bytes]) -> bytes:
+    """仅在首个 data 对象尚未闭合时跨行补读，不能把半个错误当作成功开流。
+
+    完整单行和保活帧立即转交网关。最多预读到对象结束或 64 KiB，已读字节完整
     保留，即使最后一块还包含下一个事件也绝不截断。
     """
     first = await anext(chunks)
     limit = 64 * 1024
-    if b'\n' in first or b'\r' in first or len(first) >= limit:
+    if len(first) >= limit:
         return first
     prefix = first.lstrip()
     if not prefix or not (prefix.startswith((b'data:', b'{')) or b'data:'.startswith(prefix)):
         return first
     buf = bytearray(first)
-    # 零星发送的残缺首行会不断重置 HTTP 的 read timeout，仍需总时长上限。
-    with anyio.fail_after(_MAX_REQUEST_SECONDS):
-        async for chunk in chunks:
-            buf.extend(chunk)
-            if b'\n' in chunk or b'\r' in chunk or len(buf) >= limit:
-                break
+    events = streamdecode.SSEEvents(limit)
+    offset = 0
+
+    def complete(line: bytearray) -> bool:
+        if line.lstrip().startswith(b':'):
+            return True
+        pending = bool(events.parts)
+        parsed = events.line(line.decode('utf-8', errors='replace'))
+        if pending and not parsed and not events.parts:
+            # 遇到空行、[DONE] 或无效结尾时不能把未闭合的多行对象算成成功。
+            raise _IncompleteFirstEvent
+        return not events.parts
+
+    def ready(start: int) -> bool:
+        nonlocal offset
+        # 只扫描本次新增的字节。跨块的 CRLF 只算一个换行。
+        for match in _LINE_END.finditer(buf, start):
+            end = match.start()
+            line = buf[offset:end]
+            offset = end + 1
+            if end and buf[end - 1:end + 1] == b'\r\n':
+                continue
+            if complete(line):
+                return True
+        return False
+
+    if ready(0):
+        return first
+    # 零星发送的残缺事件会不断重置 HTTP 的 read timeout，仍需总时长上限。
+    try:
+        with anyio.fail_after(_MAX_REQUEST_SECONDS):
+            async for chunk in chunks:
+                start = len(buf)
+                buf.extend(chunk)
+                if len(buf) >= limit or ready(start):
+                    return bytes(buf)
+    except (httpx.HTTPError, OSError) as exc:
+        if events.parts:
+            raise _IncompleteFirstEvent from exc
+        raise
+    if offset < len(buf):
+        complete(buf[offset:])
+    if events.parts:
+        raise _IncompleteFirstEvent
     return bytes(buf)
 
 
@@ -2429,53 +2500,54 @@ class _StreamErrorObserver:
     def __init__(self) -> None:
         self.pending = bytearray()
         self.skip = False
+        self.events = streamdecode.SSEEvents(65536)
 
     def feed(self, chunk: bytes) -> tuple[object, str, str] | None:
-        for line in chunk.splitlines(keepends=True):
-            if len(self.pending) + len(line) > 65536:
+        offset = 0
+        while offset < len(chunk):
+            end = chunk.find(b'\n', offset)
+            stop = len(chunk) if end < 0 else end
+            if len(self.pending) + stop - offset > self.events.limit:
                 self.skip = True
             if not self.skip:
-                self.pending.extend(line)
-            if not line.endswith((b'\r', b'\n')):
-                continue
-            if not self.skip and any(k in self.pending for k in (b'"code"', b'"error"', b'"errCode"', b'"error_code"')):
-                text = self.pending.decode('utf-8', errors='replace')
-                error = _detect_first_chunk_error(text)
-                if error:
+                self.pending.extend(chunk[offset:stop])
+            if end < 0:
+                break
+            offset = end + 1
+            if self.skip:
+                self.events.clear()
+            elif self.events.overflow:
+                # 旁路观察的上限低于透传上限。仅跳过超长的多行事件，
+                # 从下一个事件恢复，避免漏掉之后的错误或 [DONE]。
+                if not self.pending.strip():
+                    self.events.overflow = False
+            elif parsed := self.events.line(self.pending.decode('utf-8', errors='replace')):
+                if error := _event_error(*parsed):
+                    self.pending.clear()
                     return error
             self.pending.clear()
             self.skip = False
         return None
 
 
+def _event_error(obj: dict, payload: str) -> tuple[object, str, str] | None:
+    if not upstreamerrors.chat_failure(obj):
+        return None
+    code = upstreamerrors.chat_code(obj)
+    err = obj.get('error')
+    if isinstance(err, dict):
+        return *tencent._error_fields(err, code), payload
+    return code, str(err or obj.get('msg') or obj.get('message') or ''), payload
+
+
 def _detect_first_chunk_error(text: str) -> tuple[object, str, str] | None:
     """返回首个错误事件的代码、文案和原文，排除同一块中的心跳和后续事件。"""
     # 某些业务拒绝是 HTTP 200 JSON，不带 SSE 前缀。
-    lines = ['data: ' + text] if text.lstrip().startswith('{') else text.splitlines()
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line.startswith('data:'):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == '[DONE]':
-            continue
-        try:
-            obj = json.loads(payload)
-        except (ValueError, RecursionError):
-            return None
-        if not isinstance(obj, dict):
-            return None
-        if obj.get('choices'):
-            return None
-        if obj.get('error'):
-            err = obj['error']
-            if isinstance(err, dict):
-                return *tencent._error_fields(err, obj.get('code')), payload
-            return obj.get('code'), str(err), payload
-        if obj.get('code') not in (None, 0, 200, '0', '200'):
-            return obj.get('code'), str(obj.get('msg') or obj.get('message') or ''), payload
-        if upstreamerrors.provider_rate(obj):
-            return 14003, '', payload
+    lines = ['data: ' + text] if text.lstrip().startswith('{') else text.split('\n')
+    events = streamdecode.SSEEvents()
+    for line in lines:
+        if parsed := events.line(line):
+            return _event_error(*parsed)
     return None
 
 

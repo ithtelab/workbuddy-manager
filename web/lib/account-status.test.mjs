@@ -24,12 +24,14 @@
  */
 import {
   AVAILABILITY_GROUPS,
+  accountBalance,
   accountGroups,
   accountKey,
   availabilityGroup,
   availabilityGroupLabelKey,
   availabilityOf,
   canCheckin,
+  creditMatchesAccount,
   degradedCount,
   interleave,
   isLongIdle,
@@ -39,6 +41,7 @@ import {
   rateLimitedModels,
   tagGroup,
   upstreamStatusIssue,
+  withCreditStatus,
 } from './account-status.ts';
 
 let failed = 0;
@@ -121,7 +124,25 @@ for (const stamp of [90, 110]) {
   check('两端登录时间不一致时忽略旧状态 ' + stamp,
     [availabilityOf(row), row.poolUnknown, Boolean(row.disabled), Boolean(row.disabled_reason)],
     ['unknown', true, false, false]);
+  const snapshot = acct('a.json', 'u1', {
+    refresh_succeeded_at: 100, in_pool: true, credits: 12, account_revision: 'old',
+  });
+  const outOfSync = mergePoolStatus([snapshot], {
+    connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: stamp}],
+  })[0];
+  check('文件与网关会话不一致时不展示任何旧余额 ' + stamp,
+    [accountBalance(outOfSync, {}), accountBalance(outOfSync, {u1: 95}),
+      creditMatchesAccount(outOfSync, {account_revision: 'old'}), canCheckin(outOfSync, 'single')],
+    [null, null, false, false]);
+  const recovered = mergePoolStatus([outOfSync], {
+    connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 100, healthy: true}],
+  })[0];
+  check('恢复后不残留错配标记 ' + stamp,
+    [availabilityOf(recovered), Boolean(recovered.poolSessionMismatch), accountBalance(recovered, {u1: 95})],
+    ['online', false, 95]);
 }
+check('网关暂不可达与已确认错配分开处理，独立的余额仍可查看',
+  accountBalance(mergePoolStatus([acct('a.json', 'u1')], null)[0], {u1: 17}), 17);
 check('相同登录时间可正常合并状态', mergePoolStatus(
   [acct('a.json', 'u1', {refresh_succeeded_at: 100})],
   {connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 100, healthy: true}]},
@@ -147,6 +168,44 @@ check(
   'notLoaded',
 );
 console.log('签到资格（#581）：手动单签可用，批量仍跳过停用和不参与任务的账号');
+{
+  const active = acct('active.json', 'u1', {refresh_succeeded_at: 99, account_revision: 'A'});
+  const paused = acct('other.json.disabled', 'u1', {disabled_by_panel: true,
+    refresh_succeeded_at: 82, auth_status: 'token_revoked', disabled: true});
+  const rows = mergePoolStatus([active, paused], {connected: true,
+    accounts: [{uid: 'u1', healthy: true, refresh_succeeded_at: 99, credits: 70}]});
+  check('同 UID 的在池账号不能改变停用文件的状态或继承它的登录信息',
+    rows.map(a => [a.in_pool, availabilityOf(a), Boolean(a.poolSessionMismatch), a.auth_status]),
+    [[true, 'online', false, null], [false, 'disabledByPanel', false, 'token_revoked']]);
+  for (const [fields, allowed] of [
+    [{cooling: true, cool_reason: '6004'}, true],
+    [{disabled: true, disabled_reason: '401 token revoked'}, false],
+    [{cooling: true, cool_reason: '12153 session dead'}, false],
+    [{refresh_risk: {needs_review: true}}, false],
+    [{realm_unavailable: true}, false],
+  ]) {
+    const justDisabled = mergePoolStatus([{...active, disabled_by_panel: true, credits: 70}],
+      {connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 99, ...fields}]})[0];
+    check('刚改名的文件保留明确保护，忽略普通冷却 ' + JSON.stringify(fields),
+      [justDisabled.in_pool, justDisabled.credits, Boolean(justDisabled.cooling), canCheckin(justDisabled, 'single')],
+      [false, null, false, allowed]);
+  }
+  const second = {...active, file: 'other.json', account_revision: 'B'};
+  const upstream = {connected: true, accounts: [{uid: 'u1', refresh_succeeded_at: 99}]};
+  check('目录热加载时同一条记录不能让两份活动文件同时在线',
+    mergePoolStatus([active, second], upstream).map(a => [a.invalid_reason_code, a.in_pool]),
+    [['ambiguous_identity', false], ['ambiguous_identity', false]]);
+  check('会话时间可以确认唯一来源时按文件区分',
+    mergePoolStatus([active, {...second, refresh_succeeded_at: 80}], upstream).map(availabilityOf), ['online', 'unknown']);
+  const pair = [active, acct('old.json.disabled', 'u1', {disabled_by_panel: true, account_revision: 'B'})];
+  for (const order of [pair, [...pair].reverse()]) {
+    const merged = mergePoolStatus(order, status(['u1'])).sort((a, b) => a.file.localeCompare(b.file));
+    for (const [rev, expected] of [['A', [70, null]], ['B', [null, 70]], [undefined, [null, null]]]) {
+      check('重复 UID 的实时余额按文件版本匹配 ' + rev,
+        merged.map(a => accountBalance(withCreditStatus(a, {account_revision: rev}), {u1: 70}) ?? null), expected);
+    }
+  }
+}
 for (const [label, flags, single, batch] of [
   ['正常', {}, true, true],
   ['版本关闭', {realm_unavailable: true}, false, false],
