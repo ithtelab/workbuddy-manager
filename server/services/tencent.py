@@ -1582,14 +1582,19 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                     code, _ = _credit_envelope(detail)
                     if detail.status_code != 200 or code not in (0, 200):
                         return False, None, _credit_failure(detail, code, auth), []
-                    kind, items = resourcesummary.rows(detail, uid)
+                    kind, items = resourcesummary.rows(detail, uid, detail=True)
                     if kind != 'accounts':
                         return False, None, '套餐明细无法识别', []
                     details.extend(p for p in resourcesummary.packages(items, detail=True)
                                    if p.code in body['PackageCodes'])
-                expires = [{'at': p.expiry, 'amount': float(p.remain), 'created': p.created}
-                           for p in resourcesummary.expiring(summary, details)]
-                return _personal_credit_result(float(sum(p.remain for p in summary)), expires)
+
+                def dated(*, previous: bool = False) -> list[dict]:
+                    return [{'at': p.expiry, 'amount': float(p.remain), 'created': p.created}
+                            for p in resourcesummary.expiring(summary, details, previous=previous)]
+
+                projection = auth.get('_credit_projection')
+                return _personal_credit_result(float(sum(p.remain for p in summary)), dated(),
+                                               projection, dated(previous=True) if isinstance(projection, dict) else None)
 
         # 部分上游仍在新版 URL 直接返回 Accounts。保留原有金额钳位，不把缺字段当成 0。
         accounts = resourcesummary.legacy_accounts(items)
@@ -1599,6 +1604,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
             return False, None, '无法确认积分包余额', []
         total = 0.0
         expiries: list[dict] = []
+        previous_expiries: list[dict] = []
         for item in accounts:
             # 逐个套餐钳负值**再**累加，与上游同序（其 `if r < 0 { r = 0 }` 在
             # `remain += r` 之前）。顺序不能换：先求和再钳的话，一个 -100 的坏
@@ -1606,11 +1612,14 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
             # 余额会比上游少，用户对不上账。
             remain = max(0.0, _package_remain(item))
             total += remain
-            at = _package_expiry(item) if remain > 0 else None
-            if at is not None:
-                expiries.append({'at': at, 'amount': remain, 'created': _package_created(item)})
-        expiries.sort(key=lambda e: e['at'])
-        return _personal_credit_result(total, expiries)
+            if not remain:
+                continue
+            created = _package_created(item)
+            if (at := item['_resolved_expiry']) is not None:
+                expiries.append({'at': at, 'amount': remain, 'created': created})
+            if (at := _package_expiry(item)) is not None:
+                previous_expiries.append({'at': at, 'amount': remain, 'created': created})
+        return _personal_credit_result(total, expiries, auth.get('_credit_projection'), previous_expiries)
     except Exception as exc:  # noqa: BLE001
         return False, None, f'查询异常: {_credit_exception(exc)}', []
 
@@ -1650,7 +1659,7 @@ async def _fetch_enterprise_credits(
         if remain is None:
             return True, None, '企业额度不限量', []
 
-        credits = _round_credits(float(remain))
+        credits = _credit_amount(float(remain))
 
         expiries: list[dict] = []
         if at is not None and remain > 0:
@@ -2231,18 +2240,25 @@ def _num(item: dict, key: str) -> float:
     return float(v)
 
 
-def _round_credits(v: float, *, for_sum: bool = False) -> int | float:
-    """余额和单笔金额保留两位，避免把正数舍入为零。待合计的多笔金额不提前舍入。"""
-    if float(v).is_integer():
-        return int(v)
-    return v if for_sum else round(v, 2) or v
+def _credit_amount(value: float) -> int | float:
+    """账号之间也会合计。传递账单精度，避免单笔 0.006 在汇总前变成 0.01。"""
+    return int(value) if float(value).is_integer() else value
 
 
-def _personal_credit_result(total: float, expiries: list[dict]) -> tuple[bool, int | float, str, list[dict]]:
-    # 新旧接口都只统计真正参与按日合计的批次，资源点、未标日期和空包不影响精度。
+def _personal_credit_result(total: float, expiries: list[dict], projection: dict | None = None,
+                            previous: list[dict] | None = None) -> tuple[bool, int | float, str, list[dict]]:
+    expiries.sort(key=lambda e: e['at'])
     for entry in expiries:
-        entry['amount'] = _round_credits(entry['amount'], for_sum=len(expiries) > 1)
-    return True, _round_credits(total), '查询成功', expiries
+        entry['amount'] = _credit_amount(entry['amount'])
+    if isinstance(projection, dict) and previous is not None:
+        previous.sort(key=lambda e: e['at'])
+        # 用 v2.19.0 单批金额的舍入规则与升级前的流水基线比较。
+        if len(previous) == 1:
+            amount = previous[0]['amount']
+            previous[0]['amount'] = round(amount, 2) or amount
+        if previous != expiries:
+            projection['previous'] = previous
+    return True, _credit_amount(total), '查询成功', expiries
 
 
 def _credit_number(value: object) -> bool:
@@ -2316,7 +2332,7 @@ def _package_created(item: dict) -> int:
 
 
 def _package_expiry(item: dict) -> int | None:
-    """旧 Accounts 优先使用原有 CycleEndTime 墙钟，缺失或无效时再取其他有效日期。"""
+    """仅按 v2.19.0 的 Accounts 解析规则重建流水基线，展示日期由 resourcesummary 解析。"""
     raw = item.get('CycleEndTime')
     if isinstance(raw, str) and raw.strip():
         try:

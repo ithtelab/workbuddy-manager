@@ -285,6 +285,14 @@ export function fmtCreditDetail(value: number | null): string {
   return value.toLocaleString(intlLocale(), {maximumFractionDigits: 8});
 }
 
+/** 余额和到期明细先合计再显示。只在展示时消除八位账单精度以外的浮点尾差。 */
+export function fmtCreditAmount(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  const amount = Number(value.toFixed(8));
+  if (value > 0 && amount < 0.01) return `<${(0.01).toLocaleString(intlLocale())}`;
+  return amount.toLocaleString(intlLocale(), {maximumFractionDigits: 2});
+}
+
 export function fmtCredit(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
   if (v === 0) return '0';

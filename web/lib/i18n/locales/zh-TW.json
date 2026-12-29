@@ -245,7 +245,7 @@
     "expiryTipTitle": "積分到期時間（合計 {total}）",
     "expiryByDay": "每日合計",
     "expiryByBatch": "逐筆明細",
-    "expiryTipNote": "最早一筆將於 {time} 到期，未使用的部分屆時失效。"
+    "expiryTipNote": "僅計入已確認到期時間的積分。最早一筆將於 {time} 到期，未使用的部分屆時失效。"
   },
   "metric": {
     "credits": "積分餘額",

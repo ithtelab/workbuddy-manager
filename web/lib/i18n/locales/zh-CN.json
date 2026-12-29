@@ -245,7 +245,7 @@
     "expiryTipTitle": "积分到期时间（合计 {total}）",
     "expiryByDay": "按天合计",
     "expiryByBatch": "逐笔明细",
-    "expiryTipNote": "最早一笔将于 {time} 到期，未用部分届时作废。"
+    "expiryTipNote": "仅统计已确认到期时间的积分。最早一笔将于 {time} 到期，未用部分届时作废。"
   },
   "metric": {
     "credits": "积分余额",

@@ -42,6 +42,7 @@ import {
   expiryBarPercent,
   expiryVisual,
   fmtCompact,
+  fmtCreditAmount,
   fmtCreditDetail,
   fmtDate,
   fmtDateTime,
@@ -658,12 +659,20 @@ export default function DashboardPage() {
                 </>
               ) : (
                 <>
-                  <span className="inline-flex flex-wrap items-baseline gap-1.5">
-                    <span>{creditTotals.known ? fmtNumber(creditTotals.available) : '—'}</span>
+                  <span className="inline-flex min-w-0 flex-wrap items-baseline gap-1.5">
+                    <span className="min-w-0 [overflow-wrap:anywhere]"
+                      title={creditTotals.known
+                        ? `${t('dashboard.creditAvailabilityHint')}\n${fmtCreditDetail(creditTotals.available)}`
+                        : undefined}>
+                      {creditTotals.known ? fmtCreditAmount(creditTotals.available) : '—'}
+                    </span>
                     <CreditCountdown expiries={scopedExpiries} dailyGroup={dailyGroup} badgeByDay={dailyGroup} />
                   </span>
-                  <span className="text-xs font-medium tracking-normal text-muted-foreground">
-                    {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtNumber(creditTotals.unavailable) : '—'}
+                  <span className="text-xs font-medium tracking-normal text-muted-foreground [overflow-wrap:anywhere]"
+                    title={creditTotals.known
+                      ? `${t('dashboard.creditAvailabilityHint')}\n${fmtCreditDetail(creditTotals.unavailable)}`
+                      : undefined}>
+                    {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtCreditAmount(creditTotals.unavailable) : '—'}
                   </span>
                   {creditTotals.unknown > 0 && (
                     <span className="text-[11px] font-normal tracking-normal text-muted-foreground">
@@ -685,7 +694,7 @@ export default function DashboardPage() {
                   : expiryShown.length
                     ? t(dailyGroup ? 'dashboard.creditsExpiryDaily' : 'dashboard.creditsExpiry', {
                         time: dailyGroup ? fmtDate(expiryShown[0].at) : fmtDateTime(expiryShown[0].at),
-                        amount: fmtCreditDetail(expiryShown[0].amount),
+                        amount: fmtCreditAmount(expiryShown[0].amount),
                       })
                     : t('dashboard.creditsCovered', {count: creditTotals.known, n: creditTotals.known}),
             creditsPending
@@ -1087,7 +1096,7 @@ export default function DashboardPage() {
                     </span>
                     <span
                       className={
-                        'text-xs font-medium tabular-nums ' +
+                        'min-w-0 text-xs font-medium tabular-nums [overflow-wrap:anywhere] ' +
                         (typeof balance !== 'number'
                           ? 'text-muted-foreground'
                           : balance <= 0
@@ -1096,11 +1105,11 @@ export default function DashboardPage() {
                               ? 'text-amber-600 dark:text-amber-400'
                               : 'text-foreground')
                       }
-                      title={t('metric.credits')}
+                      title={typeof balance === 'number' ? `${t('metric.credits')}\n${fmtCreditDetail(balance)}` : t('metric.credits')}
                     >
                       {typeof balance === 'number'
                         ? t('metric.creditAmount',
-                            {n: fmtNumber(balance), count: Math.round(balance)})
+                            {n: fmtCreditAmount(balance), count: Math.round(balance)})
                         : ''}
                     </span>
                   </div>

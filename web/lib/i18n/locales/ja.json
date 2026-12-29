@@ -245,7 +245,7 @@
     "expiryTipTitle": "有効期限（合計 {total}）",
     "expiryByDay": "日別合計",
     "expiryByBatch": "明細",
-    "expiryTipNote": "最初の期限は {time} です。その分の未使用ポイントは失効します。"
+    "expiryTipNote": "有効期限が確認できたポイントのみを集計しています。最初の期限は {time} です。その分の未使用ポイントは失効します。"
   },
   "metric": {
     "credits": "クレジット残高",

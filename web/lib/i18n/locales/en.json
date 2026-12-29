@@ -266,7 +266,7 @@
     "expiryTipTitle": "Credit expiry (total {total})",
     "expiryByDay": "By day",
     "expiryByBatch": "By batch",
-    "expiryTipNote": "The first batch expires at {time}. Use its remaining credits before then."
+    "expiryTipNote": "Only credits with a confirmed expiry are included. Use the first batch before it expires at {time}."
   },
   "metric": {
     "credits": "Credit balance",

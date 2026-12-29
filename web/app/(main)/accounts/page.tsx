@@ -51,7 +51,9 @@ import type {
   UpstreamEndpoint,
   UpstreamStatus,
 } from '@/lib/types';
-import {expiryBarPercent, expiryVisual, fmtAgo, fmtDateTime, fmtNumber, fmtRemain} from '@/lib/format';
+import {
+  expiryBarPercent, expiryVisual, fmtAgo, fmtCreditAmount, fmtCreditDetail, fmtDateTime, fmtNumber, fmtRemain,
+} from '@/lib/format';
 import {
   AVAILABILITY_GROUPS,
   accountBalance,
@@ -1475,10 +1477,11 @@ export default function AccountsPage() {
           : 'text-foreground';
     return (
       // 余额与来源放在首行，到期提示固定放在下方并左对齐。
-      <span className="inline-flex max-w-full flex-col items-start gap-1.5">
-        <span className="inline-flex max-w-full flex-wrap items-center gap-1.5">
-          <span className={`text-xs font-medium tabular-nums ${tone}`} title={t('accounts.creditsTitle')}>
-            {fmtNumber(value)}
+      <span className="inline-flex min-w-0 max-w-full flex-col items-start gap-1.5">
+        <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          <span className={`min-w-0 text-xs font-medium tabular-nums whitespace-normal [overflow-wrap:anywhere] ${tone}`}
+            title={`${t('accounts.creditsTitle')}\n${fmtCreditDetail(value)}`}>
+            {fmtCreditAmount(value)}
           </span>
           {fromSnapshot ? (
             <span
@@ -1531,7 +1534,7 @@ export default function AccountsPage() {
         <div className="flex max-w-full flex-wrap items-center gap-x-2">
           {canRead && (
             <button type="button" aria-haspopup="dialog"
-              className="inline-flex min-h-7 items-center gap-1 rounded-sm text-xs text-muted-foreground hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+              className="inline-flex min-h-7 max-w-full items-center gap-1 rounded-sm text-start text-xs whitespace-normal text-muted-foreground hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
               title={t('creditFlow.title')}
               onClick={event => setFlowTarget({key: accountSessionKey(a), trigger: event.currentTarget})}>
               <ListOrdered aria-hidden className="size-3.5 shrink-0" />
@@ -1621,7 +1624,7 @@ export default function AccountsPage() {
       return <span className="text-xs text-muted-foreground">{t('accounts.sessionInvalid')}</span>;
     }
     if (a.expires_at <= 0) {
-      return <div className="w-[150px] text-[11px] text-muted-foreground">{t('metric.unknown')}</div>;
+      return <div className="w-[150px] max-w-full text-[11px] whitespace-normal text-muted-foreground">{t('metric.unknown')}</div>;
     }
     const pct = expiryBarPercent(a.remain_seconds, a.ttl_seconds);
     const vis = expiryVisual(a.remain_seconds);
@@ -1630,7 +1633,7 @@ export default function AccountsPage() {
     // 补一行签发时间（≈ 最近一次刷新）才能区分——后者是保活没覆盖到的隐患账号。
     const issued = a.issued_at ?? null;
     return (
-      <div className="w-[150px]">
+      <div className="w-[150px] max-w-full whitespace-normal">
         <div className={`mb-1 text-[11px] font-medium tabular-nums ${vis.textClass}`}>
           {fmtRemain(a.remain_seconds)}
         </div>
@@ -2568,10 +2571,11 @@ export default function AccountsPage() {
               <TableHead className={(isAdmin ? 'pl-1.5' : 'pl-4') + ' w-[15%] text-[11px] text-muted-foreground'}>{t('accounts.colNickname')}</TableHead>
               <TableHead className="w-[13%] text-[11px] text-muted-foreground">UID</TableHead>
               <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
-              <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('metric.credits')}</TableHead>
+              {/* 小屏表格让操作按钮分行，给积分数字和到期提示留出完整的列宽。 */}
+              <TableHead className="w-[16%] text-[11px] text-muted-foreground xl:w-[13%]">{t('metric.credits')}</TableHead>
               <TableHead className="w-[12%] text-[11px] text-muted-foreground">{t('accounts.colExpiry')}</TableHead>
               {hasProxyUi && <TableHead className="w-[10%] text-[11px] text-muted-foreground">{t('accounts.proxyLine')}</TableHead>}
-              {isAdmin && <TableHead className="w-[330px] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
+              {isAdmin && <TableHead className="w-[25%] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground xl:w-[330px]">{t('accounts.colActions')}</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>

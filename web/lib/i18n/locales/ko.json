@@ -245,7 +245,7 @@
     "expiryTipTitle": "크레딧 만료 (합계 {total})",
     "expiryByDay": "날짜별 합계",
     "expiryByBatch": "건별 내역",
-    "expiryTipNote": "가장 먼저 만료되는 시각은 {time}입니다. 그때 해당 묶음의 남은 크레딧이 소멸합니다."
+    "expiryTipNote": "만료 시각이 확인된 크레딧만 합산합니다. 첫 번째 묶음의 남은 크레딧은 {time}에 소멸합니다."
   },
   "metric": {
     "credits": "크레딧 잔액",
