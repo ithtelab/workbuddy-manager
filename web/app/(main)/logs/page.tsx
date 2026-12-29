@@ -868,6 +868,18 @@ export default function LogsPage() {
                     showLabel
                     className="h-auto min-h-9 max-w-full whitespace-normal rounded-full py-1.5 text-xs text-foreground"
                   />
+                  {/* 剪贴板被浏览器拒绝时也能手动选择脱敏信息，不必复制下面的错误原文。 */}
+                  <details className="min-w-0 basis-full">
+                    <summary className="cursor-pointer">{t('logs.viewDiagnosis')}</summary>
+                    <textarea
+                      aria-label={t('logs.viewDiagnosis')}
+                      data-vaul-no-drag
+                      readOnly
+                      rows={8}
+                      value={diagnosis.summary}
+                      className="mt-2 w-full resize-y select-text rounded-md border bg-background p-2 font-mono text-xs text-foreground"
+                    />
+                  </details>
                 </aside>
               )}
               {([

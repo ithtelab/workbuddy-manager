@@ -1029,6 +1029,7 @@
     "rowError": "錯誤",
     "troubleshooting": "排查建議",
     "copyDiagnosis": "複製去識別化診斷",
+    "viewDiagnosis": "檢視去識別化診斷（可手動複製）",
     "retryAfter": "當時建議等待 {seconds} 秒。",
     "hintModelBusy": "這次請求遇到模型忙碌。測試只反映當時的狀態，請依服務端提示稍後再試。",
     "hintUpstreamRate": "上游限制了請求頻率。請減少同時發送的請求，依服務端提示等待。",

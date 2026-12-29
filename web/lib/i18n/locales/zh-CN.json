@@ -1029,6 +1029,7 @@
     "rowError": "错误",
     "troubleshooting": "排查建议",
     "copyDiagnosis": "复制脱敏诊断",
+    "viewDiagnosis": "查看脱敏诊断（可手动复制）",
     "retryAfter": "当时建议等待 {seconds} 秒。",
     "hintModelBusy": "这次请求遇到模型繁忙。探测只反映测试当时的状态，请按服务端提示稍后再试。",
     "hintUpstreamRate": "上游限制了请求频率。请减少并发，按服务端提示等待。",
