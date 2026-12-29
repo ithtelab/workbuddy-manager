@@ -27,6 +27,13 @@ def _ok(data: dict) -> httpx.Response:
     return httpx.Response(200, json={'code': 0, 'data': data})
 
 
+def _summary_with_groups() -> dict:
+    row = _package('sample', '2974.26', CycleTotalCapacity='3000', CycleUsedCapacity='25.74',
+                   CycleFrozenCapacity='0', TotalCount=7, UserId='a')
+    return {**_packages(row), 'TotalCredits': '2974.26',
+            'CreditGroups': [{'GroupName': 'personal', 'Credits': 2974.26, 'UserId': 'a'}]}
+
+
 class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -124,6 +131,33 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
         self.balance['a'] = 100
         self._blocked(await self._chat())
         self.assertEqual(sum(r.url.path == '/billing/meter/get-user-resource-summary' for r in self.calls), 3)
+
+    async def test_grouped_summary_admits_paid_chat_and_rechecks_frozen_balance(self):
+        auth = self._write(reserve=50)
+        page = _summary_with_groups()
+        original = self._handle
+
+        async def handle(request):
+            if request.url.path == '/billing/meter/get-user-resource-summary':
+                self.calls.append(request)
+                return _ok(page)
+            return await original(request)
+
+        model = 'deepseek-v4.1-flash'
+        self.models = [{'id': model, 'credits': 'x1'}]
+        with mock.patch.object(self, '_handle', side_effect=handle):
+            self.assertEqual((await tencent.fetch_credits(auth))[:2], (True, 2974.26))
+            for _ in range(7):
+                self.assertEqual((await self._chat(model)).status_code, 200)
+            page['Packages'][0]['CycleFrozenCapacity'] = '2924.26'
+            self._blocked(await self._chat(model))
+            page['Packages'][0]['CycleFrozenCapacity'] = '0'
+            page['CreditGroups'][0]['UserId'] = 'other'
+            self._blocked(await self._chat(model))
+        self.assertEqual(sum(r.url.path.endswith('/get-user-resource-summary') for r in self.calls), 10)
+        self.assertEqual(sum(r.url.path.endswith('/chat/completions') for r in self.calls), 7)
+        self.assertEqual(sum(r.url.path == '/v3/config' for r in self.calls), 1)
+        self.assertEqual(self._runtime().err_total, 0)
 
     async def test_summary_is_live_and_a_failed_or_partial_bill_never_falls_back(self):
         self.models = [{'id': 'chat', 'credits': 'x0'}]
@@ -414,6 +448,78 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VerifiedBalanceTests(unittest.TestCase):
+    def test_grouped_summary_cross_checks_totals_without_adding_them(self):
+        page = _summary_with_groups()
+        row = page['Packages'][0]
+        for extra in ({'TotalCredits': '3000'}, {'TotalCredits': 2974.26}, {'CreditGroups': []},
+                      {'CreditGroups': [{'GroupType': 1}]},
+                      {'CreditGroups': [{'PackageCode': 'sample', 'AvailableCredits': '2974.26'}]},
+                      {'CreditGroups': [{'Packages': [row], 'UsedCredits': '25.74', 'TotalCredits': 3000}]}):
+            with self.subTest(extra=extra):
+                self.assertEqual(spendbalance.read_balance(_ok(page | extra), uid='a'), 2974.26)
+        lower = json.dumps(page).lower()
+        self.assertEqual(spendbalance.read_balance(_ok(json.loads(lower)), uid='a'), 2974.26)
+
+    def test_frozen_credits_excluded_once_for_both_capacity_breakdowns(self):
+        page = _packages(
+            _package('inclusive', '41.00000001', CycleFrozenCapacity='1.00000001', PackageId='id-1'),
+            _package('exclusive', 10, CycleTotalCapacity=17, CycleUsedCapacity=2, CycleFrozenCapacity=5),
+            _package('points', 500, CapacityUnit='point', TotalCount=0),
+        )
+        page['CreditGroups'] = [
+            {'PackageId': 'id-1', 'RemainingCredits': 40, 'FrozenCredits': '1.00000001'},
+            {'PackageCode': 'exclusive', 'RemainingCredits': '10', 'FrozenCredits': 5},
+        ]
+        for value in (50, '51.00000001', '58.00000001'):
+            self.assertEqual(spendbalance.read_balance(_ok(page | {'TotalCredits': value}), uid='a'), 50)
+        # 跨组总额正确，但套餐归属相反，不能放行。
+        first, second = page['CreditGroups']
+        first['RemainingCredits'], second['RemainingCredits'] = second['RemainingCredits'], first['RemainingCredits']
+        with self.assertRaises(ValueError):
+            spendbalance.read_balance(_ok(page), uid='a')
+
+    def test_summary_metadata_cannot_override_invalid_packages_or_partial_page(self):
+        page = _summary_with_groups()
+        row = page['Packages'][0]
+        incomplete = {k: v for k, v in page.items() if k != 'TotalCount'}
+        with self.assertRaises(ValueError):
+            spendbalance.read_balance(_ok(incomplete | {'PageSize': 1, 'PageNumber': 1}), uid='a')
+        for invalid in (
+            {'Packages': []}, {'Packages': [{**row, 'CycleRemainCapacity': None}]},
+            {'Packages': [{**row, 'CycleEndTime': 1609459200000}]},
+            {'Packages': [{**row, 'CapacityUnit': 'points'}]},
+            {'Packages': [{**row, 'UserId': 'other'}]}, {'Packages': [{**row, 'TotalCredits': 3000}]},
+            {'Packages': [{**row, 'CreditGroups': []}]}, {'CycleFrozenCapacity': 0},
+            {'TotalCount': 7}, {'HasMore': True}, {'NextToken': 'more'}, {'TotalCredits': 2974.25},
+            {'totalCredits': 2974.26}, {'creditgroups': []}, {'CurrentCredits': 2974.26},
+            *[{'TotalCredits': value} for value in (None, True, {}, [], -1, '1e6', '2974.260000001')],
+            *[{'Packages': [{**row, 'TotalCount': value}]} for value in ('1', False, 1.5, -1, 2**63, None)],
+            *[{'Packages': [{**row, 'CycleFrozenCapacity': value}]} for value in (
+                -1, -0.0, '2974.26000001', True, '0.000000001', '5e0', None)],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                spendbalance.read_balance(_ok(page | invalid), uid='a')
+
+    def test_credit_groups_reject_malformed_conflicting_or_unowned_entries(self):
+        page = _summary_with_groups()
+        row = page['Packages'][0]
+        for groups in (
+            {}, None, 'credits', [None], [{}], [{'GroupId': 1}] * 101, [{'UserId': 'a'}],
+            [{'Name': 'x', 'UserId': 'b'}], [{'Name': 'x', 'TenantId': 'tenant'}],
+            [{'Name': 'x', 'Status': False}], [{'Name': 'x', 'Ok': False}], [{'Name': 'x', 'HasMore': True}],
+            [{'Name': 'x', 'CapacityUnit': 'point'}], [{'Name': 'x', 'Balance': 5000}],
+            [{'Credits': 3000, 'TotalCredits': 3000}], [{'Credits': 3000, 'credits': 3000}],
+            [{'AvailableCredits': 3000}], [{'UsedCredits': 0}], [{'FrozenCredits': 1}],
+            [{'Credits': 2974.26}, {'Name': 'other'}], [{'PackageCode': 'missing'}],
+            [{'PackageCode': 'sample'}, {'Packages': [row]}], [{'Packages': [row, row]}],
+            [{'Packages': [{**row, 'CycleRemainCapacity': 0}]}], [{'Packages': [{**row, 'UserId': 'other'}]}],
+            [{'Packages': [{**row, 'TotalCount': 7.0}]}], [{'Packages': [{**row, 'Error': {}}]}],
+            [{'Packages': []}], [{'Packages': [None]}], [{'Packages': [row], 'PackageCode': 'sample'}],
+            *[[{'Credits': value}] for value in (None, {}, -1, False, '1e3', '2974.260000001')],
+        ):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                spendbalance.read_balance(_ok(page | {'CreditGroups': groups}), uid='a')
+
     def test_summary_counts_exact_credits_only(self):
         summary = _package('summary', '2328.29000263', CycleTotalCapacity='4485',
                            CycleUsedCapacity='2156.70999737')

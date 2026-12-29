@@ -262,8 +262,7 @@ def set_account_skip_tasks(filename: str = '', enabled: bool = True,
     """设置 / 清除账号级「不参与定时任务」开关（issue #437）。
 
     写入上游 auth 文件顶层 `skip_tasks`（JSON bool）。语义：
-      · true  = 账号仍在号池里照常参与转发，但上游 scheduler 的签到 / 保活 /
-                旅行 / 活跃 / 开学季 / 夜猫子等任务逐号跳过它；
+      · true  = 自动签到和成长活动跳过该账号，不更改转发和令牌续期设置；
       · false = 删除该键（缺省 = 参与，与老文件逐字一致）。
 
     为什么写上游文件而不是本端库：任务挑选发生在上游进程里，它读的是 auth 文件；
@@ -531,9 +530,8 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 钳制与默认值只在选号时生效（上游 auth.PickWeight）。
                 'weight': _weight_of(raw),
                 'credit_reserve': credit_reserve,
-                # 账号级「只转发、不跑定时任务」（issue #437）：写在上游 auth 文件
-                # 顶层 skip_tasks。上游 scheduler 的签到/保活/旅行/活跃/开学季/夜猫
-                # 等任务逐号跳过它，但**号池选号不看这个字段**——转发照常。
+                # 账号级 skip_tasks（#437）只跳过自动签到和成长活动，
+                # 不改变账号是否参与转发，也不会关闭令牌续期。
                 # 只认 JSON true：字符串/数字等非法值不算开启（上游 Parse 也不会认）。
                 'skip_tasks': raw.get('skip_tasks') is True,
                 # 该账号是否支持签到：CN 与 global 个人账号都支持（国际版每日签到见
@@ -1063,7 +1061,7 @@ async def set_manual_disabled(uid: str, disabled: bool, reason: str = '',
         base_url=base_url, api_key=api_key, report_rejection=report_rejection)
     if not ok:
         return False, msg, code
-    return True, ('已通过上游状态位停用（签到与保活照常执行）' if disabled
+    return True, ('已暂停转发。上游任务按原设置执行，面板定时和批量签到跳过此账号' if disabled
                   else '已通过上游状态位启用'), 'ok'
 
 
@@ -2201,7 +2199,7 @@ def _journal_lines(limit: int, timestamps: bool) -> list[str]:
 # auth_dir、state_file 等）一律不下发：它们是凭据或部署路径，界面不使用。
 #
 # `admin` 段：上游的运维管理端点开关（`admin.enabled`，默认 false），
-# 面板的「临时停用」优先走它——它只摘对话流量，签到与保活照常。
+# 上游状态位暂停对话转发。面板自动、批量签到会另行排除该账号。
 # 必须可由界面开启：否则用户只能手改上游 config.json，而这条路的收益
 # （保留签到与保活）正需要一个「顺手就能开」的入口，否则没人会去开。
 _EDITABLE_SECTIONS = ('schedule', 'pool', 'cooldown', 'features',

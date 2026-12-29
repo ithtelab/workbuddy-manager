@@ -32,6 +32,7 @@ const sources = {
   '@/components/common/settings/SingleAccountField': compile('components/common/settings/SingleAccountField.tsx'),
   '@/components/common/accounts/CheckinStatusButton': compile('components/common/accounts/CheckinStatusButton.tsx'),
   '@/components/common/accounts/OfficialUsageButton': compile('components/common/accounts/OfficialUsageButton.tsx'),
+  '@/components/common/accounts/AccountCreditFlowDialog': compile('components/common/accounts/AccountCreditFlowDialog.tsx'),
   accounts: compile('app/(main)/accounts/page.tsx'),
   dashboard: compile('app/(main)/dashboard/page.tsx'),
 };
@@ -51,7 +52,7 @@ const credit = value => ({
 
 async function mount(t, page, services) {
   const dom = new JSDOM('<div id="root"></div>', {url: 'https://panel.test/', pretendToBeVisual: true});
-  const globals = {window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true};
+  const globals = {window: dom.window, document: dom.window.document, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true};
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, {value, configurable: true});
   if (services.dailyGroup) display.setExpiryDailyGroup(true);
@@ -81,12 +82,13 @@ async function mount(t, page, services) {
     '@/lib/realm-context': {useRealm: () => ({realm: services.realm ?? 'cn', label: 'CN'})},
     '@/lib/account-status': accountStatus, '@/lib/account-list': accountList, '@/lib/display-prefs': display,
     '@/lib/dashboard-credits': expiry, '@/lib/desktop-switch': desktop, '@/lib/credits-flow-chart': flow,
-    '@/lib/toast': {notify: blank}, '@/lib/utils': {cn: (...args) => args.filter(Boolean).join(' ')},
+    '@/lib/toast': {notify: services.toast ?? blank}, '@/lib/utils': {cn: (...args) => args.filter(Boolean).join(' ')},
     '@/lib/api': {
       accountApi: {
         list: services.list, refreshCredits: services.credits, order: async () => ({order: []}),
         checkin: services.checkin, checkinStatus: services.checkinStatus,
         officialUsage: services.officialUsage, probeModels: services.probeModels,
+        creditFlow: services.creditFlow,
         refresh: services.refresh, setDisabled: services.setDisabled,
         desktopStatus: async () => ({ok: false}), adminApiStatus: async () => ({enabled: true}),
         proxies: async () => ({routes: []}),
@@ -146,6 +148,131 @@ const selectUsagePeriod = key => act(async () => usagePeriod(key).click());
 const usage = {
   ok: true, code: 0, day: '2026-12-28', total: 17, sampled: 17, credits: 0.00000001, complete: true, cached: false,
 };
+
+const flowRevision = 'abcdef12345678abcdef9012';
+const withFlow = {
+  ...checkinServices,
+  list: async () => ({accounts: [{...account, account_revision: flowRevision}]}),
+};
+const flowData = {
+  day: '2027-01-01', today: '2027-01-01', page: 1, page_size: 30, total: 3,
+  income: 20, expense: 0.00000001, net: 19.99999999, ambiguous: true, missing_credit: 1,
+  items: [
+    {ts: 3, time: '23:59:59', kind: 'expense', credits: 0.00000001, model: 'model-alpha'},
+    {ts: 2, time: '12:45:56', kind: 'expense', credits: null, model: null},
+    {ts: 1, time: '03:45:11', kind: 'income', credits: 20, model: null},
+  ],
+};
+const flowButton = () => document.querySelector('tbody [title="creditFlow.title"]');
+const openFlow = () => act(async () => flowButton().click());
+const flowAction = name => document.querySelector(`section button[aria-label="${name}"]`);
+const flowText = () => document.querySelector('section:has([aria-label="creditFlow.date"])')?.textContent;
+
+test('daily credit activity uses an encoded local GET with revision, optional date, page and group', async () => {
+  const calls = [], client = {interceptors: {response: {use() {}}}, get: async (url, {signal}) => {
+    calls.push([url, signal]); return {data: flowData};
+  }};
+  const modules = {axios: {default: {create: () => client}}, './base-path': {BASE_PATH: ''}, './i18n': {}};
+  const api = {};
+  compile('lib/api.ts')(id => modules[id], api);
+  const {signal} = new AbortController();
+  assert.deepEqual(await api.accountApi.creditFlow('a #?.json', null, flowRevision, undefined, 1, signal), flowData);
+  await api.accountApi.creditFlow('b.json', 7, flowRevision, '2026-12-31', 2, signal);
+  assert.deepEqual(calls, [
+    [`/api/accounts/a%20%23%3F.json/credit-flow?account_revision=${flowRevision}&page=1`, signal],
+    [`/api/accounts/b.json/credit-flow?upstream_id=7&account_revision=${flowRevision}&day=2026-12-31&page=2`, signal],
+  ]);
+});
+
+test('read-only viewer can inspect local activity with missing charges, cross-year days and stable paging', async t => {
+  const reads = [];
+  await mount(t, 'accounts', {
+    ...withFlow, isAdmin: false,
+    creditFlow: async (file, group, rev, day, page, signal) => {
+      reads.push({file, group, rev, day, page, signal});
+      return {...flowData, day: day ?? flowData.today, page, page_size: 2,
+        items: flowData.items.slice((page - 1) * 2, page * 2)};
+    },
+  });
+  assert.equal(reads.length, 0);
+  assert.equal(usageButton(), null);
+  await openFlow();
+  const active = () => reads.filter(r => !r.signal.aborted).at(-1);
+  assert.deepEqual([active().file, active().group, active().rev, active().day, active().page],
+    [account.file, null, flowRevision, undefined, 1]);
+  assert.match(flowText(), /creditFlow.income20creditFlow.expense0\.00000001creditFlow.net\+19\.99999999/);
+  assert.match(flowText(), /creditFlow.missingcreditFlow.ambiguous.*model-alpha23:59:59−0\.00000001.*creditFlow.unknown/);
+  assert.equal(flowAction('creditFlow.nextDay').disabled, true);
+  await act(async () => flowAction('common.nextPage').click());
+  assert.equal(active().day, '2027-01-01');
+  assert.equal(active().page, 2);
+  assert.match(flowText(), /creditFlow.deposit03:45:11\+20/);
+  await act(async () => flowAction('creditFlow.prevDay').click());
+  assert.equal(active().day, '2026-12-31');
+  assert.equal(active().page, 1);
+  await act(async () => flowAction('creditFlow.nextDay').click());
+  assert.equal(active().day, '2027-01-01');
+});
+
+test('changing daily activity dates and groups cancels old requests and never shows a late response', async t => {
+  const reads = [];
+  const heartbeat = await mount(t, 'accounts', {
+    ...withFlow, groups: [{id: 3, name: 'Focus', enabled: true, auth_dir: '/focus'}],
+    creditFlow: (file, group, rev, day, page, signal) => new Promise(resolve =>
+      reads.push({group, day, signal, resolve})),
+  });
+  await openFlow();
+  const first = reads.at(-1);
+  await act(async () => first.resolve(flowData));
+  await act(async () => flowAction('creditFlow.prevDay').click());
+  const old = reads.at(-1);
+  assert.equal(old.day, '2026-12-31');
+  assert.doesNotMatch(flowText(), /model-alpha/);
+  await act(async () => flowAction('creditFlow.prevDay').click());
+  assert.ok(old.signal.aborted);
+  await act(async () => old.resolve({...flowData, day: old.day}));
+  assert.doesNotMatch(flowText(), /model-alpha/);
+  const last = reads.at(-1);
+  await act(async () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Focus').click());
+  assert.ok(last.signal.aborted);
+  await act(async () => last.resolve({...flowData, day: last.day}));
+  assert.equal(flowText(), undefined);
+  await heartbeat();
+  await openFlow();
+  assert.equal(reads.at(-1).group, 3);
+});
+
+test('credit activity isolates account changes and uses safe errors and a true empty state', async t => {
+  let result, rev = flowRevision;
+  const heartbeat = await mount(t, 'accounts', {
+    ...withFlow,
+    list: async () => ({accounts: [{...account, account_revision: rev}]}),
+    creditFlow: async () => {
+      if (!result) throw Object.assign(Error('private details'), {response: {status: 409}});
+      return result;
+    },
+  });
+  await openFlow();
+  assert.match(flowText(), /creditFlow.changed/);
+  assert.doesNotMatch(flowText(), /private details/);
+  rev = 'aaaaaaaaaaaaaaabbbbbbbbb';
+  await heartbeat();
+  assert.equal(flowText(), undefined);
+  result = {...flowData, items: [], total: 0, missing_credit: 0, ambiguous: false, income: 0, expense: 0, net: 0};
+  await openFlow();
+  assert.match(flowText(), /creditFlow.empty/);
+  assert.doesNotMatch(flowText(), /creditFlow.missing|creditFlow.ambiguous/);
+});
+
+test('manual pause messaging uses the successful operation, independently of prior state', async t => {
+  const notices = [];
+  await mount(t, 'accounts', {
+    ...checkinServices, toast: {ok: msg => notices.push(msg), err: msg => notices.push(msg)},
+    setDisabled: async () => ({ok: true, disabled: true, via: 'manual_disabled', message: 'legacy message'}),
+  });
+  await act(async () => document.querySelector('tbody [title="accounts.disableTitle"]').click());
+  assert.deepEqual(notices, ['accounts.manualDisabled']);
+});
 
 test('official usage sends only a cancellable, encoded GET to the selected account and group', async () => {
   const calls = [], client = {interceptors: {response: {use() {}}}, get: async (url, {signal}) => {
@@ -697,18 +824,63 @@ for (const dailyGroup of [false, true]) {
     });
     const card = () => document.querySelector('[data-stat="dashboard.availableCredits"]');
     assert.match(card().textContent, dailyGroup ? /^650555 · / : /^650222 · /);
+    const title = card().querySelector('[title^="credit.expiryTipTitle"]').title;
     if (dailyGroup) {
-      const title = card().querySelector('[title^="credit.expiryTipTitle"]').title;
+      assert.match(title, /555 · /);
+      assert.doesNotMatch(title, /222 · |333 · /);
+    } else {
       assert.match(title, /222 · /);
       assert.match(title, /333 · /);
-      assert.doesNotMatch(title, /111 · /);
     }
+    assert.doesNotMatch(title, /111 · /);
     const initialReads = reads;
     await act(async () => t.mock.timers.tick(1_000));
     assert.match(card().textContent, /^650333 · /);
     await act(async () => t.mock.timers.tick(9_000));
     assert.match(card().textContent, /^650dashboard.unavailableCredits/);
     assert.equal(reads, initialReads);
+  });
+}
+
+for (const realm of ['cn', 'global']) {
+  test(`${realm} daily expiry keeps both years and offers a full per-batch breakdown`, async t => {
+    const at = (day, hour) => new Date(2026, 11, day, hour).getTime() / 1000;
+    const now = t.mock.method(Date, 'now', () => at(29, 7) * 1000);
+    const response = credit(600);
+    response.meta[account.uid].expiries = [
+      {at: at(29, 6), amount: 998}, {at: at(29, 21), amount: 2.57}, {at: at(30, 21), amount: 8},
+      {at: at(31, 8), amount: 10}, {at: at(31, 17), amount: 100}, {at: at(31, 21), amount: 7},
+      ...Array.from({length: 15}, (_, i) => ({at: at(32 + i, 3), amount: 30})),
+    ];
+    await mount(t, 'accounts', {
+      realm, dailyGroup: true, list: async () => ({accounts: [{...account, realm}]}),
+      status: async () => ({...status, accounts: [{uid: account.uid, realm}]}), credits: async () => response,
+    });
+    const badge = () => document.querySelector('tbody [title^="credit.expiryTipTitle"]');
+    assert.match(badge().title, /2\.57 · 12\/29\/2026\n8 · 12\/30\/2026\n117 · 12\/31\/2026\n30 · 1\/1\/2027/);
+    assert.doesNotMatch(badge().title, /998 · |100 · /);
+    await act(async () => badge().click());
+    const rows = () => [...document.querySelectorAll('aside li')];
+    assert.equal(rows().length, 18);
+    assert.match(rows().at(-1).textContent, /1\/15\/2027/);
+    await act(async () => [...document.querySelectorAll('aside button')].find(b =>
+      b.textContent === 'credit.expiryByBatch').click());
+    assert.equal(rows().length, 20);
+    assert.equal(rows()[3].lastElementChild.textContent, '100');
+    now.mock.mockImplementation(() => at(31, 8) * 1000);
+    await act(async () => document.dispatchEvent(new window.Event('visibilitychange')));
+    assert.match(badge().textContent, /^107 · /);
+    assert.match(badge().title, /107 · 12\/31/);
+    assert.equal(rows().length, 17);
+    await act(async () => display.setExpiryDailyGroup(false));
+    assert.match(badge().title, /100 · /);
+    assert.doesNotMatch(badge().title, /107 · /);
+    await act(async () => {
+      window.localStorage.setItem('wb.expiry-daily-group', '1');
+      window.dispatchEvent(new window.StorageEvent('storage', {key: 'wb.expiry-daily-group'}));
+    });
+    assert.match(badge().title, /107 · /);
+    assert.match(badge().textContent, /^107 · /);
   });
 }
 

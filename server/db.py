@@ -201,6 +201,8 @@ CREATE TABLE IF NOT EXISTS request_logs (
   -- 为什么必须存：界面按版本切换时，日志与统计要跟着切；不存就无法回溯过滤。
   -- NULL = 该字段上线前的历史记录（或模型名无前缀）——按 cn 归类，见 realm_of_model。
   realm             TEXT,
+  -- 请求时密钥所绑定的分组。0 表示默认组，NULL 表示旧记录没有快照。
+  account_upstream_id INTEGER,
   -- 客户端渠道（issue #233）：由 User-Agent 归类（codex / vscode / cli / web …）。
   -- 用来回答「哪类客户端在把账号打进 429」，网关行为本身不因它改变。
   channel           TEXT,
@@ -514,6 +516,8 @@ CREATE TABLE IF NOT EXISTS upstreams (
   local_single_account INTEGER NOT NULL DEFAULT 0,
   local_pin_state TEXT NOT NULL DEFAULT '{}',
   local_expiring_first INTEGER NOT NULL DEFAULT 0,
+  -- 最近一次实际更换实例或账号目录的时刻。变更前的短 UID 不足以标识当前池内的账号。
+  account_rebound_at INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -945,6 +949,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('upstreams', 'local_single_account', 'INTEGER NOT NULL DEFAULT 0'),
     ('upstreams', 'local_pin_state', "TEXT NOT NULL DEFAULT '{}'"),
     ('upstreams', 'local_expiring_first', 'INTEGER NOT NULL DEFAULT 0'),
+    ('upstreams', 'account_rebound_at', 'INTEGER NOT NULL DEFAULT 0'),
     # 积分额度与已用量（issue #27）。存量密钥为 0/0 = **不限积分**，行为不变。
     #
     # 为什么要在 token 之外单独记一笔：两者**不成比例** —— 同样 1M token，
@@ -991,6 +996,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # 值形如 `昵称(uid8)`，与上游日志里的写法一致；脱敏与截断在写入侧做。
     # NULL = 未关联上（采集不可用、或该条在上游日志里已滚掉），界面显示「—」。
     ('request_logs', 'account', 'TEXT'),
+    ('request_logs', 'account_upstream_id', 'INTEGER'),
     # 0 = 本地拒绝，根本没有上游对话日志；NULL = 旧记录，保持兼容。
     # 不能按 HTTP 状态排除：上游 400/429/503 同样可能已选账号。
     ('request_logs', 'account_expected', 'INTEGER'),
@@ -1857,8 +1863,8 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
         'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, ua, error, '
         'stream, credit, realm, account, cache_hit_tokens, cache_miss_tokens, '
         'cache_write_tokens, effort, channel, cost, account_expected, protocol, task_id, '
-        'task_status, settled, reservation_id, video_upstream_id) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'task_status, settled, reservation_id, video_upstream_id, account_upstream_id) '
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (fields.get('ts'), fields.get('key_id'), fields.get('ip'),
          fields.get('model'), fields.get('mapped_model'), fields.get('status'),
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
@@ -1872,7 +1878,7 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
          fields.get('account_expected'), protocol, _clean(fields.get('task_id'), 256),
          _clean(fields.get('task_status'), 32), int(bool(settled)),
          _clean(fields.get('reservation_id'), 64) or None,
-         fields.get('video_upstream_id')),
+         fields.get('video_upstream_id'), fields.get('account_upstream_id')),
     )
 
 
@@ -2027,6 +2033,7 @@ def attach_video_task(*, reservation_id: str, key_id: int, task_id: str,
                 'account_expected': int(account_expected), 'protocol': 'video', 'task_id': tid,
                 'task_status': task_status, 'settled': 0,
                 'reservation_id': rid, 'video_upstream_id': slot['upstream_id'],
+                'account_upstream_id': slot['upstream_id'] or 0,
             })
             conn.commit()
             return 'attached'
@@ -2863,6 +2870,79 @@ _USAGE_REALM_EXPR = "COALESCE(NULLIF(realm,''),'cn')"
 _USAGE_SETTLED_FILTER = (
     "AND (COALESCE(protocol, 'chat') <> 'video' OR COALESCE(settled, 1) = 1)"
 )
+
+
+def account_credit_flow(*, uid: str, realm: str, upstream_id: int, scope: str,
+                        unique_uid: bool, unique_tag: bool, unique_group_tag: bool,
+                        tag_window: tuple[int, int], start: int, end: int, page: int, page_size: int) -> dict:
+    """单号单日流水。收入沿用总览的 credit 日志，支出从尚未按密钥汇总的请求取。
+
+    没有来源快照的旧收入需全局唯一的完整 UID，旧请求需同版本跨组唯一的短 UID。
+    新请求只在原组内匹配；不按密钥现在的绑定、昵称或模糊前缀猜测历史归属。
+    用同一条查询取整日汇总与当前页，保证回填、清理或翻到空页时数字仍自洽。
+    """
+    tag = uid[:8]
+    sql = f"""
+        WITH binding AS (
+            SELECT COALESCE((SELECT account_rebound_at FROM upstreams WHERE id = :upstream_id), 0) AS changed
+        ), flow AS (
+            SELECT id, ts, 'income' AS kind, credits, NULL AS model,
+                   (scope = :scope OR (:unique_uid AND ts > (SELECT changed FROM binding))) AS attributed
+              FROM task_logs
+             WHERE ts >= :start AND ts < :end AND kind = 'credit' AND uid = :uid
+               AND (scope = :scope OR scope = '')
+            UNION ALL
+            SELECT id, ts, 'expense',
+                   CASE WHEN credit BETWEEN 0 AND 1.7976931348623157e308 THEN credit END,
+                   COALESCE(NULLIF(model, ''), mapped_model),
+                   CASE WHEN origin IS NULL THEN :unique_tag ELSE :unique_group_tag END
+                   AND ts < :tag_until AND ts - MAX(COALESCE(latency_ms, 0), 0) / 1000.0
+                       >= MAX(:tag_since, (SELECT changed + 1 FROM binding))
+              FROM (
+                  SELECT *, COALESCE(account_upstream_id, video_upstream_id,
+                        CASE WHEN protocol = 'video' AND reservation_id IS NOT NULL THEN 0 END) AS origin
+                    FROM request_logs
+                   WHERE ts >= :start AND ts < :end AND key_id IS NOT NULL
+                     AND {_USAGE_REALM_EXPR} = :realm {_USAGE_SETTLED_FILTER}
+                     AND (account = :tag COLLATE NOCASE
+                          OR substr(account, -length(:suffix)) = :suffix COLLATE NOCASE)
+              )
+             WHERE origin IS NULL OR origin = :upstream_id
+        ), summary AS (
+            SELECT COUNT(CASE WHEN attributed THEN 1 END) AS total,
+                   TOTAL(CASE WHEN attributed AND kind = 'income' THEN credits END) AS income,
+                   TOTAL(CASE WHEN attributed AND kind = 'expense' THEN credits END) AS expense,
+                   COUNT(CASE WHEN attributed AND credits IS NULL THEN 1 END) AS missing_credit,
+                   MAX(NOT attributed) AS ambiguous
+              FROM flow
+        ), items AS (
+            SELECT * FROM flow WHERE attributed
+             ORDER BY ts DESC, kind, id DESC LIMIT :limit OFFSET :offset
+        )
+        SELECT summary.*, ts, kind, credits, model FROM summary LEFT JOIN items ON 1
+         ORDER BY ts DESC, kind, id DESC
+    """
+    with _lock:
+        rows = connect().execute(sql, {
+            'start': start, 'end': end, 'uid': uid, 'scope': scope, 'realm': realm,
+            'tag': tag, 'suffix': f'({tag})', 'upstream_id': upstream_id,
+            'tag_since': tag_window[0], 'tag_until': tag_window[1],
+            'unique_uid': unique_uid, 'unique_tag': unique_tag,
+            'unique_group_tag': unique_group_tag, 'limit': page_size, 'offset': (page - 1) * page_size,
+        }).fetchall()
+    totals = rows[0]
+    return {
+        'income': totals['income'], 'expense': totals['expense'],
+        'net': totals['income'] - totals['expense'],
+        'missing_credit': totals['missing_credit'], 'ambiguous': bool(totals['ambiguous']),
+        'total': totals['total'], 'page': page, 'page_size': page_size,
+        'items': [
+            {'ts': row['ts'], 'time': time.strftime('%H:%M:%S', time.localtime(row['ts'])),
+             'kind': row['kind'], 'credits': row['credits'],
+             'model': redact_log_text(row['model'], 128) if row['model'] else None}
+            for row in rows if row['kind'] is not None
+        ],
+    }
 
 
 def _usage_expected_rows(bucket_expr: str) -> list[sqlite3.Row]:

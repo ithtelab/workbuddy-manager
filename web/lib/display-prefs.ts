@@ -10,7 +10,7 @@
 import type {CreditExpiry} from './types';
 import type {SortDirection, SortKey} from './account-list';
 
-/** 仪表盘「最近到期积分」是否按天归并。 */
+/** 仪表盘和账号管理中的到期明细是否按本地日历日归并。 */
 const EXPIRY_DAILY_KEY = 'wb.expiry-daily-group';
 
 /**
@@ -31,10 +31,26 @@ export function getExpiryDailyGroup(): boolean {
 export function setExpiryDailyGroup(on: boolean): void {
   try {
     window.localStorage.setItem(EXPIRY_DAILY_KEY, on ? '1' : '0');
+    window.dispatchEvent(new window.Event(EXPIRY_DAILY_KEY));
   } catch {
     /* 写不进去就算了：本次会话仍按用户的选择渲染（state 在调用方），
        只是下次打开会回到默认值 */
   }
+}
+
+/** 每页只订阅一次，同步其它标签页的设置、清空偏好及当前窗口的变更。 */
+export function watchExpiryDailyGroup(update: (daily: boolean) => void): () => void {
+  const read = () => update(getExpiryDailyGroup());
+  const changed = (event: StorageEvent) => {
+    if (event.key === EXPIRY_DAILY_KEY || event.key === null) read();
+  };
+  read();
+  window.addEventListener('storage', changed);
+  window.addEventListener(EXPIRY_DAILY_KEY, read);
+  return () => {
+    window.removeEventListener('storage', changed);
+    window.removeEventListener(EXPIRY_DAILY_KEY, read);
+  };
 }
 
 /** 仪表盘「积分收支」的图形：双轴折线（现状）或单轴发散柱。 */

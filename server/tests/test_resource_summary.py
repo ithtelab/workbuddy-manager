@@ -1,12 +1,13 @@
 """个人套餐汇总和到期批次使用模拟 HTTP 响应，不依赖账号或外部服务。"""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 from unittest import IsolatedAsyncioTestCase, mock
 
 import httpx
 
-from server.services import realm, tencent
+from server.services import realm, resourcesummary, tencent
 
 
 _SUMMARY = '/billing/meter/get-user-resource-summary'
@@ -97,6 +98,160 @@ class PersonalResources(IsolatedAsyncioTestCase):
             {'PackageCode': _PAID, 'CycleCapacityRemainPrecise': 90, 'DeductionEndTime': 4102444800000}]}))
         self.assertEqual((result[0], result[1], result[3]), (True, 80, []))
 
+    async def test_verified_daily_batches_survive_the_year_boundary_in_both_realms(self):
+        first = datetime(2026, 12, 29, 21, 0, 12, tzinfo=timezone(timedelta(hours=8)))
+        days = [int((first + timedelta(days=i)).timestamp()) for i in range(18)]
+        rows = [package(_FREE, 30, CycleEndTime=stamp) for stamp in days]
+        rows[0].update(DeductionEndTime='0', ExpiredTime='2026-12-29 21:00:12')
+        rows[1] = {'PackageCode': _FREE, 'SlicePeriodUsageDetails': [
+            {'SlicePeriodCapacityRemainPrecise': 30, 'cycleEndTime': days[1]}]}
+        rows[2] = package(_FREE, 30, DeductionEndTime='0000-00-00 00:00:00',
+                          SlicePeriodUsageDetails=[{'DeductionEndTime': days[2] * 1000}])
+        for version, start in (('cn', 0), ('global', 0), ('global', 3)):
+            with self.subTest(version=version, start=start):
+                # 上游只给出新年的 15 批时，不能反推去年还剩 90 分。
+                expected = (len(days) - start) * 30
+                result = await self.fetch(
+                    ok({'Packages': [package(_FREE, expected)]}),
+                    ok({'Accounts': rows[start:][::-1], 'TotalCount': len(days) - start}),
+                    realm=version)
+                self.assertEqual(result[:2], (True, expected))
+                self.assertEqual(result[3], [{'at': at, 'amount': 30, 'created': 0} for at in days[start:]])
+
+    async def test_free_package_query_uses_billing_date_across_utc_midnight(self):
+        instant = datetime(2026, 12, 31, 16, 1, tzinfo=timezone.utc)
+        with mock.patch.object(resourcesummary, 'datetime', wraps=datetime) as clock:
+            clock.now.side_effect = lambda tz=None: instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+            result = await self.fetch(ok({'Packages': [package(_FREE, 30)]}),
+                                      ok({'Accounts': [package(_FREE, 30, CycleEndTime=1893456000)]}),
+                                      realm='global')
+        self.assertTrue(result[0], result)
+        query = json.loads(self.calls[-1].content)
+        self.assertEqual(query['SlicePeriodStartTime'], '2027-01-01 00:00:00')
+        self.assertEqual(query['SlicePeriodEndTime'], '2027-01-01 23:59:59')
+
+    async def test_summary_expiry_uses_first_valid_time_without_merging_future_slices(self):
+        result = await self.fetch(ok({'Packages': [
+            package(_PAID, 80, DeductionEndTime='0', ExpiredTime=1893456000, CycleEndTime=1993456000),
+            package(_FREE, 1, DeductionEndTime=1700000000, ExpiredTime=1993456000),
+            package('other', 20, SlicePeriodUsageDetails=[
+                {'SlicePeriodCapacityRemainPrecise': 20, 'CycleEndTime': 1893456000},
+                {'SlicePeriodCapacityRemainPrecise': 20, 'CycleEndTime': 1993456000},
+            ]),
+        ]}))
+        self.assertEqual(result[:2], (True, 101))
+        self.assertEqual(result[3], [{'at': 1700000000, 'amount': 1, 'created': 0},
+                                     {'at': 1893456000, 'amount': 80, 'created': 0}])
+
+    async def test_preserve_positive_fractions_until_daily_aggregation(self):
+        rows = [package(_FREE, '0.004', CycleEndTime=1893456000 + i) for i in range(3)]
+        result = await self.fetch(ok({'Packages': [package(_FREE, '0.012')]}), ok({'Accounts': rows}))
+        self.assertEqual(result[:2], (True, 0.01))
+        self.assertEqual([p['amount'] for p in result[3]], [0.004] * 3)
+        single = await self.fetch(ok({'Packages': [package('small', '0.00000001', CycleEndTime=1893456000)]}))
+        self.assertEqual(single[:2], (True, 0.00000001))
+        self.assertEqual(single[3][0]['amount'], 0.00000001)
+
+    async def test_case_and_single_period_cannot_turn_points_into_credits(self):
+        rows = [
+            {'PackageCode': 'cloud', 'capacityunit': 'points', 'CycleRemainCapacity': 15000},
+            {'PackageCode': 'other', 'SlicePeriodUsageDetails': [
+                {'OriginUnit': 'point', 'SlicePeriodCapacityRemainPrecise': 9000}]},
+            package('credits', 2),
+        ]
+        self.assertEqual((await self.fetch(ok({'Packages': rows})))[:2], (True, 2))
+        lower = {'packagecode': 'small', 'capacityunit': 'credit', 'createtime': 1893455000000,
+                 'sliceperiodusagedetails': [{'cycleremaincapacity': 2, 'cycleendtime': 1893456000}]}
+        result = await self.fetch(ok({'packages': [lower]}))
+        self.assertEqual(result[:2], (True, 2))
+        self.assertEqual(result[3], [{'at': 1893456000, 'amount': 2, 'created': 1893455000}])
+
+    async def test_legacy_expiry_precision_only_depends_on_funded_credit_batches(self):
+        row = {'CapacityRemain': 0.87654322, 'CycleEndTime': '2030-01-01 08:00:00'}
+        points = {**row, 'capacityunit': 'point', 'CapacityRemain': 15000}
+        single = await self.fetch(ok({'Accounts': [row, points]}))
+        self.assertEqual(single[:2], (True, 0.88))
+        self.assertEqual(single[3], [{'at': 1893456000, 'amount': 0.88, 'created': 0}])
+        multi = await self.fetch(ok({'Accounts': [row, {**row, 'CapacityRemain': 0.12345678}]}))
+        self.assertEqual(multi[:2], (True, 1))
+        self.assertEqual([p['amount'] for p in multi[3]], [0.87654322, 0.12345678])
+
+    async def test_legacy_lowercase_rows_keep_ownership_units_and_decimal_balances(self):
+        rows = [
+            {'capacityremain': 2, 'cycleendtime': '2030-01-01 08:00:00', 'createtime': 1893455000000},
+            {'cyclecapacitysize': 10, 'cyclecapacityused': 2.25, 'cyclecapacityremain': 7.75,
+             'userid': 'owner', 'capacityunit': 'credit', 'capacityremain': 500},
+            {'capacityremain': 9000, 'originunit': 'point'},
+            {'capacityremain': 15000, 'sliceperiodusagedetails': [{'OriginUnit': 'points'}]},
+        ]
+        for strict in (False, True):
+            result = await self.fetch(ok({'accounts': rows}), realm='global', _strict_credits=strict)
+            self.assertEqual(result[:2], (True, 9.75))
+            self.assertEqual(result[3], [{'at': 1893456000, 'amount': 2, 'created': 1893455000}])
+        for bad in ({'capacityremain': '5'}, {'capacityremain': False}, {'userid': 'other'},
+                    {'sliceperiodusagedetails': [{'UserID': 'other', 'OriginUnit': 'point'}]}):
+            result = await self.fetch(ok({'accounts': [{**rows[0], **bad}]}))
+            self.assertEqual(result[:2], (False, None))
+
+    async def test_legacy_expiry_preserves_valid_cycle_and_falls_back_only_when_invalid(self):
+        rows = [
+            {'CapacityRemain': 1, 'CycleEndTime': '2030-01-01 08:00:00', 'DeductionEndTime': 1993456000},
+            {'CapacityRemain': 2, 'CycleEndTime': '0', 'DeductionEndTime': 1893456001000,
+             'ExpiredTime': 1993456000},
+            {'CapacityRemain': 3, 'ExpiredTime': 1993456000,
+             'SlicePeriodUsageDetails': [{'DeductionEndTime': 1893456002}]},
+            {'CapacityRemain': 4, 'SlicePeriodUsageDetails': [{'CycleEndTime': '2030-01-01 08:00:03'}]},
+            {'CapacityRemain': 5, 'CycleEndTime': 1893456004},
+            {'CapacityRemain': 6, 'SlicePeriodUsageDetails': [
+                {'CycleEndTime': 1893456005}, {'CycleEndTime': 1893456006}]},
+        ]
+        result = await self.fetch(ok({'Accounts': rows}))
+        self.assertEqual(result[:2], (True, 21))
+        self.assertEqual(result[3], [{'at': 1893456000 + i, 'amount': i + 1, 'created': 0} for i in range(4)])
+        # 新版 Packages 有自身的日期优先级，不能反过来被旧版影响。
+        result = await self.fetch(ok({'Packages': [
+            package('new', 1, CycleEndTime='2030-01-01 08:00:00', DeductionEndTime=1993456000)]}))
+        self.assertEqual(result[3][0]['at'], 1993456000)
+
+    async def test_trailing_zeroes_beyond_eight_places_do_not_change_the_bill(self):
+        for raw in ('"2974.2600000000"', '2974.2600000000'):
+            body = ('{"code":0,"data":{"Packages":[{"PackageCode":"trial",'
+                    '"CapacityUnit":"credits","CycleTotalCapacity":3000,"CycleUsedCapacity":25.74,'
+                    '"CycleRemainCapacity":' + raw + '}]}}')
+            for strict in (False, True):
+                result = await self.fetch(httpx.Response(200, content=body), _strict_credits=strict)
+                self.assertEqual(result[:2], (True, 2974.26))
+                # 总量仍匹配，拒绝原因只能是第九位存在有效数字。
+                invalid = body.replace('2974.2600000000', '2974.2600000010').replace('25.74', '25.7399999990')
+                result = await self.fetch(httpx.Response(200, content=invalid), _strict_credits=strict)
+                self.assertEqual(result[:2], (False, None))
+
+    async def test_display_and_verified_balance_handle_frozen_credits_once(self):
+        for balance in ('68.75', '70'):
+            with self.subTest(balance=balance):
+                row = package(_FREE, balance, CycleTotalCapacity=100, CycleUsedCapacity=30,
+                              CycleFrozenCapacity='1.25', TotalCount=2)
+                detail = [package(_FREE, '60.75', CycleEndTime=1893456000),
+                          package(_FREE, 8, CycleEndTime=1893542400)]
+                result = await self.fetch(ok({'Packages': [row]}), ok({'Accounts': detail}))
+                self.assertEqual(result[:2], (True, 68.75))
+                self.assertEqual([p['amount'] for p in result[3]], [60.75, 8])
+                verified = await self.fetch(ok({'Packages': [row]}), _strict_credits=True)
+                self.assertEqual(verified[:2], result[:2])
+
+    async def test_rejects_unverified_frozen_credit_amounts(self):
+        for row in (
+            package('a', 70, CycleFrozenCapacity=1),
+            package('a', 70, CycleTotalCapacity=100, CycleFrozenCapacity=1),
+            package('a', 70, CycleTotalCapacity=100, CycleUsedCapacity=30, CycleFrozenCapacity=71),
+            package('a', 70, CycleTotalCapacity=100, CycleUsedCapacity=28, CycleFrozenCapacity=1),
+            {'PackageCode': 'a', 'CycleFrozenCapacity': 1, 'CapacitySize': 100,
+             'CapacityRemain': 70, 'CapacityUsed': 30},
+            package('a', 70, CycleFrozenCapacity=False),
+        ):
+            with self.subTest(row=row):
+                self.assertEqual((await self.fetch(ok({'Packages': [row]})))[:2], (False, None))
+
     async def test_no_retry_for_rejections_or_missing_route_even_between_categories(self):
         for status in (401, 403, 404, 405, 429, 502):
             for first in ([], [ok({'Packages': [package(_PAID), package(_FREE)]})]):
@@ -118,6 +273,9 @@ class PersonalResources(IsolatedAsyncioTestCase):
             {'Packages': [package(), package('TRIAL')]},
             {'Packages': [{'PackageCode': 'broken', 'CycleTotalCapacity': 50, 'CapacityRemain': 45}]},
             {'Packages': [package()], 'UserId': 'different'}, {'Packages': [package(UserId='other')]},
+            {'Packages': [package(SlicePeriodUsageDetails=[{'UserId': 'other', 'CycleEndTime': 1893456000}])]},
+            {'Packages': [package(SlicePeriodUsageDetails=[{'OriginUnit': 'point'}])]},
+            {'Packages': [package(SlicePeriodUsageDetails=[None])]},
             {'Packages': [package(OriginUnit='point')]},
             {'Packages': [package(CycleTotalCapacity=71, CycleUsedCapacity=7)]},
             {'Accounts': [{'CycleCapacitySize': 100}]},
@@ -160,7 +318,7 @@ class PersonalResources(IsolatedAsyncioTestCase):
             self.assertEqual(str(req.url), f'https://{host}/v2/billing/meter/get-enterprise-user-usage')
             self.assertEqual(req.headers['X-Enterprise-Id'], 'team')
             self.assertEqual(req.headers['X-Tenant-Id'], 'team')
-        snake = {'data': {'limit_num': 240, 'used_num': 90, 'cycleResetTime': 1893456000000}}
+        snake = {'data': {'limit_num': 240, 'used_num': 90, 'cycleEndTime': '0', 'cycleResetTime': 1893456000000}}
         result = await self.fetch(ok(snake), enterprise_id='team')
         self.assertEqual(result[1], 150)
         self.assertEqual(result[3], [{'amount': 150, 'at': 1893456000}])

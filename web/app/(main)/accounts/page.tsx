@@ -32,6 +32,7 @@ import {
   StickyNote,
   Scale,
   ListX,
+  ListOrdered,
    FolderInput,
    TriangleAlert,
    ScanSearch,
@@ -87,6 +88,7 @@ import {
 import {
   getAccountsSort,
   getAccountsSortDirection,
+  watchExpiryDailyGroup,
   setAccountsSort,
   setAccountsSortDirection,
 } from '@/lib/display-prefs';
@@ -105,6 +107,7 @@ import {OfficialUsageButton} from '@/components/common/accounts/OfficialUsageBut
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
 import {AccountCreditReserveDialog} from '@/components/common/accounts/AccountCreditReserveDialog';
+import {AccountCreditFlowDialog} from '@/components/common/accounts/AccountCreditFlowDialog';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
 import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
 import {AccountCoolingDialog} from '@/components/common/accounts/AccountCoolingDialog';
@@ -232,6 +235,8 @@ export default function AccountsPage() {
    */
   const [q, setQ] = useState('');
   const [statusGroup, setStatusGroup] = useState<GroupFilter>('all');
+  const [dailyGroup, setDailyGroup] = useState(false);
+  useEffect(() => watchExpiryDailyGroup(setDailyGroup), []);
   const [sort, setSort] = useState<SortKey>('default');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   /**
@@ -268,6 +273,7 @@ export default function AccountsPage() {
    * null = 默认分组（升级前那套，行为逐字不变）；其余 = 上游记录的 id。
    */
   const [groupId, selectGroup] = useState<number | null>(null);
+  const [flowTarget, setFlowTarget] = useState<{key: string; trigger: HTMLButtonElement} | null>(null);
   const [reserveTarget, setReserveTarget] = useState<{
     account: Account;
     upstreamId: number | null;
@@ -276,6 +282,7 @@ export default function AccountsPage() {
     if (id === groupId) return;
     creditsGeneration.current += 1;
     setReserveTarget(null);
+    setFlowTarget(null);
     setLogin(null);
     setConfirmingLogins(new Map());
     setProbeOpen(false);
@@ -689,6 +696,13 @@ export default function AccountsPage() {
       setTaskTarget(null);
     }
   }, [routable, taskTarget]);
+  // 只用当前名单中的账号打开。换组、换版、换证或账号消失时同步卸载，丢弃旧响应。
+  const flowAccount = flowTarget && groupInfo?.manageable
+    ? visible.find(a => accountSessionKey(a) === flowTarget.key && !isAccountAmbiguous(a))
+    : null;
+  useEffect(() => {
+    if (flowTarget && !flowAccount) setFlowTarget(null);
+  }, [flowTarget, flowAccount]);
 
   /**
    * 各状态组（外加「全部」）的条数，给筛选按钮上的数字。
@@ -1255,7 +1269,7 @@ export default function AccountsPage() {
     }
     if (tier === 'manualDisabled') {
       // 上游状态位停用（issue #45）：同样中性灰，但提示文案不同——这条是
-      // 「还在池里、签到与保活照常」，与上一条「完全退出账号池」差别很大，
+      // 状态位停用与改名退池对上游自动任务的影响不同，
       // 用户看不出机制差别，必须写清楚。停用原因也一并带上。
       const reason = String(a.manual_reason || '');
       const nl = String.fromCharCode(10);
@@ -1489,14 +1503,17 @@ export default function AccountsPage() {
           )}
           {usage}
         </span>
-        <CreditCountdown expiries={fromSnapshot ? undefined : meta?.expiries} />
+        <CreditCountdown expiries={fromSnapshot ? undefined : meta?.expiries} dailyGroup={dailyGroup} />
       </span>
     );
   }
 
   function renderCredits(a: Account) {
     const balance = renderBalance(a);
-    if (!isAdmin || !a.file || groupInfo?.manageable === false) return balance;
+    if (!a.file || groupInfo?.manageable === false) return balance;
+    const canRead = groupInfo?.manageable && !!a.account_revision && !!a.uid &&
+      !isAccountAmbiguous(a) && !confirmingLogins.has(a.uid);
+    if (!canRead && !isAdmin) return balance;
     const points = a.credit_reserve ?? 0;
     const label = t('accounts.creditReserveTitle');
     const enabled = points > 0 || (a.active_credit_reserve ?? 0) > 0;
@@ -1507,24 +1524,37 @@ export default function AccountsPage() {
     return (
       <div className="flex min-w-0 max-w-full flex-col items-start gap-0.5">
         {balance}
-        <button
-          type="button"
-          aria-haspopup="dialog"
-          title={hint}
-          disabled={busyFile === a.file}
-          onClick={() => setReserveTarget({account: a, upstreamId: groupId})}
-          className={
-            'inline-flex min-h-7 max-w-full items-center gap-1 rounded-sm text-left text-xs tabular-nums ' +
-            'whitespace-normal hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring ' +
-            (points > 0 ? 'font-medium text-foreground' : 'text-muted-foreground')
-          }
-        >
-          <Icon aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="min-w-0 break-words">
-            {label}{points > 0 && <> <span className="inline-block">{fmtNumber(points)}</span></>}
-            {enabled && <span className="sr-only"> {hint}</span>}
-          </span>
-        </button>
+        <div className="flex max-w-full flex-wrap items-center gap-x-2">
+          {canRead && (
+            <button type="button" aria-haspopup="dialog"
+              className="inline-flex min-h-7 items-center gap-1 rounded-sm text-xs text-muted-foreground hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+              title={t('creditFlow.title')}
+              onClick={event => setFlowTarget({key: accountSessionKey(a), trigger: event.currentTarget})}>
+              <ListOrdered aria-hidden className="size-3.5 shrink-0" />
+              {t('creditFlow.trigger')}
+            </button>
+          )}
+          {isAdmin && (
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              title={hint}
+              disabled={busyFile === a.file}
+              onClick={() => setReserveTarget({account: a, upstreamId: groupId})}
+              className={
+                'inline-flex min-h-7 max-w-full items-center gap-1 rounded-sm text-left text-xs tabular-nums ' +
+                'whitespace-normal hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring ' +
+                (points > 0 ? 'font-medium text-foreground' : 'text-muted-foreground')
+              }
+            >
+              <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                {label}{points > 0 && <> <span className="inline-block">{fmtNumber(points)}</span></>}
+                {enabled && <span className="sr-only"> {hint}</span>}
+              </span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -1872,10 +1902,12 @@ export default function AccountsPage() {
           disabled={busy || blockedEnable}
           onClick={() => run(
             a.file,
-            () => accountApi.setDisabled(a.file, !stopped, groupId),
-            // 文案如实反映用的是哪种机制：状态位停用后任务照常，改名停用则全停。
-            stopped ? t('accounts.enabled')
-                    : (viaBit ? t('accounts.manualDisabled') : t('accounts.disabled')),
+            async () => {
+              const result = await accountApi.setDisabled(a.file, !stopped, groupId);
+              return result.ok && result.disabled && result.via === 'manual_disabled'
+                ? {...result, message: t('accounts.manualDisabled')} : result;
+            },
+            stopped ? t('accounts.enabled') : t('accounts.disabled'),
           )}
         >
           {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
@@ -2741,6 +2773,16 @@ export default function AccountsPage() {
         onSaved={reloadAll}
         upstreamId={groupId}
       />
+      {flowTarget && flowAccount?.account_revision && (
+        <AccountCreditFlowDialog
+          key={flowTarget.key}
+          account={flowAccount}
+          revision={flowAccount.account_revision}
+          upstreamId={groupId}
+          trigger={flowTarget.trigger}
+          onClose={() => setFlowTarget(null)}
+        />
+      )}
       {isAdmin && reserveTarget && reserveTarget.upstreamId === groupId && (
         <AccountCreditReserveDialog
           account={reserveTarget.account}

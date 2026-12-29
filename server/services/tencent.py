@@ -1568,7 +1568,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 if isinstance(guard := auth['_spend_check'], spendguard.SpendGuard):
                     guard.observe(resp)
                 return True, spendbalance.read_balance(resp, uid=auth.get('uid')), '查询成功', []
-            code, data = _credit_envelope(resp)
+            code, _ = _credit_envelope(resp)
             if resp.status_code != 200 or code not in (0, 200):
                 return False, None, _credit_failure(resp, code, auth), []
             kind, items = resourcesummary.rows(resp, uid)
@@ -1587,26 +1587,19 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                         return False, None, '套餐明细无法识别', []
                     details.extend(p for p in resourcesummary.packages(items, detail=True)
                                    if p.code in body['PackageCodes'])
-                expires = [{'at': p.expiry, 'amount': _round_credits(float(p.remain)), 'created': p.created}
+                expires = [{'at': p.expiry, 'amount': float(p.remain), 'created': p.created}
                            for p in resourcesummary.expiring(summary, details)]
-                return True, _round_credits(float(sum(p.remain for p in summary))), '查询成功', expires
+                return _personal_credit_result(float(sum(p.remain for p in summary)), expires)
 
         # 部分上游仍在新版 URL 直接返回 Accounts。保留原有金额钳位，不把缺字段当成 0。
-        accounts = _extract_resource_accounts(data)
-        if accounts is None or not _has_legacy_balances(accounts):
+        accounts = resourcesummary.legacy_accounts(items)
+        if not _has_legacy_balances(accounts):
             return False, None, '无法确认积分包余额', []
         if auth.get('_strict_credits') and not _verified_packages(accounts):
             return False, None, '无法确认积分包余额', []
         total = 0.0
         expiries: list[dict] = []
         for item in accounts:
-            if not isinstance(item, dict):
-                continue
-            # 资源点包（CapacityUnit=point，例如「Buddy AI体验版资源点包」15000）
-            # 不是对话积分，不能计入余额/到期列表（issue #534）。字段缺失时按
-            # credits 兼容旧响应。
-            if not _is_credit_package(item):
-                continue
             # 逐个套餐钳负值**再**累加，与上游同序（其 `if r < 0 { r = 0 }` 在
             # `remain += r` 之前）。顺序不能换：先求和再钳的话，一个 -100 的坏
             # 套餐会从合计里扣掉 100，而上游只把它当 0 —— 同一个账号我们显示的
@@ -1615,10 +1608,9 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
             total += remain
             at = _package_expiry(item) if remain > 0 else None
             if at is not None:
-                expiries.append({'at': at, 'amount': _round_credits(remain),
-                                'created': _package_created(item)})
+                expiries.append({'at': at, 'amount': remain, 'created': _package_created(item)})
         expiries.sort(key=lambda e: e['at'])
-        return True, _round_credits(total), '查询成功', expiries
+        return _personal_credit_result(total, expiries)
     except Exception as exc:  # noqa: BLE001
         return False, None, f'查询异常: {_credit_exception(exc)}', []
 
@@ -2231,27 +2223,6 @@ def _as_int(v: object) -> int:
         return 0
 
 
-def _extract_resource_accounts(data: object) -> list | None:
-    """不同层级的信封包装，尽量把套餐数组取出来。"""
-    cur = data
-    for _ in range(4):
-        if isinstance(cur, dict):
-            if 'Accounts' in cur and isinstance(cur['Accounts'], list):
-                return cur['Accounts']
-            # 逐层下钻：Response / Data / data 等
-            for key in ('Response', 'Data', 'data', 'response'):
-                if isinstance(cur.get(key), (dict, list)):
-                    cur = cur[key]
-                    break
-            else:
-                return None
-        elif isinstance(cur, list):
-            return cur
-        else:
-            return None
-    return None
-
-
 def _num(item: dict, key: str) -> float:
     """取数值字段，非数值（含 null / 布尔 / 字符串）一律按 0。"""
     v = item.get(key)
@@ -2260,23 +2231,18 @@ def _num(item: dict, key: str) -> float:
     return float(v)
 
 
-def _round_credits(v: float) -> int | float:
-    """积分的对外形态：整数去掉小数尾（1000.0 → 1000），否则保留两位。"""
-    return int(v) if float(v).is_integer() else round(float(v), 2)
+def _round_credits(v: float, *, for_sum: bool = False) -> int | float:
+    """余额和单笔金额保留两位，避免把正数舍入为零。待合计的多笔金额不提前舍入。"""
+    if float(v).is_integer():
+        return int(v)
+    return v if for_sum else round(v, 2) or v
 
 
-def _is_credit_package(item: dict) -> bool:
-    """该套餐是否是对话积分（CapacityUnit=credits）。
-
-    腾讯账单里混着「资源点包」：CapacityUnit/OriginUnit 是 `point`，属于云服务
-    资源点，不是对话积分（issue #534：15000 资源点包被算进余额，17100 vs 实际
-    2100）。只认 credits；字段缺失/为空按 credits 兼容旧响应与测试夹具。
-    """
-    unit = (item.get('CapacityUnit') or item.get('capacityUnit')
-            or item.get('OriginUnit') or item.get('originUnit'))
-    if not isinstance(unit, str) or not unit.strip():
-        return True
-    return unit.strip().lower() in ('credits', 'credit')
+def _personal_credit_result(total: float, expiries: list[dict]) -> tuple[bool, int | float, str, list[dict]]:
+    # 新旧接口都只统计真正参与按日合计的批次，资源点、未标日期和空包不影响精度。
+    for entry in expiries:
+        entry['amount'] = _round_credits(entry['amount'], for_sum=len(expiries) > 1)
+    return True, _round_credits(total), '查询成功', expiries
 
 
 def _credit_number(value: object) -> bool:
@@ -2285,22 +2251,14 @@ def _credit_number(value: object) -> bool:
 
 def _has_legacy_balances(accounts: list) -> bool:
     for item in accounts:
-        if not isinstance(item, dict):
+        value = item.get('CycleCapacityRemain' if _num(item, 'CycleCapacitySize') > 0 else 'CapacityRemain')
+        if type(value) not in (int, float) or not math.isfinite(value):
             return False
-        if _is_credit_package(item):
-            value = item.get('CycleCapacityRemain' if _num(item, 'CycleCapacitySize') > 0 else 'CapacityRemain')
-            if type(value) not in (int, float) or not math.isfinite(value):
-                return False
     return True
 
 
 def _verified_packages(accounts: list) -> bool:
-    found = False
     for item in accounts:
-        if not isinstance(item, dict):
-            return False
-        if not _is_credit_package(item):
-            continue
         size = item.get('CycleCapacitySize', 0)
         if not _credit_number(size):
             return False
@@ -2308,8 +2266,7 @@ def _verified_packages(accounts: list) -> bool:
             return False
         if not _credit_number(item.get('CycleCapacityRemain' if size > 0 else 'CapacityRemain')):
             return False
-        found = True
-    return found
+    return bool(accounts)
 
 
 def _package_remain(item: dict) -> float:
@@ -2359,19 +2316,17 @@ def _package_created(item: dict) -> int:
 
 
 def _package_expiry(item: dict) -> int | None:
-    """套餐到期时刻（epoch 秒，绝对时刻）。字段缺失/空/解析失败 → None。
-
-    解析失败返回 None 而不是抛错：到期时间是锦上添花的展示字段，不能因为它
-    让整次积分查询失败（上游对解析失败也是保守忽略）。
-    """
+    """旧 Accounts 优先使用原有 CycleEndTime 墙钟，缺失或无效时再取其他有效日期。"""
     raw = item.get('CycleEndTime')
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        naive = datetime.strptime(raw.strip(), _PACKAGE_END_LAYOUT)
-    except ValueError:
-        return None
-    return int(naive.replace(tzinfo=_PACKAGE_END_TZ).timestamp())
+    if isinstance(raw, str) and raw.strip():
+        try:
+            naive = datetime.strptime(raw.strip(), _PACKAGE_END_LAYOUT)
+            stamp = int(naive.replace(tzinfo=_PACKAGE_END_TZ).timestamp())
+            if 0 < stamp < 253402214400:
+                return stamp
+        except (ValueError, OverflowError, OSError):
+            pass
+    return item.get('_expiry_fallback')
 
 
 async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:

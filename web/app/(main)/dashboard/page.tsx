@@ -25,7 +25,7 @@ import {collectScopedExpiries, upcomingExpiries} from '@/lib/dashboard-credits';
 import {flowSeries, flowAxis, flowTop as niceFlowTop, flowBars as toFlowBars} from '@/lib/credits-flow-chart';
 import {
   getCreditsChartType,
-  getExpiryDailyGroup,
+  watchExpiryDailyGroup,
   groupExpiriesByDay,
   setCreditsChartType,
   type CreditsChartType,
@@ -42,6 +42,8 @@ import {
   expiryBarPercent,
   expiryVisual,
   fmtCompact,
+  fmtCreditDetail,
+  fmtDate,
   fmtDateTime,
   fmtNumber,
   fmtRemain,
@@ -465,11 +467,11 @@ export default function DashboardPage() {
     () => collectScopedExpiries(creditTotals.usableAccounts, creditsMeta),
     [creditTotals, creditsMeta],
   );
-  const [expiryTick, setExpiryTick] = useState(0);
-  const scopedExpiries = useMemo(
-    () => upcomingExpiries(collectedExpiries, Date.now() / 1000),
-    [collectedExpiries, expiryTick],
-  );
+  const [expiryTick, setExpiryTick] = useState<{items: typeof collectedExpiries; at: number} | null>(null);
+  const scopedExpiries = useMemo(() => {
+    const now = expiryTick?.items === collectedExpiries ? expiryTick.at : Date.now();
+    return upcomingExpiries(collectedExpiries, now / 1000);
+  }, [collectedExpiries, expiryTick]);
   /** 最近一笔：升序后的第一条。按天归并关着时卡片就显示它。 */
   const nextExpiry = scopedExpiries[0] ?? null;
   // 只在下一笔到期时重算整张卡片，不让倒计时每秒重绘仪表盘的图表。
@@ -477,9 +479,15 @@ export default function DashboardPage() {
   useEffect(() => {
     if (!nextExpiry) return;
     const wait = Math.max(0, nextExpiry.at * 1000 - Date.now());
-    const timer = window.setTimeout(() => setExpiryTick(tick => tick + 1), Math.min(wait, 86_400_000));
-    return () => window.clearTimeout(timer);
-  }, [nextExpiry, expiryTick]);
+    const update = () => setExpiryTick({items: collectedExpiries, at: Date.now()});
+    const resume = () => { if (!document.hidden) update(); };
+    const timer = window.setTimeout(update, Math.min(wait, 86_400_000));
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [collectedExpiries, nextExpiry, expiryTick]);
   // 7 天内的到期算紧急（与倒计时胶囊的琥珀/红分档同一条线）。取渲染时刻即可：
   // 阈值是 7 天，而本页每 30 秒重渲染一次，几秒的偏差不影响分档。
   const expiryUrgent = !!nextExpiry && nextExpiry.at - Date.now() / 1000 < 7 * 86400;
@@ -487,9 +495,7 @@ export default function DashboardPage() {
   /** 「到期积分按天模糊统计」开关（界面偏好，存在浏览器本地）。
    *  首屏后读：直接读会让服务端渲染与客户端不一致（与 realm-context 同理）。 */
   const [dailyGroup, setDailyGroup] = useState(false);
-  useEffect(() => {
-    setDailyGroup(getExpiryDailyGroup());
-  }, []);
+  useEffect(() => watchExpiryDailyGroup(setDailyGroup), []);
 
   /**
    * 卡片上实际要显示的到期条目。
@@ -654,7 +660,7 @@ export default function DashboardPage() {
                 <>
                   <span className="inline-flex flex-wrap items-baseline gap-1.5">
                     <span>{creditTotals.known ? fmtNumber(creditTotals.available) : '—'}</span>
-                    <CreditCountdown expiries={dailyGroup ? scopedExpiries : expiryShown} />
+                    <CreditCountdown expiries={scopedExpiries} dailyGroup={dailyGroup} badgeByDay={dailyGroup} />
                   </span>
                   <span className="text-xs font-medium tracking-normal text-muted-foreground">
                     {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtNumber(creditTotals.unavailable) : '—'}
@@ -678,8 +684,8 @@ export default function DashboardPage() {
                   ? t('dashboard.creditsLow', {count: creditsLow, n: creditsLow})
                   : expiryShown.length
                     ? t(dailyGroup ? 'dashboard.creditsExpiryDaily' : 'dashboard.creditsExpiry', {
-                        time: fmtDateTime(expiryShown[0].at),
-                        amount: fmtNumber(expiryShown[0].amount),
+                        time: dailyGroup ? fmtDate(expiryShown[0].at) : fmtDateTime(expiryShown[0].at),
+                        amount: fmtCreditDetail(expiryShown[0].amount),
                       })
                     : t('dashboard.creditsCovered', {count: creditTotals.known, n: creditTotals.known}),
             creditsPending

@@ -138,6 +138,33 @@ class PackageIncomeTest(unittest.TestCase):
                 credits.record_balance('repeat', '', value, [{'at': 3000, 'amount': value}])
         self.assertEqual([row['credits'] for row in self._logs()], [10, 10])
 
+    def test_restoring_missing_expiries_does_not_credit_existing_balance(self) -> None:
+        packages = [{'at': 86400 * i, 'amount': 30} for i in range(1, 19)]
+        # #615 升级前只列 15 笔，但总余额始终包含 18 笔。兼容两列的旧包快照。
+        db.set_setting(credits._SNAP_KEY, {'same': {
+            'credits': 540, 'at': 123, 'billing_scope': 'A',
+            'packages': [[p['at'], p['amount']] for p in packages[3:]],
+        }})
+        for items in (packages, packages[3:], packages, packages[3:], packages[2:], packages[1:], packages):
+            self.assertIsNone(credits.record_balance('same', '', 540, items, scope='A'))
+        self.assertEqual(self._logs(), [])
+
+    def test_restore_still_credits_new_package_and_replacement(self) -> None:
+        old = [{'at': 86400 * i, 'amount': 30} for i in range(1, 19)]
+        with mock.patch.object(credits.time, 'time', return_value=500):
+            credits.record_balance('same', '', 540, old[3:])
+        # 丢失的 90 已补齐、一个旧 30 到期，另有到账时间明确的 30 同时新增。
+        new = [{'at': 1000, 'amount': 30, 'created': 550}]
+        with mock.patch.object(credits.time, 'time', return_value=600):
+            self.assertEqual(credits.record_balance('same', '', 540, old[:-1] + new), 30)
+        self.assertEqual([(r['ts'], r['credits']) for r in self._logs()], [(550, 30)])
+
+    def test_unlisted_permanent_balance_does_not_cancel_normal_income(self) -> None:
+        credits.record_balance('same', '', 0, [])
+        credits.record_balance('same', '', 3910, [{'at': 1000, 'amount': 100}])
+        self.assertEqual(credits.record_balance(
+            'same', '', 3910, [{'at': 1000, 'amount': 100}, {'at': 2000, 'amount': 100}]), 100)
+
 
 if __name__ == '__main__':
     unittest.main()
