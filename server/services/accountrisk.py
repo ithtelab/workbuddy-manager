@@ -161,17 +161,22 @@ def observe_pause(directory: Path | str | None, account: dict) -> None:
     _clear_warnings_cache()
 
 
-def _ordered_pause(account: dict, before: dict | None, current: dict | None) -> dict:
+def _ordered_pause(account: dict, before: dict | None, current: dict | None, *, incomplete: bool = False) -> dict:
     """网络等待期间可能发生暂停或复核。只对有冲突的账号保留更新的结果。"""
     if current is None:
         return account
     risk = account.get('refresh_risk') or {}
     incoming, last = int(risk.get('last_failure_at') or 0), current['last_failure_at']
-    if incoming > last or (before == current and (not incoming or incoming == last)):
+    # 残缺名单可补充暂停，但无法确认原有等待或人工复核已经解除。
+    # 在这里合并，让批量任务、预警和历史日志重放读取同一份保护状态。
+    preserve = incomplete and current['paused']
+    if not preserve and (incoming > last or (before == current and (not incoming or incoming == last))):
         return account
-    if incoming == last and current['paused'] and is_risk_pause(account):
+    if incoming >= last and current['paused'] and is_risk_pause(account):
         # 同秒可收到不同的等待时间。无论哪个回执先到，都必须满足较长的等待和人工复核。
-        current = {**current, 'until': max(current['until'], int(risk.get('until') or 0)),
+        until = max(current['until'], int(risk.get('until') or 0))
+        current = {**current, 'until': until, 'last_failure_at': incoming,
+                   'retry_after_sec': max(0, until - incoming),
                    'needs_review': current['needs_review'] or bool(risk.get('needs_review')),
                    'failures': max(current['failures'], int(risk.get('failures') or 0))}
     return {**account, 'refresh_risk': current}
@@ -186,7 +191,8 @@ async def _remote_status(group: dict, scope: str) -> dict:
     accounts = []
     for account in status.get('accounts') or []:
         uid = str(account.get('uid') or '')
-        accounts.append(_ordered_pause(account, before.get(uid), after.get(uid)))
+        accounts.append(_ordered_pause(account, before.get(uid), after.get(uid),
+                                       incomplete=status.get('status_error') == 'incomplete'))
     return {**status, 'accounts': accounts}
 
 
@@ -215,8 +221,12 @@ def _sync_pauses(scope: str, status: dict) -> set[str]:
     if status.get('connected'):
         for account in status.get('accounts') or []:
             uid = str(account.get('uid') or '')
+            # 残缺响应可能重复同一个 UID。后续缺失保护字段的行不能撤销本批刚确认的暂停。
+            active = is_risk_pause(account)
+            if status.get('status_error') == 'incomplete' and uid in protected and not active:
+                continue
             observe_pause(scope, account)
-            if is_risk_pause(account):
+            if active:
                 protected.add(uid)
             else:
                 protected.discard(uid)
@@ -538,8 +548,9 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
         local_group = upstreamsvc.uses_local_group_pool(group)
         # 共享网关只加载默认账号目录，导入它的快照会把同 UID 的预警串到别组。
         status = {'connected': True} if local_group else await _remote_status(group, scope)
-        known = status.get('connected') is True
-        if not known:
+        connected = status.get('connected') is True
+        complete = connected and status.get('status_error') != 'incomplete'
+        if not complete:
             failed_groups.append(group['name'])
         pool = {str(a.get('uid')): a for a in status.get('accounts') or []}
         local = {a['uid']: a for a in wb2api.list_auth_accounts(Path(scope))}
@@ -549,6 +560,7 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
         seen_paused: set[str] = set()
         visible = []
         for row in rows:
+            known = complete or (connected and row['uid'] in pool)
             risk = (pool.get(row['uid'], {}).get('refresh_risk') or {}) if known and not local_group else {
                 'until': row['pause_until'], 'needs_review': bool(row['needs_review']),
                 'failures': row['failures'], 'last_failure_at': row['last_failure_at']}
@@ -569,15 +581,15 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
             realm_totals[row['realm']] = realm_totals.get(row['realm'], 0) + 1
             if active:
                 seen_paused.add(row['uid'])
-            visible.append((row, active, risk))
+            visible.append((row, active, risk, known))
         # 两个版本及全部暂停合并后可能超过一页，控制每批 SQL 参数数量。
         details = {}
         prefixes = Counter(uid[:8] for uid in local.keys() | pool.keys())
         ambiguous = {prefix for prefix, count in prefixes.items() if count > 1}
         for start in range(0, len(visible), _WARNINGS_LIMIT):
             batch = visible[start:start + _WARNINGS_LIMIT]
-            details.update(_backfill_details([row for row, _, _ in batch], ambiguous_prefixes=ambiguous))
-        for row, active, risk in visible:
+            details.update(_backfill_details([row for row, _, _, _ in batch], ambiguous_prefixes=ambiguous))
+        for row, active, risk, known in visible:
             detail = details.get(str(row['id']), '')
             nickname = str(local.get(row['uid'], {}).get('nickname') or row['nickname'] or row['uid'])
             items.append({k: row[k] for k in ('id', 'uid', 'realm', 'operation', 'http_status', 'ts', 'action_error')} |

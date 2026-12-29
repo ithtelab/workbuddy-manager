@@ -945,26 +945,103 @@ def active_account_state(status: dict) -> dict[str, int] | None:
     return {k: state[k] for k in fields}
 
 
+def _unavailable_status(kind: str, message: str) -> dict:
+    # 这里只返回本地固定文案，避免把代理错误页、连接地址或鉴权头带回账号页。
+    return {'connected': False, 'status_error': kind, 'error': message}
+
+
+def _valid_refresh_risk(risk: object) -> bool:
+    if risk is None:
+        return True
+    if not isinstance(risk, dict):
+        return False
+    for key in ('until', 'last_failure_at', 'retry_after_sec', 'failures'):
+        value = risk.get(key, 0)
+        if type(value) is not int or not 0 <= value <= 253402300799:
+            return False
+    return all(type(risk.get(key, False)) is bool for key in ('paused', 'needs_review'))
+
+
+def _status_accounts(data: dict) -> dict:
+    """明确的空池和拿不到名单是两种状态。残缺响应仍可核对其中身份明确的行。"""
+    if 'accounts' not in data:
+        # 旧上游只提供运行中的配置和计数。能读到设置不代表可以判断账号是否入池。
+        fields = ('single_account', 'active_accounts', 'prompt_reload', 'prompt_reload_error',
+                  'total', 'healthy', 'disabled', 'cooling', 'in_flight_full', 'realm_totals',
+                  'sticky_sessions', 'redis_mode')
+        return {**{k: data[k] for k in fields if k in data}, 'connected': True, 'status_error': 'incomplete'}
+    rows = data.get('accounts')
+    if not isinstance(rows, list):
+        return _unavailable_status('incomplete', '上游未返回账号列表')
+    valid = []
+    identities = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        uid = item.get('uid', item.get('UID'))
+        realm = item.get('realm', item.get('Realm'))
+        # 网关输出的是秒数，旧版可能省略。无法辨别代次时不能把该行当成在线。
+        stamp = item.get('refresh_succeeded_at', 0)
+        if (type(uid) not in (str, int) or not str(uid) or str(uid) != str(uid).strip()
+                or (type(uid) is int and abs(uid) > 9007199254740991)
+                or ('UID' in item and str(item['UID']) != str(uid))
+                or (realm is not None and (not isinstance(realm, str) or realm.strip() != realm))
+                or type(stamp) is not int or not 0 <= stamp <= 253402300799
+                or not _valid_refresh_risk(item.get('refresh_risk'))
+                or ('Realm' in item and item['Realm'] != realm)):
+            continue
+        row = {**item, 'uid': str(uid)}
+        identities.add((row['uid'], realm or ''))
+        if realm is not None:
+            row['realm'] = realm
+        valid.append(row)
+    total = data.get('total')
+    # 保留重复行供账号页定位冲突，不能用它们确认总余额或解除已有暂停。
+    incomplete = (len(identities) != len(rows)
+                  or ('total' in data and (type(total) is not int or total != len(valid))))
+    if incomplete and not valid:
+        return _unavailable_status('incomplete', '上游账号列表不完整')
+    data.pop('status_error', None)
+    data.pop('error', None)
+    data.update(connected=True, accounts=valid)
+    if incomplete:
+        data['status_error'] = 'incomplete'
+    return data
+
+
 async def get_status(*, base_url: str | None = None, api_key: str | None = None) -> dict:
     """上游 /status。base_url / api_key 非空时查**指定分组**的实例（多分组）。"""
+    import httpx
+
     # 连接超时短一些：上游未运行时快速失败，避免拖慢管理端页面
     base = (base_url or config.WB2API_BASE).rstrip('/')
     try:
-        async with config.http_client(10, connect=3) as client:
+        async with config.http_client(10, connect=3, lane='upstream-status') as client:
             resp = await client.get(f'{base}/status', headers=_auth_headers(api_key))
-        if resp.status_code >= 400:
-            return {'connected': False, 'error': f'上游返回 {resp.status_code}'}
+    except (httpx.TimeoutException, TimeoutError):
+        return _unavailable_status('timeout', '读取上游状态超时')
+    except Exception:  # noqa: BLE001
+        return _unavailable_status('unreachable', '无法连接上游状态接口')
+    if resp.status_code >= 400:
+        kind = {401: 'unauthorized', 403: 'unauthorized', 404: 'not_found'}.get(resp.status_code, 'unavailable')
+        return _unavailable_status(kind, f'上游返回 {resp.status_code}')
+    if resp.status_code != 200:
+        return _unavailable_status('invalid_response', '上游状态接口响应异常')
+    try:
         data = resp.json()
-        data['connected'] = True
-        if 'active_accounts' in data:
-            active = active_account_state(data)
-            if active is None:
-                del data['active_accounts']
-            else:
-                data['active_accounts'] = active
-        return data
-    except Exception as exc:  # noqa: BLE001
-        return {'connected': False, 'error': _err_text(exc)}
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return _unavailable_status('invalid_response', '上游没有返回可识别的状态')
+    if data.get('connected', True) is not True:
+        return _unavailable_status('unavailable', '上游报告连接不可用')
+    if 'active_accounts' in data:
+        active = active_account_state(data)
+        if active is None:
+            del data['active_accounts']
+        else:
+            data['active_accounts'] = active
+    return _status_accounts(data)
 
 
 def _admin_route_missing(resp: object) -> bool:

@@ -1,0 +1,118 @@
+diff --git a/internal/auth/account_fields.go b/internal/auth/account_fields.go
+index 742c5c6c5139c296d83b733b34832e3e25af3e14..83e3e575695600fa5dc2292c9bc0d6e493ad7c3d 100644
+--- a/internal/auth/account_fields.go
++++ b/internal/auth/account_fields.go
+@@ -196,3 +196,29 @@ func olderLoginMirror(sources [3]accountFields) bool {
+ 	}
+ 	return older
+ }
++
++// accountRefreshTime 只在凭证校验完成后读取顶层 refresh_succeeded_at。
++// 接受无损的整秒或毫秒表示，避免用浮点转换把非零尾数误判为零。
++// 用于判断新旧凭据和字段冲突的 aliasTime 仍严格匹配原格式。
++func accountRefreshTime(raw json.RawMessage) int64 {
++	if len(raw) > 0 && raw[0] == '"' {
++		var text string
++		if json.Unmarshal(raw, &text) != nil {
++			return 0
++		}
++		text = strings.TrimSpace(text)
++		if text == "" || text[0] < '0' || text[0] > '9' {
++			return 0
++		}
++		raw = json.RawMessage(text)
++	} else if whole, fraction, found := bytes.Cut(raw, []byte(".")); found {
++		if len(fraction) == 0 || len(bytes.TrimRight(fraction, "0")) != 0 {
++			return 0
++		}
++		raw = whole
++	}
++	if value, ok := aliasTime(raw, false); ok {
++		return value
++	}
++	return 0
++}
+diff --git a/internal/auth/account_fields_test.go b/internal/auth/account_fields_test.go
+index 2e18a3c3abac4ee9e80ec74228753b6bd7712e1d..51987edc83cf34f523a2b975a1931f47b7379f6e 100644
+--- a/internal/auth/account_fields_test.go
++++ b/internal/auth/account_fields_test.go
+@@ -231,3 +231,64 @@ func TestAccountConflictIsolatedOnLoad(t *testing.T) {
+ 		t.Fatal("missing diagnostic or exposed credential")
+ 	}
+ }
++
++// #623 旧导出有时把整秒写成 JSON 浮点数或在数字字符串两端带空白。
++// 仅解析顶层时间，不能用这些宽松格式作为接受冲突凭证的证据。
++func TestAccountRefreshTimeCompatibility(t *testing.T) {
++	for _, tc := range []struct {
++		stamp string
++		want  int64
++	}{
++		{"1700000000", 1700000000},
++		{"1700000000.0", 1700000000},
++		{"1700000000123.000", 1700000000},
++		{`" 1700000000 "`, 1700000000},
++		{`"\t1700000000999\r\n"`, 1700000000},
++		{`"001700000000"`, 1700000000},
++		{"253402300799999.0", 253402300799},
++		{"253402300800000.0", 0},
++		{"0.0", 0},
++		{"-1700000000.0", 0},
++		{"1700000000.00000000000001", 0},
++		{"1700000000123.1", 0},
++		{"17e8", 0},
++		{"1.700000000e9", 0},
++		{`" 1700000000.0 "`, 0},
++		{`" +1700000000 "`, 0},
++		{`" 1_700_000_000 "`, 0},
++		{`" 17e8 "`, 0},
++		{`" 17 00000000 "`, 0},
++		{`" \"1700000000\" "`, 0},
++		{`"  "`, 0},
++		{`" 00000000001700000000 "`, 0},
++		{"true", 0},
++		{"null", 0},
++	} {
++		for _, prefix := range []string{
++			`{"uid":"u","accessToken":"fixture",`,
++			`{"account":{"uid":"u"},"auth":{"accessToken":"fixture"},`,
++		} {
++			raw := prefix + `"refresh_succeeded_at":` + tc.stamp + "}"
++			a, err := Parse([]byte(raw))
++			if err != nil || a.RefreshSucceededAt != tc.want {
++				t.Errorf("timestamp %q: wanted %d, parse error %v", tc.stamp, tc.want, err)
++			}
++		}
++	}
++}
++
++func TestAccountCompatibleStampDoesNotAuthorizeAliases(t *testing.T) {
++	for _, stamp := range []string{"1600000000.0", `" 1600000000 "`} {
++		if _, ok := aliasTime(json.RawMessage(stamp), false); ok {
++			t.Fatalf("timestamp %q unexpectedly accepted as identity evidence", stamp)
++		}
++		raw := `{"account":{"uid":"u"},"auth":{"accessToken":"current","refreshToken":"current-rt","expiresAt":1600003600},"access_token":"old","expires_at":1599000000,"refresh_succeeded_at":` + stamp + "}"
++		if a, err := Parse([]byte(raw)); a != nil || !errors.Is(err, errAccountConflict) {
++			t.Fatalf("accepted conflicting credential aliases for %q", stamp)
++		}
++		raw = `{"account":{"uid":"u"},"auth":{"accessToken":"current","refresh_succeeded_at":` + stamp + `},"refreshSucceededAt":` + stamp + "}"
++		if a, err := Parse([]byte(raw)); err != nil || a.RefreshSucceededAt != 0 {
++			t.Fatalf("used a non-canonical timestamp for %q", stamp)
++		}
++	}
++}
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index 037bf53511286626d10629d6df50c8e9252a402b..d2de9b18520f9d7afe07d57538b06721a4a0e54c 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -449,9 +449,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 	if strings.TrimSpace(a.AccessToken) == "" {
+ 		return nil, fmt.Errorf("parse_error: missing accessToken")
+ 	}
+-	if refreshed, ok := aliasTime(probe["refresh_succeeded_at"], false); ok && refreshed > 0 {
+-		a.RefreshSucceededAt = refreshed
+-	}
++	a.RefreshSucceededAt = accountRefreshTime(probe["refresh_succeeded_at"])
+ 	a.storedTokens = a.tokenVersion()
+ 	return &a, nil
+ }

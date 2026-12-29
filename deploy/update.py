@@ -70,7 +70,10 @@ def _default_install_dir() -> Path:
 
 INSTALL_DIR = Path(os.environ.get('WB_INSTALL_DIR') or _default_install_dir())
 UPSTREAM_DIR = Path(os.environ.get('WB_UPSTREAM_DIR') or '/opt/workbuddy2api')
-UPSTREAM_PORT = int(os.environ.get('WB_UPSTREAM_PORT') or 7863)
+_host_port = os.environ.get('WB_UPSTREAM_PORT') or '7863'
+if not re.fullmatch(r'[1-9][0-9]{0,4}', _host_port) or int(_host_port) > 65535:
+    raise ValueError('WB_UPSTREAM_PORT 必须是 1 到 65535 的整数')
+UPSTREAM_PORT = int(_host_port)
 # 上游容器名（与上游 compose 的 container_name 一致；面板侧 WB2API_CONTAINER 同名）
 UPSTREAM_CONTAINER = os.environ.get('WB2API_CONTAINER') or 'workbuddy2api'
 WB2API_MODE = (os.environ.get('WB2API_MODE') or '').strip().lower() or 'docker'
@@ -113,6 +116,12 @@ def upstream_health_url() -> str:
     return f'http://127.0.0.1:{UPSTREAM_PORT}/healthz'
 
 
+class _NoProbeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # 反向代理重定向到登录页时，不能把后续 HTTP 200 当成上游启动成功。
+        return None
+
+
 def _probe_opener() -> urllib.request.OpenerDirector:
     """健康探测**直连**，不走代理。
 
@@ -121,7 +130,7 @@ def _probe_opener() -> urllib.request.OpenerDirector:
     只会必失败，又变成一条假警告（与写死回环同一类错）。确需经代理才能连上上游的
     部署，可用 `WB_UPSTREAM_HEALTH_URL` 指一个可达地址。
     """
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoProbeRedirect())
 
 
 # ── 下载代理（issue #106）──────────────────────────────────────
@@ -588,11 +597,6 @@ def verify_download(archive: Path, info: dict, rep: Reporter) -> None:
 
 
 # ── 上游更新 ─────────────────────────────────────────────
-# 上游 compose 里与我们安全基线不同的那行端口绑定（见 enforce_local_bind）。
-def _compose_wide_bind() -> str:
-    return f'"{UPSTREAM_PORT}:{UPSTREAM_PORT}"'
-
-
 def _upstream_bind_host() -> str:
     """宿主机上发布上游端口时使用的地址（issue #243）。
 
@@ -631,42 +635,79 @@ def _upstream_bind_host() -> str:
 
 
 def _compose_bound_bind(host: str | None = None) -> str:
-    return f'"{host or _upstream_bind_host()}:{UPSTREAM_PORT}:{UPSTREAM_PORT}"'
+    return f'"{host or _upstream_bind_host()}:{UPSTREAM_PORT}:7863"'
 
 
 def _port_converged(text: str) -> str:
-    """把 compose 文本里的公网端口绑定收敛为仅本机/容器网桥（纯文本替换）。"""
-    new = _compose_bound_bind()
-    for old in (_compose_wide_bind(),
-                f'"0.0.0.0:{UPSTREAM_PORT}:{UPSTREAM_PORT}"',
-                f'"127.0.0.1:{UPSTREAM_PORT}:{UPSTREAM_PORT}"'):
-        text = text.replace(old, new)
-    return text
+    """只改上游服务 ports 的明确短映射，保留注释、换行和自管配置。
 
-
-def enforce_local_bind(rep: Reporter) -> None:
-    """把 compose 的端口绑定收敛到安全地址。
-
-    upstream 仓库里是 `7863:7863`（公网可达）；我们的基线要求只绑本机。
-    容器经 host.docker.internal 访问时，绑宿主网桥地址（issue #243），
-    否则容器连不上；每次更新后都要重新施加，否则会悄悄回退。
+    UPSTREAM_PORT 是宿主发布端口。包内 listen 和容器健康检查依旧使用 7863。
+    不解析任意 YAML，遇到自定义地址、长映射、host 网络等保持原文。
     """
+    host = _upstream_bind_host()
+    lines = text.splitlines(keepends=True)
+    parents: list[tuple[int, str]] = []
+    candidates = []
+    host_network = set()
+    for i, line in enumerate(lines):
+        key = line.split('#', 1)[0].strip()
+        if not key:
+            continue
+        indent = len(line) - len(line.lstrip())
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        path = [name for _, name in parents]
+        if key.endswith(':') or re.search(r':\s*[>|][-+0-9]*$', key):
+            parents.append((indent, key.partition(':')[0]))
+            continue
+        if len(path) < 2 or path[0] != 'services' or path[1] not in ('wb2api', 'workbuddy2api'):
+            continue
+        if len(path) == 2 and re.fullmatch(r"""network_mode:\s*['"]?host['"]?""", key):
+            host_network.add(path[1])
+        elif ((len(path) == 3 and path[2] == 'ports' and key.startswith('- '))
+              or (len(path) == 2 and key.startswith('ports:'))):
+            candidates.append((i, path[1]))
+
+    mapping = re.compile(
+        r"""^(?P<prefix>\s*(?:-\s+|ports:\s*\[\s*))(?P<q>['"]?)"""
+        r"""(?:(?:0\.0\.0\.0|127\.0\.0\.1):)?(?P<outer>[0-9]+):(?P<inner>[0-9]+)"""
+        r"""(?P<tcp>/tcp)?(?P=q)(?=(?:\s*\])?\s*(?:#|$))""")
+    for i, service in candidates:
+        match = mapping.match(lines[i])
+        if not match or service in host_network:
+            continue
+        outer, inner = match['outer'], match['inner']
+        # 仅迁移原模板及明确指定的发布端口，保留旧版同端口自管容器的监听端口。
+        if (outer, inner) not in {('7863', '7863'), (str(UPSTREAM_PORT), '7863'),
+                                (str(UPSTREAM_PORT), str(UPSTREAM_PORT))}:
+            continue
+        quote = match['q'] or '"'
+        binding = f"{host}:{UPSTREAM_PORT}:{inner}{match['tcp'] or ''}"
+        lines[i] = match['prefix'] + quote + binding + quote + lines[i][match.end():]
+    return ''.join(lines)
+
+
+def enforce_local_bind(rep: Reporter | None = None) -> None:
+    """安装和升级共用端口收敛逻辑。容器经 host.docker.internal 访问时绑网桥。"""
+    def log(message: str, level: str = 'info') -> None:
+        if rep is None:
+            print(message)
+        else:
+            rep.log(message, level)
+
     compose = UPSTREAM_DIR / 'docker-compose.yml'
-    if not compose.is_file():
-        rep.log('未找到 docker-compose.yml，跳过端口收敛', 'warn')
+    if not compose.is_file() or compose.is_symlink():
+        log('未找到常规 docker-compose.yml 文件，跳过端口收敛', 'warn')
         return
-    text = compose.read_text(encoding='utf-8')
-    bound = _compose_bound_bind()
-    if bound in text:
-        rep.log(f'端口绑定已是 {_upstream_bind_host()}（安全基线）')
-        return
-    if any(old in text for old in (_compose_wide_bind(),
-                                   f'"0.0.0.0:{UPSTREAM_PORT}:{UPSTREAM_PORT}"',
-                                   f'"127.0.0.1:{UPSTREAM_PORT}:{UPSTREAM_PORT}"')):
-        compose.write_text(_port_converged(text), encoding='utf-8')
-        rep.log(f'已将端口绑定收敛为 {bound}（安全基线）')
+    text = compose.read_bytes().decode('utf-8')
+    safe = _port_converged(text)
+    if text != safe:
+        _replace_upstream_file(compose, safe.encode('utf-8'), compose)
+        log(f'已将上游宿主端口收敛为 {_upstream_bind_host()}:{UPSTREAM_PORT}')
+    elif _compose_bound_bind().strip('"') in text:
+        log(f'上游宿主端口已绑定 {_upstream_bind_host()}:{UPSTREAM_PORT}')
     else:
-        rep.log('未匹配到端口绑定行，请人工确认 compose 配置', 'warn')
+        log('未匹配到上游默认端口映射，请确认自定义 compose 配置', 'warn')
 
 
 def _normalize_eol(raw: bytes) -> bytes:
@@ -875,9 +916,8 @@ def update_upstream(rep: Reporter) -> None:
         try:
             rebuilt = rebuild_upstream(rep)
         except Exception:
-            rep.log('上游源码已同步，但容器仍是旧版本。上游标识保持旧值，'
-                    '面板会继续提示「随包上游与本机不一致」；'
-                    '按上面的原因处理完再重试更新即可。', 'error')
+            rep.log('上游源码已同步，但未确认新容器启动。上游标识保持旧值。'
+                    '若容器仍是旧版本或服务无法连通，请检查容器日志和上游地址后重试。', 'error')
             raise
         if rebuilt:
             _write_upstream_marker(src, rep)
@@ -976,7 +1016,7 @@ def rebuild_upstream(rep: Reporter) -> bool:
       · 常规的上游更新（上面那段 git 流程之后）；
       · 面板更新时同步了包内自带的上游源码之后（源码变了必须重建才生效）。
 
-    返回 True 表示容器确实换成了这次构建的产物；跳过（docker 用不了、auths 没
+    返回 True 表示新构建的网关已经响应。跳过（docker 用不了、auths 没
     持久化）或没能换掉旧容器时返回 False —— 调用方据此决定要不要把
     `.upstream-id` 落盘（issue #526：没换成就不该告诉界面「已更新」）。
     """
@@ -1054,9 +1094,13 @@ def rebuild_upstream(rep: Reporter) -> bool:
         rep.log(f'警告：容器 {UPSTREAM_CONTAINER} 的 ID 未变化（{after_container[:12]}），'
                 '可能仍在跑旧代码。请手动执行 '
                 'docker compose up -d --build --force-recreate。', 'warn')
+        return False
     # 6) 等待就绪（地址按部署形态取：容器里不是回环，见 upstream_health_url）
-    wait_upstream_ready(rep)
-    return recreated
+    if not wait_upstream_ready(rep):
+        # 已执行重建但没有启动证据，不能写入新标识。让本次更新中止，以免
+        # --target both 立即在 update_manager 里重复构建并把本次失败报成成功。
+        raise RuntimeError('无法确认重建后的上游已启动，请核对容器日志及健康检查地址后重试')
+    return True
 
 
 def _clear_version_cache(rep: Reporter) -> None:
@@ -1455,16 +1499,46 @@ def _compose_cmd(rep: Reporter | None = None) -> list[str] | None:
     return None
 
 
-def wait_health(url: str, tries: int, rep: Reporter) -> bool:
-    for _ in range(tries):
+def _gateway_health(response) -> int | None:
+    """#623 从 /healthz 确认网关进程已启动。不能把反代错误页当成就绪回执。"""
+    if response.status not in (200, 503):
+        return None
+    body = response.read(4097)
+    if len(body) > 4096:
+        return None
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        return None
+    healthy, total = data.get('healthy'), data.get('total')
+    if type(healthy) is not int or type(total) is not int or not 0 <= healthy <= total:
+        return None
+    # 旧版成功回执可能只含计数。503 必须明确来自网关，反代可能会移除自定义头。
+    expected = 'workbuddy2api'
+    if response.headers.get('X-Service', expected) != expected:
+        return None
+    if (response.status == 503 or 'service' in data) and data.get('service') != expected:
+        return None
+    return response.status
+
+
+def wait_health(url: str, tries: int, rep: Reporter) -> int | None:
+    """只返回已核实的网关响应码，启动超时返回 None。"""
+    for attempt in range(tries):
         try:
-            with _probe_opener().open(url, timeout=3) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:  # noqa: BLE001
+            try:
+                response = _probe_opener().open(url, timeout=3)
+            except urllib.error.HTTPError as exc:
+                # urllib 将 503 包装为异常，仍须检查响应体并关闭连接。
+                response = exc
+            with response:
+                status = _gateway_health(response)
+                if status is not None:
+                    return status
+        except (OSError, ValueError, http.client.HTTPException, RecursionError):
             pass
-        time.sleep(2)
-    return False
+        if attempt + 1 < tries:
+            time.sleep(2)
+    return None
 
 
 def wait_upstream_ready(rep: Reporter) -> bool:
@@ -1474,7 +1548,13 @@ def wait_upstream_ready(rep: Reporter) -> bool:
     容器部署下那句「未在预期时间内就绪」会变成一条与事实相反的假警告。
     """
     rep.log('等待上游就绪…')
-    if wait_health(upstream_health_url(), 90, rep):
+    status = wait_health(upstream_health_url(), 90, rep)
+    if status == 503:
+        # 空池、冷却或并发已满时 /healthz 也返回 503。进程确实在运行，
+        # 不应因没有可接单的账号而在下一次更新中重新构建同一份源码。
+        rep.log('上游已启动，账号池暂时无法接单，请检查账号状态和并发占用', 'warn')
+        return True
+    if status:
         rep.log('上游已就绪')
         return True
     rep.log('上游未在预期时间内就绪，请查看容器日志', 'warn')

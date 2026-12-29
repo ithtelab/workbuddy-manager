@@ -76,6 +76,7 @@ import {
   mergePoolStatus,
   rateLimitedModels,
   sessionInvalid,
+  upstreamStatusIssue,
   updateLiveCredits,
 } from '@/lib/account-status';
 import {
@@ -372,9 +373,7 @@ export default function AccountsPage() {
    * 单独一个 hook：它失败时账号列表仍然是好的，只是每个号的状态只能标成「未知」
    * （`mergePoolStatus` 的既定行为，见 lib/account-status 的注释——刻意不标「未加载」，
    * 那会把「连不上上游」误报成「账号文件坏了」）。所以它**不该**把整页判成失败，
-   * 但也不能像原来那样静默：由 `upstreamFailed` 挂一条行内说明。
-   *
-   * 原实现这里是 `if (upRes.status === 'fulfilled')` —— 没有 else，失败完全无声。
+   * 请求失败、状态接口明确未连接和账号文件尚未同步都需要单独说明。
    */
   const poolStatus = useAsyncAll({upstream: () => upstreamApi.status(groupId)}, [groupId]);
 
@@ -697,6 +696,8 @@ export default function AccountsPage() {
   );
   const routable = useMemo(() => visible.filter((a) =>
     !isRealmUnavailable(a) && !isAccountAmbiguous(a) && !confirmingLogins.has(a.uid)), [visible, confirmingLogins]);
+  const statusIssue = useMemo(() => poolStatus.isInitialLoading ? null : upstreamStatusIssue(upstream, routable),
+    [poolStatus.isInitialLoading, upstream, routable]);
   useEffect(() => {
     if (taskTarget && !routable.some((a) => accountSessionKey(a) === accountSessionKey(taskTarget))) {
       setTaskTarget(null);
@@ -1299,7 +1300,7 @@ export default function AccountsPage() {
         <Badge
           variant="secondary"
           className="rounded-full text-muted-foreground"
-          title={t('accounts.badgeUnknownTitle')}
+          title={t(availabilityTitleKey(tier, a) ?? 'accounts.badgeUnknownTitle')}
         >
           {label}
         </Badge>
@@ -2277,8 +2278,9 @@ export default function AccountsPage() {
       {!isInitialLoading && !isInitialFailed && 'pool' in errors && (
         <LoadError message={t('accounts.refreshFailed')} onRetry={reload} />
       )}
-      {upstreamFailed && (
-        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reloadStatus} />
+      {statusIssue && (
+        <LoadError message={t(statusIssue)}
+          onRetry={isRefreshing || poolStatus.isRefreshing ? undefined : heartbeatReload} />
       )}
       {groupsFailed && (
         <LoadError message={t('accounts.groupsFailed')} onRetry={reloadGroups} />

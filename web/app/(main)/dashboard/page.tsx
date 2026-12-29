@@ -66,6 +66,7 @@ import {
   sessionInvalid,
   tagGroup,
   updateLiveCredits,
+  upstreamStatusIssue,
   withCreditStatus,
   type AvailabilityTier,
   type GroupedAccount,
@@ -1158,6 +1159,7 @@ function UpstreamBlock({
   }
   const pool = poolTotals(up, realm);
   const editionAccounts = slice.accounts.filter((a) => (a.realm ?? 'cn') === realm);
+  const statusIssue = upstreamStatusIssue(up, editionAccounts);
   const unavailable = editionAccounts.length > 0 && editionAccounts.every(isRealmUnavailable);
   const rows: [string, string | number][] = [
     // 账号类计数按当前版本（上游 realm_totals）；粘性会话与 Redis
@@ -1192,12 +1194,12 @@ function UpstreamBlock({
           <span className="font-medium tabular-nums">{String(v)}</span>
         </div>
       ))}
-      {pool.globalOnly && !up.error && (
+      {pool.globalOnly && !statusIssue && (
         <p className="text-xs text-muted-foreground">
           {t('dashboard.globalTotalsNote')}
         </p>
       )}
-      {up.error && <p className="text-xs break-words text-destructive">{up.error}</p>}
+      {statusIssue && <p className="text-xs break-words text-destructive">{t(statusIssue)}</p>}
     </>
   );
 }

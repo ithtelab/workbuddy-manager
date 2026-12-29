@@ -689,6 +689,31 @@ def _invalidate_account_cache(group: dict) -> None:
     accountcache.invalidate(group.get('id'))
 
 
+async def _read_pool_status(group: dict) -> dict:
+    """同一轮的列表和账号状态读取同一份网关响应。重试不沿用失败或残缺的快照。"""
+    return await accountcache.live_status(group, upstreamsvc.forward_api_key(group))
+
+
+def _current_pool_status(local: list[dict], status: dict) -> bool:
+    rows = status.get('accounts')
+    if status.get('connected') is not True or not isinstance(rows, list) or status.get('status_error'):
+        return False
+    # 两端刷新时间不同通常是热加载尚未完成。不能让这份短暂的不一致占用整个缓存周期。
+    refreshed = {(a['uid'], a.get('realm') or 'cn'): a.get('refresh_succeeded_at') for a in local}
+    for item in rows:
+        if not isinstance(item, dict) or not item.get('uid'):
+            return False
+        if 'refresh_succeeded_at' not in item:
+            continue
+        uid, version = str(item['uid']), item.get('realm') or ''
+        realms = (version,) if version else ('cn', 'global')
+        for realm in realms:
+            stamp = refreshed.get((uid, realm))
+            if stamp is not None and stamp != item['refresh_succeeded_at']:
+                return False
+    return True
+
+
 def _require_dir(group: dict) -> Path:
     """要求该分组可管理账号：没有本地账号目录就明确拒绝。
 
@@ -1138,6 +1163,7 @@ async def list_accounts(upstream_id: int | None = Query(None),
                     or wb2api.account_revision(base_dir / a['file']) == a['account_revision'])
                for a in items):
             return cached
+    revision = accountcache.version(group.get('id'))
     # 没有本地目录的分组**不能**去读默认目录：那会把默认池的账号显示成这个
     # 分组的账号——与「移动时落错目录」是同一类串组错误。列表给空，由
     # manageable 标记让界面说明「该分组未配置本地账号目录」。
@@ -1146,8 +1172,7 @@ async def list_accounts(upstream_id: int | None = Query(None),
     if local_group_pool:
         status = grouppool.group_pool_status(group)
     else:
-        status = await wb2api.get_status(base_url=group['base_url'],
-                                         api_key=upstreamsvc.forward_api_key(group))
+        status = await _read_pool_status(group)
     wb2api.merge_pool_status(accounts, status, base_dir)
     # 备注随列表一次带回（issue #67）：按 uid 取，没有备注的账号给空串而不是缺字段
     # —— 前端两处视图（手机卡片 / 桌面表格）都直接读它，缺字段会多一处判空。
@@ -1161,12 +1186,13 @@ async def list_accounts(upstream_id: int | None = Query(None),
         a['note'] = notes.get(uid, '')
         a['added_at'] = added_times.get(uid)
         a['checkin_today'] = done_today.get((stored_realm(a), uid))
-    synced = sum(1 for a in accounts if a.get('credits') is not None)
+    synced = sum(1 for a in accounts if a.get('in_pool') is True)
     payload = {
         'total': len(accounts),
         'accounts': accounts,
         'pool_synced': synced,
-        'pool_available': bool(status.get('connected')),
+        'pool_available': (status.get('connected') is True and isinstance(status.get('accounts'), list)
+                           and not status.get('status_error')),
         'local_group_pool': local_group_pool,
         # 分组上下文：前端据此标注「本列表来自哪个分组」，并决定能否在这里
         # 管理账号（没有本地目录的分组只能看，不能加 / 移 / 删）。
@@ -1178,7 +1204,8 @@ async def list_accounts(upstream_id: int | None = Query(None),
         'auth_dir': str(base_dir or ''),
         'manageable': base_dir is not None,
     }
-    accountcache.put(cache_key, payload)
+    if revision is accountcache.version(group.get('id')) and _current_pool_status(accounts, status):
+        accountcache.put(cache_key, payload)
     return payload
 
 
@@ -1223,9 +1250,13 @@ async def upstream_status(upstream_id: int | None = Query(None),
     """
     group = _group(upstream_id)
     if upstreamsvc.uses_local_group_pool(group):
-        return grouppool.group_pool_status(group)
-    return await wb2api.get_status(base_url=group['base_url'],
-                                   api_key=upstreamsvc.forward_api_key(group))
+        status = grouppool.group_pool_status(group)
+    else:
+        status = await _read_pool_status(group)
+    cached = accountcache.get(_account_cache_key(group, _group_dir(group)))
+    if cached is not None and not _current_pool_status(cached['accounts'], status):
+        _invalidate_account_cache(group)
+    return status
 
 
 def _strip_cn_prefix(m: dict) -> dict:

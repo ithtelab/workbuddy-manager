@@ -122,7 +122,9 @@ async def _pool_credits(key: dict, scope: str) -> float | None:
     else:
         status = await wb2api.get_status(base_url=upstream.get('base_url'),
                                          api_key=upstreamsvc.forward_api_key(upstream))
-    accounts = status.get('accounts') if status.get('connected') else None
+    # 残缺名单中单个账号的余额仍可展示，但不能用部分和代表整池。
+    incomplete = status.get('status_error') == 'incomplete'
+    accounts = status.get('accounts') if status.get('connected') and not incomplete else None
     if not isinstance(accounts, list):
         # 上游离线时只能对本地目录里能确认归属的账号求和。没有目录的远端
         # 分组或已删除的绑定无法确定范围，不能沿用全局余额。
@@ -144,7 +146,9 @@ async def _pool_credits(key: dict, scope: str) -> float | None:
                     # /status 不一定有账单域及企业标识，优先用本地文件核对。
                     members[uid] = local.get(uid, row)
             total = _snapshot_total(members, auth_dir)
-    _pool_cache[marker] = (now, target, total)
+    # 残缺时快照只兜底本次查询，名单恢复后应能立即读到完整余额。
+    if not incomplete:
+        _pool_cache[marker] = (now, target, total)
     return total
 
 

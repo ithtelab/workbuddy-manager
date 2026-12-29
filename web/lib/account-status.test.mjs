@@ -38,6 +38,7 @@ import {
   poolTotals,
   rateLimitedModels,
   tagGroup,
+  upstreamStatusIssue,
 } from './account-status.ts';
 
 let failed = 0;
@@ -79,6 +80,39 @@ const group = (id, name, authDir) => ({
 });
 
 console.log('mergePoolStatus / availabilityOf：上游状态取不到时**不能**判成「不在池里」');
+for (const [code, label] of [
+  ['unauthorized', 'upstreamUnauthorized'], ['not_found', 'upstreamNotFound'],
+  ['unreachable', 'upstreamUnreachable'], ['timeout', 'upstreamTimeout'],
+  ['unavailable', 'upstreamUnavailable'], ['invalid_response', 'upstreamInvalidResponse'],
+  ['incomplete', 'upstreamIncomplete'], ['__proto__', 'upstreamStatusFailed'],
+  ['untrusted text', 'upstreamStatusFailed'],
+]) {
+  check('上游错误只映射固定类别 ' + code,
+    upstreamStatusIssue({connected: false, status_error: code, error: 'private-message'}, []),
+    'accounts.' + label);
+}
+for (const partial of [
+  status(['u1'], {status_error: 'incomplete', total: 2}),
+  status(['u1'], {total: 2}),
+  status(['u1'], {total: 0}),
+  {connected: true, accounts: [{uid: 'u1'}, {}]},
+]) {
+  const rows = mergePoolStatus([acct('a.json', 'u1'), acct('b.json', 'u2')], partial);
+  check('部分状态仍能识别现有账号，未列出账号保留未知',
+    [upstreamStatusIssue(partial, rows), ...rows.map(availabilityOf)],
+    ['accounts.upstreamIncomplete', 'online', 'unknown']);
+}
+check('明确空池不触发状态警告', upstreamStatusIssue(status([]), []), null);
+for (const invalid of [
+  null, {uid: ' u1 '}, {uid: null, UID: 'u1'}, {uid: 'u1', UID: 'u2'},
+  {uid: 'u1', realm: ' cn '}, {uid: 'u1', realm: 'cn', Realm: 'global'},
+  ...['90', null, true, 1.5, -1, 253402300800].map(refresh_succeeded_at => ({uid: 'u1', refresh_succeeded_at})),
+]) {
+  const partial = {connected: true, accounts: [invalid]};
+  const rows = mergePoolStatus([acct('a.json', 'u1', {refresh_succeeded_at: 100})], partial);
+  check('无法核对身份或刷新时间时保持未知 ' + JSON.stringify(invalid),
+    [upstreamStatusIssue(partial, rows), availabilityOf(rows[0])], ['accounts.upstreamIncomplete', 'unknown']);
+}
 for (const stamp of [90, 110]) {
   const row = mergePoolStatus([acct('a.json', 'u1', {refresh_succeeded_at: 100})], {
     connected: true,

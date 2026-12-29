@@ -27,6 +27,7 @@ const sources = {
   '@/lib/format': compile('lib/format.ts'),
   '@/lib/use-now': compile('lib/use-now.ts'),
   '@/lib/probe-batches': compile('lib/probe-batches.ts'),
+  '@/components/common/states/LoadError': compile('components/common/states/LoadError.tsx'),
   '@/components/common/accounts/CreditCountdown': compile('components/common/accounts/CreditCountdown.tsx'),
   '@/components/common/accounts/ModelProbeDialog': compile('components/common/accounts/ModelProbeDialog.tsx'),
   '@/components/common/settings/SingleAccountField': compile('components/common/settings/SingleAccountField.tsx'),
@@ -111,7 +112,6 @@ async function mount(t, page, services) {
     },
     '@/components/common/layout/StatCard': {StatCard: ({label, value, hint}) =>
       h('div', {'data-stat': label, 'data-hint': hint}, value)},
-    '@/components/common/states/LoadError': {LoadError: ({message}) => h('p', null, message)},
     '@/components/ui/button': {Button: ({children, title, disabled, onClick, 'aria-label': label}) =>
       h('button', {title, disabled, onClick, 'aria-label': label}, children)},
     '@/components/ui/popover': {
@@ -137,6 +137,74 @@ const checkinServices = {
   list: async () => ({accounts: [{...account, checkin_today: 1770000000}]}),
   credits: async () => credit(22), status: async () => status,
 };
+
+test('status failure with live credits reports a safe cause and retries only the two status reads', async t => {
+  let snapshot = status;
+  let reads = 0, polls = 0, bills = 0;
+  const heartbeat = await mount(t, 'accounts', {
+    isAdmin: false,
+    list: async () => { reads++; return {accounts: [account]}; },
+    status: async () => { polls++; return snapshot; },
+    credits: async () => { bills++; return credit(3746.89); },
+  });
+  const row = () => document.querySelector('tbody tr[data-uid="account-A"]');
+  assert.match(row().textContent, /accounts.badgeOnline/);
+  snapshot = {connected: false, status_error: 'unauthorized', error: 'private-message'};
+  await heartbeat();
+  assert.match(row().textContent, /accounts.badgeUnknown/);
+  assert.match(row().textContent, /3,746\.89accounts.live/);
+  assert.doesNotMatch(document.body.textContent, /private-message|accounts.badgeOnline|accounts.badgeNotLoaded/);
+  const warning = [...document.querySelectorAll('[role="status"]')]
+    .find(e => e.textContent.includes('accounts.upstreamUnauthorized'));
+  assert.ok(warning);
+  const previous = [reads, polls, bills];
+  snapshot = status;
+  await act(async () => warning.querySelector('button').click());
+  assert.deepEqual([reads, polls, bills], [previous[0] + 1, previous[1] + 1, previous[2]]);
+  assert.match(row().textContent, /accounts.badgeOnline/);
+  assert.doesNotMatch(document.body.textContent, /accounts.upstreamUnauthorized|accounts.badgeUnknown/);
+});
+
+test('session mismatch, missing status, explicit empty pool and a recovered account stay distinct', async t => {
+  let snapshot = {connected: true, accounts: [{uid: account.uid, refresh_succeeded_at: 90}]};
+  const heartbeat = await mount(t, 'accounts', {
+    list: async () => ({accounts: [{...account, refresh_succeeded_at: 100}]}),
+    status: async () => snapshot, credits: async () => credit(22),
+  });
+  const row = () => document.querySelector('tbody tr[data-uid="account-A"]');
+  assert.match(document.body.textContent, /accounts.upstreamSessionMismatch/);
+  assert.ok(row().querySelector('[title="accounts.upstreamSessionMismatch"]'));
+  for (const [result, reason] of [
+    [{connected: true}, 'upstreamIncomplete'],
+    [{connected: true, accounts: [null]}, 'upstreamIncomplete'],
+    [{connected: false, error: 'private-message'}, 'upstreamStatusFailed'],
+  ]) {
+    snapshot = result;
+    await heartbeat();
+    assert.ok(document.body.textContent.includes('accounts.' + reason));
+    assert.match(row().textContent, /accounts.badgeUnknown/);
+    assert.doesNotMatch(document.body.textContent, /private-message|accounts.upstreamSessionMismatch/);
+  }
+  snapshot = {connected: true, accounts: []};
+  await heartbeat();
+  assert.match(row().textContent, /accounts.badgeNotLoaded/);
+  assert.doesNotMatch(document.body.textContent, /accounts.upstreamIncomplete|accounts.upstreamStatusFailed/);
+  snapshot = status;
+  await heartbeat();
+  assert.match(row().textContent, /accounts.badgeOnline/);
+});
+
+test('dashboard does not expose remote status errors or count disconnected balances as available', async t => {
+  await mount(t, 'dashboard', {
+    groups: [{id: null, is_default: true, name: 'Default', auth_dir: '/main'}],
+    list: async () => ({accounts: [account]}),
+    status: async () => ({connected: false, status_error: 'timeout', error: 'private-message', accounts: status.accounts}),
+    credits: async () => credit(42),
+  });
+  assert.match(document.body.textContent, /accounts.upstreamTimeout/);
+  assert.doesNotMatch(document.body.textContent, /private-message|accounts.badgeOnline/);
+  assert.match(document.querySelector('[data-stat="dashboard.availableCredits"]').textContent, /^0/);
+});
 const statusButton = () => document.querySelector('tbody [title="checkinStatus.query"]');
 const inspect = () => act(async () => statusButton().click());
 const statusText = () => document.querySelector('aside [role="status"]')?.textContent;
