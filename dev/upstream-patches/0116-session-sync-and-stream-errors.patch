@@ -1,0 +1,1633 @@
+diff --git a/internal/auth/account_fields.go b/internal/auth/account_fields.go
+index 83e3e575695600fa5dc2292c9bc0d6e493ad7c3d..37032fdbca2dca7f04e2bb1819ded0f50921189f 100644
+--- a/internal/auth/account_fields.go
++++ b/internal/auth/account_fields.go
+@@ -197,28 +197,45 @@ func olderLoginMirror(sources [3]accountFields) bool {
+ 	return older
+ }
+ 
+-// accountRefreshTime 只在凭证校验完成后读取顶层 refresh_succeeded_at。
+-// 接受无损的整秒或毫秒表示，避免用浮点转换把非零尾数误判为零。
++// accountTime 只在凭证校验完成后读取标准字段。接受无损的整秒或毫秒表示，
++// 避免用浮点转换把非零尾数误判为零。
+ // 用于判断新旧凭据和字段冲突的 aliasTime 仍严格匹配原格式。
+-func accountRefreshTime(raw json.RawMessage) int64 {
++func accountTime(raw json.RawMessage) (int64, bool) {
+ 	if len(raw) > 0 && raw[0] == '"' {
+ 		var text string
+ 		if json.Unmarshal(raw, &text) != nil {
+-			return 0
++			return 0, false
+ 		}
+ 		text = strings.TrimSpace(text)
+ 		if text == "" || text[0] < '0' || text[0] > '9' {
+-			return 0
++			return 0, false
+ 		}
+ 		raw = json.RawMessage(text)
+ 	} else if whole, fraction, found := bytes.Cut(raw, []byte(".")); found {
+ 		if len(fraction) == 0 || len(bytes.TrimRight(fraction, "0")) != 0 {
+-			return 0
++			return 0, false
+ 		}
+ 		raw = whole
+ 	}
+ 	if value, ok := aliasTime(raw, false); ok {
+-		return value
++		return value, true
++	}
++	return 0, false
++}
++
++// #623 原有整数仍交给 Parse 统一处理未知值及毫秒。旧导出的字符串和
++// 小数仅接受能精确还原的时间，不能把格式错误的到期时间当成未知。
++type expiry int64
++
++func (e *expiry) UnmarshalJSON(raw []byte) error {
++	if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
++		*e = expiry(n)
++		return nil
++	}
++	n, ok := accountTime(raw)
++	if !ok {
++		return errInvalidAccount
+ 	}
+-	return 0
++	*e = expiry(n)
++	return nil
+ }
+diff --git a/internal/auth/account_fields_test.go b/internal/auth/account_fields_test.go
+index 51987edc83cf34f523a2b975a1931f47b7379f6e..74a7652da8540666acb38be6a8605d25ba2d81a9 100644
+--- a/internal/auth/account_fields_test.go
++++ b/internal/auth/account_fields_test.go
+@@ -292,3 +292,78 @@ func TestAccountCompatibleStampDoesNotAuthorizeAliases(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestAccountExpiryCompatibility(t *testing.T) {
++	for _, tc := range []struct {
++		stamp string
++		want  int64
++	}{
++		{"1700000000", 1700000000}, {"1700000000123", 1700000000},
++		{"1700000000.0", 1700000000}, {"1700000000123.000", 1700000000},
++		{`"1700000000"`, 1700000000}, {`" 1700000000123 "`, 1700000000},
++		{"253402300799999.0", 253402300799},
++		{"null", 0}, {"0", 0}, {"0.0", 0}, {"-1", 0}, {"253402300800", 0},
++	} {
++		for _, raw := range []string{
++			`{"uid":"u","accessToken":"fixture","expiresAt":` + tc.stamp + `}`,
++			`{"account":{"uid":"u"},"auth":{"accessToken":"fixture","expiresAt":` + tc.stamp + `}}`,
++		} {
++			a, err := Parse([]byte(raw))
++			if err != nil || a.ExpiresAt != tc.want {
++				t.Errorf("expiry %q: wanted %d, parse error %v", tc.stamp, tc.want, err)
++			}
++		}
++	}
++}
++
++func TestAccountExpiryRejectsAmbiguousOrLossyValues(t *testing.T) {
++	if a, err := Parse([]byte(`{"uid":"u","accessToken":"at","expires_at":"1700000000"}`)); err != nil || a.ExpiresAt != 0 {
++		t.Fatal("noncanonical expiry became a new source")
++	}
++	if _, err := Parse([]byte(`{"uid":"u","accessToken":"at","expiresAt":1700000000.0,"expiresAt":"1700000000"}`)); !errors.Is(err, errAmbiguousAccount) {
++		t.Fatal("duplicate expiry accepted")
++	}
++	for _, stamp := range []string{
++		"1700000000.00000001", "1700000000123.1", "1.7e9", "253402300800000.0",
++		`"1_700_000_000"`, `"1700000000.0"`, `" +1700000000 "`, `"170000 0000"`,
++		`"private-fixture"`, `""`, "true", "[]", "{}",
++	} {
++		raw := `{"uid":"u","accessToken":"fixture","expiresAt":` + stamp + "}"
++		if a, err := Parse([]byte(raw)); a != nil || err == nil || strings.Contains(err.Error(), "private-fixture") {
++			t.Errorf("accepted invalid expiry or echoed data: %v", err)
++		}
++	}
++	for _, stamp := range []string{"1700000000.0", `" 1700000000 "`} {
++		raw := `{"account":{"uid":"u"},"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":` +
++			stamp + `},"access_token":"other","expires_at":1500000000,"refresh_succeeded_at":1600000000}`
++		if a, err := Parse([]byte(raw)); a != nil || !errors.Is(err, errAccountConflict) {
++			t.Fatalf("accepted conflicting credentials for expiry %q", stamp)
++		}
++	}
++}
++
++func TestAccountExpiryRemainsDueAndRotates(t *testing.T) {
++	for _, raw := range []string{
++		`{"uid":"u","accessToken":"first","refreshToken":"rt","realm":"cn","expiresAt":" 1600000000000 "}`,
++		`{"account":{"uid":"u"},"auth":{"accessToken":"first","refreshToken":"rt","realm":"cn","expiresAt":1600000000.0}}`,
++	} {
++		dir := t.TempDir()
++		path := filepath.Join(dir, "workbuddy-expiry.json")
++		putReserveFile(t, path, raw)
++		a := loadReserveAccount(t, dir)
++		if !a.NeedsRefresh(0) || a.ExpiresAt != 1600000000 || string(mustRead(t, path)) != raw {
++			t.Fatal("expired account was extended or rewritten on load")
++		}
++		end := time.Now().Unix() + 3600
++		a.Lock()
++		err := a.CommitRefreshLocked("new-access", "new-refresh", "", end)
++		a.Unlock()
++		if err != nil {
++			t.Fatal(err)
++		}
++		b := loadReserveAccount(t, dir)
++		if b.ExpiresAt != end || b.NeedsRefresh(0) || b.AccessToken != "new-access" || b.RefreshToken != "new-refresh" {
++			t.Fatal("renewed session was not reloaded")
++		}
++	}
++}
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index d2de9b18520f9d7afe07d57538b06721a4a0e54c..175a6c5332767bc78a923a0f0116067286410bbb 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -343,7 +343,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 			Auth   struct {
+ 				AccessToken  string `json:"accessToken"`
+ 				RefreshToken string `json:"refreshToken"`
+-				ExpiresAt    int64  `json:"expiresAt"`
++				ExpiresAt    expiry `json:"expiresAt"`
+ 				Domain       string `json:"domain"`
+ 				Realm        string `json:"realm"`
+ 			} `json:"auth"`
+@@ -384,7 +384,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 		a = Auth{
+ 			AccessToken:  n.Auth.AccessToken,
+ 			RefreshToken: n.Auth.RefreshToken,
+-			ExpiresAt:    n.Auth.ExpiresAt,
++			ExpiresAt:    int64(n.Auth.ExpiresAt),
+ 			Domain:       n.Auth.Domain,
+ 			realm:        n.Auth.Realm,
+ 			UID:          n.Account.UID,
+@@ -401,7 +401,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 		var f struct {
+ 			AccessToken  string `json:"accessToken"`
+ 			RefreshToken string `json:"refreshToken"`
+-			ExpiresAt    int64  `json:"expiresAt"`
++			ExpiresAt    expiry `json:"expiresAt"`
+ 			Domain       string `json:"domain"`
+ 			Realm        string `json:"realm"`
+ 			UID          string `json:"uid"`
+@@ -425,7 +425,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 		a = Auth{
+ 			AccessToken:  f.AccessToken,
+ 			RefreshToken: f.RefreshToken,
+-			ExpiresAt:    f.ExpiresAt,
++			ExpiresAt:    int64(f.ExpiresAt),
+ 			Domain:       f.Domain,
+ 			realm:        f.Realm,
+ 			UID:          f.UID,
+@@ -449,7 +449,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 	if strings.TrimSpace(a.AccessToken) == "" {
+ 		return nil, fmt.Errorf("parse_error: missing accessToken")
+ 	}
+-	a.RefreshSucceededAt = accountRefreshTime(probe["refresh_succeeded_at"])
++	a.RefreshSucceededAt, _ = accountTime(probe["refresh_succeeded_at"])
+ 	a.storedTokens = a.tokenVersion()
+ 	return &a, nil
+ }
+diff --git a/internal/pool/active_accounts.go b/internal/pool/active_accounts.go
+index 5eb45ed0be733982492e64b2d2630bc662935f31..aea8357af313ef9a59441d311b4b6d100e574af0 100644
+--- a/internal/pool/active_accounts.go
++++ b/internal/pool/active_accounts.go
+@@ -19,6 +19,10 @@ type ActiveAccountStatus struct {
+ func (p *Pool) ActiveStatus() ActiveAccountStatus {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
++	return p.activeStatusLocked()
++}
++
++func (p *Pool) activeStatusLocked() ActiveAccountStatus {
+ 	count := func(realm string) int {
+ 		if p.singleAccount {
+ 			if p.primaryLocked(realm) != nil || (p.primary[realm] != "" && p.heldStateLocked(realm) != "") {
+diff --git a/internal/pool/availability.go b/internal/pool/availability.go
+index feb8db656f2b5626407a28bb712bb533c1e993a7..b04a211ecf6a0df3290ecf6aef0e61627af57b85 100644
+--- a/internal/pool/availability.go
++++ b/internal/pool/availability.go
+@@ -40,7 +40,7 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
+ 		}
+ 	}
+ 	var wait time.Duration
+-	var recoverableBlock bool
++	var mayRecoverSooner bool
+ 	for _, e := range p.byUID {
+ 		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue
+@@ -60,13 +60,13 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
+ 		if d > 0 && (wait == 0 || d < wait) {
+ 			wait = d
+ 		}
+-		if r == "model_missing" && d == 0 {
+-			recoverableBlock = true
++		if d == 0 && (r == "model_missing" || r == "busy") {
++			mayRecoverSooner = true
+ 		}
+ 	}
+-	if recoverableBlock {
+-		// Another account's real deadline is not a minimum wait for a
+-		// request that can already recheck a cached model lookup.
++	if mayRecoverSooner {
++		// A lease can end at any time, and a negative model lookup can be
++		// checked again. Another member's deadline is not a minimum wait.
+ 		wait = 0
+ 	}
+ 	return reason, wait
+diff --git a/internal/pool/availability_issue440_followup_test.go b/internal/pool/availability_issue440_followup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1553da1334deee36b896a056d2173c8abcb29382
+--- /dev/null
++++ b/internal/pool/availability_issue440_followup_test.go
+@@ -0,0 +1,59 @@
++package pool
++
++import (
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestIssue440OnlyEligibleBusySlotsAffectWait(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	p, accounts := activeFixture(t, path, 2, 2)
++	p.SetMaxInFlight(1)
++	if p.PickExcludingForRealm(nil, "m", "cn") == nil {
++		t.Fatal("failed to establish an active set")
++	}
++	a, b := accounts[0], accounts[1]
++	release := p.Lease(a)
++	if release == nil {
++		t.Fatal("missing lease")
++	}
++	defer release()
++	now := time.Now()
++	reset := now.Add(time.Hour)
++	p.CooldownSoftRate(b.UID, time.Minute, reset, "429 rate limit")
++	requireWait(t, p, "m", "unavailable", time.Time{})
++	if p.RetryAfter("cn", "m") != 0 {
++		t.Fatal("busy member inherited another account's deadline")
++	}
++	// A real wait on the busy member is independent of its in-flight slot.
++	modelReset := now.Add(15 * time.Minute)
++	p.CooldownSoftForModel(a.UID, time.Minute, modelReset, "m", "6004")
++	requireWait(t, p, "m", "unavailable", modelReset)
++	requireWait(t, p, "other", "unavailable", time.Time{})
++	release()
++	requireWait(t, p, "other", "", time.Time{})
++	p.Close()
++
++	q, restored := activeFixture(t, path, 2, 2)
++	q.SetMaxInFlight(1)
++	q.Add(&auth.Auth{UID: "global-only", Domain: "www.workbuddy.ai"})
++	if q.PickExcludingForRealm(nil, "m", "global") == nil {
++		t.Fatal("global member missing")
++	}
++	releaseGlobal := q.Lease(q.AuthByUID("global-only"))
++	if releaseGlobal == nil {
++		t.Fatal("missing global lease")
++	}
++	defer releaseGlobal()
++	requireWait(t, q, "m", "unavailable", modelReset)
++	requireWait(t, q, "other", "", time.Time{})
++	if !q.ServableForRealm("cn") || q.ServableForRealm("global") ||
++		q.PickExcludingForRealm(nil, "m", "cn") != nil || q.PickExcludingForRealm(nil, "other", "cn") != restored[0] {
++		t.Fatal("restored model restriction or realm isolation lost")
++	}
++	q.SetManualDisabled(a.UID, true, "")
++	requireWait(t, q, "m", "cooling", reset)
++}
+diff --git a/internal/pool/initial_state_test.go b/internal/pool/initial_state_test.go
+index 90a0e2bcc5a691d75a35890b76d758dd75d113f4..710692b93364c2fa562c0b44b6843370c0e2d77c 100644
+--- a/internal/pool/initial_state_test.go
++++ b/internal/pool/initial_state_test.go
+@@ -47,6 +47,31 @@ func TestInitialStateReadyBeforeTraffic(t *testing.T) {
+ 	}
+ }
+ 
++// 首次发布的空绑定快照必须能立即替换。重启不能丢失刚选定的主号和有效限流。
++func TestInitialStateFirstFlushKeepsBindingAndWait(t *testing.T) {
++	dir := t.TempDir()
++	now := time.Now()
++	main := filepath.Join(dir, "workbuddy-main.json")
++	putDirectoryFixture(t, main, "u1", "org", "cn", "original", now.Unix()+7200)
++	p := startDirectoryFixture(t, dir)
++	if a := p.Pick("m"); a == nil || a.UID != "u1" {
++		t.Fatal("missing first account")
++	}
++	p.CooldownSoftRate("u1", time.Minute, now.Add(time.Hour), "429 rate limit")
++	p.Flush()
++	saved := readInitialState(t, filepath.Join(dir, "state.json"))
++	if saved.Primary["cn"] != "u1" || saved.Accounts["u1"].FileID != authFileID(main) ||
++		saved.Accounts["u1"].activeRateLimit(now) == nil {
++		t.Fatal("first replacement did not persist the original owner and rate limit")
++	}
++	p.Close()
++	putDirectoryFixture(t, filepath.Join(dir, "workbuddy-other.json"), "u2", "org", "cn", "second", now.Unix()+7200)
++	restarted := startDirectoryFixture(t, dir)
++	if restarted.AuthByUID("u2") == nil || restarted.Pick("m") != nil || restarted.RetryAfter("cn", "m") < 59*time.Minute {
++		t.Fatal("restart lost the original owner's wait")
++	}
++}
++
+ func TestInitialStateOnFirstHotLoad(t *testing.T) {
+ 	root := t.TempDir()
+ 	path := filepath.Join(root, "data", "state.json")
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index 7aefc58d7c13832ee62ebf39689cb42d64cb1c1d..ff0cffafb778d162a6826fe251f43b884e9c51a4 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -298,8 +298,8 @@ func (p *Pool) ensureInitialStateLocked() {
+ 	}
+ }
+ 
+-// 先写完临时文件，再用同目录硬链接原子发布。若已有其他写入者抢先落盘，
+-// Link 不会像 Rename 一样覆盖对方的快照；文件系统不支持时保留常规落盘路径。
++// 先写完同目录临时文件，再以不覆盖已有目标的方式发布。
++// 如果另一写入者先完成了发布，保留对方的快照。
+ func publishInitialState(path string, sf stateFile) error {
+ 	raw, err := json.MarshalIndent(sf, "", "  ")
+ 	if err != nil {
+@@ -323,7 +323,7 @@ func publishInitialState(path string, sf stateFile) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	if err = os.Link(f.Name(), path); os.IsExist(err) {
++	if err = publishNewStateFile(f.Name(), path); os.IsExist(err) {
+ 		return nil
+ 	}
+ 	return err
+diff --git a/internal/pool/persist_initial_other.go b/internal/pool/persist_initial_other.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d0359cac9d3f785b2fc2a1c9379749392417fa3
+--- /dev/null
++++ b/internal/pool/persist_initial_other.go
+@@ -0,0 +1,9 @@
++//go:build !windows
++
++package pool
++
++import "os"
++
++func publishNewStateFile(tmp, path string) error {
++	return os.Link(tmp, path)
++}
+diff --git a/internal/pool/persist_initial_windows.go b/internal/pool/persist_initial_windows.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7434aab7b624d7c5a62f2ce91fadee4add1e30a3
+--- /dev/null
++++ b/internal/pool/persist_initial_windows.go
+@@ -0,0 +1,17 @@
++package pool
++
++import "syscall"
++
++// Windows 上先创建硬链接再移除临时名，可能导致下一次替换 state.json
++// 被拒绝，使首次绑定和冷却丢失。MoveFileW 在同目录改名且不会覆盖已有文件。
++func publishNewStateFile(tmp, path string) error {
++	from, err := syscall.UTF16PtrFromString(tmp)
++	if err != nil {
++		return err
++	}
++	to, err := syscall.UTF16PtrFromString(path)
++	if err != nil {
++		return err
++	}
++	return syscall.MoveFile(from, to)
++}
+diff --git a/internal/pool/single_account.go b/internal/pool/single_account.go
+index 512324506fa425f4c0e5552f70aea1d22ab0c512..5172fc313a28a59ca124572abbfb13c15706be6d 100644
+--- a/internal/pool/single_account.go
++++ b/internal/pool/single_account.go
+@@ -102,7 +102,10 @@ func (p *Pool) SingleRealm(realm string) string {
+ func (p *Pool) SingleStatus() SingleAccountStatus {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
+-	now := time.Now()
++	return p.singleStatusLocked(time.Now())
++}
++
++func (p *Pool) singleStatusLocked(now time.Time) SingleAccountStatus {
+ 	status := func(realm string) SingleAccountState {
+ 		st := SingleAccountState{State: "idle"}
+ 		if !p.singleAccount {
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index 1d4da000b50dba19413b2238f9a5010ab3b00e56..dc925d10d60d2766a0c0a3062ee64c6cd09565ff 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -459,7 +459,7 @@ func (p *Pool) Status(uid string) (Status, bool) {
+ 	if !ok {
+ 		return Status{}, false
+ 	}
+-	return p.statusOf(uid, e), true
++	return p.statusOf(uid, e, time.Now()), true
+ }
+ 
+ // AuthByUID 返回账号的完整凭证（给调度器/运维接口用）。
+@@ -654,10 +654,57 @@ func (p *Pool) servableLocked(realm string) bool {
+ 	return false
+ }
+ 
++// StatusCounts 与 CountsDetailed 同口径。满载属于健康账号的子集，固定接单名额不改变健康分类。
++type StatusCounts struct {
++	Total        int `json:"total"`
++	Healthy      int `json:"healthy"`
++	Cooling      int `json:"cooling"`
++	Disabled     int `json:"disabled"`
++	InFlightFull int `json:"in_flight_full"`
++}
++
++func (c *StatusCounts) add(row *Status, limit int) {
++	c.Total++
++	switch {
++	case row.Disabled || row.ManualDisabled || row.RealmUnavailable:
++		c.Disabled++
++	case row.Cooling:
++		c.Cooling++
++	default:
++		c.Healthy++
++		if limit > 0 && row.InFlight >= limit {
++			c.InFlightFull++
++		}
++	}
++}
++
++type StatusSnapshot struct {
++	Accounts []Status
++	Counts   StatusCounts
++	CN       StatusCounts
++	Global   StatusCounts
++	Single   SingleAccountStatus
++	Active   ActiveAccountStatus
++}
++
++// StatusSnapshot 一次读锁下从同一批行汇总，避免目录热加载把总数、分版计数和名单切到不同批次。
++func (p *Pool) StatusSnapshot() StatusSnapshot {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	now := time.Now()
++	s := StatusSnapshot{Single: p.singleStatusLocked(now), Active: p.activeStatusLocked()}
++	s.Accounts = p.listLocked(now, &s)
++	return s
++}
++
+ // List 返回所有账号状态（按 UID 排序，稳定输出）。
+ func (p *Pool) List() []Status {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
++	return p.listLocked(time.Now(), nil)
++}
++
++func (p *Pool) listLocked(now time.Time, summary *StatusSnapshot) []Status {
+ 	uids := make([]string, 0, len(p.byUID))
+ 	for uid := range p.byUID {
+ 		uids = append(uids, uid)
+@@ -665,14 +712,26 @@ func (p *Pool) List() []Status {
+ 	sort.Strings(uids)
+ 	out := make([]Status, 0, len(uids))
+ 	for _, uid := range uids {
+-		out = append(out, p.statusOf(uid, p.byUID[uid]))
++		e := p.byUID[uid]
++		row := p.statusOf(uid, e, now)
++		out = append(out, row)
++		if summary != nil {
++			limit := p.inFlightLimit(e)
++			summary.Counts.add(&row, limit)
++			switch row.Realm {
++			case "cn":
++				summary.CN.add(&row, limit)
++			case "global":
++				summary.Global.add(&row, limit)
++			}
++		}
+ 	}
+ 	return out
+ }
+-func (p *Pool) statusOf(uid string, e *entry) Status {
++
++func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
+ 	// 只取池内此刻已加载的会话。目录可能已有更新，持久化的回滚水位也可能属于上次登录。
+ 	timing := e.observeSession(e.a)
+-	now := time.Now()
+ 	failures, _ := e.failuresAfterRefresh(timing, now)
+ 	// reason 过期清理：非 disabled 账号若 until 已过期/零值，reason 清空（与落盘
+ 	// 清理 cooledReasonLocked 同口径）。disabled 账号的 reason 是禁用原因，保留。
+diff --git a/internal/scheduler/loopback_issue440_followup_test.go b/internal/scheduler/loopback_issue440_followup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..68c88dedc293463ce5141a5a7e9dcfe6a6ae9c9a
+--- /dev/null
++++ b/internal/scheduler/loopback_issue440_followup_test.go
+@@ -0,0 +1,90 @@
++package scheduler
++
++import (
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestIssue440RepeatedTransientBillingAcrossRestart(t *testing.T) {
++	const rounds = 3
++	var calls atomic.Int32
++	outcomes := []struct {
++		status int
++		age    string
++		body   string
++	}{
++		{401, "99", `{"code":12153}`},
++		{302, "", `{"code":12153}`},
++		{404, "", `{"code":401}`},
++		{405, "", `{"code":12153}`},
++		{408, "", `{"code":12153}`},
++		{401, "", `{"code":429,"retry_after":90}`},
++		{401, "", `{"code":6020,"retry_after":90}`},
++		{200, "99", `{"code":0,"data":{"limitNum":300,"credit":50}}`},
++	}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/v2/billing/meter/checkin-activity-status":
++			fmt.Fprint(w, openCheckinActivity)
++		case "/v2/billing/meter/daily-checkin":
++			fmt.Fprint(w, `{"code":0,"data":{}}`)
++		case "/v2/billing/meter/get-enterprise-user-usage":
++			n := int(calls.Add(1)) - 1
++			if n == rounds*len(outcomes) {
++				w.WriteHeader(401)
++				fmt.Fprint(w, `{"code":12153,"detail":"private-marker"}`)
++				return
++			}
++			tc := outcomes[n%len(outcomes)]
++			if tc.age != "" {
++				w.Header().Set("Age", tc.age)
++			}
++			w.WriteHeader(tc.status)
++			fmt.Fprint(w, tc.body)
++		default:
++			t.Errorf("unexpected %s", r.URL.Path)
++		}
++	}))
++	defer srv.Close()
++	state := filepath.Join(t.TempDir(), "state.json")
++	for i := range rounds {
++		a := &auth.Auth{UID: "cn", EnterpriseID: "team", AccessToken: "t", RefreshToken: "r", ExpiresAt: 9999999999}
++		p := pool.New(state)
++		p.Add(a)
++		p.SetSingleAccount(true)
++		if i == 0 {
++			p.SetCredits(a.UID, 17)
++		}
++		if p.PickExcludingForRealm(nil, "m", "cn") != a {
++			t.Fatal("account unavailable after restart")
++		}
++		s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
++		for j := range outcomes {
++			out, err := s.CheckinAll()
++			st, _ := p.Status(a.UID)
++			if err != nil || len(out) != 1 || out[0].Status != CheckinFail || out[0].Credits != nil ||
++				st.Credits != 17 || st.AuthFailures != 0 || st.Disabled || !p.ServableForRealm("cn") || p.SingleStatus().CN.State != "ready" ||
++				int(calls.Load()) != i*len(outcomes)+j+1 {
++				t.Fatalf("round=%d step=%d status=%+v results=%+v err=%v", i, j, st, out, err)
++			}
++		}
++		if i == rounds-1 {
++			out, err := s.CheckinAll()
++			st, _ := p.Status(a.UID)
++			if err != nil || len(out) != 1 || strings.Contains(out[0].Detail, "private-marker") ||
++				!st.Disabled || p.ServableForRealm("cn") || p.SingleStatus().CN.Reason != "reauth" {
++				t.Fatal("real rejection lost")
++			}
++		}
++		p.Close()
++	}
++}
+diff --git a/internal/server/admin.go b/internal/server/admin.go
+index 728848038c53df138425876562d9a9527faa49be..51635dcd8ce0b59ecc1dba181204ea70cdd3f5c9 100644
+--- a/internal/server/admin.go
++++ b/internal/server/admin.go
+@@ -19,8 +19,7 @@ import (
+ 	"workbuddy2api/internal/pool"
+ )
+ 
+-func (h *Handler) accountStatuses() []pool.Status {
+-	accounts := h.cfg.Pool.List()
++func (h *Handler) accountStatuses(accounts []pool.Status) []pool.Status {
+ 	if h.cfg.AdminEnabled {
+ 		for i := range accounts {
+ 			// 仅标识支持该操作。是否能确认当前凭据由 revive 时的文件复核决定。
+diff --git a/internal/server/availability_issue440_followup_test.go b/internal/server/availability_issue440_followup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d83359b1ef7908d9cdf3fd195953bc16dd5c3bd7
+--- /dev/null
++++ b/internal/server/availability_issue440_followup_test.go
+@@ -0,0 +1,82 @@
++package server
++
++import (
++	"fmt"
++	"net/http"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestIssue440BusySlotOmitsOtherMembersWait(t *testing.T) {
++	for _, limit := range []int{0, 2} {
++		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
++			a, b := reserveAuth("busy-cn", 0), reserveAuth("waiting-cn", 0)
++			var calls atomic.Int32
++			client := policyClient(func(req *http.Request) *http.Response {
++				calls.Add(1)
++				if req.Header.Get("Authorization") != "Bearer "+a.AccessToken {
++					t.Error("a request reached a waiting account")
++				}
++				resp := policyReply(200, sseOK, "")
++				resp.Header.Set("Content-Type", "text/event-stream")
++				return resp
++			})
++			h := newSearchHandler(client, a, b)
++			p := h.cfg.Pool
++			p.SetMaxInFlight(1)
++			p.SetAccountPolicy(false, limit)
++			if p.PickExcludingForRealm(nil, "glm-5.2", "cn") == nil {
++				t.Fatal("initial selection failed")
++			}
++			release := p.Lease(a)
++			if release == nil {
++				t.Fatal("failed to occupy a slot")
++			}
++			defer release()
++			p.CooldownSoftRate(b.UID, time.Minute, time.Now().Add(3*time.Hour), "429 rate limit")
++			res := postWithReserve(h, policyChat, reserveChatBody)
++			assertJSONErrorCode(t, res.Body.String(), "no_healthy_account")
++			if res.Code != http.StatusServiceUnavailable || !strings.Contains(res.Body.String(), `"reason":"unavailable"`) ||
++				p.ServableForRealm("cn") || calls.Load() != 0 {
++				t.Fatalf("blocked: status=%d calls=%d body=%s", res.Code, calls.Load(), res.Body)
++			}
++			if wait := res.Header().Get("Retry-After"); wait != "" {
++				t.Errorf("another member's deadline blocked the entire pool for %s seconds", wait)
++			}
++			release()
++			res = postWithReserve(h, policyChat, reserveChatBody)
++			if res.Code != http.StatusOK || !p.ServableForRealm("cn") || calls.Load() != 1 {
++				t.Fatalf("released: status=%d calls=%d body=%s", res.Code, calls.Load(), res.Body)
++			}
++		})
++	}
++}
++
++func TestIssue440TimeoutCannotInvalidateAccount(t *testing.T) {
++	for _, code := range []int{401, 12153} {
++		t.Run(fmt.Sprint(code), func(t *testing.T) {
++			var calls atomic.Int32
++			client := policyClient(func(*http.Request) *http.Response {
++				calls.Add(1)
++				return policyReply(http.StatusRequestTimeout, fmt.Sprintf(`{"code":%d,"message":"private-marker"}`, code), "")
++			})
++			a := reserveAuth("timeout-cn", 0)
++			h := newSearchHandler(client, a, reserveAuth("standby-cn", 0))
++			p := h.cfg.Pool
++			p.SetSingleAccount(true)
++			p.SetCredits(a.UID, 4000)
++			for attempt := int32(1); attempt <= 3; attempt++ {
++				res := postWithReserve(h, policyChat, reserveChatBody)
++				st, _ := p.Status(a.UID)
++				if res.Code != http.StatusServiceUnavailable || calls.Load() != attempt || strings.Contains(res.Body.String(), "private-marker") ||
++					st.Disabled || st.AuthFailures != 0 || st.InFlight != 0 || !p.ServableForRealm("cn") {
++					t.Fatalf("attempt=%d status=%d calls=%d authFailures=%d disabled=%t reason=%q body=%s",
++						attempt, res.Code, calls.Load(), st.AuthFailures, st.Disabled, st.DisabledReason, res.Body)
++				}
++				assertJSONErrorCode(t, res.Body.String(), "auth_gateway_unavailable")
++			}
++		})
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 1ee0654c80025bd8e945daad8cb30ce0e15e6589..30eb5905e54e8953227abcb9b98fdcc82a73cd37 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -314,7 +314,6 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+-	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailed()
+ 	sticky := 0
+ 	if h.cfg.StickyCount != nil {
+ 		sticky = h.cfg.StickyCount()
+@@ -327,22 +326,23 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+ 	// (域, 模型) 的最近探索时刻（键 "realm|model"）。与 accounts[].model_costs
+ 	// 行对照即可读出「探索→毕业」全链路（单一事实来源，不做双表示）。零回归只增键。
+ 	exploreEvents, exploreLast := h.cfg.Pool.CostExploreStatus()
++	snapshot := h.cfg.Pool.StatusSnapshot()
+ 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
+ 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
+ 	writeJSON(w, http.StatusOK, map[string]any{
+-		"accounts":            h.accountStatuses(),
+-		"single_account":      h.cfg.Pool.SingleStatus(),
+-		"active_accounts":     h.cfg.Pool.ActiveStatus(),
++		"accounts":            h.accountStatuses(snapshot.Accounts),
++		"single_account":      snapshot.Single,
++		"active_accounts":     snapshot.Active,
+ 		"prompt_reload":       h.cfg.PromptReload && h.cfg.ModelRules != nil,
+ 		"prompt_reload_error": h.cfg.PromptReload && h.cfg.ModelRules != nil && h.cfg.ModelRules.ReloadFailed(),
+-		"total":               total,
+-		"healthy":             healthy,
+-		"cooling":             cooling,
+-		"disabled":            disabled,
+-		"in_flight_full":      inFlightFull,
+-		"realm_totals": map[string]map[string]int{
+-			"cn":     countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("cn")),
+-			"global": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
++		"total":               snapshot.Counts.Total,
++		"healthy":             snapshot.Counts.Healthy,
++		"cooling":             snapshot.Counts.Cooling,
++		"disabled":            snapshot.Counts.Disabled,
++		"in_flight_full":      snapshot.Counts.InFlightFull,
++		"realm_totals": map[string]pool.StatusCounts{
++			"cn":     snapshot.CN,
++			"global": snapshot.Global,
+ 		},
+ 		"sticky_sessions": sticky,
+ 		"redis_mode":      redisMode,
+@@ -354,17 +354,6 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+ 	})
+ }
+ 
+-// countsMapFrom 把 CountsDetailed 五元组编码为 /status realm_totals 的字段对象。
+-func countsMapFrom(total, healthy, cooling, disabled, inFlightFull int) map[string]int {
+-	return map[string]int{
+-		"total":          total,
+-		"healthy":        healthy,
+-		"cooling":        cooling,
+-		"disabled":       disabled,
+-		"in_flight_full": inFlightFull,
+-	}
+-}
+-
+ // dynamicModelsCache 动态模型缓存。
+ var dynamicModelsCache struct {
+ 	sync.RWMutex
+@@ -1282,20 +1271,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
+ 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
+ 			// 组装请求上下文做判定）。
+-			busyReply := false
++			var firstResponse http.ResponseWriter
+ 			sErr := upstream.StreamWithFirstError(w, stats, upstream.ChatRetryAfter(rc), upstream.FrameHintFunc(func() upstream.HintContext {
+ 				return h.hintContext(bareModel, reqHasImage)
+ 			}), func(first *upstream.Error) bool {
+-				busyReply = h.modelBusy(w, st, dispatchRealm, bareModel, first)
+-				return busyReply
++				if first.Kind.Throttled() {
++					firstResponse = w
++					return true
++				}
++				return false
+ 			})
+ 			if sErr == nil {
+ 				noteSuccess()
+ 			} else if errors.As(sErr, &uerr) {
+ 				// 已开流时只记录失败，不重发请求或重复写入错误。
+-				if !busyReply && !h.modelBusy(nil, st, dispatchRealm, bareModel, uerr) {
++				if !h.modelBusy(firstResponse, st, dispatchRealm, bareModel, uerr) {
+ 					st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
+ 					fail(acct.UID)
++					if firstResponse != nil {
++						// 还没有写入任何帧，复用非流式 429 响应及等待时间，不再派发。
++						rc.Close()
++						lastErr = uerr
++						break
++					}
+ 				}
+ 			} else if upstream.IsEmptyStreamError(sErr) {
+ 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
+@@ -1400,7 +1398,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	// （无上游原文）固定 no_healthy_account hint。
+ 	hint := upstream.NoHealthyAccountHint()
+ 	var ue *upstream.Error
+-	if errors.As(lastErr, &ue) {
++	hasUpstreamError := errors.As(lastErr, &ue)
++	reason := h.availability(w, realm, bareModel, ue)
++	if hasUpstreamError {
+ 		hint = h.hintOf(ue.Kind, ue.Msg, bareModel, reqHasImage, ue)
+ 		switch ue.Kind {
+ 		case upstream.ErrSoftRate:
+@@ -1423,7 +1423,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				msg = "waf ip-level block: upstream firewall is blocking the gateway IP, rotation stopped; retry after the block window expires"
+ 			}
+ 		}
+-		if s := strings.TrimSpace(ue.Msg); s != "" {
++		if ue.Kind.Throttled() && ue.RetryAfter > 0 && ue.RetryAfter <= upstream.MaxRetryAfter {
++			// 首帧及聚合错误只用最终的 Retry-After。旧正文可能携带冲突的
++			// retry_policy 和其他请求的标识，保留固定业务码供面板区分等待原因。
++			switch ue.Code {
++			case "429", "6004", "6020", "14003":
++				// 仅保留与实际等待头一致的重置时刻，不带回原始消息。
++				if at, ok := upstream.ParseRateReset(ue.Msg); ok && at.After(time.Now()) {
++					if wait, ok := upstream.ParseRetryAfter(w.Header()); ok && (time.Until(at)-wait).Abs() < 2*time.Second {
++						msg += " Reset at " + at.In(upstream.SoftRateResetLoc()).Format("2006-01-02 15:04:05") + " UTC+8."
++					}
++				}
++				public, _ := json.Marshal(map[string]string{"code": ue.Code, "msg": msg})
++				msg = string(public)
++			}
++		} else if s := strings.TrimSpace(ue.Msg); s != "" {
+ 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
+ 			msg = s
+ 		}
+@@ -1431,7 +1445,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	if single && ue != nil && ue.Kind == upstream.ErrSoftRate {
+ 		msg = "The active account is rate limited. Please wait before retrying."
+ 	}
+-	reason := h.availability(w, realm, bareModel, ue)
+ 	if lastTransportFailure && lastErr != nil && ue == nil && reason == "" {
+ 		reason = "upstream_unreachable"
+ 	}
+diff --git a/internal/server/rate_issue617_followup_test.go b/internal/server/rate_issue617_followup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ba5e04f89c28f18d25d481724e9f15039e32d35
+--- /dev/null
++++ b/internal/server/rate_issue617_followup_test.go
+@@ -0,0 +1,138 @@
++package server
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"strconv"
++	"strings"
++	"testing"
++)
++
++func TestIssue617SSEWait(t *testing.T) {
++	for _, tc := range []struct {
++		name, payload, prefix, header, reason string
++		stream                                bool
++		seconds                               int
++	}{
++		{"aggregate-header", `{"error":{"code":429,"message":"too many requests","retry_after":30}}`, "", "10800", "cooling", false, 10800},
++		{"first-header", `{"error":{"code":429,"message":"too many requests"}}`, "", "10800", "cooling", true, 10800},
++		{"committed-header", `{"error":{"code":6004,"message":"rate limited","accessToken":"private-marker"}}`, ": first\n\n", "10800", "model_cooling", true, 10800},
++		{"committed-policy", `{"error":{"code":429,"message":"rate limited","retry_policy":{"retry_after":"123"}}}`, ": first\n\n", "86401", "cooling", true, 123},
++		{"committed-14003", `{"error":{"code":14003,"requestId":"private-marker","retry_policy":{"retry_after":7200}}}`, ": first\n\n", "78", "cooling", true, 78},
++		{"committed-6004-policy", `{"error":{"code":6004,"message":"rate limited","requestId":"private-marker","retry_policy":{"retry_after":7200}}}`, ": first\n\n", "70", "model_cooling", true, 70},
++		{"committed-429-policy", `{"error":{"code":429,"message":"too many requests","requestId":"private-marker","retry_policy":{"retry_after":7200}}}`, ": first\n\n", "71", "cooling", true, 71},
++		{"nested-policy", `{"error":{"code":14003,"message":"too many requests","retry_policy":{"retry_after":125}}}`, "", "", "cooling", false, 125},
++		{"named-policy", `{"code":14003,"message":"too many requests","retry_policy":{"retry_after":124}}`, "event: error\n", "", "cooling", false, 124},
++		{"first-6004", `{"error":{"code":"6004","retry_after":55}}`, "", "72", "model_cooling", true, 72},
++		{"first-14003", `{"code":14003,"retry_policy":{"retry_after":55}}`, "", "", "cooling", true, 55},
++		{"plain-14003", `{"error":{"code":"14003","retry_policy":{"retry_after":55}}}`, "", "", "cooling", false, 55},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			client := policyClient(func(*http.Request) *http.Response {
++				calls++
++				res := sseResponse(200, tc.prefix+"data: "+tc.payload+"\n\ndata: [DONE]\n\n")
++				if tc.header != "" {
++					res.Header.Set("Retry-After", tc.header)
++				}
++				return res
++			})
++			h := newSearchHandler(client, reserveAuth("one", 0))
++			h.cfg.Pool.SetSingleAccount(true)
++			r := postWithReserve(h, policyChat, fmt.Sprintf(`{"model":"glm-5.2","messages":[],"stream":%t}`, tc.stream))
++			wait, _ := strconv.Atoi(r.Result().Header.Get("Retry-After"))
++			body := r.Body.String()
++			if strings.Contains(body, "model_busy") || strings.Contains(body, "private-marker") || calls != 1 {
++				t.Fatalf("wrong classification: status=%d calls=%d body=%s", r.Code, calls, body)
++			}
++			if strings.HasPrefix(tc.prefix, ":") {
++				var event struct {
++					Error struct {
++						RetryAfter int `json:"retry_after"`
++					}
++				}
++				payload := strings.TrimSuffix(strings.TrimPrefix(body, ": ping\n\ndata: "), "\n\ndata: [DONE]\n\n")
++				if r.Code != 200 || json.Unmarshal([]byte(payload), &event) != nil || event.Error.RetryAfter != tc.seconds || strings.Contains(body, "7200") {
++					t.Errorf("committed: got status=%d body=%s", r.Code, body)
++				}
++			} else if r.Code != 429 || wait < tc.seconds-2 || wait > tc.seconds || r.Result().Header.Get("Content-Type") != "application/json" ||
++				!json.Valid(r.Body.Bytes()) || !strings.Contains(body, `"code":"rate_limit_exceeded"`) {
++				t.Errorf("first: got status=%d wait=%d body=%s", r.Code, wait, body)
++			}
++			r = postWithReserve(h, policyChat, reserveChatBody)
++			wait, _ = strconv.Atoi(r.Result().Header.Get("Retry-After"))
++			if calls != 1 || r.Code != 503 || wait < tc.seconds-2 || wait > tc.seconds || !strings.Contains(r.Body.String(), `"reason":"`+tc.reason+`"`) {
++				t.Errorf("subsequent request: got status=%d calls=%d wait=%d body=%s", r.Code, calls, wait, r.Body)
++			}
++		})
++	}
++}
++
++func TestIssue617FirstRateStopsDispatch(t *testing.T) {
++	for _, tc := range []struct {
++		name, event string
++		cooling     int
++	}{
++		{"rate", `{"error":{"code":429,"message":"too many requests","apiKey":"private-marker"}}`, 1},
++		{"queue", `{"error":{"code":6020,"msg":"queue.waiting.title","requestId":"private-marker","retry_policy":{"retry_after":7200}}}`, 0},
++		{"model", `{"error":{"code":6004,"msg":"rate limited","requestId":"private-marker","retry_policy":{"retry_after":7200}}}`, 0},
++	} {
++		for _, stream := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
++				calls := 0
++				up := policyClient(func(*http.Request) *http.Response {
++					calls++
++					resp := sseResponse(200, "data: "+tc.event+"\n\n"+sseOK)
++					resp.Header.Set("Retry-After-Ms", "70001")
++					return resp
++				})
++				h := newSearchHandler(up, reserveAuth("one", 0), reserveAuth("two", 0))
++				r := postWithReserve(h, policyChat, fmt.Sprintf(`{"model":"glm-5.2","messages":[],"stream":%t}`, stream))
++				if calls != 1 || r.Code != 429 || r.Result().Header.Get("Retry-After") != "71" ||
++					!json.Valid(r.Body.Bytes()) || strings.Contains(r.Body.String(), "private-marker") || strings.Contains(r.Body.String(), "7200") {
++					t.Fatalf("status=%d calls=%d headers=%v body=%s", r.Code, calls, r.Result().Header, r.Body)
++				}
++				cooling, modelCooling := 0, 0
++				for _, st := range h.cfg.Pool.List() {
++					modelCooling += len(st.RateLimitedModels)
++					if st.Cooling {
++						cooling++
++					}
++					if st.Disabled || st.InFlight != 0 || st.SuccessCount != 0 || st.AuthFailures != 0 {
++						t.Fatalf("invalid state: %+v", st)
++					}
++				}
++				if cooling != tc.cooling {
++					t.Errorf("got %d cooling accounts, want %d", cooling, tc.cooling)
++				}
++				if (modelCooling == 1) != (tc.name == "model") || modelCooling > 1 {
++					t.Errorf("unexpected model-specific cooldown count: %d", modelCooling)
++				}
++			})
++		}
++	}
++}
++
++func TestIssue617RetryHeaderRequiresRateError(t *testing.T) {
++	for _, tc := range []struct{ name, upstream, want string }{
++		{"success", sseOK, `"choices"`},
++		{"restricted", "data: " + `{"error":{"code":"account_restricted","message":"private-marker"}}` + "\n\n", `"code":"account_restricted"`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			up := policyClient(func(*http.Request) *http.Response {
++				resp := sseResponse(200, tc.upstream)
++				resp.Header.Set("Retry-After", "10800")
++				return resp
++			})
++			h := newSearchHandler(up, reserveAuth("one", 0))
++			r := postWithReserve(h, policyChat, `{"model":"glm-5.2","messages":[],"stream":true}`)
++			body := r.Body.String()
++			if r.Code != 200 || r.Result().Header.Get("Retry-After") != "" || !strings.Contains(body, tc.want) ||
++				strings.Contains(body, "private-marker") || strings.Contains(body, "retry_after") ||
++				strings.Contains(body, "model_busy") || strings.Count(body, "[DONE]") != 1 {
++				t.Errorf("code=%d headers=%v body=%s", r.Code, r.Result().Header, body)
++			}
++		})
++	}
++}
+diff --git a/internal/server/status_issue623_followup_test.go b/internal/server/status_issue623_followup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8064f49e1ac7ea1824c7948d957e4e4224e18fdd
+--- /dev/null
++++ b/internal/server/status_issue623_followup_test.go
+@@ -0,0 +1,100 @@
++package server
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++)
++
++func TestStatusCapacityUnderAccountPolicy623(t *testing.T) {
++	full := reserveAuth("reserved", 1)
++	p := testPoolWith(full, reserveAuth("paused", 0), reserveAuth("risk", 0), reserveAuth("spare", 0))
++	p.SetMaxInFlight(4)
++	done := p.Lease(full) // A reserved account is full at one, regardless of the pool default.
++	if done == nil {
++		t.Fatal("fixture could not acquire lease")
++	}
++	defer done()
++	p.Cooldown("paused", pool.CoolSoft, time.Hour, "temporary")
++	p.SetManualDisabled("paused", true, "maintenance")
++	p.PauseRefreshRateLimited("risk", time.Hour)
++	for _, policy := range []struct {
++		single bool
++		limit  int
++	}{{false, 0}, {false, 1}, {true, 1}} {
++		p.SetAccountPolicy(policy.single, policy.limit)
++		s := p.StatusSnapshot()
++		total, healthy, cooling, disabled, fullCount := p.CountsDetailed()
++		want := pool.StatusCounts{Total: total, Healthy: healthy, Cooling: cooling, Disabled: disabled, InFlightFull: fullCount}
++		if s.Counts != want || s.CN != want || s.Global != (pool.StatusCounts{}) ||
++			s.Counts.InFlightFull != 1 || s.Counts.Disabled != 1 || s.Counts.Cooling != 1 ||
++			s.Active != p.ActiveStatus() || s.Single.Enabled != policy.single {
++			t.Fatalf("policy=%+v counts=%+v want=%+v cn=%+v global=%+v", policy, s.Counts, want, s.CN, s.Global)
++		}
++	}
++}
++
++func TestStatusSnapshotDuringDirectoryReload623(t *testing.T) {
++	for _, change := range []string{"load", "remove", "disable"} {
++		t.Run(change, func(t *testing.T) {
++			files := []*auth.Auth{
++				reserveAuth("one", 0), reserveAuth("two", 0), reserveAuth("three", 0),
++				reserveAuth("four", 0), reserveAuth("five", 0),
++			}
++			p := testPoolWith()
++			if change != "load" {
++				p = testPoolWith(files...)
++			}
++			// Place a directory update between handler operations without relying on
++			// scheduling. Either complete state is valid; a mixed response is not.
++			h := NewHandler(Config{Pool: p, AdminEnabled: true, StickyCount: func() int {
++				switch change {
++				case "load":
++					p.SyncToDir(files)
++				case "remove":
++					p.SyncToDir(nil)
++				case "disable":
++					p.Disable("one", "401 token revoked")
++				}
++				return 7
++			}})
++			w := httptest.NewRecorder()
++			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/status", nil))
++			var got struct {
++				Accounts    []pool.Status             `json:"accounts"`
++				Total       int                       `json:"total"`
++				Healthy     int                       `json:"healthy"`
++				Cooling     int                       `json:"cooling"`
++				Disabled    int                       `json:"disabled"`
++				RealmTotals map[string]map[string]int `json:"realm_totals"`
++				Sticky      int                       `json:"sticky_sessions"`
++			}
++			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.Sticky != 7 {
++				t.Fatalf("status HTTP %d, sticky=%d, decode error: %v", w.Code, got.Sticky, err)
++			}
++			if got.Accounts == nil || len(got.Accounts) != got.Total {
++				t.Fatalf("total=%d but accounts contains %d rows", got.Total, len(got.Accounts))
++			}
++			disabled := 0
++			for _, row := range got.Accounts {
++				if !row.SessionSync {
++					t.Fatal("admin session confirmation capability missing")
++				}
++				if row.Disabled {
++					disabled++
++				}
++			}
++			cn := got.RealmTotals["cn"]
++			if got.Disabled != disabled || got.Healthy+got.Cooling+got.Disabled != got.Total ||
++				cn["total"] != got.Total || cn["disabled"] != disabled || cn["healthy"] != got.Healthy {
++				t.Fatalf("inconsistent status: disabled rows=%d, counts=%d/%d/%d, cn=%v",
++					disabled, got.Healthy, got.Cooling, got.Disabled, cn)
++			}
++		})
++	}
++}
+diff --git a/internal/upstream/billing_issue440_followup_test.go b/internal/upstream/billing_issue440_followup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b6795f885bc07df5d46dc999b62545656665756
+--- /dev/null
++++ b/internal/upstream/billing_issue440_followup_test.go
+@@ -0,0 +1,103 @@
++package upstream
++
++import (
++	"errors"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestIssue440BillingEvidence(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		status int
++		body   string
++		age    string
++		want   ErrKind
++	}{
++		{"redirect", 302, `{"code":12153}`, "", ErrAuthGateway},
++		{"missing", 404, `{"code":401}`, "", ErrAuthGateway},
++		{"method", 405, `{"code":12153}`, "", ErrAuthGateway},
++		{"timeout", 408, `{"code":12153}`, "", ErrAuthGateway},
++		{"cached failure", 401, `{"code":12153,"retry_after":945}`, "99", ErrAuthGateway},
++		{"cached failure 200", 200, `{"code":12153,"retry_after":945}`, "99", ErrServer},
++		{"malformed age", 401, `{"code":12153}`, "invalid", ErrAuthGateway},
++		{"throttle", 401, `{"code":429,"retry_after":29,"msg":"private-fixture"}`, "", ErrSoftRate},
++		{"queue", 401, `{"code":6020,"retry_after":29}`, "", ErrUpstreamQueue},
++		{"wrapped rate", 401, `{"code":401,"data":{"error_code":429},"retry_after":29}`, "", ErrSoftRate},
++		{"wrapped queue", 401, `{"code":401,"error":{"data":{"errCode":"6020"}},"retry_after":29}`, "", ErrUpstreamQueue},
++		{"rate before queue", 401, `{"code":6020,"extError":{"code":"429"},"retry_after":29}`, "", ErrSoftRate},
++		{"ignore echoed refusal", 401, `{"code":429,"error":"rate_limit_exceeded","metadata":{"code":"invalid_token"},"retry_after":29}`, "", ErrSoftRate},
++		{"ignore echoed rate", 401, `{"code":401,"metadata":{"code":429}}`, "", ErrAuthRejected},
++		{"nested rejection", 401, `{"code":6020,"error":{"code":401}}`, "", ErrAuthRejected},
++		{"explicit rejection", 401, `{"code":429,"error":"401"}`, "", ErrAuthRejected},
++		{"ambiguous response", 401, `{"code":429,"Code":401,"code":12153}`, "", ErrAuthGateway},
++		{"ambiguous success", 200, `{"code":429,"Code":401,"code":12153}`, "", ErrAuthGateway},
++		{"fresh failure", 401, `{"code":12153,"detail":"private-fixture"}`, "0", ErrSessionDead},
++		{"confirmed rejection", 401, `{"error":"invalid_token"}`, "", ErrAuthRejected},
++		{"invalid token", 401, `{"error":"invalid_token","code":429}`, "", ErrAuthRejected},
++		{"session over queue", 401, `{"error":{"code":12153},"code":6020}`, "", ErrSessionDead},
++		{"restriction over rate", 401, `{"error":"account_restricted","code":429}`, "", ErrAccountRestricted},
++		{"restricted", 403, `{"code":11140,"msg":"账号存在异常行为"}`, "", ErrAccountRestricted},
++		{"revoked", 401, `{"code":429,"error":"token_revoked"}`, "", ErrTokenRevoked},
++		{"expired", 401, `{"code":6020,"error":"token_expired"}`, "", ErrTokenExpired},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			c := testClient(func(*http.Request) (*http.Response, error) {
++				calls++
++				resp := jsonResp(tc.status, tc.body)
++				if tc.age != "" {
++					resp.Header.Set("Age", tc.age)
++				}
++				if tc.want == ErrAuthGateway || tc.want == ErrServer {
++					resp.Header.Set("Retry-After", "83")
++				}
++				return resp, nil
++			})
++			a := &auth.Auth{UID: "owner", AccessToken: "fixture"}
++			_, err := c.UserResource(a)
++			var ue *Error
++			if calls != 1 || !errors.As(err, &ue) || ue.Kind != tc.want || !ue.StopsReplay() || strings.Contains(ue.Msg, "fixture") {
++				t.Fatalf("calls=%d got %v want %v", calls, err, tc.want)
++			}
++			if (tc.want == ErrAuthGateway || tc.want == ErrServer) && ue.RetryAfter != 83*time.Second {
++				t.Errorf("lost explicit header wait: %v", ue.RetryAfter)
++			}
++			if (tc.want == ErrSoftRate && ue.Code != "429") || (tc.want == ErrUpstreamQueue && ue.Code != "6020") {
++				t.Errorf("lost business code: %q", ue.Code)
++			}
++			if tc.want.Throttled() && ue.RetryAfter != 29*time.Second {
++				t.Errorf("got wait %v", ue.RetryAfter)
++			}
++		})
++	}
++}
++
++func TestIssue440BillingChallengeBeforeLimit(t *testing.T) {
++	c := testClient(func(*http.Request) (*http.Response, error) {
++		resp := jsonResp(401, `{"code":429}`)
++		resp.Header["WWW-Authenticate"] = []string{`Bearer error="invalid_token"`}
++		return resp, nil
++	})
++	_, err := c.UserResource(&auth.Auth{UID: "owner", AccessToken: "fixture"})
++	var ue *Error
++	if !errors.As(err, &ue) || ue.Kind != ErrAuthRejected {
++		t.Fatalf("challenge lost: %v", err)
++	}
++}
++
++func TestIssue440CachedBalanceIsNotEvidenceOfRecovery(t *testing.T) {
++	c := testClient(func(*http.Request) (*http.Response, error) {
++		resp := jsonResp(200, `{"code":0,"data":{"limitNum":300,"credit":50,"userId":"owner","enterpriseId":"team"}}`)
++		resp.Header.Set("Age", "99")
++		return resp, nil
++	})
++	a := &auth.Auth{UID: "owner", AccessToken: "fixture", EnterpriseID: "team"}
++	if remain, err := c.UserResource(a); err == nil || remain != 0 {
++		t.Fatalf("cached balance accepted as current: remain=%d err=%v", remain, err)
++	}
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index d0381fbbe5a2ac256ef9dd1150bfe5352feec609..f777852b9862361439e52eea3ec573dbb699fecc 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -660,6 +660,11 @@ func Classify(status int, body string) ErrKind {
+ 
+ func classifyResponse(status int, body string, signals errorSignals, headers http.Header) ErrKind {
+ 	if kind := signals.authKind(status, headers); kind != ErrNone {
++		// A timed-out request can carry an old authentication envelope. Stop
++		// this request, but do not count it as a decision on the live session.
++		if status == http.StatusRequestTimeout {
++			return ErrAuthGateway
++		}
+ 		return kind
+ 	}
+ 	if signals.code == modelRateLimitCode {
+diff --git a/internal/upstream/http_error.go b/internal/upstream/http_error.go
+index c5b11e9220038c726a1771f99660661efa3c65cc..2f4a0ecbff6ff6ad81de8a25afcb250435f109fb 100644
+--- a/internal/upstream/http_error.go
++++ b/internal/upstream/http_error.go
+@@ -63,11 +63,15 @@ func (e *Error) RedactedBody() string {
+ 	code := e.Kind.String()
+ 	if numericBusinessCode.MatchString(e.Code) {
+ 		code = e.Code
++	} else if e.Kind == ErrSoftRate {
++		code = "rate_limit_exceeded"
+ 	}
+ 	fields := map[string]any{"message": "Upstream error details redacted.", "code": code}
+ 	if e.Kind == ErrModelBusy {
+ 		fields["message"] = "Model busy."
+ 		fields["reason"] = e.Kind.String()
++	} else if e.Kind == ErrSoftRate && e.Code == "14003" {
++		fields["message"] = "Too many requests."
+ 	}
+ 	if e.RetryAfter > 0 && e.RetryAfter <= MaxRetryAfter {
+ 		fields["retry_after"] = int64((e.RetryAfter-1)/time.Second) + 1
+@@ -106,9 +110,10 @@ type errorSignals struct {
+ 	named          ErrKind
+ 	revoked        bool
+ 	page           ErrKind
++	rate14003      bool
+ 	modelBusy      bool
+ 	otherCode      bool
+-	busyWait       time.Duration
++	rateWait       time.Duration
+ }
+ 
+ func readErrorSignals(body string) errorSignals {
+@@ -165,8 +170,9 @@ func responseSignals(status int, body string) errorSignals {
+ 				s.otherCode = false
+ 			}
+ 			s.readNode(node, true)
+-			if s.modelBusy {
+-				s.busyWait = modelBusyWait(node)
++			if s.rate14003 {
++				s.otherCode = s.otherCode || conflictsWithRate(node)
++				s.rateWait = providerRateWait(node)
+ 			}
+ 			s.readNested(node["data"])
+ 		} else if raw[0] != '[' {
+@@ -182,10 +188,11 @@ func responseSignals(status int, body string) errorSignals {
+ 		s.readNested(root["data"])
+ 		s.readNested(root["extError"])
+ 	}
+-	if s.modelBusy {
++	if s.rate14003 {
+ 		// An error node may be nested while its retry policy is attached to
+ 		// the response itself. Never look inside data or another request.
+-		s.busyWait = max(s.busyWait, modelBusyWait(root))
++		s.otherCode = s.otherCode || conflictsWithRate(root)
++		s.rateWait = max(s.rateWait, providerRateWait(root))
+ 	}
+ 	return s
+ }
+@@ -208,6 +215,7 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool)
+ 		if raw := node[key]; len(raw) != 0 {
+ 			if s.readCode(raw) == "14003" && envelope {
+ 				busyCode = true
++				s.rate14003 = true
+ 			}
+ 		}
+ 	}
+@@ -239,7 +247,21 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool)
+ 	}
+ }
+ 
+-func modelBusyWait(node map[string]json.RawMessage) time.Duration {
++// 正常输出、明确成功标记或不同的拒绝原因，均不能仅凭 14003 建立冷却。
++func conflictsWithRate(node map[string]json.RawMessage) bool {
++	switch string(node["choices"]) {
++	case "", "[]", "null":
++	default:
++		return true
++	}
++	switch string(node["reason"]) {
++	case "", "null", `""`, `"model_busy"`:
++		return string(node["success"]) == "true"
++	}
++	return true
++}
++
++func providerRateWait(node map[string]json.RawMessage) time.Duration {
+ 	var policy struct {
+ 		Wait json.RawMessage `json:"retry_after"`
+ 	}
+@@ -438,7 +460,10 @@ func bearerFailure(field string) ErrKind {
+ // HTTPError classifies HTTP and embedded business failures before truncation.
+ // Only nonzero business codes or explicit errors turn a 2xx into a failure.
+ func HTTPError(status int, header http.Header, body string) *Error {
+-	signals := responseSignals(status, body)
++	return responseSignals(status, body).httpError(status, header, body)
++}
++
++func (signals errorSignals) httpError(status int, header http.Header, body string) *Error {
+ 	if status < 400 && !signals.failed {
+ 		return nil
+ 	}
+@@ -451,6 +476,13 @@ func HTTPError(status int, header http.Header, body string) *Error {
+ 		}
+ 	}
+ 	kind := classifyResponse(classificationStatus, body, signals, header)
++	// #617：纯 14003 也是明确的频控业务码。只有同节点有容量提示才
++	// 按模型繁忙处理，其余保留已有拒绝、认证和计费分类的优先级。
++	rate14003 := signals.rate14003 && !signals.otherCode &&
++		(status >= 200 && status < 300 || status == http.StatusBadRequest || status == http.StatusTooManyRequests)
++	if kind == ErrClient && rate14003 {
++		kind = ErrSoftRate
++	}
+ 	if kind == ErrNone {
+ 		kind = ErrClient
+ 	}
+@@ -460,13 +492,13 @@ func HTTPError(status int, header http.Header, body string) *Error {
+ 		body = ""
+ 	}
+ 	e := &Error{Kind: kind, Status: status, Code: signals.code}
+-	if kind == ErrModelBusy {
++	if kind == ErrModelBusy || kind == ErrSoftRate && rate14003 {
+ 		e.Code = "14003"
+ 		// Do not take a request-wide wait from echoed data or free-form text.
+ 		if delay, ok := ParseRetryAfter(header); ok {
+ 			e.RetryAfter = delay
+ 		} else {
+-			e.RetryAfter = signals.busyWait
++			e.RetryAfter = signals.rateWait
+ 		}
+ 	} else {
+ 		e.RetryAfter = retryWait(header, body)
+@@ -514,12 +546,15 @@ func retryWait(h http.Header, body string) time.Duration {
+ 			Wait json.RawMessage `json:"retry_after"`
+ 		} `json:"data"`
+ 		Error struct {
+-			Wait json.RawMessage `json:"retry_after"`
++			Wait   json.RawMessage `json:"retry_after"`
++			Policy struct {
++				Wait json.RawMessage `json:"retry_after"`
++			} `json:"retry_policy"`
+ 		} `json:"error"`
+ 	}
+ 	if strings.Contains(body, "retry_after") {
+ 		_ = json.Unmarshal([]byte(body), &envelope)
+-		for _, raw := range []json.RawMessage{envelope.Wait, envelope.Policy.Wait, envelope.Data.Wait, envelope.Error.Wait} {
++		for _, raw := range []json.RawMessage{envelope.Wait, envelope.Policy.Wait, envelope.Data.Wait, envelope.Error.Wait, envelope.Error.Policy.Wait} {
+ 			if d := retrySeconds(raw); d > 0 {
+ 				return d
+ 			}
+diff --git a/internal/upstream/rate_issue617_followup_test.go b/internal/upstream/rate_issue617_followup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6df8d3104044481ca54f387284300ea633deb76b
+--- /dev/null
++++ b/internal/upstream/rate_issue617_followup_test.go
+@@ -0,0 +1,63 @@
++package upstream
++
++import (
++	"net/http"
++	"testing"
++	"time"
++)
++
++// #617 的 14003 也用于普通限流。只有同一错误节点明确给出容量提示，才是模型繁忙。
++func TestIssue617PlainRateEvidence(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		status  int
++		body    string
++		want    ErrKind
++		seconds int
++	}{
++		{"bare", 200, `{"code":14003}`, ErrSoftRate, 0},
++		{"nested", 400, `{"error":{"code":"14003","retry_policy":{"retry_after":"90"}}}`, ErrSoftRate, 90},
++		{"no-echo", 200, `{"code":14003,"data":{"retry_after":300},"retry_policy":{"retry_after":86401}}`, ErrSoftRate, 0},
++		{"ordinary", 429, `{"error":{"code":429,"retry_policy":{"retry_after":38}}}`, ErrSoftRate, 38},
++		{"queue", 200, `{"error":{"code":6020}}`, ErrUpstreamQueue, 0},
++		{"alias-conflict", 200, `{"code":14003,"errCode":12153}`, ErrSessionDead, 0},
++		{"account-denial", 400, `{"error":{"code":14003,"message":"账号访问受限"}}`, ErrAccountRestricted, 0},
++		{"data-only", 200, `{"success":false,"data":{"code":14003}}`, ErrClient, 0},
++		{"mixed", 400, `{"code":14003,"error_code":12345}`, ErrClient, 0},
++		{"success", 200, `{"code":14003,"success":true}`, ErrClient, 0},
++		{"choices", 200, `{"code":14003,"choices":[{"delta":{"content":"hello"}}]}`, ErrClient, 0},
++		{"other-reason", 200, `{"error":{"code":14003,"reason":"restricted"}}`, ErrClient, 0},
++		{"unavailable", 503, `{"code":14003}`, ErrServer, 0},
++		{"normal-body", 200, `{"code":0,"data":{"code":14003},"choices":[{"delta":{"content":"14003","tool_calls":[{"function":{"arguments":"{\"code\":6020}"}}]}}]}`, ErrNone, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			e := HTTPError(tc.status, nil, tc.body)
++			if tc.want == ErrNone {
++				if e != nil {
++					t.Fatalf("normal response became an error: %v", e)
++				}
++				return
++			}
++			if e == nil || e.Kind != tc.want || e.RetryAfter != time.Duration(tc.seconds)*time.Second {
++				t.Fatalf("got %+v, want kind=%v and wait=%ds", e, tc.want, tc.seconds)
++			}
++			if e.Kind.Throttled() && !e.StopsReplay() {
++				t.Fatal("throttle must stop dispatch")
++			}
++		})
++	}
++	e := HTTPError(200, http.Header{"Retry-After": {"87"}}, `{"code":14003,"retry_policy":{"retry_after":150}}`)
++	if e == nil || e.Kind != ErrSoftRate || e.RetryAfter != 87*time.Second {
++		t.Fatalf("valid Retry-After lost: %+v", e)
++	}
++}
++
++func TestIssue617MixedSSEIsNotRateEvidence(t *testing.T) {
++	frame := classifySSEFrame("", map[string]any{
++		"code":    14003,
++		"choices": []any{map[string]any{"delta": map[string]any{"content": "too many requests"}}},
++	}, false)
++	if frame.failure == nil || frame.failure.Kind != ErrClient {
++		t.Fatalf("mixed response changed rate policy: %+v", frame.failure)
++	}
++}
+diff --git a/internal/upstream/resource_summary.go b/internal/upstream/resource_summary.go
+index c67bfd8be4e0b85ce1d752fa46a1fc50e7d69c42..fac1039581a2ac9207f69db9d2d1ebeff9aaa588 100644
+--- a/internal/upstream/resource_summary.go
++++ b/internal/upstream/resource_summary.go
+@@ -206,6 +206,63 @@ func resourceList(raw json.RawMessage, uid, enterpriseID string, detail bool) (r
+ 	return resourcePage{}, errResourceUnknown
+ }
+ 
++// 账单的外层 code=401 可能只重复 HTTP 状态。检查与面板相同的错误层，
++// 不采信元数据或回显字段。第二个返回值表示这些对象能否被明确解析。
++func billingRateCode(raw []byte, header http.Header) (string, bool) {
++	for key, values := range header {
++		if strings.EqualFold(key, "WWW-Authenticate") && strings.TrimSpace(strings.Join(values, "")) != "" {
++			return "", true
++		}
++	}
++	valid := true
++	object := func(data []byte) resourceFields {
++		if len(data) == 0 || data[0] != '{' {
++			return nil
++		}
++		fields, ok := uniqueResponseObject(data)
++		valid = valid && ok
++		return fields
++	}
++	root := object(bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\xef\xbb\xbf"))))
++	failure := object(root["error"])
++	nodes := []resourceFields{root, failure, object(root["data"]), object(root["exterror"]), object(failure["data"])}
++	if !valid {
++		return "", false
++	}
++	value := func(raw json.RawMessage) string {
++		var text string
++		if len(raw) != 0 && raw[0] == '"' && json.Unmarshal(raw, &text) == nil {
++			return strings.TrimSpace(text)
++		}
++		return string(raw)
++	}
++	switch strings.ToLower(value(root["error"])) {
++	case "401", "invalid_token", "auth_rejected", "unauthorized":
++		return "", true
++	}
++	rate := ""
++	for i, node := range nodes {
++		for _, key := range []string{"code", "errcode", "error_code"} {
++			switch value(node[key]) {
++			case "", "0", "200", "400":
++			case "401":
++				if i != 0 || key != "code" {
++					return "", true
++				}
++			case "429":
++				rate = "429"
++			case "6020":
++				if rate == "" {
++					rate = "6020"
++				}
++			default:
++				return "", true
++			}
++		}
++	}
++	return rate, true
++}
++
+ func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (resourcePage, error) {
+ 	// 认证信息与请求域名取自同一快照，禁止把国际版凭据送到国内域。
+ 	current := a.AccessUnchanged()
+@@ -240,11 +297,44 @@ func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (r
+ 		return resourcePage{}, errors.New("billing connection failed")
+ 	}
+ 	defer resp.Body.Close()
++	if ue := redirectError(resp.StatusCode); ue != nil {
++		ue.RetryAfter, _ = ParseRetryAfter(resp.Header)
++		return resourcePage{}, ue
++	}
+ 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+-	if err != nil || len(raw) > 1<<20 || !current() {
++	if !current() {
++		return resourcePage{}, errResourceUnknown
++	}
++	// 缓存或截断的账单不能确认登录失败，也不能作为余额恢复证据。
++	age := resp.Header.Values("Age")
++	if err != nil || len(raw) > 1<<20 || len(age) > 1 || len(age) == 1 && age[0] != "0" {
++		wait, _ := ParseRetryAfter(resp.Header)
++		if ue := incompleteRejection(resp); ue != nil {
++			ue.RetryAfter = wait
++			return resourcePage{}, ue
++		}
++		if wait > 0 {
++			return resourcePage{}, &Error{Status: resp.StatusCode, Kind: ErrServer, Msg: "billing request failed", RetryAfter: wait}
++		}
+ 		return resourcePage{}, errResourceUnknown
+ 	}
+ 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
++		if IsAuthFailure(ue.Kind) {
++			code, valid := billingRateCode(raw, resp.Header)
++			// 路由错误或字段冲突的回执不能证明登录失效。
++			if !valid || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
++				wait, _ := ParseRetryAfter(resp.Header)
++				return resourcePage{}, &Error{Status: resp.StatusCode, Kind: ErrAuthGateway, Msg: authSummary(ErrAuthGateway), RetryAfter: wait}
++			}
++			if resp.StatusCode == http.StatusUnauthorized && ue.Kind == ErrAuthRejected {
++				switch code {
++				case "429":
++					ue.Kind, ue.Code = ErrSoftRate, code
++				case "6020":
++					ue.Kind, ue.Code = ErrUpstreamQueue, code
++				}
++			}
++		}
+ 		// 部分资源信封使用 code:200，只有完整的成功清单才接受。
+ 		if resp.StatusCode != http.StatusOK || ue.Code != "200" {
+ 			if !StopAuthDispatch(ue.Kind) {
+diff --git a/internal/upstream/sse.go b/internal/upstream/sse.go
+index 7afe6c9166619cb479f19da7c0fd09c2d6cc4241..446f0e4d8ed4e51a228a6484c6bddd945b6763ad 100644
+--- a/internal/upstream/sse.go
++++ b/internal/upstream/sse.go
+@@ -16,7 +16,7 @@ import (
+ )
+ 
+ // HTTP 200 的 SSE 也可能带 Retry-After。只保留经校验的秒数，不持有响应头，
+-// 仅在后续读到确切的模型繁忙错误帧时应用。
++// 仅在后续读到明确的限流、排队或模型繁忙错误帧时应用。
+ type chatRetryBody struct {
+ 	io.ReadCloser
+ 	wait time.Duration
+@@ -31,10 +31,20 @@ func ChatRetryAfter(r io.Reader) time.Duration {
+ }
+ 
+ func (frame *chatEvent) applyRetryHeader(wait time.Duration) {
+-	if e := frame.failure; e != nil && e.Kind == ErrModelBusy && wait > 0 && wait <= MaxRetryAfter {
++	e := frame.failure
++	if e == nil || !e.Kind.Throttled() {
++		return
++	}
++	if wait > 0 && wait <= MaxRetryAfter {
+ 		e.RetryAfter = wait
++	}
++	if e.Kind == ErrModelBusy || e.Kind == ErrSoftRate && e.Code == "14003" {
+ 		e.Msg = e.RedactedBody()
+ 		frame.data = e.Msg
++	} else if e.RetryAfter > 0 && e.RetryAfter <= MaxRetryAfter {
++		// 只发一个可信等待值。原帧的 retry_policy 可能给出不同时间，
++		// 也可能带上其他请求的标识。内部仍保留原错误用于模型冷却判断。
++		frame.data = e.RedactedBody()
+ 	}
+ }
+ 
+@@ -615,7 +625,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string)
+ }
+ 
+ // StreamWithFirstError 允许调用方在首个事件就是明确错误时，直接写入带状态码的
+-// HTTP 响应。返回 true 表示已写回，仍向调用方返回原始分类。心跳也算已开流。
++// HTTP 响应。回调返回 true 表示由调用方处理，流不再写入。心跳也算已开流。
+ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Duration, hintFn func(string) string, firstError func(*Error) bool) error {
+ 	h := w.Header()
+ 	h.Set("Content-Type", "text/event-stream")
+diff --git a/internal/upstream/sse_reader.go b/internal/upstream/sse_reader.go
+index 5b8bffc5db09f8dca93e1b9af84b3c7db4f75fb2..a57873a80b92c84e640421f335eaa2233cd90fdc 100644
+--- a/internal/upstream/sse_reader.go
++++ b/internal/upstream/sse_reader.go
+@@ -133,6 +133,7 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
+ 	if !namedError && !hasError && obj["code"] == nil && obj["errCode"] == nil && obj["error_code"] == nil {
+ 		return clean
+ 	}
++	choices, _ := obj["choices"].([]any)
+ 	if _, ok := obj["choices"]; ok {
+ 		obj = maps.Clone(obj)
+ 		delete(obj, "choices")
+@@ -144,7 +145,12 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
+ 		b, _ := json.Marshal(obj)
+ 		data = string(b)
+ 	}
+-	ue := HTTPError(http.StatusOK, nil, data)
++	signals := responseSignals(http.StatusOK, data)
++	// choices 已从对外错误中去除，但混合输出仍不能作为 14003 的独立限流证据。
++	if len(choices) != 0 {
++		signals.otherCode = true
++	}
++	ue := signals.httpError(http.StatusOK, nil, data)
+ 	if ue == nil {
+ 		return clean
+ 	}

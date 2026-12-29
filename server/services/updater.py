@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -249,7 +250,7 @@ def _reconcile_restart(status: dict) -> None:
     """服务重启后，原更新进程通常已不在。保留故障日志，只修正返回给面板的结果。"""
     if status.get('running') or not status.get('target_version'):
         return
-    if status.get('ok') and status.get('restart_requested_at'):
+    if (status.get('ok') or status.get('upstream_pending')) and status.get('restart_requested_at'):
         requested = float(status['restart_requested_at'])
         # 即使命令返回 0，提供这次查询的如果还是旧进程，也不能说已生效。
         if _LOADED_AT <= requested:
@@ -266,10 +267,43 @@ def _reconcile_restart(status: dict) -> None:
         running_version = _app_version().strip().lstrip('vV')
         if target == running_version:
             status.update(ok=True, restart_required=False, step='更新完成（服务已重启）')
-        elif status.get('ok') and running_version not in ('', '0.0.0'):
+        elif (status.get('ok') or status.get('upstream_pending')) and running_version not in ('', '0.0.0'):
             # 服务虽已重启，仍可能从旧安装目录启动或已由管理员回滚。
             status.update(ok=False, restart_required=False, version_mismatch=True,
                           step='重启后运行版本与安装目标不一致，请核对服务的启动目录')
+
+
+def _reconcile_upstream(status: dict) -> None:
+    """#623 面板重启只能确认管理端已换版，不能覆盖同轮上游重建失败的结果。"""
+    target = status.get('target')
+    if status.get('running') or target not in ('upstream', 'both', 'manager'):
+        return
+    if 'upstream_pending' not in status and status.get('ok'):
+        # 首次升级执行的仍是旧更新器，它可能在更新管理端时又重建一次。
+        # 仅识别最后一次明确的结果，不能把后来已经成功的重试判成失败。
+        # manager 只有明确开始随包重建后才算同步过，保留自管、主动跳过的结果。
+        syncing = target != 'manager'
+        pending = False
+        for row in status.get('logs') or []:
+            if not isinstance(row, dict):
+                continue
+            text = str(row.get('text') or '')
+            if text.startswith('本次发布包含上游更新（') and '先同步上游并重建容器' in text:
+                syncing = True
+            if not syncing:
+                continue
+            if text.startswith('上游标识已同步：'):
+                pending = False
+            elif (row.get('level') in ('warn', 'error')
+                  and text.startswith(('上游容器未重建，上游标识保持旧值', '上游标识写入失败：',
+                                       '上游标识未能更新：'))):
+                pending = True
+        if pending:
+            status['upstream_pending'] = True
+    if status.get('upstream_pending'):
+        status['ok'] = False
+        if not status.get('restart_required') and not status.get('version_mismatch'):
+            status['step'] = '上游更新未完成，请查看日志后重试「全部更新」'
 
 
 def read_status() -> dict:
@@ -320,11 +354,24 @@ def read_status() -> dict:
                         status['ok'] = False
                         status['step'] = '更新进程异常中断'
                 _reconcile_restart(status)
+                _reconcile_upstream(status)
         except Exception:  # noqa: BLE001
             pass
 
     if _lock_active():
         status['running'] = True
+    # 端口变更可能不改变源码标识。进程异常退出或清除日志后，仍以网关目录里
+    # 的待重建文件为准。保留更具体的失败、版本冲突和待重启说明。
+    if not status['running'] and config.WB2API_MODE == 'docker':
+        try:
+            marker = _upstream_dir() / '.wb-rebuild-required'
+            if stat.S_ISREG(marker.lstat().st_mode):
+                if (status.get('ok') is not False and not status.get('restart_required')
+                        and not status.get('version_mismatch')):
+                    status['step'] = '上游更新未完成，请查看日志后重试「全部更新」'
+                status.update(upstream_pending=True, ok=False)
+        except OSError:
+            pass
     # 出口兜底：旧版本写在 update-status.json 里的日志可能带过凭据，读取时统一洗一遍。
     logs = status.get('logs')
     if isinstance(logs, list):
@@ -523,15 +570,23 @@ def _lock_active() -> bool:
     if not LOCK_FILE.is_file():
         return False
     try:
-        if time.time() - LOCK_FILE.stat().st_mtime > LOCK_TTL:
-            LOCK_FILE.unlink(missing_ok=True)
-            return False
-        pid = int(LOCK_FILE.read_text(encoding='utf-8').strip() or 0)
+        before = LOCK_FILE.stat()
+        age = time.time() - before.st_mtime
+        if age <= LOCK_TTL:
+            raw = LOCK_FILE.read_text(encoding='utf-8').strip()
+            # 独占创建到写入 PID 之间以及父子交接时，锁都可能短暂为空。
+            if not raw and age < 5:
+                return True
+            if _pid_alive(int(raw or 0)):
+                return True
+        # 检查旧进程期间，其他请求可能已取代旧锁或补写了 PID。
+        after = LOCK_FILE.stat()
+        if (not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_size != after.st_size):
+            return True
+        LOCK_FILE.unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
         return False
-    if _pid_alive(pid):
-        return True
-    LOCK_FILE.unlink(missing_ok=True)
     return False
 
 
@@ -584,16 +639,29 @@ def _write_initial_status(target: str, pid: int) -> None:
         'duration': 0,
         'pid': pid,
     }
+    import tempfile
+
+    tmp = None
     try:
         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        # 与 Reporter.flush 相同的「临时文件 + 原子替换」写法，
-        # 避免轮询读到写了一半的 JSON
-        tmp = STATUS_FILE.with_suffix('.tmp')
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-        tmp.replace(STATUS_FILE)
+        # Popen 返回时子进程可能已写出进度甚至终态。使用独立临时文件，
+        # 只在目标不存在时原子发布占位，不能与 Reporter 的 .tmp 互相覆盖。
+        with tempfile.NamedTemporaryFile(dir=STATUS_FILE.parent, delete=False, mode='w', encoding='utf-8') as f:
+            tmp = Path(f.name)
+            json.dump(data, f, ensure_ascii=False)
+        if os.name == 'nt':
+            tmp.rename(STATUS_FILE)  # Windows 的 rename 在目标已存在时失败
+        else:
+            os.link(tmp, STATUS_FILE)
     except Exception:  # noqa: BLE001
         # 状态写不出去也不必拦启动：子进程自己的 Reporter 还会再写
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def unsupported_reason() -> str:
@@ -663,9 +731,6 @@ def start_update(target: str, *, source: str = 'release') -> tuple[bool, str]:
     python = sys.executable or shutil.which('python3') or 'python3'
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 清理上次状态，避免前端读到旧进度
-    STATUS_FILE.unlink(missing_ok=True)
-
     # 只继承显式设置的 WB_SERVICE_NAME。更新器会按宿主机的服务管理器
     # 选择默认名，提前填 workbuddy-web 会导致 OpenRC 自动识别失效。
     env = dict(os.environ)
@@ -715,6 +780,18 @@ def start_update(target: str, *, source: str = 'release') -> tuple[bool, str]:
     if not _claim_lock():
         return False, '已有更新任务正在执行'
 
+    # 必须先取得锁再挪走上一轮状态。启动失败时保留旧的失败记录和待重建提示。
+    previous = None
+    try:
+        if STATUS_FILE.exists():
+            if not STATUS_FILE.is_file() or STATUS_FILE.is_symlink():
+                raise OSError('更新状态路径不是常规文件')
+            import uuid
+            previous = STATUS_FILE.replace(STATUS_FILE.with_suffix(f'.{uuid.uuid4().hex}.prev'))
+    except OSError as exc:
+        _release_lock()
+        return False, f'无法准备更新状态：{err_text(exc)}'
+
     try:
         logfh = open(LOG_FILE, 'ab')
     except Exception:  # noqa: BLE001
@@ -732,6 +809,11 @@ def start_update(target: str, *, source: str = 'release') -> tuple[bool, str]:
    if os.name == 'nt' else {'start_new_session': True}),
         )
     except Exception as exc:  # noqa: BLE001
+        if previous is not None:
+            try:
+                previous.replace(STATUS_FILE)
+            except OSError as restore_error:
+                logger.warning('恢复上次更新状态失败：%s', err_text(restore_error))
         _release_lock()   # 抢到锁但没起来：必须放掉，否则界面永远显示「已有任务」
         return False, f'启动更新失败：{err_text(exc)}'
     finally:
@@ -742,6 +824,11 @@ def start_update(target: str, *, source: str = 'release') -> tuple[bool, str]:
             pass
 
     _write_initial_status(target, proc.pid)
+    if previous is not None:
+        try:
+            previous.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning('清理上次更新状态失败：%s', err_text(exc))
 
     try:
         # 锁里换成 worker 的 pid：_lock_active 靠它判断「更新进程还在不在」。

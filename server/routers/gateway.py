@@ -110,11 +110,15 @@ def _redacted_failure(text: str) -> dict:
     return {'error': {'type': 'api_error', 'message': safe}}
 
 
+def _pool_wait(error: dict, wait: int | None) -> dict:
+    """明确允许等待的池状态才能附上等待时间，认证拒绝不提示重试。"""
+    if wait and upstreamerrors.pool_wait_allowed(error):
+        return {**error, 'retry_after': wait}
+    return error
+
+
 def _pool_log_text(error: dict, wait: int | None) -> str:
-    """只给本地重建的可等待摘要附上已核验的秒数。响应体仍沿用原协议。"""
-    if wait and (error['code'] == 'refresh_busy' or error.get('reason') in ('cooling', 'model_cooling', 'busy')):
-        error = {**error, 'retry_after': wait}
-    return json.dumps({'error': error}, ensure_ascii=False)
+    return json.dumps({'error': _pool_wait(error, wait)}, ensure_ascii=False)
 
 
 class _UpstreamFailure(NamedTuple):
@@ -148,17 +152,29 @@ class _UpstreamFailure(NamedTuple):
         return JSONResponse(body, status_code=self.status, headers=self.headers)
 
 
+def _embedded_pool_error(data: dict, raw: str) -> dict | None:
+    """200 JSON 和流中明确的凭证拒绝使用同一份固定摘要。"""
+    if pool := upstreamerrors.pool_error(503, data):
+        return pool
+    if signal := upstreamerrors.auth_signal(200, raw):
+        return {'type': 'api_error', 'code': signal, 'message': upstreamerrors.AUTH_MESSAGES[signal]}
+    return None
+
+
 def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailure | None:
     """三个协议统一判断上游的 HTTP 错误，再按各自格式返回。成功路径不读正文。"""
     status = resp.status_code
-    if isinstance(data, dict) and (200 <= status < 300 or status in (400, 429)):
-        if rate := upstreamerrors.provider_rate(data):
-            raw = text if text is not None else json.dumps(data)
-            if not upstreamerrors.auth_signal(status, raw):
-                wait = upstreamerrors.retry_seconds(getattr(resp, 'headers', None), raw)
-                body = {'error': upstreamerrors.provider_rate_error(rate, wait)}
-                return _UpstreamFailure(429, body, json.dumps(body, ensure_ascii=False),
-                                        _retry_after_header(wait) or {}, provider_rate=True)
+    pool_error = upstreamerrors.pool_error(status, data)
+    if isinstance(data, dict) and upstreamerrors.chat_failure(data):
+        if rate := upstreamerrors.rate_error(status, data, getattr(resp, 'headers', None)):
+            body = {'error': rate}
+            return _UpstreamFailure(429, body, json.dumps(body, ensure_ascii=False),
+                                    _retry_after_header(rate.get('retry_after')) or {}, provider_rate=True)
+        if 200 <= status < 300:
+            # 已知业务错误即使包在 200 JSON 中也不能翻译成空的成功回答。
+            text = json.dumps(data)
+            if pool_error := _embedded_pool_error(data, text):
+                status = 503
     if status < 400:
         return None
     if _is_credit_reserve(status, data):
@@ -169,9 +185,9 @@ def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailu
         text = f'HTTP {status}'
     seconds = None
     if status in (429, 503):
-        seconds = upstreamerrors.retry_seconds(getattr(resp, 'headers', None), text)
+        body_wait = not pool_error or upstreamerrors.pool_wait_allowed(pool_error)
+        seconds = upstreamerrors.retry_seconds(getattr(resp, 'headers', None), text if body_wait else '')
     headers = _retry_after_header(seconds) or {}
-    pool_error = upstreamerrors.pool_error(status, data)
     if pool_error is not None:
         # 旧网关把模型不存在和限流都归为 model_cooling，只在明确收到 11102
         # 且没有上游等待时兼容改判。新网关的纯负缓存也会给出 model_missing。
@@ -1189,38 +1205,38 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
 
 def _stream_event_error(obj: dict, headers=None) -> dict | None:
     """识别开流后的 OpenAI 错误和上游业务帧。普通 choices 的文字或工具参数不参与判断。"""
-    if obj.get('choices'):
+    if not upstreamerrors.chat_failure(obj):
         return None
     err = obj.get('error')
-    rate = upstreamerrors.provider_rate(obj)
-    if not err and not rate and obj.get('code') in (None, 0, 200, '0', '200'):
-        return None
+    if rate := upstreamerrors.rate_error(200, obj, headers):
+        return rate
+    raw = json.dumps(obj)
+    if pool := _embedded_pool_error(obj, raw):
+        return _pool_wait(pool, upstreamerrors.retry_seconds(headers, raw))
     source = err if isinstance(err, dict) else obj
-    code, message = tencent._error_fields(source, obj.get('code'))
+    _, message = tencent._error_fields(source, obj.get('code'))
     if isinstance(err, str):
         message = err
-    raw = json.dumps(obj)
-    signal = upstreamerrors.auth_signal(200, raw)
-    if signal:
-        return {'code': signal, 'message': upstreamerrors.AUTH_MESSAGES[signal]}
-    if rate:
-        return upstreamerrors.provider_rate_error(rate, upstreamerrors.retry_seconds(headers, raw))
-    if str(code) in ('6004', '429', 'rate_limit_exceeded'):
-        return {'code': 'rate_limit_exceeded', 'message': f'{code}: rate limit'}
-    if str(code) == 'account_changed':
-        return {'code': 'account_changed', 'message': upstreamerrors.ACCOUNT_CHANGED}
     if logsafe.has_credentials(message):
         return {'code': 'upstream_error', 'message': '[redacted]'}
     return {'code': 'upstream_error', 'message': message or '上游流式请求失败'}
 
 
-def _rate_fields(event: dict | None) -> dict:
+def _stream_error_fields(event: dict | None) -> dict:
     """HTTP 已开流时，等待信息只能放在终态错误事件和日志中。"""
-    if not event or event.get('code') != 'rate_limit_exceeded':
+    if not event:
         return {}
-    fields: dict = {'reason': 'model_busy'} if event.get('reason') == 'model_busy' else {}
+    fields: dict = {}
     seconds = event.get('retry_after')
-    if type(seconds) is int and 0 < seconds <= 86400:
+    if type(seconds) is not int or not 0 < seconds <= 86400:
+        seconds = None
+    if pool := upstreamerrors.pool_error(503, event):
+        return {k: v for k, v in _pool_wait(pool, seconds).items() if k in ('reason', 'retry_after')}
+    if event.get('code') not in ('rate_limit_exceeded', 'upstream_queue'):
+        return {}
+    if event.get('reason') in ('model_busy', 'model_cooling', 'cooling'):
+        fields['reason'] = event['reason']
+    if seconds:
         fields['retry_after'] = seconds
     return fields
 
@@ -1234,11 +1250,15 @@ def _stream_log_result(status: int, error: str | None, event: dict | None,
     message = (event or {}).get('message') or observed or error or '上游流式请求失败'
     if observed in upstreamerrors.AUTH_MESSAGES or observed == 'account_changed':
         code = observed
-    if code in upstreamerrors.AUTH_MESSAGES or code == 'account_changed':
-        message = upstreamerrors.AUTH_MESSAGES.get(code, upstreamerrors.ACCOUNT_CHANGED)
+    if code in upstreamerrors.GATEWAY_MESSAGES:
+        message = upstreamerrors.GATEWAY_MESSAGES[code]
         result = 503
-    elif code == 'rate_limit_exceeded' or observed in ('429: rate limit', '6004: model rate limit'):
-        code = 'rate_limit_exceeded'
+    elif pool := upstreamerrors.pool_error(503, event):
+        message = pool['message']
+        result = 503
+    elif code in ('rate_limit_exceeded', 'upstream_queue') or observed in ('429: rate limit', '6004: model rate limit'):
+        if code != 'upstream_queue':
+            code = 'rate_limit_exceeded'
         result = 429
     elif message.startswith('upstream idle for '):
         result = 504
@@ -1247,13 +1267,13 @@ def _stream_log_result(status: int, error: str | None, event: dict | None,
     if logsafe.has_credentials(message):
         message = '[redacted]'
     detail = {'error': {'code': code, 'message': message[:320]}, 'http_status': status}
-    if result == 429:
-        detail['error'].update(_rate_fields(event))
+    if event and code == event.get('code'):
+        detail['error'].update(_stream_error_fields(event))
     return result, json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
 
 
 def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None,
-              headers=None) -> tuple[str, bool]:
+              headers=None, events: streamdecode.SSEEvents | None = None) -> tuple[str, bool]:
     """扫描 SSE 文本片段：提取 usage，并判断是否已出现首个正文。
 
     返回 (未处理完的残留缓冲, 本次是否见到正文 delta)。
@@ -1261,20 +1281,14 @@ def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None,
     若用「收到首块」当首字，会把连接建立时间也算进去，数字偏小且失真。
     """
     saw_content = False
-    while '\n' in pending:
-        line, pending = pending.split('\n', 1)
-        line = line.strip()
-        if not line.startswith('data:'):
+    reader = events or streamdecode.SSEEvents()
+    offset = 0
+    while (end := pending.find('\n', offset)) >= 0:
+        parsed = reader.line(pending[offset:end])
+        offset = end + 1
+        if not parsed:
             continue
-        payload = line[5:].strip()
-        if not payload or payload == '[DONE]':
-            continue
-        try:
-            obj = json.loads(payload)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
+        obj, _ = parsed
         if errors is not None and not errors and (err := _stream_event_error(obj, headers)):
             errors.append(err)
         if isinstance(obj.get('usage'), dict):
@@ -1289,6 +1303,12 @@ def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None,
                     delta.get('content') or delta.get('reasoning_content')
                 ):
                     saw_content = True
+    pending = pending[offset:]
+    if reader.overflow and errors is not None and not errors:
+        errors.append({'code': 'upstream_error', 'message': '上游响应异常：数据流事件超限'})
+    # 兼容只传入、取回 pending 的调用者。热路径的 reader 始终跨块复用。
+    if events is None and reader.parts:
+        pending = ''.join('data: ' + part + '\n' for part in reader.parts) + pending
     return pending, saw_content
 
 
@@ -1954,6 +1974,7 @@ async def _chat(request: Request, upstream_path: str):
         pending = ''
         stream_errors: list[dict] = []
         decoder = streamdecode.decoder()
+        events = streamdecode.SSEEvents(8 * 1024 * 1024)
         error_text: str | None = None
         # 首字延迟：只记一次，取「首个含正文的 delta」到达时刻。
         # 注意起点含建连 + 上游排队 + 模型开始思考，这正是「上游多久开始回话」。
@@ -2014,7 +2035,7 @@ async def _chat(request: Request, upstream_path: str):
                                   % idle_limit)
                     break
                 pending += piece
-                pending, saw_content = _scan_sse(pending, usage, stream_errors, resp.headers)
+                pending, saw_content = _scan_sse(pending, usage, stream_errors, resp.headers, events)
                 if len(pending) > 8 * 1024 * 1024:
                     error_text = '上游响应异常：数据流缺少分隔'
                     break
@@ -2022,7 +2043,7 @@ async def _chat(request: Request, upstream_path: str):
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
             else:
-                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors, resp.headers)
+                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors, resp.headers, events)
         except (httpx.HTTPError, OSError):
             error_text = '上游响应读取失败'
             raise
@@ -2085,13 +2106,8 @@ async def gateway_health() -> dict:
     直接透传等于把池子规模告诉任何未认证访问者（实测线上确实返回了 total）。
     探测方只需要「上游是否可用」，不需要知道池子里有几个号。
     """
-    try:
-        async with config.http_client(5, connect=2) as client:
-            resp = await client.get(f'{config.WB2API_BASE}/healthz')
-        return {'service': 'workbuddy-manager', 'upstream_ok': resp.status_code == 200}
-    except Exception:  # noqa: BLE001
-        # 不回异常详情：那会暴露上游地址与网络拓扑
-        return {'service': 'workbuddy-manager', 'upstream_ok': False}
+    ok, _ = await upstreamsvc.probe({'base_url': config.WB2API_BASE}, timeout=5, connect=2)
+    return {'service': 'workbuddy-manager', 'upstream_ok': ok}
 
 
 # ── agenttool web search 透传（/v1/tools/search）────────────────

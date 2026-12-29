@@ -188,6 +188,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         usage: dict = {}
         pending = bytearray()
         decoder = streamdecode.decoder()
+        events = streamdecode.SSEEvents(_SSE_LINE_LIMIT)
         errors: list[dict] = []
         error_text: str | None = None
         first_token_ms: int | None = None
@@ -208,7 +209,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
                 if end < 0:
                     return
                 pending.extend(b'\n')
-                _, saw_content = gateway._scan_sse(decoder.decode(pending), usage, errors, resp.headers)
+                _, saw_content = gateway._scan_sse(decoder.decode(pending), usage, errors, resp.headers, events)
                 pending.clear()
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)

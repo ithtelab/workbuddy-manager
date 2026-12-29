@@ -601,9 +601,14 @@ class ApiKeyNeverReturnedTest(unittest.TestCase):
 
     def test_no_endpoint_returns_the_plaintext_key(self) -> None:
         import json as _json
-        client = mock.AsyncMock()
-        client.__aenter__.return_value = client
-        client.get.return_value = mock.Mock(status_code=200)
+        import httpx
+        calls = []
+
+        def reply(request):
+            calls.append((request.method, str(request.url), request.headers.get('authorization')))
+            return httpx.Response(200, json={'service': 'workbuddy2api', 'healthy': 1, 'total': 1})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
         self.enterContext(mock.patch.object(config, 'http_client', return_value=client))
         self._login('admin')
         created = self.c.post('/api/upstreams', json={
@@ -616,7 +621,7 @@ class ApiKeyNeverReturnedTest(unittest.TestCase):
             'patch': self.c.patch(f'/api/upstreams/{uid}', json={'note': 'x'}).json(),
             'probe': self.c.post(f'/api/upstreams/{uid}/probe').json(),
         }
-        client.get.assert_awaited_once_with('http://a.example/healthz')
+        self.assertEqual(calls, [('GET', 'http://a.example/healthz', None)])
         self.assertTrue(responses['probe']['ok'])
         for where, body in responses.items():
             with self.subTest(where=where):

@@ -122,6 +122,14 @@ v2.19.0 沿用 v2.18.0 的网关。v2.19.1 追加 0114 和 0115。
 `30580bfb091d24b287919e8be180e4ac1cd006b837dc283fc4aafdb394f4332b`，源码标识为
 `9eb7457570612d2a791f3aca5f4f300324d40b16f512d9e8b4d52b82b2fd459d`。
 
+v2.19.2 追加 0116。网关在同一时刻读取账号详情与汇总，兼容旧文件的整数到期时间，
+并修正并发占满、授权拒绝和流式请求中途限流的错误分类与等待时间。
+重放后用合成账号检查启动和热加载，再分别用 Chat Completions、Messages 和 Responses
+检查输出前的 HTTP 错误、输出后的错误帧以及面板记录。核对每个请求只到达模拟服务一次。
+发布附件 SHA-256 为
+`fd83c8dd1e5371b6fc752f58c888d44fbe7e8ec99dbce219504e65299c114502`，源码标识为
+`8da4f5c7ce1b33706a92085baa3f1ce8db797fc9e121a45368e1ddb19f3ac0a9`。
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、

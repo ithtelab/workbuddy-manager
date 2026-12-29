@@ -71,7 +71,10 @@ export function UpdatePanel() {
   const [busy, setBusy] = useState(false);
   const [versions, setVersions] = useState<{manager: string; upstream_connected: boolean; upstream_accounts: number | null} | null>(null);
   const [check, setCheck] = useState<UpdateCheck | null>(null);
-  const updateBoth = !!check?.manager.upstream_changed && !selfManaged;
+  // 旧更新器可能只完成了管理端。即使离线或 Release 没有标识，也不能报全部完成。
+  const upstreamPending = status?.upstream_pending === true && !selfManaged;
+  const upstreamChanged = upstreamPending || !!check?.manager.upstream_changed;
+  const updateBoth = upstreamChanged && !selfManaged;
   const [checking, setChecking] = useState(false);
   /**
    * 结果横幅是否已被关闭。用「是否正在运行」的边沿来复位：
@@ -223,6 +226,8 @@ export function UpdatePanel() {
         notify.warn(t('updatePanel.restartNeeded'), t('updatePanel.restartNeededHint'));
       } else if (r.has_any) {
         notify.warn(t('updatePanel.newVersion'), describeAvailable(r, t));
+      } else if (upstreamPending) {
+        notify.warn(t('updatePanel.updateNotDone'), t('updatePanel.upstreamPending'));
       } else if (r.manager.upstream_changed) {
         notify.warn(t('updatePanel.upstreamNoticeTitle'),
           selfManaged ? t('updatePanel.selfManaged') : t('updatePanel.upstreamOnlyChanged'));
@@ -239,7 +244,7 @@ export function UpdatePanel() {
     } finally {
       setChecking(false);
     }
-  }, [restartRequired, selfManaged, t]);
+  }, [restartRequired, selfManaged, upstreamPending, t]);
 
   const saveGh = useCallback(async (token: string) => {
     setGhBusy(true);
@@ -463,7 +468,7 @@ export function UpdatePanel() {
                     </pre>
                   </details>
                 )}
-                {check.manager.has_update && check.manager.upstream_changed && (
+                {check.manager.has_update && upstreamChanged && !upstreamPending && (
                   <div className="flex items-start gap-1.5 text-[11px] text-amber-600 dark:text-amber-400">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>{selfManaged ? t('updatePanel.selfManaged') : t('updatePanel.upstreamChanged')}</span>
@@ -523,12 +528,13 @@ export function UpdatePanel() {
         </div>
       )}
 
-      {check && !check.manager.has_update && check.manager.upstream_changed
+      {(upstreamPending || (check && !check.manager.has_update && check.manager.upstream_changed))
         && !status?.running && !restartRequired && (
-        <div className="flex items-start gap-2 rounded-[20px] border border-amber-500/30 bg-amber-500/10 px-4 py-3">
+        <div role="status" className="flex items-start gap-2 rounded-[20px] border border-amber-500/30 bg-amber-500/10 px-4 py-3">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-          <span className="text-[11px] leading-4 text-muted-foreground">
-            {selfManaged ? t('updatePanel.selfManaged') : t('updatePanel.upstreamOnlyChanged')}
+          <span className="text-xs leading-5">
+            {upstreamPending ? t('updatePanel.upstreamPending')
+              : selfManaged ? t('updatePanel.selfManaged') : t('updatePanel.upstreamOnlyChanged')}
           </span>
         </div>
       )}
@@ -758,7 +764,7 @@ export function UpdatePanel() {
         </div>
       )}
 
-      {check && !check.has_any && !check.manager.upstream_changed
+      {check && !check.has_any && !upstreamChanged && status && !loadFailed
         && !check.manager.error && !check.upstream.error && !status?.running
         && !restartRequired && !status?.version_mismatch && (
         <div className="flex items-center gap-2 rounded-[20px] border border-emerald-500/30 bg-emerald-500/10 px-4 py-3">
@@ -787,7 +793,7 @@ export function UpdatePanel() {
         </div>
       )}
 
-      {done && !restartRequired && (
+      {done && !restartRequired && (!upstreamPending || status?.version_mismatch) && (
         <div
           className={
             'flex items-start gap-2.5 rounded-[20px] border p-4 ' +
@@ -927,12 +933,15 @@ export function UpdatePanel() {
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" className="rounded-full"
-                        disabled={busy || running}
-                        onClick={() => void startFromPackage('both')}>
-                  <DownloadCloud className="mr-1.5 h-3.5 w-3.5" />
-                  {t('updatePanel.pkgUseBoth')}
-                </Button>
+                {!selfManaged && (
+                  <Button size="sm" className="rounded-full"
+                          disabled={busy || running || !status || status.can_update_upstream === false}
+                          title={status?.can_update_upstream === false ? t('updatePanel.dockerNote') : undefined}
+                          onClick={() => void startFromPackage('both')}>
+                    <DownloadCloud className="mr-1.5 h-3.5 w-3.5" />
+                    {t('updatePanel.pkgUseBoth')}
+                  </Button>
+                )}
                 <Button size="sm" variant="outline" className="rounded-full"
                         disabled={busy || running}
                         onClick={() => void startFromPackage('manager')}>

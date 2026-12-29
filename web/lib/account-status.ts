@@ -123,13 +123,25 @@ export function mergePoolStatus(
     versions.set(realm, item);
     pool.set(uid, versions);
   }
-  return accounts.map((a) => {
+  const files = new Map<string, number>();
+  const matches = new Map<Record<string, unknown>, number>();
+  const candidates = accounts.map((a) => {
+    files.set(a.uid, (files.get(a.uid) ?? 0) + 1);
     const versions = pool.get(a.uid);
     // 存量上游不带版本时只接受唯一的那一项。不同版本、重名文件或重复的
     // 上游记录都不能用来判断当前文件已失效，也不能作为重新登录的目标。
     const p = versions?.get(a.realm ?? 'cn') ?? (versions?.size === 1 ? versions.get('') : undefined);
-    if (isAccountAmbiguous(a) || ambiguous.has(a.uid) || (versions && !p)
-        || (p && 'enterprise_id' in p && String(p.enterprise_id ?? '') !== (a.enterprise_id ?? ''))) {
+    const conflict = isAccountAmbiguous(a) || ambiguous.has(a.uid) || (versions && !p)
+      || (p && 'enterprise_id' in p && String(p.enterprise_id ?? '') !== (a.enterprise_id ?? ''));
+    const mismatch = p && typeof p.refresh_succeeded_at === 'number' && typeof a.refresh_succeeded_at === 'number'
+      && p.refresh_succeeded_at !== a.refresh_succeeded_at;
+    if (p && !conflict && !mismatch && !a.disabled_by_panel) matches.set(p, (matches.get(p) ?? 0) + 1);
+    return {account: a, p, conflict, mismatch};
+  });
+  return candidates.map(({account, p, conflict, mismatch}) => {
+    // 重试只以本次的两个时间戳为准，同一条网关状态不能分给两份文件。
+    const a = {...account, poolSessionMismatch: false, requireCreditRevision: (files.get(account.uid) ?? 0) > 1};
+    if (conflict || (p && !mismatch && !a.disabled_by_panel && (matches.get(p) ?? 0) > 1)) {
       return {
         ...a, invalid_reason_code: 'ambiguous_identity', in_pool: false, poolUnknown: false,
         checkin_supported: false, credits: null, creditRestricted: false, needs_relogin: false,
@@ -138,8 +150,31 @@ export function mergePoolStatus(
         healthy: null, refresh_risk: null, success_count: null, err_total: null, in_flight: null,
       } satisfies Account;
     }
-    if (p && typeof p.refresh_succeeded_at === 'number' && typeof a.refresh_succeeded_at === 'number'
-        && p.refresh_succeeded_at !== a.refresh_succeeded_at) {
+    if (a.disabled_by_panel) {
+      // 刚改名的文件不接单。仅在能确认同一来源时保留保护信号，不继承运行中的余额。
+      const paused: Account = {...a, in_pool: false, poolUnknown: false, credits: null};
+      if (!p || mismatch || a.requireCreditRevision) return paused;
+      if (p.realm_unavailable === true) {
+        paused.realm_unavailable = true;
+        paused.checkin_supported = false;
+      }
+      const risk = p.refresh_risk as Account['refresh_risk'];
+      if (risk && !a.refresh_risk?.needs_review &&
+          (risk.needs_review || risk.until > (a.refresh_risk?.until ?? 0))) paused.refresh_risk = risk;
+      if (!isAccountBanned(a) && (p.disabled === true || p.cooling === true)) {
+        const signal = {...a, auth_status: null, disabled_by_panel: false,
+          disabled: p.disabled === true, disabled_reason: typeof p.disabled_reason === 'string' ? p.disabled_reason : '',
+          cooling: p.cooling === true, cool_reason: typeof p.cool_reason === 'string' ? p.cool_reason : ''};
+        if (signal.disabled) {
+          paused.disabled = true;
+          paused.disabled_reason = signal.disabled_reason;
+        }
+        const auth = authStatus(signal);
+        if (auth && (!a.auth_status || auth === 'account_restricted')) paused.auth_status = auth;
+      }
+      return paused;
+    }
+    if (mismatch) {
       return {...a, in_pool: undefined, poolUnknown: true, poolSessionMismatch: true};
     }
     if (!p && !poolKnown) return {...a, in_pool: undefined, poolUnknown: true};
@@ -329,7 +364,7 @@ export function isAccountAmbiguous(a: Account): boolean {
 
 /** #581 单次签到与批量签到分开。停用转发或关闭自动任务不妨碍手动单签。 */
 export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
-  if (isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
+  if (a.poolSessionMismatch || isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
       || authCooling(a) || creditQueryRestricted(a) || a.is_expired) return false;
   if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
@@ -379,8 +414,9 @@ export function creditQueryRestricted(a: Account) {
 
 /** 两个请求可能跨过一次重登或凭证刷新。旧服务两边都没有版本，仍按原方式合并。 */
 export function creditMatchesAccount(a: Account, meta?: CreditsMeta): boolean {
-  return !isAccountAmbiguous(a) && (meta?.account_revision === undefined ||
-    (!!meta.account_revision && meta.account_revision === a.account_revision));
+  if (a.poolSessionMismatch || isAccountAmbiguous(a)) return false;
+  if (meta?.account_revision === undefined) return !a.requireCreditRevision;
+  return !!meta.account_revision && meta.account_revision === a.account_revision;
 }
 
 /** 仪表盘的余额表独立于账号列表，旧的余额和受限标记必须一起作废。 */
@@ -485,7 +521,7 @@ type CreditAccount = Account & {creditKey?: string; creditRevisionMismatch?: boo
 
 // 即使限制状态优先显示、不能通过重登解除，已标为失效的旧会话余额仍须作废。
 function staleBalance(a: Account) {
-  return isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
+  return a.poolSessionMismatch === true || isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
     || (isRealmUnavailable(a) && authStatus(a) != null);
 }
 

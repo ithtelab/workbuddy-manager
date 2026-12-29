@@ -848,9 +848,11 @@ export default function LogsPage() {
               {diagnosis && (
                 <aside className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-900 dark:text-amber-100">
                   <div className="min-w-0 flex-1 basis-56 break-words">
-                    <h3 className="flex items-center gap-1.5 font-medium">
+                    <h3 className="flex flex-wrap items-center gap-1.5 font-medium">
                       <TriangleAlert aria-hidden="true" className="size-4 shrink-0" />
-                      HTTP {detail.status}
+                      {diagnosis.openingStatus
+                        ? t('logs.streamFailure', {http: diagnosis.openingStatus, status: detail.status})
+                        : `HTTP ${detail.status}`}
                       {diagnosis.hint && <span>{t('logs.troubleshooting')}</span>}
                     </h3>
                     {diagnosis.hint && <p className="mt-1">{t(diagnosis.hint)}</p>}

@@ -99,6 +99,7 @@ function errorSignals(error: string) {
   let reason = '';
   let message = error.slice(0, 500).trim();
   let retryAfter: number | undefined;
+  let openingStatus: number | undefined;
   let busy = false;
   for (let depth = 0; depth < 2 && message.startsWith('{'); depth++) {
     const body = logObject(message);
@@ -110,10 +111,17 @@ function errorSignals(error: string) {
     if (observed.some(x => x !== code)) break;
     if (['429', 'rate_limit_exceeded', '14003', ''].includes(code) && rateConflict(body, value)) break;
     if (code) codes.add(code);
+    // 面板已开流后才收到失败帧时，外层记录开流状态。嵌套错误和附文不能提供它。
+    if (depth === 0 && body.http_status === 200 && value !== body &&
+        (publicCodes.has(code) || code === 'upstream_error')) openingStatus = 200;
     if (body.error === 'invalid_grant') codes.add('invalid_grant');
     if (code === 'no_healthy_account' && typeof value.reason === 'string') reason = value.reason;
+    if (code === 'rate_limit_exceeded' && (value.reason === 'cooling' || value.reason === 'model_cooling')) {
+      reason = value.reason;
+    }
     if (code === 'rate_limit_exceeded' || code === '14003') busy = isModelBusy(value, code);
-    retryAfter = retrySeconds(value) ?? retryAfter;
+    // 网关合并 Retry-After 后的值优先，旧 message 里的 retry_policy 只作回退。
+    retryAfter ??= retrySeconds(value);
     const next = typeof body.error === 'string' ? body.error : value.message ?? value.msg;
     // 只解析网关错误的直接 message，明确的账号异常不能被其附文覆盖。
     if (busy || (reason && reason !== 'unavailable')) break;
@@ -124,7 +132,7 @@ function errorSignals(error: string) {
   }
   const explicit = /(?:^|最后原因[：:])\s*(?:code\s*[:=]\s*(\d+)(?=\s|[:："']|$)|(\d+)(?=[:："'）]|$))/i.exec(message);
   if (explicit) codes.add(explicit[1] || explicit[2]);
-  return {codes, message, reason, busy, retryAfter};
+  return {codes, message, reason, busy, retryAfter, openingStatus};
 }
 
 /** 只认上游公布的诊断类别。未识别的原因回到普通池提示。 */
@@ -175,6 +183,8 @@ function hintFor(status: number, signals: ReturnType<typeof errorSignals>): stri
     if (codes.has('14003')) return 'logs.hintUpstreamRate';
   }
   if (status === 429) {
+    if (reason === 'cooling' || reason === 'model_cooling') return poolHint(reason);
+    if (codes.has('6020') || codes.has('upstream_queue')) return 'logs.hintQueue';
     if (/^网关总请求过于频繁/.test(message)) return 'logs.hintRateGateway';
     if (/^(?:该密钥请求过于频繁|密钥(?:配额|今日 token 额度|积分额度)已用尽)/.test(message)) return 'logs.hintRate';
     return 'logs.hintRateUnknown';
@@ -203,8 +213,8 @@ const publicCodes = new Set([
   'invalid_api_key', 'invalid_token', 'invalid_grant', 'account_restricted', 'account_changed',
   'auth_gateway_unavailable', 'auth_realm_unavailable', 'refresh_busy', 'refresh_unavailable',
   'token_revoked', 'token_expired', 'session_dead', 'auth_rejected', 'credit_reserve',
-  'upstream_unavailable', 'model_not_found', 'rate_limit_exceeded', 'no_healthy_account',
-  '6004', '11101', '11102', '11133', '11140', '11148', '12153', '14003', '14018',
+  'upstream_unavailable', 'model_not_found', 'rate_limit_exceeded', 'no_healthy_account', 'upstream_queue',
+  '6004', '6020', '11101', '11102', '11133', '11140', '11148', '12153', '14003', '14018',
 ]);
 
 export function requestLogDiagnosis(row: RequestLog) {
@@ -213,16 +223,20 @@ export function requestLogDiagnosis(row: RequestLog) {
   const codes = Array.from(signals.codes).filter(code => publicCodes.has(code));
   const reason = hint === 'logs.hintModelBusy' ? 'model_busy'
     : signals.reason === 'unavailable' || poolHint(signals.reason) !== 'logs.hintPool' ? signals.reason : undefined;
-  const retryable = codes.some(code => ['rate_limit_exceeded', '6004', '14003', 'refresh_busy'].includes(code))
+  const retryable = hint === 'logs.hintQueue'
+    || codes.some(code => ['rate_limit_exceeded', '6004', '14003', 'refresh_busy'].includes(code))
     || ['cooling', 'busy', 'model_cooling'].includes(reason ?? '');
   const retryAfter = retryable && (row.status === 429 || row.status === 503) ? signals.retryAfter : undefined;
   const account = row.account ? 'recorded' : row.account_expected === false ? 'not_expected'
     : row.account_expected === true ? 'pending' : 'unknown';
+  const status = Number.isInteger(row.status) && row.status >= 100 && row.status <= 599 ? row.status : undefined;
+  const openingStatus = row.stream === true && status && status >= 400 ? signals.openingStatus : undefined;
   const summary = JSON.stringify({
     utc: Number.isFinite(row.ts) && row.ts > 0 && row.ts <= 253402300799
       ? new Date(row.ts * 1000).toISOString() : undefined,
     realm: row.realm === 'cn' || row.realm === 'global' ? row.realm : undefined,
-    http: Number.isInteger(row.status) && row.status >= 100 && row.status <= 599 ? row.status : undefined,
+    http: openingStatus ?? status,
+    terminal_status: openingStatus ? status : undefined,
     latency_ms: Number.isSafeInteger(row.latency_ms) && row.latency_ms >= 0 ? row.latency_ms : undefined,
     stream: typeof row.stream === 'boolean' ? row.stream : undefined,
     account,
@@ -230,5 +244,5 @@ export function requestLogDiagnosis(row: RequestLog) {
     reason,
     retry_after: retryAfter,
   }, null, 2);
-  return {hint, retryAfter, summary};
+  return {hint, retryAfter, openingStatus, summary};
 }
