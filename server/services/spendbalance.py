@@ -4,8 +4,11 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from typing import TypeVar
 
 import httpx
 
@@ -17,6 +20,7 @@ _BILLING = {'cn': 'https://www.codebuddy.cn', 'global': 'https://www.workbuddy.a
 _TZ = timezone(timedelta(hours=8))
 _AMOUNT = re.compile(r'(?:0|[1-9][0-9]*)(?:\.[0-9]+)?')
 _CODE = re.compile(r'[a-zA-Z0-9_-]{1,128}')
+_Amount = TypeVar('_Amount', int, Decimal)
 
 
 def billing_options(auth: dict, realm: str, base: str) -> dict:
@@ -83,6 +87,15 @@ def _units(value: object, scale: int = _SCALE) -> int:
     return result
 
 
+def adjusted_remain(size: _Amount, used: _Amount, remain: _Amount, frozen: _Amount) -> _Amount:
+    """四项须经同一精度的非负校验。按总量核账，冻结只能扣除一次。"""
+    if used + remain + frozen == size:
+        return remain
+    if used + remain == size and frozen <= remain:
+        return remain - frozen
+    raise ValueError('套餐总量与用量、冻结量不符')
+
+
 def _check_expiry(raw: object) -> None:
     if not isinstance(raw, str):
         raise ValueError('到期时间无效')
@@ -120,9 +133,108 @@ def _summary_expiry(value: object) -> None:
         raise ValueError('到期时间无效')
 
 
+def _is_count(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_UNITS
+
+
+@dataclass(frozen=True)
+class _CreditPackage:
+    row: dict
+    capacity: int
+    used: int
+    remain: int
+    frozen: int
+    available: int
+
+
+def _expected_amounts(packages: Collection[_CreditPackage]) -> dict[str, set[int]]:
+    # 每项均为非负数且不超过套餐总量。汇总及分组只用于交叉核对，不能替代套餐。
+    capacity = sum(p.capacity for p in packages)
+    if capacity > _MAX_UNITS:
+        raise ValueError('积分合计溢出')
+    available = sum(p.available for p in packages)
+    amounts = {available, sum(p.remain for p in packages), capacity}
+    return {
+        'totalcredits': amounts, 'credits': amounts, 'usedcredits': {sum(p.used for p in packages)},
+        'frozencredits': {sum(p.frozen for p in packages)}, 'remaincredits': {available},
+        'remainingcredits': {available}, 'availablecredits': {available},
+    }
+
+
+def _group_packages(group: dict, packages: dict[str, _CreditPackage], referenced: set[str]) -> list[_CreditPackage]:
+    """分组只允许引用已核验的积分包，不能带来第二份不同的账单。"""
+    keys = {'packagecode', 'packageid'} & group.keys()
+    if keys:
+        matches = [p.row for p in packages.values() if all(p.row.get(k) == group[k] for k in keys)]
+        if 'packages' in group or len(matches) != 1:
+            raise ValueError('分组套餐标识不明确')
+        rows = matches
+    else:
+        rows = group['packages']
+        if not isinstance(rows, list) or not 0 < len(rows) <= len(packages):
+            raise ValueError('分组套餐清单无效')
+    linked = []
+    for row in rows:
+        code = row.get('packagecode') if isinstance(row, dict) else None
+        original = packages.get(code) if isinstance(code, str) else None
+        if not original or code in referenced or row.keys() != original.row.keys():
+            raise ValueError('分组套餐重复或不匹配')
+        for key, value in row.items():
+            old = original.row[key]
+            # 不能让 False == 0 或 1.0 == 1 掩盖重复账单中的类型冲突。
+            if (type(value) is not type(old) or value != old
+                    or isinstance(value, Decimal) and value.as_tuple() != old.as_tuple()):
+                raise ValueError('分组套餐内容不匹配')
+        referenced.add(code)
+        linked.append(original)
+    return linked
+
+
+def _check_credit_groups(groups: object, uid: str, packages: dict[str, _CreditPackage],
+                         expected: dict[str, set[int]]) -> None:
+    if not isinstance(groups, list) or len(groups) > 100:
+        raise ValueError('积分分组无效')
+    labels = {'group', 'groupid', 'groupname', 'grouptype', 'creditgroup', 'creditgroupid',
+              'creditgroupname', 'creditgrouptype', 'credittype', 'name', 'id', 'type',
+              'code', 'label', 'title', 'description', 'packagename'}
+    references = {'packages', 'packagecode', 'packageid'}
+    fields = labels | references | expected.keys()
+    allowed = fields | {'capacityunit', 'originunit', 'status', 'success', 'ok'}
+    totals: dict[str, int] = {}
+    referenced: set[str] = set()
+    for i, group in enumerate(groups):
+        _check_fields(group, uid, allowed)
+        status = group.get('status', 0)
+        if not fields.intersection(group) or type(status) is not int or status != 0:
+            raise ValueError('积分分组信息无效')
+        for key in labels.intersection(group):
+            value = group[key]
+            if not _is_count(value) and not (isinstance(value, str) and value.strip()):
+                raise ValueError('积分分组标识无效')
+        unit = group.get('capacityunit', group.get('originunit', 'credits'))
+        origin = group.get('originunit', unit)
+        if (not isinstance(unit, str) or unit.lower() not in ('credit', 'credits')
+                or not isinstance(origin, str) or origin.lower() != unit.lower()):
+            raise ValueError('积分分组单位无效')
+        linked = _group_packages(group, packages, referenced) if references.intersection(group) else []
+        bounds = _expected_amounts(linked) if linked else None
+        keys = expected.keys() & group.keys()
+        if ((i and keys != totals.keys()) or {'credits', 'totalcredits'} <= keys
+                or len(keys & {'remaincredits', 'remainingcredits', 'availablecredits'}) > 1):
+            raise ValueError('积分分组金额字段冲突')
+        for key in keys:
+            amount = _units(group[key], _SUMMARY_SCALE)
+            if bounds is not None and amount not in bounds[key]:
+                raise ValueError('积分分组金额与引用的套餐不符')
+            totals[key] = totals.get(key, 0) + amount
+    if any(value not in expected[key] for key, value in totals.items()):
+        raise ValueError('积分分组合计不符')
+
+
 def _summary_balance(data: dict, uid: str) -> float:
     _check_fields(data, uid, {'packages', 'totalcount', 'pagenumber', 'pagesize', 'hasmore', 'totalpages',
-                               'success', 'ok', 'requestid', 'traceid', 'request_id', 'trace_id'})
+                               'totalcredits', 'creditgroups', 'success', 'ok',
+                               'requestid', 'traceid', 'request_id', 'trace_id'})
     packages = data.get('packages')
     if not isinstance(packages, list) or not 0 < len(packages) <= 100:
         raise ValueError('积分包清单无效')
@@ -139,12 +251,11 @@ def _summary_balance(data: dict, uid: str) -> float:
         raise ValueError('积分包分页异常')
     seen: set[str] = set()
     identifiers: set[str] = set()
-    total = 0
-    found = False
+    credits: dict[str, _CreditPackage] = {}
     for item in packages:
         _check_fields(item, uid, {
             'packagecode', 'packageid', 'packagename', 'capacityunit', 'originunit', 'status',
-            'cycletotalcapacity', 'cycleusedcapacity', 'cycleremaincapacity',
+            'cycletotalcapacity', 'cycleusedcapacity', 'cycleremaincapacity', 'cyclefrozencapacity', 'totalcount',
             'cycleendtime', 'deductionendtime', 'expiredtime',
         })
         for key, keys in (('packagecode', seen), ('packageid', identifiers)):
@@ -155,7 +266,8 @@ def _summary_balance(data: dict, uid: str) -> float:
                 raise ValueError('套餐标识重复或无效')
             keys.add(code.lower())
         status = item.get('status', 0)
-        if type(status) is not int or status != 0:
+        # 套餐内的 TotalCount 是条目元数据，不能证明外层分页已完整。
+        if type(status) is not int or status != 0 or not _is_count(item.get('totalcount', 0)):
             raise ValueError('套餐状态无法核实')
         for field in ('cycleendtime', 'deductionendtime', 'expiredtime'):
             if field in item:
@@ -168,17 +280,19 @@ def _summary_balance(data: dict, uid: str) -> float:
         capacity, used, remain = (_units(item.get(key), _SUMMARY_SCALE) for key in (
             'cycletotalcapacity', 'cycleusedcapacity', 'cycleremaincapacity',
         ))
-        if used + remain != capacity:
-            raise ValueError('套餐总量与用量不符')
+        frozen = _units(item.get('cyclefrozencapacity', 0), _SUMMARY_SCALE)
+        available = adjusted_remain(capacity, used, remain, frozen)
         if unit.lower() in ('point', 'points'):
             continue
-        total += remain
-        if total > _MAX_UNITS:
-            raise ValueError('积分合计溢出')
-        found = True
-    if not found:
+        credits[item['packagecode']] = _CreditPackage(item, capacity, used, remain, frozen, available)
+    if not credits:
         raise ValueError('无有效积分包')
-    return total / _SUMMARY_SCALE
+    expected = _expected_amounts(credits.values())
+    if 'totalcredits' in data and _units(data['totalcredits'], _SUMMARY_SCALE) not in expected['totalcredits']:
+        raise ValueError('汇总积分与套餐不符')
+    if 'creditgroups' in data:
+        _check_credit_groups(data['creditgroups'], uid, credits, expected)
+    return sum(p.available for p in credits.values()) / _SUMMARY_SCALE
 
 
 def read_balance(response: httpx.Response, *, uid: str | None = None, enterprise: bool = False) -> float:

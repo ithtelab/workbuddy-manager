@@ -1,0 +1,1128 @@
+diff --git a/internal/server/credit_reserve_test.go b/internal/server/credit_reserve_test.go
+index eca9802564350620589a640ce3509e8f54b4e0a7..6084e70114b6b8767833e8d64a26ed6497977afd 100644
+--- a/internal/server/credit_reserve_test.go
++++ b/internal/server/credit_reserve_test.go
+@@ -33,10 +33,10 @@ func reserveAuth(uid string, n int64) *auth.Auth {
+ }
+ 
+ type reserveTransport struct {
+-	balance, price       string
+-	onCheck              func()
+-	onSend               func()
+-	probes, models, sent atomic.Int32
++	balance, price, summary string
++	onCheck                 func()
++	onSend                  func()
++	probes, models, sent    atomic.Int32
+ }
+ 
+ func (x *reserveTransport) client() *upstream.Client {
+@@ -52,6 +52,9 @@ func (x *reserveTransport) client() *upstream.Client {
+ 			}
+ 			x.probes.Add(1)
+ 			body = fmt.Sprintf(`{"code":0,"data":{"Packages":[{"PackageCode":"test","CapacityUnit":"credits","CycleTotalCapacity":%[1]s,"CycleUsedCapacity":0,"CycleRemainCapacity":%[1]s}]}}`, x.balance)
++			if x.summary != "" {
++				body = x.summary
++			}
+ 			kind = "application/json"
+ 		case r.URL.Path == "/v3/config":
+ 			x.models.Add(1)
+@@ -110,6 +113,38 @@ func TestCreditReserveAdmission(t *testing.T) {
+ 	}
+ }
+ 
++func TestCreditReserveSummaryWithBillingMetadata(t *testing.T) {
++	const summary = `{"code":0,"data":{"UserID":"local","TotalCredits":"2974.26","CreditGroups":[],"TotalCount":1,
++		"Packages":[{"PackageCode":"fixture","CapacityUnit":"credits","TotalCount":3,
++			"CycleTotalCapacity":"3000","CycleUsedCapacity":"25.74","CycleFrozenCapacity":"0","CycleRemainCapacity":"2974.26"}]}}`
++	body := strings.Replace(reserveChatBody, "glm-5.2", "deepseek-v4.1-flash", 1)
++	for _, tc := range []struct {
++		name, bill string
++		status     int
++		sent       int32
++	}{
++		{"verified", summary, 200, 7},
++		{"partial", strings.Replace(summary, `"TotalCount":1`, `"TotalCount":2`, 1), 503, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fake := &reserveTransport{summary: tc.bill, price: "x0"}
++			h := newSearchHandler(fake.client(), reserveAuth("local", 50))
++			for range 7 {
++				res := postWithReserve(h, "/v1/chat/completions", body)
++				if res.Code != tc.status {
++					t.Fatalf("code=%d body=%s", res.Code, res.Body)
++				}
++				if tc.status == 503 {
++					assertJSONErrorCode(t, res.Body.String(), "credit_reserve")
++				}
++			}
++			if fake.probes.Load() != 7 || fake.models.Load() != 0 || fake.sent.Load() != tc.sent {
++				t.Fatalf("probes=%d models=%d sent=%d", fake.probes.Load(), fake.models.Load(), fake.sent.Load())
++			}
++		})
++	}
++}
++
+ func TestCreditReserveBlocksToolsAndGeneration(t *testing.T) {
+ 	for _, tc := range []struct{ path, body string }{
+ 		{"/v1/tools/search", reserveSearchBody}, {"/v1/tools/search/cn", reserveSearchBody},
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index 3fba65b9d0dec36ff4e501b75f84ee0838ba1df2..fbbb486096f4bf8eb4ab5088614d554aabf9dc2b 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -2126,11 +2126,6 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain
+ 		return remain, buckets, nil
+ 	}
+ 	for _, acct := range resp.Response.Data.Accounts {
+-		// 资源点包（CapacityUnit=point，如「Buddy AI体验版资源点包」）不是
+-		// 对话积分，不能计入余额与分桶（issue #534，与面板同口径）。
+-		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+-			continue
+-		}
+ 		r, _, _ := packageRemainUsed(respAccount{
+ 			CapacityRemain:      acct.CapacityRemain,
+ 			CapacityUsed:        acct.CapacityUsed,
+@@ -2143,12 +2138,8 @@ func (c *Client) UserResourceDetailed(a *auth.Auth, soon time.Duration) (remain
+ 			r = 0
+ 		}
+ 		remain += r
+-		// 分桶：仅 soon>0 且能解析出有效到期时间、且确实在窗口内 → Expiring。
+-		if soon > 0 && r > 0 && acct.CycleEndTime != "" {
+-			// 上游时间为 UTC+8 墙钟（与 softRateResetLoc 同口径，官网展示时区）。
+-			if expiry, perr := time.ParseInLocation(packageEndLayout, acct.CycleEndTime, softRateResetLoc); perr == nil {
+-				buckets.addExpiry(now, end, expiry, r)
+-			}
++		if soon > 0 && !acct.expiry.IsZero() {
++			buckets.addExpiry(now, end, acct.expiry, r)
+ 		}
+ 	}
+ 	buckets.Stable = remain - buckets.Expiring
+@@ -2163,7 +2154,6 @@ type userResourceResp struct {
+ 			TotalDosage int64 `json:"TotalDosage"`
+ 			Accounts    []struct {
+ 				PackageName         string `json:"PackageName"`
+-				CycleEndTime        string `json:"CycleEndTime"` // "2006-01-02 15:04:05"，缺省/空 = 无到期
+ 				CapacitySize        int64  `json:"CapacitySize"`
+ 				CapacityRemain      int64  `json:"CapacityRemain"`
+ 				CapacityUsed        int64  `json:"CapacityUsed"`
+@@ -2172,6 +2162,8 @@ type userResourceResp struct {
+ 				CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+ 				CapacityUnit        string `json:"CapacityUnit"`
+ 				OriginUnit          string `json:"OriginUnit"`
++
++				expiry time.Time // 由 personalResources 核验旧账单后填入
+ 			} `json:"Accounts"`
+ 		} `json:"Data"`
+ 	} `json:"Response"`
+@@ -2200,12 +2192,8 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs
+ 	if s := resp.summary; s != nil {
+ 		return s.remain / reserveSummaryScale, s.used / reserveSummaryScale, s.size / reserveSummaryScale, s.count, nil
+ 	}
+-	packs = 0
++	packs = len(resp.Response.Data.Accounts)
+ 	for _, acct := range resp.Response.Data.Accounts {
+-		if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) {
+-			continue
+-		}
+-		packs++
+ 		r, u, s := packageRemainUsed(respAccount{
+ 			CapacityRemain:      acct.CapacityRemain,
+ 			CapacityUsed:        acct.CapacityUsed,
+@@ -2234,16 +2222,15 @@ func (c *Client) ResourceSummary(a *auth.Auth) (remain, used, size int64, packs
+ }
+ 
+ // isCreditPackage 判断套餐是否为对话积分（CapacityUnit/OriginUnit = credits）。
+-// 字段缺失/为空按 credits 兼容旧响应；point 等其它单位不计入积分（issue #534）。
++// 旧响应允许缺失或空单位。两处只要有一处声明 point 等其它单位就跳过（#534）。
+ func isCreditPackage(capacityUnit, originUnit string) bool {
+-	unit := strings.TrimSpace(capacityUnit)
+-	if unit == "" {
+-		unit = strings.TrimSpace(originUnit)
+-	}
+-	if unit == "" {
+-		return true
++	for _, raw := range []string{capacityUnit, originUnit} {
++		unit := strings.TrimSpace(raw)
++		if unit != "" && !strings.EqualFold(unit, "credits") && !strings.EqualFold(unit, "credit") {
++			return false
++		}
+ 	}
+-	return strings.EqualFold(unit, "credits") || strings.EqualFold(unit, "credit")
++	return true
+ }
+ 
+ // respAccount 供 packageRemainUsed 解析的套餐字段（与 cmd/credit resourcePackage 同构）。
+diff --git a/internal/upstream/credit_reserve.go b/internal/upstream/credit_reserve.go
+index 7fcad39716e296d2a9fa1c08ad7063e9d616dd1f..77dcd80305593e8a42198de30c1f0833ade674be 100644
+--- a/internal/upstream/credit_reserve.go
++++ b/internal/upstream/credit_reserve.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"io"
++	"maps"
+ 	"math"
+ 	"net/http"
+ 	"regexp"
+@@ -202,7 +203,7 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
+ 		Data json.RawMessage
+ 	}
+ 	if json.Unmarshal(raw, &envelope) != nil || envelope.Code == nil || *envelope.Code != 0 ||
+-		len(envelope.Data) == 0 || !reserveValidFields(req.Context(), raw) {
++		len(envelope.Data) == 0 || !validBillingFields(req.Context(), raw, true) {
+ 		return nil, errReserveUnknown
+ 	}
+ 	if req.URL.Path == resourceSummaryPath {
+@@ -216,7 +217,7 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
+ 
+ // encoding/json 会合并重复键，可能把付费条目覆盖为免费，或混合两份账单。
+ // null 对字符串、bool 等字段也会静默保留零值。按结构逐层检查，显式限制深度。
+-func reserveValidFields(ctx context.Context, raw []byte) bool {
++func validBillingFields(ctx context.Context, raw []byte, reserve bool) bool {
+ 	dec := json.NewDecoder(bytes.NewReader(raw))
+ 	dec.UseNumber()
+ 	var visit func(int, string) bool
+@@ -230,7 +231,10 @@ func reserveValidFields(ctx context.Context, raw []byte) bool {
+ 		}
+ 		if t == nil {
+ 			switch field {
+-			case "CAPACITYUNIT", "ORIGINUNIT", "CYCLEENDTIME", "TOTALCOUNT", "DISABLED", "TAGS", "MAXOUTPUTTOKENS":
++			case "CYCLEENDTIME":
++				// 展示时可以回退到其他到期字段，准入时不接受不明确的有效期。
++				return !reserve
++			case "CAPACITYUNIT", "ORIGINUNIT", "TOTALCOUNT", "DISABLED", "TAGS", "MAXOUTPUTTOKENS":
+ 				return false
+ 			}
+ 		}
+@@ -318,12 +322,12 @@ func reserveBalance(data json.RawMessage, enterprise bool, uid string) (int64, e
+ 
+ // 仅消费准入使用严格的 summary 格式。拒绝企业字段、混合的明细/汇总、
+ // 新增的未知分页/额度口径。若账单回显了归属，须与本次实际凭据的 UID 一致。
+-func reserveSummaryFields(raw json.RawMessage, uid string, allowed ...string) (map[string]json.RawMessage, error) {
++func reserveSummaryFields(raw json.RawMessage, uid string, allowed ...string) (resourceFields, error) {
+ 	var fields map[string]json.RawMessage
+ 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+ 		return nil, errReserveUnknown
+ 	}
+-	out := make(map[string]json.RawMessage, len(fields))
++	out := make(resourceFields, len(fields))
+ 	for key, v := range fields {
+ 		key = strings.ToLower(key)
+ 		if string(v) == "null" || out[key] != nil {
+@@ -378,9 +382,75 @@ func reserveSummaryAmount(raw json.RawMessage) (int64, error) {
+ 	return reserveFixed(s, "00000000")
+ }
+ 
++func summaryCount(raw json.RawMessage) bool {
++	if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' {
++		return false
++	}
++	_, err := strconv.ParseInt(string(raw), 10, 64)
++	return err == nil
++}
++
++func summaryFrozen(raw json.RawMessage) (int64, error) {
++	if raw == nil {
++		return 0, nil
++	}
++	return reserveSummaryAmount(raw)
++}
++
++// 两种账单口径都只扣一次冻结额。按减法逐步核对，避免相加溢出。
++func availableCycleCredits(size, used, remain, frozen int64) (int64, error) {
++	if used > size || remain > size-used {
++		return 0, errReserveUnknown
++	}
++	if size-used-remain == frozen {
++		return remain, nil
++	}
++	if size-used == remain && frozen <= remain {
++		return remain - frozen, nil
++	}
++	return 0, errReserveUnknown
++}
++
++type summaryTotals struct {
++	size, used, remain, frozen, available int64
++}
++
++type summaryPackage struct {
++	fields resourceFields
++	totals summaryTotals
++}
++
++func (t *summaryTotals) add(p summaryTotals) bool {
++	// 已验证的套餐各金额都非负且不超过 size。
++	if p.size > math.MaxInt64-t.size {
++		return false
++	}
++	t.size += p.size
++	t.used += p.used
++	t.remain += p.remain
++	t.frozen += p.frozen
++	t.available += p.available
++	return true
++}
++
++// 汇总只作交叉核验，不能代替套餐或增加可用积分。
++func (t summaryTotals) matches(key string, n int64) bool {
++	switch key {
++	case "credits", "totalcredits":
++		return n == t.size || n == t.remain || n == t.available
++	case "remaincredits", "remainingcredits", "availablecredits":
++		return n == t.available
++	case "usedcredits":
++		return n == t.used
++	case "frozencredits":
++		return n == t.frozen
++	}
++	return false
++}
++
+ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
+ 	page, err := reserveSummaryFields(data, uid, "packages", "totalcount", "pagenumber", "pagesize", "hasmore",
+-		"totalpages", "success", "ok", "traceid", "requestid", "trace_id", "request_id")
++		"totalpages", "success", "ok", "traceid", "requestid", "trace_id", "request_id", "totalcredits", "creditgroups")
+ 	var packages []json.RawMessage
+ 	if err != nil || json.Unmarshal(page["packages"], &packages) != nil || len(packages) == 0 || len(packages) > 100 {
+ 		return 0, errReserveUnknown
+@@ -404,15 +474,20 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
+ 	}
+ 
+ 	seen := make(map[string]bool)
+-	var total int64
+-	found := false
++	credits := make(map[string]summaryPackage)
++	var totals summaryTotals
+ 	for _, raw := range packages {
+ 		item, err := reserveSummaryFields(raw, uid, "packagecode", "packageid", "packagename", "capacityunit",
+ 			"originunit", "status", "cycletotalcapacity", "cycleusedcapacity", "cycleremaincapacity",
+-			"cycleendtime", "deductionendtime", "expiredtime")
++			"cycleendtime", "deductionendtime", "expiredtime", "cyclefrozencapacity", "totalcount")
+ 		if err != nil {
+ 			return 0, err
+ 		}
++		// 套餐内的 TotalCount 与外层的完整分页证明无关。
++		if n := item["totalcount"]; n != nil && !summaryCount(n) {
++			return 0, errReserveUnknown
++		}
++		var code string
+ 		for _, field := range []string{"packagecode", "packageid"} {
+ 			if field == "packageid" && item[field] == nil {
+ 				continue
+@@ -426,6 +501,9 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
+ 				return 0, errReserveUnknown
+ 			}
+ 			seen[key] = true
++			if field == "packagecode" {
++				code = id
++			}
+ 		}
+ 		if status := item["status"]; status != nil && string(status) != "0" {
+ 			return 0, errReserveUnknown
+@@ -443,24 +521,163 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
+ 		size, e1 := reserveSummaryAmount(item["cycletotalcapacity"])
+ 		used, e2 := reserveSummaryAmount(item["cycleusedcapacity"])
+ 		remain, e3 := reserveSummaryAmount(item["cycleremaincapacity"])
+-		if e1 != nil || e2 != nil || e3 != nil || size-used != remain {
++		frozen, e4 := summaryFrozen(item["cyclefrozencapacity"])
++		available, e5 := availableCycleCredits(size, used, remain, frozen)
++		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
+ 			return 0, errReserveUnknown
+ 		}
+ 		switch strings.ToLower(unit) {
+ 		case "point", "points":
+ 			continue
+ 		case "credit", "credits":
+-			if remain > math.MaxInt64-total {
++			row := summaryTotals{size: size, used: used, remain: remain, frozen: frozen, available: available}
++			if !totals.add(row) {
+ 				return 0, errReserveUnknown
+ 			}
+-			total += remain
+-			found = true
++			credits[code] = summaryPackage{item, row}
+ 		default:
+ 			return 0, errReserveUnknown
+ 		}
+ 	}
+-	if !found {
++	if raw := page["totalcredits"]; raw != nil {
++		if n, err := reserveSummaryAmount(raw); err != nil || !totals.matches("totalcredits", n) {
++			return 0, errReserveUnknown
++		}
++	}
++	if len(credits) == 0 || !totals.validCreditGroups(page["creditgroups"], uid, credits) {
+ 		return 0, errReserveUnknown
+ 	}
+-	return total, nil
++	return totals.available, nil
++}
++
++func sameSummaryValue(a, b json.RawMessage) bool {
++	if bytes.Equal(a, b) {
++		return true
++	}
++	var x, y string
++	return len(a) > 0 && len(b) > 0 && a[0] == '"' && b[0] == '"' &&
++		json.Unmarshal(a, &x) == nil && json.Unmarshal(b, &y) == nil && x == y
++}
++
++// 分组里的套餐只能引用已核验的积分包。若附带整行，所有字段都必须相同。
++func (t *summaryTotals) addGroupPackage(ref resourceFields, full bool, credits map[string]summaryPackage, seen map[string]bool) bool {
++	var code string
++	if ref["packagecode"] != nil || full {
++		if json.Unmarshal(ref["packagecode"], &code) != nil {
++			return false
++		}
++	} else {
++		for key, pkg := range credits {
++			if sameSummaryValue(pkg.fields["packageid"], ref["packageid"]) {
++				code = key
++				break
++			}
++		}
++	}
++	pkg, ok := credits[code]
++	if !ok || seen[code] || (full && !maps.EqualFunc(pkg.fields, ref, sameSummaryValue)) ||
++		(ref["packageid"] != nil && !sameSummaryValue(pkg.fields["packageid"], ref["packageid"])) {
++		return false
++	}
++	seen[code] = true
++	return t.add(pkg.totals)
++}
++
++func (t *summaryTotals) addGroupReferences(group resourceFields, credits map[string]summaryPackage, seen map[string]bool) bool {
++	if group["packagecode"] != nil || group["packageid"] != nil {
++		return group["packages"] == nil && t.addGroupPackage(group, false, credits, seen)
++	}
++	var rows []json.RawMessage
++	if json.Unmarshal(group["packages"], &rows) != nil || len(rows) == 0 || len(rows) > len(credits) {
++		return false
++	}
++	for _, row := range rows {
++		ref, err := decodeResource(row)
++		if err != nil || !t.addGroupPackage(ref, true, credits, seen) {
++			return false
++		}
++	}
++	return true
++}
++
++// CreditGroups 是附加展示信息。分组不能替代 Packages、改变分页或累加到余额。
++// 只接受可识别的展示字段。若分组还报告金额，各组须使用相同口径且合计与套餐相符。
++func (t summaryTotals) validCreditGroups(raw json.RawMessage, uid string, credits map[string]summaryPackage) bool {
++	if raw == nil {
++		return true
++	}
++	var groups []json.RawMessage
++	if json.Unmarshal(raw, &groups) != nil || groups == nil || len(groups) > 100 {
++		return false
++	}
++	seen := make(map[string]bool)
++	sums := make(map[string]int64)
++	for i, raw := range groups {
++		group, err := reserveSummaryFields(raw, uid, "status", "success", "ok", "capacityunit", "originunit",
++			"group", "groupid", "groupname", "grouptype", "creditgroup", "creditgroupid", "creditgroupname",
++			"creditgrouptype", "credittype", "name", "id", "type", "code", "label", "title", "description",
++			"packages", "packagecode", "packageid", "packagename", "credits", "totalcredits", "usedcredits",
++			"remaincredits", "remainingcredits", "availablecredits", "frozencredits")
++		if err != nil {
++			return false
++		}
++		var referenced summaryTotals
++		hasReference := group.get("packagecode", "packageid", "packages") != nil
++		if hasReference && !referenced.addGroupReferences(group, credits, seen) {
++			return false
++		}
++		var unit string
++		hasContent := hasReference
++		amounts := 0
++		for key, v := range group {
++			var s string
++			switch key {
++			case "uid", "userid", "user_id", "ok", "success", "packagecode", "packageid", "packages":
++				continue
++			case "status":
++				if string(v) != "0" {
++					return false
++				}
++			case "capacityunit", "originunit":
++				if json.Unmarshal(v, &s) != nil {
++					return false
++				}
++				s = strings.ToLower(s)
++				if (s != "credit" && s != "credits") || (unit != "" && s != unit) {
++					return false
++				}
++				unit = s
++			case "credits", "totalcredits", "usedcredits", "remaincredits", "remainingcredits", "availablecredits", "frozencredits":
++				n, err := reserveSummaryAmount(v)
++				sum, present := sums[key]
++				if err != nil || n > math.MaxInt64-sum || (i > 0 && !present) || (hasReference && !referenced.matches(key, n)) {
++					return false
++				}
++				sums[key] = sum + n
++				amounts++
++				hasContent = true
++			default:
++				if !summaryCount(v) && (json.Unmarshal(v, &s) != nil || strings.TrimSpace(s) == "") {
++					return false
++				}
++				hasContent = true
++			}
++		}
++		if !hasContent || amounts != len(sums) {
++			return false
++		}
++	}
++	var totals, balances int
++	for key, n := range sums {
++		if !t.matches(key, n) {
++			return false
++		}
++		switch key {
++		case "credits", "totalcredits":
++			totals++
++		case "remaincredits", "remainingcredits", "availablecredits":
++			balances++
++		}
++	}
++	return totals <= 1 && balances <= 1
+ }
+diff --git a/internal/upstream/credit_reserve_test.go b/internal/upstream/credit_reserve_test.go
+index 7e7615c2e2a622f4f39caf32ea37fe72936513d4..0dbcd9038f809b05c70788581b0efc8c8c27e0e3 100644
+--- a/internal/upstream/credit_reserve_test.go
++++ b/internal/upstream/credit_reserve_test.go
+@@ -154,6 +154,136 @@ func TestCreditReservePersonal(t *testing.T) {
+ 	}
+ }
+ 
++func TestCreditReserveCurrentSummary(t *testing.T) {
++	// Synthetic personal bill. Row TotalCount is metadata, not page size.
++	const pkg = `{"PackageCode":"p","PackageId":"p1","CapacityUnit":"credits","TotalCount":8,
++		"CycleTotalCapacity":"3000","CycleUsedCapacity":"25.74","CycleRemainCapacity":"2974.26","CycleFrozenCapacity":"0"}`
++	const point = `{"PackageCode":"point","CapacityUnit":"points","CycleTotalCapacity":5000,"CycleUsedCapacity":0,"CycleRemainCapacity":5000}`
++	const data = `{"UID":"uid","TotalCredits":"2974.26","CreditGroups":[],"PageNumber":1,"PageSize":5,"TotalCount":2,"Packages":[` + pkg + "," + point + "]}"
++	change := func(part, replacement string) string {
++		if !strings.Contains(data, part) {
++			t.Fatalf("bad test input: %s", part)
++		}
++		return strings.Replace(data, part, replacement, 1)
++	}
++	group := func(items string) string { return change("[]", "["+items+"]") }
++	linked := func(first, second string) string {
++		bill := group(`{"PackageId":"p1","Credits":` + first + `},{"PackageCode":"other","Credits":` + second + `}`)
++		return strings.Replace(bill, point, reservePackage("other", "0"), 1)
++	}
++	for _, tc := range []struct {
++		name, data string
++		allow      bool
++	}{
++		{"empty groups", data, true},
++		{"aggregate capacity", change(`"2974.26"`, "3000"), true},
++		{"groups", group(`{"UserID":"uid","GroupId":1,"TotalCredits":"1000","RemainingCredits":1000},
++			{"GroupName":"fixture","TotalCredits":"2000","RemainingCredits":"1974.26"}`), true},
++		{"display group", group(`{"CreditType":"fixture","GroupID":0}`), true},
++		{"same package", group(`{"Credits":2974.26,"Packages":[` + pkg + `]}`), true},
++		{"same reference", group(`{"PackageCode":"p","PackageID":"p1"}`), true},
++		{"two references", linked("2974.26", "0"), true},
++		{"swapped references", linked("0", "2974.26"), false},
++		{"row count zero", change(`"TotalCount":8`, `"TotalCount":0`), true},
++		{"row count max", change(`"TotalCount":8`, `"TotalCount":9223372036854775807`), true},
++		{"wrong account", change(`"uid"`, `"other"`), false},
++		{"wrong layer", change(`"TotalCredits":"2974.26"`, `"CycleFrozenCapacity":0`), false},
++		{"wrong package layer", change(`"TotalCount":8`, `"CreditGroups":[]`), false},
++		{"page count", change(`"TotalCount":2`, `"TotalCount":8`), false},
++		{"no page completion", change(`"TotalCount":2,`, ""), false},
++		{"negative count", change(`"TotalCount":8`, `"TotalCount":-1`), false},
++		{"negative zero count", change(`"TotalCount":8`, `"TotalCount":-0`), false},
++		{"bad count", change(`"TotalCount":8`, `"TotalCount":"8"`), false},
++		{"overflowing count", change(`"TotalCount":8`, `"TotalCount":9223372036854775808`), false},
++		{"conflicting total", change(`"2974.26"`, "2974.26000001"), false},
++		{"rounded total", change(`"2974.26"`, "2974.260000001"), false},
++		{"duplicate total", change(`"2974.26"`, `2974.26,"totalcredits":1`), false},
++		{"groups alone", `{"Packages":[],"CreditGroups":[{"TotalCredits":"2974.26"}]}`, false},
++		{"capacity overflow", change(point, `{"PackageCode":"big","CapacityUnit":"credits","CycleTotalCapacity":92233720368,"CycleUsedCapacity":92233720368,"CycleRemainCapacity":0}`), false},
++		{"null expiry", change(`"TotalCount":8`, `"CycleEndTime":null`), false},
++		{"bad group type", change("[]", "{}"), false},
++		{"empty group", group("{}"), false},
++		{"missing identity", group(`{"ok":true,"UID":"uid"}`), false},
++		{"wrong group account", group(`{"GroupName":"x","user_id":"other"}`), false},
++		{"wrong group tenant", group(`{"GroupName":"x","TenantID":"other"}`), false},
++		{"unknown amount", group(`{"Credits":2974.26,"Balance":0}`), false},
++		{"group pagination", group(`{"GroupName":"x","HasMore":true}`), false},
++		{"group error", group(`{"GroupName":"x","Success":false}`), false},
++		{"duplicate group total", group(`{"Credits":3000,"TotalCredits":3000}`), false},
++		{"duplicate group remain", group(`{"RemainCredits":2974.26,"AvailableCredits":2974.26}`), false},
++		{"wrong group units", group(`{"Name":"fixture","OriginUnit":"point"}`), false},
++		{"group amount mismatch", group(`{"UsedCredits":25.74,"FrozenCredits":1}`), false},
++		{"group fields mismatch", group(`{"Credits":1000},{"TotalCredits":2000}`), false},
++		{"partial group total", group(`{"Credits":3000},{"Type":"missing"}`), false},
++		{"wrong group total", group(`{"TotalCredits":"2974.25"}`), false},
++		{"wrong group availability", group(`{"AvailableCredits":3000}`), false},
++		{"group overflow", group(`{"Credits":92233720368},{"Credits":1}`), false},
++		{"wrong group package", group(`{"Packages":[` + strings.Replace(pkg, "25.74", "0", 1) + `]}`), false},
++		{"duplicate group package", group(`{"Packages":[` + pkg + `]}, {"PackageCode":"p"}`), false},
++		{"wrong package ID", group(`{"PackageCode":"p","PackageId":"other"}`), false},
++		{"point package", group(`{"Packages":[` + point + `]}`), false},
++		{"combined references", group(`{"Packages":[` + pkg + `],"PackageCode":"p"}`), false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if r.URL.Path != resourceSummaryPath {
++					t.Fatalf("unexpected lookup: %s", r.URL.Path)
++				}
++				return jsonResp(200, `{"code":0,"data":`+tc.data+"}"), nil
++			})
++			ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{AccessToken: "test", UID: "uid"}, 50, "deepseek-v4.1-flash")
++			if calls != 1 || ok != tc.allow || (tc.allow && err != nil) || (!tc.allow && !errors.Is(err, errReserveUnknown)) {
++				t.Fatalf("calls=%d allow=%t err=%v", calls, ok, err)
++			}
++			if tc.allow {
++				if got, err := reserveSummaryBalance([]byte(tc.data), "uid"); err != nil || got != 297426000000 {
++					t.Fatalf("unexpected fixed-point balance %d, err=%v", got, err)
++				}
++			}
++		})
++	}
++}
++
++func TestSummaryFrozenCapacity(t *testing.T) {
++	for _, tc := range []struct {
++		size, used, remain, frozen string
++		want                       int64
++	}{
++		{"100", "40", "50", "10", 50 * reserveSummaryScale},
++		{"100", "40", "60", "10", 50 * reserveSummaryScale},
++		{"100", "40", "60", `"9.99999999"`, 50*reserveSummaryScale + 1},
++		{"100", "40", "60", "60", 0},
++		{"100", "40", "60", "60.00000001", -1},
++		{"100", "40", "50", "11", -1},
++		{"100", "40", "60", "false", -1},
++		{"100", "40", "60", "-1", -1},
++		{"100", "40", "60", "0.000000001", -1},
++		{"0", "92233720368", "92233720368", "2", -1},
++	} {
++		data := fmt.Sprintf(`{"Packages":[{"PackageCode":"p","CapacityUnit":"credits","CycleTotalCapacity":%s,
++			"CycleUsedCapacity":%s,"CycleRemainCapacity":%s,"CycleFrozenCapacity":%s}]}`, tc.size, tc.used, tc.remain, tc.frozen)
++		got, err := reserveSummaryBalance([]byte(data), "uid")
++		c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++			return jsonResp(200, `{"code":0,"data":`+data+"}"), nil
++		})
++		a := &auth.Auth{UID: "uid", AccessToken: "fixture"}
++		resp, displayErr := c.personalResources(a, 0)
++		ok, checkErr := c.CheckCreditReserve(context.Background(), a, 50, "")
++		if ok != (tc.want > 50*reserveSummaryScale) || (checkErr != nil) != (tc.want < 0) {
++			t.Errorf("unexpected admission for %+v: ok=%v err=%v", tc, ok, checkErr)
++		}
++		if tc.want < 0 {
++			if !errors.Is(err, errReserveUnknown) || !errors.Is(displayErr, errResourceUnknown) {
++				t.Errorf("invalid bill %+v accepted: reserve=%v display=%v", tc, err, displayErr)
++			}
++		} else if err != nil || got != tc.want || displayErr != nil || resp.summary.remain != tc.want || resp.summary.used != 40*reserveSummaryScale {
++			t.Errorf("bill %+v reserve=%d err=%v display=%+v err=%v", tc, got, err, resp, displayErr)
++		}
++	}
++}
++
+ func TestCreditReserveFreeRequiresFreshExactChatID(t *testing.T) {
+ 	for _, tt := range []struct {
+ 		name, rows string
+@@ -217,6 +347,7 @@ func TestCreditReserveEnterprise(t *testing.T) {
+ 		{`"limitNum":100,"credit":null`, false, true},
+ 		{`"limitNum":100`, false, true},
+ 		{`"limitNum":100,"credit":0,"cycleEndTime":"2001-01-02T15:04:05"`, false, true},
++		{`"limitNum":100,"credit":0,"cycleEndTime":null`, false, true},
+ 	} {
+ 		c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
+ 			b, err := io.ReadAll(r.Body)
+diff --git a/internal/upstream/expiry_window_test.go b/internal/upstream/expiry_window_test.go
+index ec256d7c50671da571e55a3cfd012afb130a197c..4b37d84b8d54c44c14ed71881cfc3e708136a56d 100644
+--- a/internal/upstream/expiry_window_test.go
++++ b/internal/upstream/expiry_window_test.go
+@@ -57,6 +57,60 @@ func TestExpirySummaryKeepsUnverifiedAmountsOutOfPriority(t *testing.T) {
+ 	}
+ }
+ 
++func TestFreeSlicePeriodUsesBillingDay(t *testing.T) {
++	midnight := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
++	for _, tc := range []struct {
++		now  time.Time
++		date string
++	}{
++		{midnight.Add(-time.Second), "2026-12-31"},
++		{midnight, "2027-01-01"},
++	} {
++		start, end := freeSlicePeriod(tc.now)
++		if start != tc.date+" 00:00:00" || end != tc.date+" 23:59:59" {
++			t.Errorf("%v produced %q to %q", tc.now, start, end)
++		}
++	}
++}
++
++func TestExpiryIgnoresInvalidPlaceholderBeforeNewYear(t *testing.T) {
++	first := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
++	for _, input := range []string{`" 2027-01-01 "`, `"2027-01-01 00:00:00+08:00"`, `"2026-12-31T16:00:00Z"`} {
++		f := resourceFields{"deductionendtime": []byte("10000000000000"), "expiredtime": []byte(input)}
++		if got := f.expiry(nil, "deductionendtime", "expiredtime"); !got.Equal(first) {
++			t.Errorf("%s got %v want %v", input, got, first)
++		}
++	}
++}
++
++func TestExpiryFallbackKeepsFirstValidSource(t *testing.T) {
++	first := time.Now().In(softRateResetLoc).AddDate(0, 0, 1)
++	first = time.Date(first.Year(), first.Month(), first.Day(), 23, 0, 0, 0, softRateResetLoc)
++	for _, domain := range []string{"www.codebuddy.cn", "www.workbuddy.ai"} {
++		calls := 0
++		c := testClient(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if r.URL.Path != resourceSummaryPath {
++				t.Fatalf("unexpected lookup: %s", r.URL.Path)
++			}
++			return jsonResp(200, fmt.Sprintf(`{"code":0,"data":{"Packages":[
++				{"PackageCode":"first","CycleRemainCapacity":2,"DeductionEndTime":"0","ExpiredTime":%[1]d,"CycleEndTime":null},
++				{"PackageCode":"same-day","CycleRemainCapacity":3,"DeductionEndTime":"invalid","ExpiredTime":%[3]d,
++					"SlicePeriodUsageDetails":[{"UserID":"u","DeductionEndTime":%[2]d}]},
++				{"PackageCode":"next-day","CycleRemainCapacity":5,"DeductionEndTime":%[3]d,"ExpiredTime":null,"CycleEndTime":%[1]d},
++				{"PackageCode":"already-expired","CycleRemainCapacity":7,"DeductionEndTime":1609459200,"ExpiredTime":%[1]d},
++				{"PackageCode":"ambiguous","CycleRemainCapacity":11,"SlicePeriodUsageDetails":[{"ExpiredTime":%[1]d},{"ExpiredTime":%[2]d}]}
++			]}}`, first.Unix(), first.Add(30*time.Minute).UnixMilli(), first.Add(time.Hour).Unix())), nil
++		})
++		c.GlobalEnabled = true
++		remain, buckets, err := c.UserResourceDetailed(&auth.Auth{UID: "u", Domain: domain, AccessToken: "fixture"}, 72*time.Hour)
++		want := CreditBuckets{Expiring: 10, Stable: 18, FirstExpiryAt: first.Unix(), FirstDayAmount: 5}
++		if err != nil || calls != 1 || remain != 28 || buckets != want {
++			t.Fatalf("domain=%s remain=%d buckets=%+v calls=%d err=%v", domain, remain, buckets, calls, err)
++		}
++	}
++}
++
+ func TestExpiryDetailsRequireReconciledPositiveBatches(t *testing.T) {
+ 	first := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+ 	for _, tc := range []struct {
+@@ -93,6 +147,43 @@ func TestExpiryDetailsRequireReconciledPositiveBatches(t *testing.T) {
+ 	}
+ }
+ 
++func TestExpiryLegacyAccountFallback(t *testing.T) {
++	first := time.Now().In(softRateResetLoc).Add(2 * time.Hour).Truncate(time.Second)
++	later := first.Add(48 * time.Hour)
++	for _, tc := range []struct {
++		name, fields string
++		expires      bool
++	}{
++		{"deduction fallback", fmt.Sprintf(`"CycleEndTime":"0","DeductionEndTime":%d`, first.UnixMilli()), true},
++		{"case insensitive", fmt.Sprintf(`"cycleendtime":"invalid","expiredtime":%d`, first.Unix()), true},
++		{"single period", fmt.Sprintf(`"SlicePeriodUsageDetails":[{"UID":"u","CycleEndTime":%d}]`, first.Unix()), true},
++		{"inner fallback", fmt.Sprintf(`"ExpiredTime":0,"SlicePeriodUsageDetails":[{"ExpiredTime":%d}]`, first.Unix()), true},
++		{"outer cycle first", fmt.Sprintf(`"CycleEndTime":"%s","DeductionEndTime":%d`, first.Format(packageEndLayout), later.Unix()), true},
++		{"outer cycle expired", fmt.Sprintf(`"CycleEndTime":"2020-01-01 00:00:00","ExpiredTime":%d`, first.Unix()), false},
++		{"numeric cycle ignored", fmt.Sprintf(`"CycleEndTime":%d`, first.Unix()), false},
++		{"multiple periods", fmt.Sprintf(`"SlicePeriodUsageDetails":[{"ExpiredTime":%d},{"ExpiredTime":%d}]`, first.Unix(), later.Unix()), false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			c := testClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				return mkDetailedResp(`{"CapacityRemain":2,` + tc.fields + `}`), nil
++			})
++			c.GlobalEnabled = true
++			want := CreditBuckets{Stable: 2}
++			if tc.expires {
++				want = CreditBuckets{Expiring: 2, FirstExpiryAt: first.Unix(), FirstDayAmount: 2}
++			}
++			for i, domain := range []string{"www.codebuddy.cn", "www.workbuddy.ai"} {
++				remain, buckets, err := c.UserResourceDetailed(&auth.Auth{UID: "u", Domain: domain, AccessToken: "fixture"}, 24*time.Hour)
++				if err != nil || calls != i+1 || remain != 2 || buckets != want {
++					t.Fatalf("domain=%s remain=%d buckets=%+v calls=%d err=%v", domain, remain, buckets, calls, err)
++				}
++			}
++		})
++	}
++}
++
+ func TestExpiryEnterpriseAndLegacy(t *testing.T) {
+ 	first := time.Now().In(softRateResetLoc).Add(2 * time.Hour).Truncate(time.Second)
+ 	for _, tc := range []struct {
+diff --git a/internal/upstream/resource_summary.go b/internal/upstream/resource_summary.go
+index 91fa3f28cbcea3de85a6bb4476c4d6530ed270bd..a53ee2d4b7bf6d80421d426bc194853f6ece4c65 100644
+--- a/internal/upstream/resource_summary.go
++++ b/internal/upstream/resource_summary.go
+@@ -59,7 +59,7 @@ func (f resourceFields) get(keys ...string) json.RawMessage {
+ 	return nil
+ }
+ 
+-func (f resourceFields) ownedBy(uid string) bool {
++func (f resourceFields) ownedBy(uid, enterpriseID string) bool {
+ 	for _, k := range []string{"uid", "userid", "user_id"} {
+ 		if raw := f[k]; raw != nil {
+ 			var user string
+@@ -68,6 +68,12 @@ func (f resourceFields) ownedBy(uid string) bool {
+ 			}
+ 		}
+ 	}
++	for _, key := range []string{"enterpriseid", "tenantid", "enterprise_id", "tenant_id"} {
++		var id string
++		if raw := f[key]; raw != nil && (raw[0] != '"' || json.Unmarshal(raw, &id) != nil || id != enterpriseID) {
++			return false
++		}
++	}
+ 	return true
+ }
+ 
+@@ -90,22 +96,16 @@ type resourcePage struct {
+ }
+ 
+ func resourceList(raw json.RawMessage, uid, enterpriseID string) (resourcePage, error) {
+-	if !reserveValidFields(context.Background(), raw) {
++	if !validBillingFields(context.Background(), raw, false) {
+ 		return resourcePage{}, errResourceUnknown
+ 	}
+ 	for range 5 {
+ 		page, err := decodeResource(raw)
+-		if err != nil || !page.ownedBy(uid) || page["error"] != nil ||
++		if err != nil || !page.ownedBy(uid, enterpriseID) || page["error"] != nil ||
+ 			(page["success"] != nil && string(page["success"]) != "true") ||
+ 			(page["ok"] != nil && string(page["ok"]) != "true") {
+ 			break
+ 		}
+-		for _, key := range []string{"enterpriseid", "tenantid", "enterprise_id", "tenant_id"} {
+-			var id string
+-			if raw := page[key]; raw != nil && (json.Unmarshal(raw, &id) != nil || id != enterpriseID) {
+-				return resourcePage{}, errResourceUnknown
+-			}
+-		}
+ 		if code := page["code"]; code != nil {
+ 			switch string(code) {
+ 			case "0", "200", "\"0\"", "\"200\"":
+@@ -233,7 +233,7 @@ func (c *Client) enterpriseResources(a *auth.Auth, soon time.Duration) (*userRes
+ 		return nil, errResourceUnknown
+ 	}
+ 	totals := resourceTotals{size: size, used: used, remain: max(0, size-used)}
+-	expiry := resourceExpiry(fields.get("cycleendtime", "cycleresettime"))
++	expiry := fields.expiry(nil, "cycleendtime", "cycleresettime")
+ 	if soon > 0 && !expiry.IsZero() && totals.remain > 0 {
+ 		totals.dated = []resourceItem{{remain: totals.remain, expiry: expiry}}
+ 	}
+@@ -241,38 +241,99 @@ func (c *Client) enterpriseResources(a *auth.Auth, soon time.Duration) (*userRes
+ }
+ 
+ func resourceExpiry(raw json.RawMessage) time.Time {
+-	value := strings.Trim(string(raw), "\"")
+-	if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
++	value := string(raw)
++	if len(raw) > 0 && raw[0] == '"' {
++		if json.Unmarshal(raw, &value) != nil {
++			return time.Time{}
++		}
++		value = strings.TrimSpace(value)
++	}
++	if n, err := strconv.ParseInt(value, 10, 64); err == nil {
++		if len(value) > 13 || value[0] == '+' || n <= 0 {
++			return time.Time{}
++		}
+ 		if n >= 1e12 {
+ 			n /= 1000
+ 		}
+-		if n < 253402214400 {
+-			return time.Unix(n, 0)
+-		}
++		return time.Unix(n, 0)
++	}
++	if len(value) == len(time.DateOnly) {
++		t, _ := time.ParseInLocation(time.DateOnly, value, softRateResetLoc)
++		return t
+ 	}
+-	if t, err := time.Parse(time.RFC3339, value); err == nil {
++	if t, err := time.Parse(time.RFC3339, strings.Replace(value, " ", "T", 1)); err == nil {
+ 		return t
+ 	}
+ 	t, _ := time.ParseInLocation(packageEndLayout, strings.Replace(value, "T", " ", 1), softRateResetLoc)
+ 	return t
+ }
+ 
++// 空值、0 或无效时间不能遮住后续有效字段。同名优先使用外层，
++// 已经过期的真实时间仍然有效，不能跳过它把余额计入未来批次。
++func (f resourceFields) expiry(slice resourceFields, keys ...string) time.Time {
++	for _, key := range keys {
++		for _, raw := range []json.RawMessage{f[key], slice[key]} {
++			if raw != nil {
++				if at := resourceExpiry(raw); at.Unix() > 0 && at.Unix() < 253402214400 {
++					return at
++				}
++			}
++		}
++	}
++	return time.Time{}
++}
++
++func (f resourceFields) singlePeriod(uid string) (resourceFields, error) {
++	var periods []json.RawMessage
++	if raw := f["sliceperiodusagedetails"]; raw == nil || json.Unmarshal(raw, &periods) != nil || len(periods) != 1 {
++		return nil, nil
++	}
++	period, err := decodeResource(periods[0])
++	if err != nil || !period.ownedBy(uid, "") {
++		return nil, errResourceUnknown
++	}
++	return period, nil
++}
++
++// 旧 Accounts 的有效外层 UTC+8 墙钟优先。仅缺失或占位时才读取其他日期。
++func (f resourceFields) accountExpiry(period resourceFields) time.Time {
++	var raw string
++	if value := f["cycleendtime"]; value != nil && json.Unmarshal(value, &raw) == nil {
++		at, err := time.ParseInLocation(packageEndLayout, strings.TrimSpace(raw), softRateResetLoc)
++		if err == nil && at.Unix() > 0 && at.Unix() < 253402214400 {
++			return at
++		}
++	}
++	if at := f.expiry(period, "deductionendtime", "expiredtime"); !at.IsZero() {
++		return at
++	}
++	return period.expiry(nil, "cycleendtime")
++}
++
+ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 	items := make([]resourceItem, 0, len(page.rows))
+ 	seen := make(map[string]bool)
+ 	var sum int64
+ 	for _, raw := range page.rows {
+ 		f, err := decodeResource(raw)
+-		if err != nil || !f.ownedBy(uid) {
++		if err != nil || !f.ownedBy(uid, "") {
+ 			return nil, errResourceUnknown
+ 		}
++		slice, err := f.singlePeriod(uid)
++		if err != nil {
++			return nil, err
++		}
+ 		credit, point := false, false
+-		for _, name := range []string{"capacityunit", "originunit"} {
+-			if v := f[name]; v != nil {
+-				switch strings.ToLower(string(v)) {
+-				case "\"credit\"", "\"credits\"":
++		for _, v := range []json.RawMessage{f["capacityunit"], f["originunit"], slice["capacityunit"], slice["originunit"]} {
++			if v != nil {
++				var unit string
++				if json.Unmarshal(v, &unit) != nil {
++					return nil, errResourceUnknown
++				}
++				switch strings.ToLower(strings.TrimSpace(unit)) {
++				case "credit", "credits":
+ 					credit = true
+-				case "\"point\"", "\"points\"":
++				case "point", "points":
+ 					point = true
+ 				default:
+ 					return nil, errResourceUnknown
+@@ -291,22 +352,19 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 			return nil, errResourceUnknown
+ 		}
+ 		seen[strings.ToLower(p.code)] = true
+-		var slices []json.RawMessage
+-		if json.Unmarshal(f["sliceperiodusagedetails"], &slices) == nil && len(slices) == 1 {
+-			slice, err := decodeResource(slices[0])
+-			if err != nil {
+-				return nil, err
+-			}
+-			for k, v := range slice {
+-				if f[k] == nil {
+-					f[k] = v
+-				}
++		for k, v := range slice {
++			if f[k] == nil {
++				f[k] = v
+ 			}
+ 		}
+ 		// 周期用量不全时不能混入整包余额，否则会高估本周期的可用额度。
+ 		remain := f.get("cyclecapacityremainprecise", "cycleremaincapacity", "cyclecapacityremain")
+ 		size := f.get("cyclecapacitysizeprecise", "cycletotalcapacity", "cyclecapacitysize")
+ 		used := f.get("cyclecapacityusedprecise", "cycleusedcapacity", "cyclecapacityused")
++		frozen, err := summaryFrozen(f["cyclefrozencapacity"])
++		if err != nil || frozen > 0 && (size == nil || used == nil || remain == nil) {
++			return nil, errResourceUnknown
++		}
+ 		for _, prefix := range []string{"capacity", "sliceperiodcapacity"} {
+ 			if remain != nil || !zeroResourceField(size) || !zeroResourceField(used) {
+ 				break
+@@ -316,10 +374,9 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 			used = f.get(prefix+"usedprecise", prefix+"used")
+ 		}
+ 		p.remain, err = reserveSummaryAmount(remain)
+-		if err != nil || p.remain > math.MaxInt64-sum {
++		if err != nil {
+ 			return nil, errResourceUnknown
+ 		}
+-		sum += p.remain
+ 		if used != nil {
+ 			p.used, err = reserveSummaryAmount(used)
+ 			if err != nil || p.used > math.MaxInt64-p.remain {
+@@ -328,14 +385,25 @@ func resourceItems(page resourcePage, uid string) ([]resourceItem, error) {
+ 		}
+ 		if size != nil {
+ 			p.size, err = reserveSummaryAmount(size)
+-			if err != nil || p.remain > p.size || (used != nil && p.used != p.size-p.remain) {
++			if err != nil || p.remain > p.size {
+ 				return nil, errResourceUnknown
+ 			}
+-			p.used = p.size - p.remain
++			if used == nil {
++				p.used = p.size - p.remain
++			} else {
++				p.remain, err = availableCycleCredits(p.size, p.used, p.remain, frozen)
++				if err != nil {
++					return nil, errResourceUnknown
++				}
++			}
+ 		} else if used != nil {
+ 			p.size = p.remain + p.used
+ 		}
+-		p.expiry = resourceExpiry(f.get("deductionendtime", "expiredtime", "cycleendtime"))
++		if p.remain > math.MaxInt64-sum {
++			return nil, errResourceUnknown
++		}
++		sum += p.remain
++		p.expiry = f.expiry(slice, "deductionendtime", "expiredtime", "cycleendtime")
+ 		items = append(items, p)
+ 	}
+ 	if len(page.rows) > 0 && len(items) == 0 {
+@@ -352,6 +420,11 @@ func zeroResourceField(raw json.RawMessage) bool {
+ 	return err == nil && amount == 0
+ }
+ 
++func freeSlicePeriod(now time.Time) (string, string) {
++	day := now.In(softRateResetLoc).Format(time.DateOnly)
++	return day + " 00:00:00", day + " 23:59:59"
++}
++
+ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResourceResp, error) {
+ 	current := a.AccessUnchanged()
+ 	page, err := c.resourcePage(a, resourceSummaryPath, map[string]any{})
+@@ -367,17 +440,38 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
+ 		if json.Unmarshal(page.source, &resp.Response.Data) != nil {
+ 			return nil, errResourceUnknown
+ 		}
++		// 统一过滤资源点，确保余额、套餐数和到期分桶使用同一批积分包。
++		credits := resp.Response.Data.Accounts[:0]
+ 		for i, acct := range resp.Response.Data.Accounts {
+ 			f, err := decodeResource(page.rows[i])
++			if err != nil || !f.ownedBy(a.UID, "") {
++				return nil, errResourceUnknown
++			}
++			period, err := f.singlePeriod(a.UID)
++			if err != nil {
++				return nil, err
++			}
++			var unit, origin string
++			if (period["capacityunit"] != nil && json.Unmarshal(period["capacityunit"], &unit) != nil) ||
++				(period["originunit"] != nil && json.Unmarshal(period["originunit"], &origin) != nil) {
++				return nil, errResourceUnknown
++			}
++			if !isCreditPackage(acct.CapacityUnit, acct.OriginUnit) || !isCreditPackage(unit, origin) {
++				continue
++			}
+ 			key := "capacityremain"
+ 			if acct.CycleCapacitySize > 0 {
+ 				key = "cyclecapacityremain"
+ 			}
+-			if err != nil || !f.ownedBy(a.UID) || (isCreditPackage(acct.CapacityUnit, acct.OriginUnit) &&
+-				(f[key] == nil || string(f[key]) == "null")) {
++			if f[key] == nil || string(f[key]) == "null" {
+ 				return nil, errResourceUnknown
+ 			}
++			if soon > 0 {
++				acct.expiry = f.accountExpiry(period)
++			}
++			credits = append(credits, acct)
+ 		}
++		resp.Response.Data.Accounts = credits
+ 		return &resp, nil
+ 	}
+ 	packages, err := resourceItems(page, a.UID)
+@@ -385,7 +479,6 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
+ 		return nil, err
+ 	}
+ 	totals := resourceTotals{count: len(packages)}
+-	now := time.Now()
+ 	missing := make(map[string]int64)
+ 	for _, p := range packages {
+ 		if p.used > math.MaxInt64-totals.used || p.size > math.MaxInt64-totals.size {
+@@ -417,8 +510,7 @@ func (c *Client) personalResources(a *auth.Auth, soon time.Duration) (*userResou
+ 		if kind == "paid" {
+ 			body["NeedRenewInfo"] = true
+ 		} else {
+-			body["SlicePeriodStartTime"] = now.Format("2006-01-02") + " 00:00:00"
+-			body["SlicePeriodEndTime"] = now.Format("2006-01-02") + " 23:59:59"
++			body["SlicePeriodStartTime"], body["SlicePeriodEndTime"] = freeSlicePeriod(time.Now())
+ 		}
+ 		if !current() {
+ 			return nil, errResourceUnknown
+diff --git a/internal/upstream/resource_summary_test.go b/internal/upstream/resource_summary_test.go
+index 3964b6204980785743419fb3ce604b9e0323a4c7..3dbaac92f45823f8e6a3ad637c693f506a05707b 100644
+--- a/internal/upstream/resource_summary_test.go
++++ b/internal/upstream/resource_summary_test.go
+@@ -116,6 +116,7 @@ func TestSummaryExactBeforeAggregation(t *testing.T) {
+ 			return jsonResp(200, fmt.Sprintf(`{"code":%d,"data":{"UserId":"owner","Packages":[
+                 {"PackageCode":"%s","CycleTotalCapacity":"100","CycleUsedCapacity":"20.12345678","CycleRemainCapacity":"79.87654322","CapacityUnit":"credits"},
+                 {"PackageCode":"other","CycleTotalCapacity":"5","CycleUsedCapacity":"2.87654322","CycleRemainCapacity":"2.12345678","CapacityUnit":"credit"},
++                {"PackageCode":"slice-points","SlicePeriodUsageDetails":[{"CapacityUnit":"point","CycleRemainCapacity":8000}]},
+                 {"PackageCode":"points","CycleRemainCapacity":8000,"CapacityUnit":"point"}
+             ]}}`, code, fixturePaid)), nil
+ 		})
+@@ -222,8 +223,39 @@ func TestSummaryTransportErrorDoesNotExposeSecrets(t *testing.T) {
+ 	}
+ }
+ 
++func TestLegacyAccountsExcludeConflictingUnits(t *testing.T) {
++	for _, fields := range []string{
++		`"CapacityUnit":"credits","OriginUnit":"point"`,
++		`"CapacityUnit":"point","OriginUnit":"credits"`,
++		`"capacityunit":"credits","originunit":" POINTS "`,
++		`"CapacityUnit":"credit","SlicePeriodUsageDetails":[{"OriginUnit":"point"}]`,
++		`"SlicePeriodUsageDetails":[{"CapacityUnit":"point"}]`,
++	} {
++		calls := 0
++		c := testClient(func(r *http.Request) (*http.Response, error) {
++			calls++
++			if r.URL.Path != resourceSummaryPath {
++				t.Fatalf("unexpected lookup: %s", r.URL.Path)
++			}
++			return jsonResp(200, `{"code":0,"data":{"Accounts":[{"CapacityRemain":2},
++				{"CapacityRemain":15000,"CapacitySize":15000,`+fields+`}]}}`), nil
++		})
++		a := &auth.Auth{UID: "u", AccessToken: "fixture"}
++		remain, used, size, count, err := c.ResourceSummary(a)
++		if err != nil || remain != 2 || used != 0 || size != 0 || count != 1 {
++			t.Errorf("%s summary=%d/%d/%d count=%d err=%v", fields, remain, used, size, count, err)
++		}
++		remain, buckets, err := c.UserResourceDetailed(a, 24*time.Hour)
++		if err != nil || calls != 2 || remain != 2 || buckets != (CreditBuckets{Stable: 2}) {
++			t.Errorf("%s remain=%d buckets=%+v calls=%d err=%v", fields, remain, buckets, calls, err)
++		}
++	}
++}
++
+ func TestSummaryUnknownIsNotZero(t *testing.T) {
+ 	for _, data := range []string{
++		`{"Accounts":[{"CapacityRemain":2,"SlicePeriodUsageDetails":[{"UID":"different"}]}]}`,
++		`{"Accounts":[{"CapacityRemain":2,"SlicePeriodUsageDetails":[null]}]}`,
+ 		`{}`, `{"Accounts":[{}]}`, `{"Packages":null}`, `{"Packages":[{}]}`, `{"Packages":[],"Accounts":[]}`,
+ 		`{"Packages":[],"packages":[]}`, `{"Packages":[],"TotalCount":4}`, `{"Packages":[],"HasMore":true}`,
+ 		`{"Packages":[],"PageNumber":1,"PageSize":100}`,
+@@ -231,6 +263,11 @@ func TestSummaryUnknownIsNotZero(t *testing.T) {
+ 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":4},{"PackageCode":"P","CycleRemainCapacity":4}]}`,
+ 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":-1}]}`, `{"Packages":[{"PackageCode":"p","CycleRemainCapacity":null}]}`,
+ 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":10,"UserId":"not-owner"}]}`,
++		`{"Packages":[{"PackageCode":"p","UserId":"owner","SlicePeriodUsageDetails":[{"UserId":"other","CycleRemainCapacity":10}]}]}`,
++		`{"Packages":[{"PackageCode":"p","CapacityUnit":"credit","SlicePeriodUsageDetails":[{"OriginUnit":"point","CycleRemainCapacity":10}]}]}`,
++		`{"Packages":[{"PackageCode":"p","SlicePeriodUsageDetails":[{"TenantId":"unknown","CycleRemainCapacity":10}]}]}`,
++		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":10,"CycleFrozenCapacity":1}]}`,
++		`{"Packages":[{"PackageCode":"p","CapacityRemain":10,"CapacityUsed":5,"CapacitySize":15,"CycleFrozenCapacity":1}]}`,
+ 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":10,"CycleTotalCapacity":5}]}`,
+ 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":"92233720368.54775808"}]}`,
+ 		`{"Packages":[{"PackageCode":"p","CycleRemainCapacity":4},{"PackageCode":"p","CycleRemainCapacity":4}]}`,

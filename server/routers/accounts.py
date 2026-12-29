@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import time
 import zipfile
 from collections.abc import Callable
@@ -930,10 +931,8 @@ async def account_set_skip_tasks(
 ) -> dict:
     """设置 / 清除账号级「不参与定时任务」开关（issue #437）。
 
-    语义是**只转发、不跑任务**：账号仍在号池里、照常被选号转发，但上游 scheduler
-    的签到 / 保活 / 旅行 / 活跃 / 开学季 / 夜猫子等任务逐号跳过它。企业账号没有
-    个人成长体系（签到恒 400 code=10001），此前只能整号停用（连转发一起停掉），
-    这个开关补的正是中间那档。
+    开启后，自动签到、旅行、活跃、开学季和夜猫子等成长活动会跳过该账号。
+    此设置不改变转发和令牌续期策略。
 
     body: `{file?, uid?, enabled: bool, upstream_id?, reload?}` —— `file` 与 `uid`
     二选一，都传时以 `file` 为准；`enabled` 必须是布尔值（不接受 "true"/1 这类
@@ -2332,6 +2331,103 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         'credits': credits,
         'expiries': expiries,
     }
+
+
+def _credit_tag_window(directory: Path, uid: str, local: list[dict], end: int) -> tuple[int, int]:
+    """已删除的同前缀账号可能留下过请求。仅有明确冲突证据时限制短 UID 的可归属区间。"""
+    added = db.account_added_times(directory)
+    present = {item['uid'] for item in local}
+    selected_at = added.get(uid, 0)
+    since, until = 0, end
+    for previous, timestamp in added.items():
+        if previous in present or previous[:8].lower() != uid[:8].lower():
+            continue
+        if timestamp < selected_at:
+            # 请求只记到秒，加入当秒无法辨别先后。
+            since = int(selected_at) + 1
+        else:
+            # 别的账号后来加入，且没有其移除时间，无法可靠归属此后的旧请求。
+            until = min(until, int(timestamp))
+    return since, until
+
+
+@router.get('/accounts/{filename}/credit-flow')
+def account_credit_flow(filename: str, upstream_id: int | None = None,
+                        account_revision: str | None = None, day: str | None = None,
+                        page: int = 1, page_size: int = 30,
+                        user: dict = Depends(security.current_user)) -> dict:
+    """按服务器本地日读取留存的单号积分流水。只看本地文件和数据库，不拉余额或状态。"""
+    today = db.day_of()
+    day = today if day is None else day
+    try:
+        date = datetime.date.fromisoformat(day)
+        if date.isoformat() != day or day > today:
+            raise ValueError
+        # 夏令时切换日可能少于或多于 24 小时。
+        start = db.day_start_ts(day)
+        end = db.day_start_ts((date + datetime.timedelta(days=1)).isoformat())
+    except (ValueError, OSError, OverflowError) as exc:
+        raise HTTPException(400, '日期应为 YYYY-MM-DD，且不能晚于今天') from exc
+    if upstream_id is not None and not 0 <= upstream_id <= 2**63 - 1:
+        raise HTTPException(400, '分组编号超出范围')
+    if not 1 <= page <= 1_000_000 or not 1 <= page_size <= 100:
+        raise HTTPException(400, '页码或每页条数超出范围')
+    group = _group(upstream_id)
+    directory = _require_dir(group)
+    try:
+        path = wb2api._safe_file(filename, directory)
+    except ValueError as exc:
+        raise HTTPException(400, '非法的账号文件名') from exc
+    changed = HTTPException(409, '账号或分组已变化，请刷新账号列表后重试')
+    revision = wb2api.account_revision(path)
+    if account_revision is not None and account_revision != revision:
+        raise changed
+    if not revision:
+        raise HTTPException(404, '账号文件不存在')
+    owner = directory.resolve()
+    local = wb2api.list_auth_accounts(directory)
+    account = next((a for a in local if a.get('file') == filename), None)
+    if not account or account.get('account_revision') != revision:
+        raise changed
+    uid = account['uid']
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,8}', uid[:8]) or uid != uid.strip():
+        raise HTTPException(409, '账号缺少可识别的 UID')
+    version = account['realm']
+    # 旧收入只有完整 UID，旧请求只有版本和短 UID。禁用的账号也可能产生过流水，
+    # 同名不能辅助消歧。新收入使用账单来源，新请求只在请求时的分组内核对。
+    unique_uid = unique_tag = unique_group_tag = True
+    tag = uid[:8].lower()
+    for source in upstreamsvc.list_upstreams():
+        other_dir = _group_dir(source)
+        if other_dir is None:
+            continue
+        same_group = source['id'] == group['id']
+        candidates = local if same_group else wb2api.list_auth_accounts(other_dir)
+        for other in candidates:
+            if same_group and other['file'] == filename:
+                continue
+            other_uid = other['uid']
+            if other_uid == uid:
+                unique_uid = False
+                if same_group and other['realm'] == version:
+                    raise HTTPException(409, '同组存在重复账号，无法单独归属积分流水')
+            if other['realm'] == version and other_uid.strip()[:8].lower() == tag:
+                unique_tag = False
+                if same_group:
+                    unique_group_tag = False
+    result = db.account_credit_flow(
+        uid=uid, realm=version, upstream_id=group['id'] or 0,
+        scope=creditsvc.ledger_scope(account, directory), unique_uid=unique_uid,
+        unique_tag=unique_tag, unique_group_tag=unique_group_tag,
+        tag_window=_credit_tag_window(directory, uid, local, end),
+        start=start, end=end, page=page, page_size=page_size,
+    )
+    current = _group(upstream_id)
+    if (_group_dir(current) != directory or directory.resolve() != owner
+            or current.get('base_url') != group.get('base_url')
+            or wb2api.account_revision(path) != revision):
+        raise changed
+    return {'day': day, 'today': today, **result}
 
 
 @router.get('/accounts/{filename}/credits')

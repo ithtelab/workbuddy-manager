@@ -7,6 +7,8 @@ from decimal import Decimal
 import json
 import re
 
+from . import spendbalance
+
 SUMMARY_PATH = '/billing/meter/get-user-resource-summary'
 _METER = '/billing/meter/get-user-resource-'
 # 公开套餐码只用于选择明细接口。未知的新套餐照常读取汇总，不猜付费类型。
@@ -19,7 +21,7 @@ _FREE = {
     'TCACA_code_029_6wCGEWquYy', 'TCACA_code_030_BjSt89qTvr',
 }
 _TZ = timezone(timedelta(hours=8))
-_AMOUNT = re.compile(r'[0-9]{1,11}(?:\.[0-9]{1,8})?')
+_AMOUNT = re.compile(r'[0-9]{1,11}(?:\.[0-9]{1,8}0*)?')
 _LIMIT = Decimal('92233720368.54775807')
 
 
@@ -76,6 +78,16 @@ def _payload(response, uid: str, enterprise: str = '') -> dict:
     raise ValueError('缺少资源清单')
 
 
+def _single_period(item: dict) -> dict:
+    # 多周期可能包含尚未生效的额度，不能据此拆分当前余额或推断到期时间。
+    periods = next((v for k, v in item.items() if k.lower() == 'sliceperiodusagedetails'), None)
+    if not isinstance(periods, list) or len(periods) != 1:
+        return {}
+    if not isinstance(periods[0], dict):
+        raise ValueError('套餐周期无效')
+    return periods[0]
+
+
 def rows(response, uid: str) -> tuple[str, list]:
     """支持新版 Packages、明细 Accounts 和服务端仍包装在 Response.Data 内的响应。"""
     page = _payload(response, uid)
@@ -94,6 +106,7 @@ def rows(response, uid: str) -> tuple[str, list]:
     for item in items:
         if isinstance(item, dict):
             _owner(item, uid)
+            _owner(_single_period(item), uid)
     return kind, items
 
 
@@ -110,15 +123,16 @@ def enterprise_usage(response, uid: str, enterprise: str) -> tuple[Decimal | Non
     limit = _amount(page, 'limitnum', 'limit_num')
     if limit is None:
         raise ValueError('缺少企业额度')
-    return max(Decimal(0), limit - used), _timestamp(page.get('cycleendtime') or page.get('cycleresettime'))
+    return max(Decimal(0), limit - used), _first_time((page,), 'cycleendtime', 'cycleresettime')
 
 
 def _amount(obj: dict, *fields: str) -> Decimal | None:
     for name in fields:
         if name in obj:
             raw = obj[name]
-            value = format(raw, 'f') if isinstance(raw, Decimal) and -8 <= raw.as_tuple().exponent <= 10 else str(raw)
-            if not _AMOUNT.fullmatch(value) or Decimal(value) > _LIMIT:
+            # 只允许第八位之后补零，不能在核账前把真实的第九位舍掉。限制展开指数的长度。
+            value = format(raw, 'f') if isinstance(raw, Decimal) and -30 <= raw.as_tuple().exponent <= 10 else str(raw)
+            if len(value) > 32 or not _AMOUNT.fullmatch(value) or Decimal(value) > _LIMIT:
                 raise ValueError('套餐额度无效')
             return Decimal(value)
     return None
@@ -137,50 +151,86 @@ def _timestamp(raw) -> int | None:
         when = datetime.fromisoformat(value)
         if when.tzinfo is None:
             when = when.replace(tzinfo=_TZ)
-        return int(when.timestamp())
+        stamp = int(when.timestamp())
+        return stamp if 0 < stamp < 253402214400 else None
     except (ValueError, OverflowError, OSError):
         return None
+
+
+def _first_time(sources: tuple[dict, ...], *names: str) -> int | None:
+    # 上游有时用 "0" 等占位。只跳过解析失败的值，已过期的有效时间仍按原顺序取用。
+    for name in names:
+        for source in sources:
+            if name in source and (stamp := _timestamp(source[name])) is not None:
+                return stamp
+    return None
+
+
+def _package_fields(item: dict) -> tuple[dict, dict, set[str]]:
+    if not isinstance(item, dict):
+        raise ValueError('套餐无效')
+    outer = {key.lower(): value for key, value in item.items()}
+    period = {key.lower(): value for key, value in _single_period(item).items()}
+    units = {str(source[key]).strip().lower() for source in (outer, period)
+             for key in ('capacityunit', 'originunit') if key in source}
+    return outer, period, units
+
+
+def legacy_accounts(items: list) -> list[dict]:
+    """直接复用已验归属和分页的 Accounts 行。旧版只认外层数值，不把明细再加一次。"""
+    accounts = []
+    for item in items:
+        outer, period, units = _package_fields(item)
+        if units - {'', 'credit', 'credits'}:
+            continue
+        account = {}
+        for name in ('CycleCapacitySize', 'CycleCapacityUsed', 'CycleCapacityRemain',
+                     'CapacityRemain', 'CreateTime', 'CycleEndTime'):
+            if name.lower() in outer:
+                value = outer[name.lower()]
+                # JSON 浮点数经 rows 解析为 Decimal，字符串和布尔值仍不能冒充余额。
+                account[name] = float(value) if isinstance(value, Decimal) else value
+        account['_expiry_fallback'] = (_first_time((outer, period), 'deductionendtime', 'expiredtime')
+                                       or _timestamp(period.get('cycleendtime')))
+        accounts.append(account)
+    return accounts
 
 
 def packages(items: list, *, detail: bool = False) -> list[Package]:
     out = []
     seen = set()
     for item in items:
-        if not isinstance(item, dict):
-            raise ValueError('套餐无效')
-        units = {str(item[k]).strip().lower() for k in (
-            'CapacityUnit', 'capacityUnit', 'OriginUnit', 'originUnit') if k in item}
+        outer, period, units = _package_fields(item)
         if units and units <= {'point', 'points'}:
             continue
         if units - {'credit', 'credits'}:
             raise ValueError('套餐单位不明确')
-        code = item.get('PackageCode', item.get('packageCode'))
+        code = outer.get('packagecode')
         if (not isinstance(code, str) or not code or code.strip() != code
                 or (not detail and code.casefold() in seen)):
             raise ValueError('套餐编号缺失或重复')
         seen.add(code.casefold())
-        fields = {key.lower(): value for key, value in item.items()}
-        slices = item.get('SlicePeriodUsageDetails', item.get('slicePeriodUsageDetails'))
-        if isinstance(slices, list) and len(slices) == 1 and isinstance(slices[0], dict):
-            fields = {key.lower(): value for key, value in slices[0].items()} | fields
+        fields = period | outer
         # 周期总量出现但缺少周期余额时，不能拿整个套餐的余额冒充本周期余额。
         remain = _amount(fields, 'cyclecapacityremainprecise', 'cycleremaincapacity', 'cyclecapacityremain')
         size = _amount(fields, 'cyclecapacitysizeprecise', 'cycletotalcapacity', 'cyclecapacitysize')
         used = _amount(fields, 'cyclecapacityusedprecise', 'cycleusedcapacity', 'cyclecapacityused')
-        if remain is None and not size and not used:
+        frozen = _amount(fields, 'cyclefrozencapacity')
+        if remain is None and not size and not used and not frozen:
             for prefix in ('capacity', 'sliceperiodcapacity'):
                 remain = _amount(fields, prefix + 'remainprecise', prefix + 'remain')
                 size = _amount(fields, prefix + 'sizeprecise', prefix + 'size')
                 used = _amount(fields, prefix + 'usedprecise', prefix + 'used')
                 if remain is not None or size or used:
                     break
-        if (remain is None or (size is not None and (remain > size or
-                (used is not None and remain + used != size)))):
+        if remain is None or (size is not None and remain > size):
             raise ValueError('套餐余额不明确')
-        expiry = next((_timestamp(item[k]) for k in (
-            'DeductionEndTime', 'deductionEndTime', 'ExpiredTime', 'expiredTime', 'CycleEndTime', 'cycleEndTime')
-            if item.get(k)), None)
-        created = _timestamp(item.get('CreateTime', item.get('createTime'))) or 0
+        if size is not None and used is not None:
+            remain = spendbalance.adjusted_remain(size, used, remain, frozen or Decimal(0))
+        elif frozen:
+            raise ValueError('缺少冻结额度对应的周期总量或用量')
+        expiry = _first_time((outer, period), 'deductionendtime', 'expiredtime', 'cycleendtime')
+        created = _timestamp(outer.get('createtime')) or 0
         out.append(Package(code, remain, expiry, created))
     if (items and not out) or sum((p.remain for p in out), Decimal(0)) > _LIMIT:
         raise ValueError('无法确认积分余额')
@@ -197,7 +247,7 @@ def detail_requests(summary: list[Package]):
         if category == 'paid':
             body['NeedRenewInfo'] = True
         else:
-            date = datetime.now().strftime('%Y-%m-%d')
+            date = datetime.now(_TZ).strftime('%Y-%m-%d')
             body.update(SlicePeriodStartTime=f'{date} 00:00:00', SlicePeriodEndTime=f'{date} 23:59:59')
         yield _METER + category + '-packages', body
 

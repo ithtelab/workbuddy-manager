@@ -80,4 +80,4 @@ check('same local day collapses', threeSameDay.length, 1);
 check('sums to 3', threeSameDay[0]?.amount, 3);
 
 console.log(failed ? `\n${failed} failed` : '\nall passed');
-process.exit(failed ? 1 : 0);
+process.exitCode = failed ? 1 : 0;

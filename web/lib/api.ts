@@ -313,6 +313,27 @@ export interface AuthStartResult {
   };
 }
 
+/** 面板本地记录的单号流水。日期和明细时间都以面板服务器为准。 */
+export interface AccountCreditFlow {
+  day: string;
+  today: string;
+  income: number;
+  expense: number;
+  net: number;
+  missing_credit: number;
+  ambiguous: boolean;
+  total: number;
+  page: number;
+  page_size: number;
+  items: {
+    ts: number;
+    time: string;
+    kind: 'income' | 'expense';
+    credits: number | null;
+    model: string | null;
+  }[];
+}
+
 export type OfficialUsagePeriod = 'today' | '7d' | 'month';
 
 /** 仅含官方用量汇总。day 是服务器截止日，未取全时 credits 是 sampled 条记录的小计。 */
@@ -473,9 +494,9 @@ export const accountApi = {
           to: {id: number | null; name: string}}>(
       `/api/accounts/${encodeURIComponent(file)}/move${groupQs(upstreamId)}`,
       {to_upstream_id: toUpstreamId}),
-  /** 临时禁用 / 启用账号（issue #21）：改文件名 + 触发上游重载。 */
+  /** 上游状态位和改名停用对自动任务的影响不同，以服务端的实际操作为准。 */
   setDisabled: (file: string, disabled: boolean, upstreamId?: number | null) =>
-    post<{ok: boolean; file: string; disabled: boolean; changed: boolean;
+    post<{ok: boolean; file: string; disabled: boolean; changed: boolean; via?: 'manual_disabled' | 'rename';
           reload_triggered: boolean; message: string}>(
       `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
   /**
@@ -516,6 +537,18 @@ export const accountApi = {
       results: {ok: boolean; file: string; uid?: string; message?: string}[];
       reload_triggered: boolean;
     }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
+  creditFlow: async (
+    file: string, upstreamId: number | null, revision: string,
+    day: string | undefined, page: number, signal: AbortSignal,
+  ) => {
+    const params = new URLSearchParams(groupQs(upstreamId));
+    params.set('account_revision', revision);
+    if (day) params.set('day', day);
+    params.set('page', String(page));
+    return (await http.get<AccountCreditFlow>(
+      `/api/accounts/${encodeURIComponent(file)}/credit-flow?${params}`, {signal},
+    )).data;
+  },
   officialUsage: async (
     file: string, upstreamId: number | null, signal: AbortSignal, period: OfficialUsagePeriod = 'today', revision?: string,
   ) => {

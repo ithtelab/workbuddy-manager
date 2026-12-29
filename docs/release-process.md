@@ -103,6 +103,11 @@ v2.16.1 追加 0108 至 0110。0108 处理账号字段兼容与共享等待，01
 `98ee7d9a4e6acd45d742cc08ab6d9e6f5f42231764e98016e1ec33fddbee8458`，源码标识为
 `bfcf4c0b7c40cd7869a2b69b0574203390175b59877fe1aab59fc732dbaf1719`。
 
+v2.17.0 追加 0111。保留积分核对分组与冻结金额，余额显示兼容旧字段及跨年到期时间。
+发布附件 SHA-256 为
+`be471c73172ef5b0eb2964d9b44f9fdeb972c21c297deaccbc7b64cc9703e8a1`，源码标识为
+`90e651e650d279e702268160044cf5554743de64bf1baa57c98eb34b59dd75cd`。
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、

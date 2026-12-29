@@ -279,6 +279,12 @@ export function fmtMoney(v: number | null | undefined, currency = 'CNY'): string
   return `${sign}${v.toExponential(1)}`;
 }
 
+/** 账单明细按上游精度显示，先合计再格式化，避免小额扣费显示为 0。 */
+export function fmtCreditDetail(value: number | null): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return value.toLocaleString(intlLocale(), {maximumFractionDigits: 8});
+}
+
 export function fmtCredit(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
   if (v === 0) return '0';

@@ -268,9 +268,43 @@ def _package_balances(packages: list[list[int]]) -> dict[int, int]:
     return balances
 
 
+def ledger_scope(auth: dict, directory: str | Path | None = None) -> str:
+    """长期流水按实际账号目录归属，等价目录写法不能让历史入账消失。"""
+    return _billing_scope(auth, Path(directory or auth.get('_risk_auth_dir') or config.AUTH_DIR).resolve())
+
+
+def _snapshot_bills(raw: object) -> list[dict]:
+    """最新一笔仍放在 UID 顶层。仅同 UID 有多份账单时才保留其余来源各自的基线。"""
+    if not isinstance(raw, dict):
+        return []
+    latest = raw.copy()
+    older = latest.pop('other_bills', None)
+    rows = [latest]
+    if isinstance(older, list):
+        rows.extend(item.copy() for item in older if isinstance(item, dict)
+                    and item.get('billing_scope') and 'other_bills' not in item)
+    return rows
+
+
+def _same_bill(row: dict, scope: str | None, ledger: str | None) -> bool:
+    # 存量账单只有原始目录算出的 billing_scope。新增记录优先认规范化后的身份。
+    if row.get('ledger_scope'):
+        return row['ledger_scope'] == (ledger or scope)
+    return row.get('billing_scope') in (scope, ledger or scope)
+
+
+def _store_bills(snap: dict, uid: str, rows: list[dict]) -> None:
+    if not rows:
+        snap.pop(uid, None)
+        return
+    snap[uid] = rows[0]
+    if len(rows) > 1:
+        snap[uid]['other_bills'] = rows[1:]
+
+
 def record_balance(uid: str, nickname: str, credits: int | float | None,
                    expiries: list[dict] | None = None, *, scope: str | None = None,
-                   owner: str | None = None) -> int | None:
+                   owner: str | None = None, ledger: str | None = None) -> int | None:
     """记录一次余额；写一条积分获取流水并返回本次入账额度。
 
     收入判据（issue #393）优先用**积分包出现**而不是余额净增：签到发 100、同一天
@@ -289,12 +323,15 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
         return None
 
     now = int(time.time())
+    scope = scope or ledger
     snap = _load_snapshot()
     prev_raw = snap.get(uid)
-    if isinstance(prev_raw, dict) and prev_raw.get('billing_scope', scope) != scope:
-        # 个人余额与企业配额不能相减。保留旧快照的按 UID 汇总口径，
-        # 账单来源切换时只重建基线，不把差额记成签到收益。
-        prev_raw = None
+    bills = _snapshot_bills(prev_raw)
+    if bills:
+        # 旧版无来源的单笔快照仍可作首次比较，已有来源时绝不跨账单相减。
+        prev_raw = next((b for b in bills if _same_bill(b, scope, ledger)), None)
+        if prev_raw is None and len(bills) == 1 and not bills[0].get('billing_scope'):
+            prev_raw = bills[0]
     prev = _snapshot_value(prev_raw)
     prev_packages = None
     if isinstance(prev_raw, dict):
@@ -318,11 +355,26 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
     entry = {'credits': value, 'at': now, 'observation_id': uuid.uuid4().hex}
     if scope:
         entry['billing_scope'] = scope
+    if ledger and ledger != scope:
+        entry['ledger_scope'] = ledger
     if owner:
         entry['session_scope'] = owner
     if packages is not None:
         entry['packages'] = packages
-    snap[uid] = entry
+    before = _package_balances(prev_packages) if prev_packages is not None else {}
+    after = _package_balances(packages) if packages is not None else {}
+    restored = 0
+    if prev is not None and prev_packages is not None and packages is not None:
+        # #615 旧快照可能少列若干包。补齐原本已经包含在总余额里的部分，不是新收入。
+        # 企业等账单可能始终有无到期日的余额（#393），仅有差额不足以判明细缺失。
+        old_gap = max(0, prev - sum(before.values()))
+        gap = max(0, value - sum(after.values()))
+        known_complete = old_gap == 0 or prev_raw.get('partial_packages') is True
+        if gap and known_complete and (old_gap or value <= prev):
+            entry['partial_packages'] = True
+        if not gap or known_complete:
+            restored = max(0, old_gap - gap)
+    _store_bills(snap, uid, [entry] + [b for b in bills if b.get('billing_scope') and b is not prev_raw])
     _save_snapshot(snap)
 
     if prev is None:
@@ -331,18 +383,28 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
     # 1) 同一到期桶的余额下降是消费。补充额度只计增加的部分。
     income = 0
     logs: list[dict] = []
+    # 流水与快照共用账单来源，不存路径或凭据。同一账号消费后再补到相同余额
+    # 也应计入当天收入，只有从同一份旧快照并发观测到的相同变化需要去重。
+    source = ledger or scope or ''
+    observation = f'credit|{uid}|{source}|{previous_observation}'
     if packages is not None and prev_packages is not None:
-        before = _package_balances(prev_packages)
         # 同一到期桶可能有多条包，额度先汇总；到账时刻取该桶里最晚的 CreateTime。
         created_by_at: dict[int, int] = {}
         for at, _amount, created in packages:
             created_by_at[at] = max(created_by_at.get(at, 0), created)
-        for at, amount in _package_balances(packages).items():
+        previous_at = _snapshot_time(prev_raw)
+        for at, amount in after.items():
             increase = amount - before.get(at, 0)
             if increase <= 0 or increase > _MAX_DELTA:
                 continue
-            income += increase
             created = created_by_at.get(at, 0)
+            if restored and not (previous_at and previous_at < created <= now):
+                recovered = min(restored, increase)
+                restored -= recovered
+                increase -= recovered
+                if not increase:
+                    continue
+            income += increase
             # 用上游到账时刻，而不是采集时刻（issue #414）；异常/未来值回退 now。
             deliver_at = created if 0 < created <= now else now
             logs.append({
@@ -353,8 +415,8 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
                 'credits': increase,
                 'message': f'积分包 +{increase}（{datetime.datetime.fromtimestamp(at).strftime("%m-%d %H:%M")} 到期）'
                            + (f' · {nickname}' if nickname else ''),
-                # 同一快照的并发观察去重，消费后再次补充相同额度可再次入账。
-                'dedup_key': f'credit|{uid}|pkg-delta|{previous_observation}|{at}|{amount}',
+                'scope': source,
+                'dedup_key': f'{observation}|pkg-delta|{at}|{amount}',
             })
     # 2) 到期列表拿不到/没有新包时，退回余额净增（存量行为）。
     if not logs:
@@ -370,8 +432,8 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
             'credits': delta,
             'message': f'余额 +{delta}（{prev} → {value}）'
                        + (f' · {nickname}' if nickname else ''),
-            # 用余额值做去重键：同一余额只会留下一条流水
-            'dedup_key': f'credit|{uid}|{value}',
+            'scope': source,
+            'dedup_key': f'{observation}|balance|{value}',
         })
     db.add_task_logs(logs)
     return income or None
@@ -634,13 +696,22 @@ def move_session(uid: str, source: Path, destination: Path, auth: dict) -> None:
             _save_session_dead(marks)
         # 快照只存每个 UID 最后一份账单，必须核对来源，不能迁走第三组的同号余额。
         snap = _load_snapshot()
-        entry = snap.get(uid)
+        bills = _snapshot_bills(snap.get(uid))
         try:
             source_scope = _billing_scope(auth, source)
-        except ValueError:
+            source_ledger = ledger_scope(auth, source)
+            target_scope = _billing_scope(auth, destination)
+            target_ledger = ledger_scope(auth, destination)
+        except (ValueError, OSError, RuntimeError):
             return  # 版本声明冲突，不能确认是同一份账单。
-        if isinstance(entry, dict) and entry.get('billing_scope') == source_scope:
-            entry.update(billing_scope=_billing_scope(auth, destination), session_scope=new)
+        entry = next((b for b in bills if _same_bill(b, source_scope, source_ledger)), None)
+        if entry is not None:
+            bills = [b for b in bills if b is entry or not _same_bill(b, target_scope, target_ledger)]
+            entry.update(billing_scope=target_scope, session_scope=new)
+            entry.pop('ledger_scope', None)
+            if target_ledger != target_scope:
+                entry['ledger_scope'] = target_ledger
+            _store_bills(snap, uid, bills)
             _save_snapshot(snap)
 
 
@@ -878,7 +949,8 @@ async def _query_credits(
                 _cache[uid] = entries
                 if record:
                     try:
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner)
+                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner,
+                                       ledger=ledger_scope(auth, directory))
                     except Exception:  # noqa: BLE001
                         pass
         return ok, credits, message, False, None, expiries
@@ -901,11 +973,11 @@ def forget(uid: str, auth_dir: str | Path | None = None) -> None:
     uid = str(uid)
     with db._lock:
         snap = _load_snapshot()
-        previous = snap.get(uid)
-        owner = previous.get('session_scope') if isinstance(previous, dict) else None
-        if uid in snap and (auth_dir is None or owner == session_scope(auth_dir)
-                            or (not owner and session_scope(auth_dir) == session_scope())):
-            snap.pop(uid, None)
+        bills = _snapshot_bills(snap.get(uid))
+        owner, default = session_scope(auth_dir), session_scope()
+        kept = [b for b in bills if auth_dir is not None and (b.get('session_scope') or default) != owner]
+        if len(kept) != len(bills) or (not bills and uid in snap and owner == default):
+            _store_bills(snap, uid, kept)
             _save_snapshot(snap)
         invalidate(uid, auth_dir=auth_dir)
         _clear_restriction((session_scope(auth_dir), uid))
@@ -970,7 +1042,7 @@ def snapshot_entries(*, accounts: Iterable[dict] | None = None,
     """
     # 分组调用只取归属已核对的账号。升级前的记录没有来源，仍按已有 UID 归属过滤。
     sources = None if accounts is None else {
-        str(a['uid']): _billing_scope(a, auth_dir)
+        str(a['uid']): a
         for a in accounts if a.get('uid') and _billing_realm(a) is not None
     }
     snap = _load_snapshot()
@@ -979,8 +1051,11 @@ def snapshot_entries(*, accounts: Iterable[dict] | None = None,
         if sources is not None:
             if uid not in sources:
                 continue
-            if isinstance(raw, dict) and raw.get('billing_scope', sources[uid]) != sources[uid]:
-                continue
+            if isinstance(raw, dict) and raw.get('billing_scope'):
+                scope = _billing_scope(sources[uid], auth_dir)
+                if raw.get('billing_scope') != scope or raw.get('ledger_scope'):
+                    ledger = ledger_scope(sources[uid], auth_dir)
+                    raw = next((b for b in _snapshot_bills(raw) if _same_bill(b, scope, ledger)), None)
         value = _snapshot_value(raw)
         if value is None:
             continue

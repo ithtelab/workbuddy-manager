@@ -836,6 +836,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         db.add_request_log(
             ts=log_ts,
             key_id=key['id'] if key else None,
+            account_upstream_id=(key.get('upstream_id') or 0) if key else None,
             ip=db._clean(ip, 64),
             model=model_clean,
             mapped_model=mapped_clean,

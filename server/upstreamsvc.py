@@ -249,6 +249,11 @@ def _update_group(current: dict, patch: dict) -> dict | None:
             patch.get('local_expiring_first', False), {**current, **fields}, '临期积分优先')
     if fields:
         fields['updated_at'] = int(time.time())
+        # 分组 id 不随目录或实例改绑而改变。仅在来源真正变化时截断旧池的短 UID
+        # 归属，避免更名、末尾斜杠或 localhost 等价写法影响账号流水。
+        if changed and (not _same_dir(fields.get('auth_dir', current['auth_dir']), current['auth_dir'])
+                        or not _same_base(fields.get('base_url', current['base_url']), current['base_url'])):
+            fields['account_rebound_at'] = fields['updated_at']
         assignments = ', '.join(f'{k} = ?' for k in fields)
         db.execute(f'UPDATE upstreams SET {assignments} WHERE id = ?',
                    (*fields.values(), current['id']))

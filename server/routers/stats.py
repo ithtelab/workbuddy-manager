@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import datetime
 import json
+import sqlite3
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from .. import config, db, inflight, security
-from ..services import pricing, wb2api
+from .. import config, db, inflight, security, upstreamsvc
+from ..services import credits, pricing, wb2api
 
 router = APIRouter(prefix='/api/stats', tags=['stats'])
 
@@ -563,46 +565,79 @@ def _hourly_failures(day: str, realm: str | None = None) -> dict[int, int]:
 # 直接求和会把续期次数当成积分收入。只用 kind='credit' 才是真正的余额增加。
 
 
-def _realm_uids(realm: str | None) -> set[str] | None:
-    """该版本（cn/global）的完整 uid 集合；realm 非法返回 None（= 不过滤）。
-
-    task_logs 没有 realm 列，收入要按版本筛只能把 uid 映射过去。`kind='credit'`
-    的 uid 由 credits.record_balance 写入，是**完整 uid**，所以可以精确匹配，
-    不需要像上游日志那样兼容 8 位前缀。
-    """
+def _realm_uids(realm: str | None) -> dict[str, set[str]] | None:
+    """每个完整 UID 在当前版本内可确定归属的账单来源，None 表示不按版本筛选。"""
     if realm not in ('cn', 'global'):
         return None
-    try:
-        accounts = wb2api.list_auth_accounts()
-    except Exception:  # noqa: BLE001
-        return set()
-    return {str(a.get('uid')) for a in accounts
-            if a.get('uid') and (a.get('realm') or 'cn') == realm}
+    scopes: dict[str, set[str]] = {}
+    other: set[str] = set()
+    visited: set[Path] = set()
+    # 已停用的分组仍有历史收入。相同目录的别名只读一次，不查询任何远端账号。
+    for group in upstreamsvc.list_upstreams():
+        if not group.get('auth_dir'):
+            continue
+        try:
+            directory = Path(group['auth_dir']).resolve()
+            if directory in visited:
+                continue
+            visited.add(directory)
+            accounts = wb2api.list_auth_accounts(directory)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        for account in accounts:
+            uid = str(account.get('uid') or '')
+            if not uid:
+                continue
+            if (account.get('realm') or 'cn') == realm:
+                # 与 ledger_scope 的归一化一致。目录已按组 resolve，避免逐账号重复访问磁盘。
+                scopes.setdefault(uid, set()).add(credits._billing_scope(account, directory))
+            else:
+                other.add(uid)
+    # 升级前的流水只有 UID。同版本多组共用时仍能确认版本，跨版本重名则不能猜。
+    for uid, sources in scopes.items():
+        if uid not in other:
+            sources.add('')
+    return scopes
 
 
-def _credit_income_by_hour(day: str, realm: str | None) -> dict[int, float]:
-    """收入：`kind='credit'` 流水按本地小时聚合（今天这一列的 issue #285 口径）。
-
-    与 `_credit_income_by_day` 完全同一来源，只是分桶粒度换成小时；过滤仍用
-    `ts` 范围（走索引），只有 GROUP BY 用表达式（见 `db.hour_sql` 的说明）。
-    """
-    uids = _realm_uids(realm)
-    if uids is not None and not uids:
+def _credit_income(since: str, through: str, realm: str | None, *, hourly: bool) -> dict[str, float]:
+    """单次读取本地日或小时收入，按 #611 单号流水相同的完整 UID 和账单来源归属。"""
+    sources = _realm_uids(realm)
+    if sources is not None and not sources:
         return {}
-    start = db.day_start_ts(day)
-    sql = (f"SELECT {db.hour_sql('ts')} AS bucket, COALESCE(SUM(credits),0) AS income "
-           'FROM task_logs WHERE kind = \'credit\' AND ts >= ? AND ts < ?')
-    args: list = [start, start + 86400]
-    if uids is not None:
-        sql += f' AND uid IN ({",".join("?" * len(uids))})'
-        args.extend(sorted(uids))
-    sql += ' GROUP BY bucket'
-    out: dict[int, float] = {}
-    for r in db.query(sql, tuple(args)):
-        bucket = str(r['bucket'] or '')
-        if len(bucket) >= 13:
-            out[int(bucket[11:13])] = float(r['income'] or 0)
-    return out
+    bucket = db.hour_sql('ts') if hourly else db.day_sql('ts')
+    name = 'bucket' if hourly else 'day'
+    window = "FROM task_logs WHERE kind = 'credit' AND ts >= ?"
+    args: list = [db.day_start_ts(since)]
+    last = datetime.date.fromisoformat(through)
+    if last < datetime.date.max:
+        # 按次日零点截断，适配夏令时长日和短日。
+        window += ' AND ts < ?'
+        args.append(db.day_start_ts((last + datetime.timedelta(days=1)).isoformat()))
+    # 小名单先按完整 UID 粗筛。大号池只绑定一份来源表，避免超过 SQLite 参数上限。
+    if sources is not None and len(sources) <= 500:
+        window += f' AND uid IN ({",".join("?" * len(sources))})'
+        args.extend(sorted(sources))
+    matches = ''
+    if sources is not None:
+        matches = (' AND (uid, scope) IN (SELECT u.key, s.value '
+                   'FROM json_each(?) AS u, json_each(u.value) AS s)')
+        args.append(json.dumps(sources, default=list))
+    sql = (f"SELECT {bucket} AS {name}, COALESCE(SUM(credits),0) AS income "
+           f"{window}{matches} GROUP BY {name}")
+    try:
+        rows = db.query(sql, tuple(args))
+    except sqlite3.OperationalError as exc:
+        if sources is None or 'no such table: json_each' not in str(exc):
+            raise
+        # 兼容精简 SQLite。逐条筛相同的来源，不能因缺少 JSON 扩展退回未过滤统计。
+        out: dict[str, float] = {}
+        with db._lock:
+            for row in db.connect().execute(f"SELECT {bucket}, uid, scope, credits {window}", args[:-1]):
+                if row[0] and row[2] in sources.get(row[1], ()):
+                    out[row[0]] = out.get(row[0], 0.0) + float(row[3] or 0)
+        return out
+    return {str(row[name]): float(row['income'] or 0) for row in rows if row[name]}
 
 
 def _credits_hourly(day: str, realm: str | None) -> list[dict]:
@@ -620,29 +655,13 @@ def _credits_hourly(day: str, realm: str | None) -> list[dict]:
         (day,) + rargs,
     ):
         expense[int(r['hour'])] = float(r['credit'] or 0)
-    income = _credit_income_by_hour(day, realm)
+    income = _credit_income(day, day, realm, hourly=True)
     out: list[dict] = []
     for h in range(24):
-        inc = income.get(h, 0.0)
+        inc = income.get(f'{day} {h:02d}', 0.0)
         exp = expense.get(h, 0.0)
         out.append({'day': day, 'hour': h, 'income': inc, 'expense': exp, 'net': inc - exp})
     return out
-
-
-def _credit_income_by_day(since: str, realm: str | None) -> dict[str, float]:
-    """收入：`kind='credit'` 流水按本地日聚合（见本段顶部说明）。"""
-    uids = _realm_uids(realm)
-    if uids is not None and not uids:
-        return {}
-    sql = (f"SELECT {db.day_sql('ts')} AS day, COALESCE(SUM(credits),0) AS income "
-           "FROM task_logs WHERE kind = 'credit' AND ts >= ?")
-    args: list = [db.day_start_ts(since)]
-    if uids is not None:
-        sql += f' AND uid IN ({",".join("?" * len(uids))})'
-        args.extend(sorted(uids))
-    sql += ' GROUP BY day'
-    rows = db.query(sql, tuple(args))
-    return {str(r['day']): float(r['income'] or 0) for r in rows if r['day']}
 
 
 @router.get('/credits')
@@ -682,7 +701,11 @@ def credits_flow(days: int = 30, realm: str | None = None,
             (lo, hi) + rargs,
         )
     }
-    income = _credit_income_by_day(since, realm)
+    # 今天的单日视图只查一次收入，让图表与合计使用相同的目录、账单和日界。
+    hourly = (_credits_hourly(today, realm)
+              if d == 1 and lo == hi == today else None)
+    income = ({today: sum(point['income'] for point in hourly)} if hourly is not None
+              else _credit_income(since, hi, realm, hourly=False))
 
     # 补齐每一天（含无数据的日子），折线才不会断成两截
     first = datetime.date.fromisoformat(lo)
@@ -704,8 +727,6 @@ def credits_flow(days: int = 30, realm: str | None = None,
     # 剩一个孤点，看不出「今天什么时候进、什么时候花」。沿用用量趋势图已确立的
     # 粒度规则（days=1 → hour，固定 24 桶补零，见 /stats/hourly）。
     # 多日范围不返回 hourly —— 响应形态与升级前逐字段一致。
-    hourly = (_credits_hourly(today, realm)
-              if d == 1 and lo == hi == today else None)
     return {
         'days': d,
         'from': daily[0]['day'] if daily else lo,
