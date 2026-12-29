@@ -25,7 +25,7 @@ _LOG_CODES = frozenset({
     *GATEWAY_MESSAGES,
     'invalid_api_key', 'invalid_token', 'invalid_grant', 'no_healthy_account',
     'upstream_unavailable', 'credit_reserve', 'model_not_found', 'rate_limit_exceeded',
-    '6004', '11101', '11102', '11133', '11140', '11148', '12153', '14018',
+    '6004', '11101', '11102', '11133', '11140', '11148', '12153', '14003', '14018',
 })
 
 
@@ -45,6 +45,13 @@ def redacted_message(text: str) -> str:
             reason = error.get('reason')
             if code == 'no_healthy_account' and isinstance(reason, str) and reason in POOL_MESSAGES:
                 safe['reason'] = reason
+            if str(code) in ('rate_limit_exceeded', '14003'):
+                # 14003 也用于普通限流，不能从错误码或任意嵌套文本推断模型繁忙。
+                if reason == 'model_busy':
+                    safe['reason'] = reason
+                wait = error.get('retry_after')
+                if type(wait) is int and 0 < wait <= 86400:
+                    safe['retry_after'] = wait
             return json.dumps({'error': safe})
     return '[redacted]'
 

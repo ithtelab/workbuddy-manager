@@ -74,6 +74,48 @@ class ParseTaskLines(unittest.TestCase):
                 other = f'old log: {message}'
                 self.assertEqual(tasklog.translate_message(other), other)
 
+    def test_travel_diagnostic_preserves_only_stage_reason_and_codes(self) -> None:
+        cases = [
+            ('info', 'invalid_reply', '', '猫咪档案 · 无法识别响应，已跳过'),
+            ('info', 'setup', '', '猫咪档案 · 请在官方服务核对协议和领养状态，已跳过'),
+            ('info', 'unavailable', '', '猫咪档案 · 当前不可用，已跳过'),
+            ('info', 'denied', ' http=403 code=11140', '猫咪档案 · 上游拒绝了请求，已跳过 · HTTP 403 · code=11140'),
+            ('status', 'mismatch', '', '行程状态 · 行程与猫咪档案不符，已跳过'),
+            ('status', 'session_changed', '', '行程状态 · 账号或会话已变更，已跳过'),
+            ('status', 'paused', ' http=429', '行程状态 · 上游要求暂停，已跳过 · HTTP 429'),
+            ('config', 'unavailable', ' code=11-128', '旅行配置 · 旅行未开放或目的地不可用，已跳过 · code=11-128'),
+            ('config', 'stale', '', '旅行配置 · 收到缓存响应，已跳过'),
+            ('depart', 'upstream', ' http=503', '派出结果未确认 · 上游请求失败。请先核对，避免重复操作 · HTTP 503'),
+            ('claim', 'network', '', '领奖结果未确认 · 网络请求失败。请先核对，避免重复操作'),
+        ]
+        for stage, reason, codes, expected in cases:
+            message = f'skip (travel stage={stage} reason={reason}{codes})'
+            with self.subTest(message=message):
+                event = tasklog.parse_line(f'{DOCKER}2026/09/11 09:00:00 travel 猫咪(89374120): {message}')
+                assert event is not None
+                self.assertEqual((event['kind'], event['uid'], event['message']), ('travel', '89374120', message))
+                self.assertEqual((event['level'], event['credits']), ('info', 0))
+                self.assertEqual(tasklog.translate_message(message), expected)
+
+    def test_unexpected_travel_diagnostic_is_redacted_before_ingestion(self) -> None:
+        for detail in (
+            'stage=private reason=network', 'stage=status reason=private',
+            'stage=status reason=denied http=600', 'stage=status reason=denied http=099',
+            'stage=info reason=invalid_reply code=123456789', 'stage=info reason=upstream code=11-12345',
+            'stage=config reason=unavailable code=１２３', 'stage=status reason=stale http=400 http=429',
+            'stage=config reason=upstream code=123 http=401', 'stage=info reason=network token=private',
+            'stage=depart reason=network) reward=900', 'stage=claim reason=upstream) WARN: cat: private',
+        ):
+            with self.subTest(detail=detail):
+                message = f'skip (travel {detail})'
+                event = tasklog.parse_line(f'travel 89374120: {message}')
+                assert event is not None
+                expected = ('skip (travel result unconfirmed)' if detail.startswith(('stage=claim', 'stage=depart'))
+                            else 'skip (travel status unconfirmed)')
+                self.assertEqual(event['message'], expected)
+                self.assertEqual((event['kind'], event['level'], event['credits']), ('travel', 'info', 0))
+                self.assertEqual(tasklog.translate_message(message), tasklog.translate_message(expected))
+
     def test_activity_streak_ok(self) -> None:
         ev = tasklog.parse_line(f'{DOCKER}2026/09/11 10:00:00 activity 89374120: streak days=3')
         assert ev is not None
@@ -354,8 +396,8 @@ class ParseTaskLines(unittest.TestCase):
     # ── 结果文案中文化 ──────────────────────────────────
     def test_credit_messages_translated(self) -> None:
         self.assertEqual(
-            tasklog.translate_message('claim ok record=12 reward=100'),
-            '领奖成功：第 12 次行程，获得 100 积分',
+            tasklog.translate_message('claim ok record=6882331 reward=100'),
+            '行程 6882331 领奖成功，获得 100 积分',
         )
         self.assertEqual(
             tasklog.translate_message('adopt ok (+300 credits)'),
@@ -363,6 +405,8 @@ class ParseTaskLines(unittest.TestCase):
         )
 
     def test_skip_and_streak_translated(self) -> None:
+        self.assertEqual(tasklog.translate_message('skip (traveling record=0)'), '跳过：旅行进行中')
+        self.assertEqual(tasklog.translate_message('skip (traveling record=77)'), '跳过：旅行进行中（行程 77）')
         self.assertEqual(
             tasklog.translate_message('skip (daily limit reached)'),
             '跳过：今日次数已达上限',

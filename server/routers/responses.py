@@ -297,7 +297,7 @@ def _failed(message: str, status: int, err_type: str = 'api_error',
 
 def _http_error_response(failure: gateway._UpstreamFailure) -> JSONResponse:
     """开流前收到 HTTP 错误，保留模型缺失语义、上游建议和重试时间。"""
-    if failure.missing_model or failure.pool_error:
+    if failure.missing_model or failure.structured_error:
         return failure.openai_response()
     response = _failed(_upstream_error_text(failure.body, fallback=failure.text[:500]),
                        failure.status, hint=gateway._error_hint(failure.body))
@@ -1971,8 +1971,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     # 上游直接报错：**开流之前**用真实状态码回掉。
     # 若开始流式（HTTP 200 已定），状态码就没法再改了——错误只能裹进事件里，
     # 而客户端会把「流正常结束」当成成功，错误就显得像「空回答」。
-    if resp.status_code >= 400:
-        failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
+    failure, chunks = await gateway._stream_handshake(resp, client, limit=MAX_SSE_BUFFER)
+    if failure:
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency, ua,
                         failure.text[:500], True, effort=effort, protocol='responses',
@@ -2007,7 +2007,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         last_activity_at = time.monotonic()
 
         try:
-            async for piece in streamdecode.translated_chunks(resp):
+            async for piece in streamdecode.translated_chunks(chunks):
                 if await request.is_disconnected():
                     error_text = gateway.CLIENT_DISCONNECTED
                     break
@@ -2021,7 +2021,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         first_frame_buf = ''
                     elif '\n' in first_frame_buf:
                         first_frame_buf = first_frame_buf.rsplit('\n', 1)[1]
-                if 'data:' in piece:
+                if streamdecode.has_data_activity(pending, piece):
                     last_activity_at = time.monotonic()
                 if idle_limit > 0 and time.monotonic() - last_activity_at > idle_limit:
                     error_text = 'upstream idle for %ds without content' % idle_limit
@@ -2049,7 +2049,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         continue
 
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
-                    err_obj = gateway._stream_event_error(obj)
+                    err_obj = gateway._stream_event_error(obj, getattr(resp, 'headers', None))
                     if err_obj:
                         stream_error = err_obj
                         msg = err_obj.get('message')
@@ -2057,7 +2057,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         # 带上上游的 gateway_hint（可执行建议）。收尾时以
                         # response.failed 的 error.message 发给客户端，那里只有
                         # 一个 message 字段位，丢掉它就等于建议消失。
-                        mid_hint = gateway._error_hint(obj)
+                        mid_hint = None if err_obj.get('type') == 'rate_limit_error' else gateway._error_hint(obj)
                         if mid_hint:
                             error_text = f'{error_text}（{mid_hint}）'[:500]
                         break
@@ -2085,7 +2085,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         'model': model,
                         'output': translator.items,
                         'error': {'code': stream_error['code'] if stream_error else 'upstream_error',
-                                  'message': error_text},
+                                  'message': error_text, **gateway._rate_fields(stream_error)},
                     },
                 })
                 client_stream.feed(failed_event.decode('utf-8', 'ignore'))

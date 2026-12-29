@@ -60,6 +60,18 @@ class CollectPipeline(unittest.TestCase):
         self.assertEqual(added, 0, '重复采集同一条日志不应重复入库')
         self.assertEqual(db.task_log_stats()['total'], 7)
 
+    def test_travel_diagnostic_survives_collection_without_exposing_free_text(self) -> None:
+        valid = 'skip (travel stage=info reason=denied http=403 code=11140)'
+        wb2api.read_container_logs = lambda limit=200, timestamps=True: [
+            f'2026/12/29 16:51:26 travel 89374120: {valid}',
+            '2026/12/29 16:51:27 travel 89374120: skip (travel stage=claim reason=upstream) token=private reward=12',
+        ]
+        self.assertEqual(asyncio.run(tasklog._collect_once()), (2, 2))
+        self.assertEqual(asyncio.run(tasklog._collect_once()), (2, 0))
+        records = db.list_task_logs(kind='travel')
+        self.assertCountEqual([row['message'] for row in records], [valid, 'skip (travel result unconfirmed)'])
+        self.assertEqual(db.task_log_stats()['total_credits'], 0)
+
     def test_credit_totals(self) -> None:
         asyncio.run(tasklog._collect_once())
         stats = db.task_log_stats()

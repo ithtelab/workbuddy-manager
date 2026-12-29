@@ -23,6 +23,7 @@ def _settings_view(result: dict) -> dict:
     if result.get('available') and isinstance(result.get('pool', {}), dict):
         pool = result.setdefault('pool', {})
         pool.setdefault('single_account', False)
+        pool.setdefault('active_account_limit', 0)
         pool.setdefault('expiring_first', False)
     return result
 
@@ -45,8 +46,9 @@ async def _restart_settings() -> dict:
 async def _settings_reload(body: dict, watched_only: bool) -> dict:
     """同一笔保存只检查一次状态和挂载。旧版全局提示词仍需原有重启流程。"""
     single = 'single_account' in body.get('pool', {})
+    active_limit = 'active_account_limit' in body.get('pool', {})
     prompt = body.get('prompt')
-    if not single and prompt is None:
+    if not single and not active_limit and prompt is None:
         return await _restart_settings()
 
     try:
@@ -66,6 +68,11 @@ async def _settings_reload(body: dict, watched_only: bool) -> dict:
                 watching = True
             else:
                 hints.append('当前上游未提供单账号状态，请升级配套上游。')
+        if active_limit:
+            if wb2api.active_account_state(status) is not None:
+                watching = True
+            else:
+                hints.append('当前上游未提供固定接单人数，请升级配套上游。')
         if prompt is not None:
             if status.get('prompt_reload') is True:
                 watching = True
@@ -118,13 +125,16 @@ async def save_upstream(body: dict, request: Request,
     top_keys = ','.join(sorted(
         f'{k}={v}' if isinstance(v, bool) else k
         for k, v in body.items() if not isinstance(v, dict)
-        and k not in ('listen', 'expected_single_account', 'expected_expiring_first', 'expected_prompt_revision')
+        and k not in ('listen', 'expected_single_account', 'expected_active_account_limit',
+                      'expected_expiring_first', 'expected_prompt_revision')
     ))
     single = body.get('pool', {}).get('single_account')
+    active_limit = body.get('pool', {}).get('active_account_limit')
     expiring = body.get('pool', {}).get('expiring_first')
     security.audit(user, 'update_upstream', '',
                    f'段={sections}' + (f'；顶层={top_keys}' if top_keys else '')
                    + (f'；pool.single_account={single}' if isinstance(single, bool) else '')
+                   + (f'；pool.active_account_limit={active_limit}' if type(active_limit) is int else '')
                    + (f'；pool.expiring_first={expiring}' if isinstance(expiring, bool) else '')
                    + f'；来源 {client_ip(request)}')
     result.update(await _settings_reload(body, result.pop('_watched_only', False)))

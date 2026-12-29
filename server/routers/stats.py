@@ -1236,10 +1236,13 @@ async def realtime(days: int | None = None,
 
     accounts = status.get('accounts') or []
     limits = _per_account_limit()
-    # 配置刚保存时可能还没生效。仅在上游确认开启后按每个版本一个账号计容量。
+    # 配置刚保存时可能还没生效。只采用上游回报的上限，避免把尚未分配的名额扣掉。
     single = status.get('single_account')
-    one_per_realm = isinstance(single, dict) and single.get('enabled') is True
-    counted_realms: set[str] = set()
+    active = wb2api.active_account_state(status)
+    per_realm = active['limit'] if active else 0
+    if isinstance(single, dict) and single.get('enabled') is True:
+        per_realm = 1
+    counted_realms = {'cn': 0, 'global': 0}
     upstream = 0
     busy = 0
     # 上限按 realm 算：国际版账号走 `max_in_flight_global`，国内版走 `max_in_flight`。
@@ -1258,10 +1261,10 @@ async def realtime(days: int | None = None,
             busy += 1
         # 切换模式之前已开始的请求仍在运行，只有上限需要按版本去重。
         realm = 'global' if account.get('realm') == 'global' else 'cn'
-        if one_per_realm:
-            if realm in counted_realms:
+        if per_realm:
+            if counted_realms[realm] >= per_realm:
                 continue
-            counted_realms.add(realm)
+            counted_realms[realm] += 1
         limit = limits[realm]
         if realm == 'cn' and limit <= 0:
             unbounded = True

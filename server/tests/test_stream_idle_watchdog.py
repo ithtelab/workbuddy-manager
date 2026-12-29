@@ -7,13 +7,11 @@
 
 这里用假上游复现同一形态：先给一个正文帧，然后只给保活帧，确认
   1. 达到 `STREAM_IDLE_TIMEOUT` 后主动中断，不再无限等待；
-  2. 客户端收到一个明确的 SSE 错误帧，而不是静默截断；
+  2. 透传不补造事件，客户端可识别流提前结束；
   3. 日志里这条记录带错误说明（不会呈现为「200 正常长耗时」）。
 """
 from __future__ import annotations
 
-import asyncio
-import json
 import tempfile
 import time
 import unittest
@@ -23,6 +21,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from server import config, db, keysvc, security
+from server.services import streamdecode
 
 # 正文帧（choices[0].delta.content 非空）
 CONTENT_FRAME = (
@@ -37,21 +36,41 @@ TOOL_FRAME = (
 KEEPALIVE_FRAME = b': keepalive\n\n'
 
 
+class SSEActivityTest(unittest.TestCase):
+    def test_continued_line_and_payload(self):
+        line = 'data: {"x":1}'
+        for end in range(len(line)):
+            self.assertTrue(streamdecode.has_data_activity(line[:end], line[end:]), end)
+        self.assertTrue(streamdecode.has_data_activity(': ping', '\r\ndata: message'))
+        self.assertFalse(streamdecode.has_data_activity('data:', '  \r\n'))
+        self.assertFalse(streamdecode.has_data_activity(': ', 'data: heartbeat\n\n'))
+        self.assertFalse(streamdecode.has_data_activity('', 'event: data: heartbeat\n'))
+        self.assertFalse(streamdecode.has_data_activity('data: abc', ''))
+
+
 class _IdleUpstream:
     """状态 200 的 SSE 上游：一帧正文之后只发保活帧。"""
 
     status_code = 200
     headers = {'content-type': 'text/event-stream'}
 
-    def __init__(self) -> None:
+    frame = KEEPALIVE_FRAME
+
+    def __init__(self, split_at: int = 0) -> None:
         self.closed = False
+        self.split_at = split_at
+        self.elapsed = 0.0
+        self.sent = 0
 
     async def aiter_bytes(self):
         yield CONTENT_FRAME
-        # 每 30ms 一帧保活，持续到看门狗触发为止（测试里把上限缩到 100ms）。
+        # 只推进被测路由的时钟。以收到的实际帧数判断连接何时被切断。
         for _ in range(20):
-            await asyncio.sleep(0.03)
-            yield KEEPALIVE_FRAME
+            self.elapsed += 0.03
+            self.sent += 1
+            if self.split_at:
+                yield self.frame[:self.split_at]
+            yield self.frame[self.split_at:]
 
     async def aclose(self) -> None:
         self.closed = True
@@ -64,11 +83,7 @@ class _ToolStream(_IdleUpstream):
     `tool_calls` delta。看门狗按「正文」判会把它误杀，所以必须按数据帧续命。
     """
 
-    async def aiter_bytes(self):
-        yield CONTENT_FRAME
-        for _ in range(20):
-            await asyncio.sleep(0.03)
-            yield TOOL_FRAME
+    frame = TOOL_FRAME
 
 
 class _Client:
@@ -123,25 +138,29 @@ class StreamIdleWatchdogTest(unittest.TestCase):
         except PermissionError:
             pass
 
-    def _chat(self):
-        with mock.patch.object(config, 'http_client',
-                               lambda *a, **k: _Client(self.upstream)):
+    def _chat(self, path='/v1/chat/completions'):
+        from server.routers import anthropic, gateway, responses
+
+        route = {'/v1/chat/completions': gateway, '/v1/messages': anthropic,
+                 '/v1/responses': responses}[path]
+        clock = mock.Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: self.upstream.elapsed
+        body = {'model': 'glm-5.2', 'stream': True}
+        if path == '/v1/responses':
+            body['input'] = 'hi'
+        else:
+            body.update(messages=[{'role': 'user', 'content': 'hi'}], max_tokens=128)
+        with mock.patch.object(config, 'http_client', lambda *a, **k: _Client(self.upstream)), \
+                mock.patch.object(route, 'time', clock):
             return self.client.post(
-                '/v1/chat/completions',
-                headers={'Authorization': f'Bearer {self.token}'},
-                json={'model': 'glm-5.2',
-                      'messages': [{'role': 'user', 'content': 'hi'}],
-                      'stream': True},
-            )
+                path, headers={'Authorization': f'Bearer {self.token}', 'x-api-key': self.token},
+                json=body)
 
-    def test_idle_stream_is_aborted_with_explicit_error(self) -> None:
-        started = time.monotonic()
+    def test_idle_stream_stops_on_fourth_heartbeat(self) -> None:
         r = self._chat()
-        elapsed = time.monotonic() - started
-
         self.assertEqual(200, r.status_code, r.text[:300])
-        # 必须比假上游的总时长（600ms）明显短，说明是看门狗中断的。
-        self.assertLess(elapsed, 0.55, '看门狗没有生效：整条假流被读完了')
+        self.assertEqual(self.upstream.sent, 4)
+        self.assertEqual(r.content, CONTENT_FRAME + KEEPALIVE_FRAME * 3)
         body = r.content
         self.assertIn(b'hi', body, '首帧正文应已转发给客户端')
         # 转发热路径必须原样透传：中断时**不能**注入网关自己构造的 SSE 帧。
@@ -166,17 +185,34 @@ class StreamIdleWatchdogTest(unittest.TestCase):
         看门狗必须按「数据帧」而不是「正文」续命，否则这类合法请求会被中断。
         """
         self.upstream = _ToolStream()
-        started = time.monotonic()
         r = self._chat()
-        elapsed = time.monotonic() - started
-
         self.assertEqual(200, r.status_code)
-        self.assertGreaterEqual(elapsed, 0.55,
-                                '工具调用流被误判为空闲并提前中断了')
+        self.assertEqual(r.content, CONTENT_FRAME + TOOL_FRAME * 20)
+        self.assertTrue(self.upstream.closed)
         row = db.query_one(
             'SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
         self.assertFalse((row['error'] or '').strip(),
                          '正常的工具调用流不应被记成错误')
+
+    def test_split_data_prefix_and_comment_text_across_routes(self):
+        for path in ('/v1/chat/completions', '/v1/messages', '/v1/responses'):
+            with self.subTest(path=path, kind='tool'):
+                self.upstream = _ToolStream(split_at=2)
+                reply = self._chat(path)
+                self.assertEqual(reply.status_code, 200)
+                self.assertEqual(self.upstream.sent, 20)
+                if path == '/v1/chat/completions':
+                    self.assertEqual(reply.content, CONTENT_FRAME + TOOL_FRAME * 20)
+                row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
+                self.assertNotIn('idle', row['error'] or '')
+            with self.subTest(path=path, kind='comment'):
+                self.upstream = _IdleUpstream()
+                self.upstream.frame = b': data: heartbeat\n\n'
+                reply = self._chat(path)
+                self.assertEqual(reply.status_code, 200)
+                self.assertEqual(self.upstream.sent, 4)
+                row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
+                self.assertIn('idle', row['error'] or '')
 
 
 if __name__ == '__main__':

@@ -139,7 +139,7 @@ async function loadPoolSnapshot(): Promise<GroupSlice[]> {
   const settled = await Promise.allSettled(
     targets.map(async (g): Promise<GroupSlice> => {
       const gid = g.id ?? null;
-      const localSingle = g.local_group_pool ? g.local_single_account : undefined;
+      const localSingle = g.local_group_pool ? g.local_single_account === true : undefined;
       // 账号与池状态一起取：两者必须来自**同一个分组**，否则会把别的组的账号
       // 标成在线 / 未加载（见 account-status 的模块注释）。
       const [acc, up] = await Promise.allSettled([

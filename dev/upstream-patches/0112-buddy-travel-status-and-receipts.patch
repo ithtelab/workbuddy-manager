@@ -1,0 +1,635 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 7b81266dbec065a5db97209787a86add75a012df..c508f604d1313d81c6454716dcc611d4063a59bf 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -243,7 +243,7 @@ func main() {
+ 	case !cfg.Schedule.TravelEnabled:
+ 		log.Printf("猫猫旅行已禁用（schedule.travel_enabled=false）")
+ 	default:
+-		log.Printf("猫猫旅行已启用：%v 点（独立排程：领养 / 派出 / 领奖）", cfg.Schedule.TravelHours)
++		log.Printf("猫猫旅行已启用：%v 点（独立排程：查询状态 / 派出 / 领奖）", cfg.Schedule.TravelHours)
+ 	}
+ 	switch {
+ 	case !cfg.Schedule.ActivityEnabled:
+diff --git a/internal/scheduler/travel.go b/internal/scheduler/travel.go
+index 5f9a56f4a6e136e8642cf30c9fd669bdc09b6844..fd24f6db008e4055f59c6a8106ecb74912a8e9c2 100644
+--- a/internal/scheduler/travel.go
++++ b/internal/scheduler/travel.go
+@@ -5,7 +5,9 @@ package scheduler
+ import (
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"log"
++	"regexp"
+ 	"time"
+ 
+ 	"workbuddy2api/internal/auth"
+@@ -99,56 +101,98 @@ func (s *Scheduler) runTravel(ctx context.Context) {
+ 	}
+ }
+ 
++// 只把固定诊断、HTTP 状态和有效业务码写入任务日志，不记录原始响应或账号凭据。
++var travelCode = regexp.MustCompile(`^[0-9]{1,8}(-[0-9]{1,4})?$`)
++
++func travelFailure(err error) (reason string, wait time.Duration, detail string) {
++	var ue *upstream.Error
++	if errors.As(err, &ue) {
++		if ue.Status >= 100 && ue.Status <= 599 {
++			detail = fmt.Sprintf(" http=%d", ue.Status)
++		}
++		if travelCode.MatchString(ue.Code) {
++			detail += " code=" + ue.Code
++		}
++		if ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0 {
++			wait = max(5*time.Minute, ue.RetryAfter)
++		}
++		switch {
++		case ue.Status == 401 || ue.Status == 403 || upstream.IsAuthFailure(ue.Kind):
++			reason = "denied"
++		case wait > 0:
++			reason = "paused"
++		default:
++			reason = "upstream"
++		}
++		return
++	}
++	switch {
++	case errors.Is(err, upstream.ErrBuddySetup):
++		reason = "setup"
++	case errors.Is(err, upstream.ErrTravelUnavailable):
++		reason = "unavailable"
++	case errors.Is(err, upstream.ErrTravelNetwork):
++		reason = "network"
++	case errors.Is(err, upstream.ErrTravelSession):
++		reason = "session_changed"
++	case errors.Is(err, upstream.ErrTravelStale):
++		reason = "stale"
++	default:
++		reason = "invalid_reply"
++	}
++	return
++}
++
+ // 不从时间戳推断已到站。每次计划只信本轮状态和配置，最多执行一次原有操作。
+ func (s *Scheduler) travelOne(ctx context.Context, a *auth.Auth) {
+ 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+ 	defer cancel()
+ 	unchanged, scope, day := a.AccessUnchanged(), pool.ScopeOf(a), travelDay(time.Now())
+ 	current := func() bool {
+-		exp := a.RefreshTiming().ExpiresAt
+-		return ctx.Err() == nil && unchanged() && scope.Matches(a) && s.cfg.Pool.TaskCurrent(a) &&
+-			(exp <= 0 || exp > time.Now().Unix()) && day == travelDay(time.Now())
++		return ctx.Err() == nil && unchanged() && scope.Matches(a) && s.taskAccessReady(a) &&
++			day == travelDay(time.Now())
+ 	}
+ 	if !current() {
+ 		return
+ 	}
+-	label := logfmt.Label(a.UID, a.Nickname)
+-	fail := func(err error, write bool) {
+-		var ue *upstream.Error
+-		if errors.As(err, &ue) && (ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0) {
+-			s.travelWait[a.UID] = time.Now().Add(max(5*time.Minute, ue.RetryAfter))
+-			log.Printf("travel %s: skip (travel request paused)", label)
+-			return
+-		}
+-		s.noteAuthFailure(a, err, false, unchanged, scope)
+-		switch {
+-		case write:
+-			log.Printf("travel %s: skip (travel result unconfirmed)", label)
+-		case errors.Is(err, upstream.ErrTravelUnavailable):
+-			log.Printf("travel %s: skip (travel unavailable)", label)
+-		case errors.Is(err, upstream.ErrBuddySetup):
+-			log.Printf("travel %s: skip (buddy setup required)", label)
+-		default:
+-			log.Printf("travel %s: skip (travel status unconfirmed)", label)
++	// 昵称可以包含冒号或换行。面板按 UID 前缀解析任务归属，再从本地目录补昵称。
++	label := logfmt.UID8(a.UID)
++	fail := func(stage string, err error) {
++		reason, wait, detail := travelFailure(err)
++		if wait > 0 {
++			s.travelWait[a.UID] = time.Now().Add(wait)
++			var ue *upstream.Error
++			if errors.As(err, &ue) {
++				switch {
++				case ue.AccessExpired():
++					s.cfg.Pool.NoteAccessExpiry(a, unchanged, ue.RetryAfter)
++				case upstream.ImmediateAuthFailure(ue.Kind, false):
++					// 等待时间不覆盖明确撤销的会话或账号限制。
++					s.noteAuthFailure(a, err, false, unchanged, scope)
++				}
++			}
++		} else {
++			s.noteAuthFailure(a, err, false, unchanged, scope)
+ 		}
++		log.Printf("travel %s: skip (travel stage=%s reason=%s%s)", label, stage, reason, detail)
+ 	}
+ 	session := s.cfg.Upstream.NewTravelSession(a, current)
+ 	buddy, err := session.BuddyInfo(ctx)
+ 	if err != nil {
+-		fail(err, false)
++		fail("info", err)
+ 		return
+ 	}
+ 	if buddy == nil {
+-		fail(upstream.ErrBuddySetup, false)
++		fail("info", upstream.ErrBuddySetup)
+ 		return
+ 	}
+ 	ts, err := session.Status(ctx)
+ 	if err != nil {
+-		fail(err, false)
++		fail("status", err)
+ 		return
+ 	}
+ 	if ts.BuddyID != 0 && ts.BuddyID != buddy.ID {
+-		log.Printf("travel %s: skip (travel status unconfirmed)", label)
++		log.Printf("travel %s: skip (travel stage=status reason=mismatch)", label)
+ 		return
+ 	}
+ 	switch ts.State {
+@@ -161,11 +205,11 @@ func (s *Scheduler) travelOne(ctx context.Context, a *auth.Auth) {
+ 			return
+ 		}
+ 		if err := session.CheckConfig(ctx, travelLocationID); err != nil {
+-			fail(err, false)
++			fail("config", err)
+ 			return
+ 		}
+ 		if err := session.Depart(ctx, travelLocationID); err != nil {
+-			fail(err, true)
++			fail("depart", err)
+ 			return
+ 		}
+ 		log.Printf("travel %s: depart ok location=%d", label, travelLocationID)
+@@ -175,12 +219,12 @@ func (s *Scheduler) travelOne(ctx context.Context, a *auth.Auth) {
+ 			return
+ 		}
+ 		if err := session.CheckConfig(ctx, 0); err != nil {
+-			fail(err, false)
++			fail("config", err)
+ 			return
+ 		}
+ 		reward, err := session.Claim(ctx, ts.RecordID)
+ 		if err != nil {
+-			fail(err, true)
++			fail("claim", err)
+ 			return
+ 		}
+ 		log.Printf("travel %s: claim ok record=%d reward=%d", label, ts.RecordID, reward)
+diff --git a/internal/scheduler/travel_contract_test.go b/internal/scheduler/travel_contract_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4b36c6a25b44b847c307c1889f7c796a27c0d10
+--- /dev/null
++++ b/internal/scheduler/travel_contract_test.go
+@@ -0,0 +1,199 @@
++package scheduler
++
++import (
++	"bytes"
++	"log"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/upstream"
++)
++
++// #618: one field at a time, then a complete idle round trip.
++// Selected profile: jichie/magpie-workbuddy-tasks@6d9ad6c, docs/CONTRACT.md §10.9.
++// Idle + locations: IHUI-INF-AI/IHUI-AI@eaac582, test_workbuddy_tasks.py:927,1024.
++// IDs below belong to local test fixtures, never to an account.
++func TestTravelPublishedShapes(t *testing.T) {
++	const profile = `{"instance_id":7,"name":"test","template_id":3}`
++	const idle = `{"state":"idle","buddy_id":0,"record_id":0,"location":null,"arrive_at":0,"server_now":1793201004,"daily_limit_reached":false,"duration_hours":0,"reward_credit":0}`
++	const sites = `{"locations":[{"id":3,"code":"gym"},{"id":4,"code":"ancient_town"}]}`
++	for _, tt := range []struct {
++		name, buddy, state, config         string
++		status, configCalls, depart, claim int32
++	}{
++		{"profile", profile, `{"state":"idle","daily_limit_reached":false}`, "", 1, 1, 1, 0},
++		{"idle", `{"id":7}`, idle, "", 1, 1, 1, 0},
++		{"locations", `{"id":7}`, `{"state":"idle","daily_limit_reached":false}`, sites, 1, 1, 1, 0},
++		{"round_trip", profile, idle, sites, 1, 1, 1, 0},
++		{"arrived", profile, `{"state":"arrived","record_id":77,"buddy_id":7,"daily_limit_reached":true}`, sites, 1, 1, 0, 1},
++		{"traveling", profile, `{"state":"traveling","record_id":77,"buddy_id":7,"daily_limit_reached":true}`, sites, 1, 0, 0, 0},
++		{"limit", profile, `{"state":"idle","buddy_id":0,"record_id":0,"daily_limit_reached":true}`, sites, 1, 0, 0, 0},
++		{"no_buddy", "null", idle, sites, 0, 0, 0, 0},
++		{"not_agreed", `{"instance_id":7,"agreed":false}`, idle, sites, 0, 0, 0, 0},
++		{"inactive", `{"instance_id":7,"active":false}`, idle, sites, 0, 0, 0, 0},
++		{"ambiguous", `{"instance_id":7,"id":3}`, idle, sites, 0, 0, 0, 0},
++		{"duplicate", `{"instance_id":0,"instance_id":7}`, idle, sites, 0, 0, 0, 0},
++		{"other_buddy", profile, `{"state":"arrived","record_id":77,"buddy_id":8}`, sites, 1, 0, 0, 0},
++		{"inconsistent", profile, `{"state":"idle","buddy_id":0,"record_id":77,"daily_limit_reached":false}`, sites, 1, 0, 0, 0},
++		{"conflicting_flags", profile, idle, `{"locations":[{"id":4,"enabled":false,"enabled":true}]}`, 1, 1, 0, 0},
++		{"closed_destination", profile, idle, `{"locations":[{"id":4,"active":false}]}`, 1, 1, 0, 0},
++		{"no_destination", profile, idle, `{"locations":[{"id":3}]}`, 1, 1, 0, 0},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			stub := &travelStub{buddy: tt.buddy, state: tt.state, config: tt.config}
++			srv := stub.server()
++			defer srv.Close()
++			s, _ := newTravelScheduler(t, srv, "acct0001")
++			s.RunTravelNow()
++			got := [7]int32{stub.infoCalls.Load(), stub.statusCalls.Load(), stub.configCalls.Load(), stub.departCalls.Load(), stub.claimCalls.Load(), stub.firstCalls.Load(), stub.agreeCalls.Load()}
++			want := [7]int32{1, tt.status, tt.configCalls, tt.depart, tt.claim, 0, 0}
++			if got != want {
++				t.Errorf("info/status/config/depart/claim/adopt/agree = %v want %v", got, want)
++			}
++			if tt.depart == 1 && stub.location.Load() != 4 {
++				t.Error("wrong location")
++			}
++			if tt.claim == 1 && stub.record.Load() != 77 {
++				t.Error("wrong record")
++			}
++		})
++	}
++}
++
++func TestTravelFailureDiagnostics(t *testing.T) {
++	// Only numeric service codes and bounded HTTP statuses may reach the panel.
++	for _, tc := range []struct {
++		err            error
++		reason, detail string
++		wait           time.Duration
++	}{
++		{&upstream.Error{Status: 401, Kind: upstream.ErrAuthRejected, Code: "12153", Msg: "private-fixture"}, "denied", " http=401 code=12153", 0},
++		{&upstream.Error{Status: 403, Code: "11140", RetryAfter: time.Hour}, "denied", " http=403 code=11140", time.Hour},
++		{&upstream.Error{Status: 429, Code: "11-128"}, "paused", " http=429 code=11-128", 5 * time.Minute},
++		{&upstream.Error{Status: 503, Code: "private-fixture\nreward=9"}, "upstream", " http=503", 0},
++		{&upstream.Error{Status: 999, Code: "999999999"}, "upstream", "", 0},
++		{upstream.ErrTravelSession, "session_changed", "", 0},
++		{upstream.ErrTravelStale, "stale", "", 0},
++		{upstream.ErrTravelNetwork, "network", "", 0},
++	} {
++		reason, wait, detail := travelFailure(tc.err)
++		if reason != tc.reason || detail != tc.detail || wait != tc.wait {
++			t.Errorf("got %q %v %q", reason, wait, detail)
++		}
++	}
++}
++
++func TestTravelDiagnosticStopsAtFailedStage(t *testing.T) {
++	for _, tc := range []struct {
++		stage, path string
++		attempts    int
++	}{
++		{"info", "/buddy/info", 1}, {"status", "/travel/status", 2}, {"config", "/travel/config", 3},
++		{"depart", "/travel/depart", 4}, {"claim", "/travel/claim", 4},
++	} {
++		t.Run(tc.stage, func(t *testing.T) {
++			var lines bytes.Buffer
++			out := log.Writer()
++			log.SetOutput(&lines)
++			defer log.SetOutput(out)
++			stub := &travelStub{buddy: `{"instance_id":7}`, state: `{"state":"idle","buddy_id":0,"record_id":0,"daily_limit_reached":false}`}
++			if tc.stage == "claim" {
++				stub.state = `{"state":"arrived","buddy_id":7,"record_id":77}`
++			}
++			var calls atomic.Int32
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				if strings.HasSuffix(r.URL.Path, tc.path) {
++					w.WriteHeader(503)
++					_, _ = w.Write([]byte(`{"code":503,"msg":"private-fixture"}`))
++					return
++				}
++				stub.handler().ServeHTTP(w, r)
++			}))
++			defer srv.Close()
++			s, _ := newTravelScheduler(t, srv, "acct0001")
++			s.RunTravelNow()
++			if calls.Load() != int32(tc.attempts) || strings.Contains(lines.String(), "private-fixture") ||
++				!strings.Contains(lines.String(), "skip (travel stage="+tc.stage+" reason=upstream http=503") {
++				t.Fatalf("calls=%d result=%s", calls.Load(), lines.String())
++			}
++			t.Log(strings.TrimSpace(lines.String()))
++		})
++	}
++}
++
++func TestTravelReceiptMatchesRequest(t *testing.T) {
++	for _, tc := range []struct {
++		name, path, receipt string
++		ok                  bool
++	}{
++		{"claim_matches", "claim", `{"record_id":77,"reward_credit":9}`, true},
++		{"claim_mismatch", "claim", `{"record_id":78,"reward_credit":9}`, false},
++		{"claim_null", "claim", `{"record_id":null,"reward_credit":9}`, false},
++		{"claim_conflicting_alias", "claim", `{"record_id":77,"recordId":78,"reward_credit":9}`, false},
++		{"depart_matches", "depart", `{"location_id":4,"state":"traveling"}`, true},
++		{"depart_mismatch", "depart", `{"location_id":3,"state":"traveling"}`, false},
++		{"depart_null_state", "depart", `{"state":null}`, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var lines bytes.Buffer
++			out := log.Writer()
++			log.SetOutput(&lines)
++			defer log.SetOutput(out)
++			stub := &travelStub{buddy: `{"instance_id":7}`, state: `{"state":"idle","buddy_id":0,"record_id":0,"daily_limit_reached":false}`}
++			if tc.path == "claim" {
++				stub.state = `{"state":"arrived","buddy_id":7,"record_id":77}`
++			}
++			var writes atomic.Int32
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if strings.HasSuffix(r.URL.Path, "/travel/"+tc.path) {
++					writes.Add(1)
++					_, _ = w.Write([]byte(`{"code":0,"data":` + tc.receipt + `}`))
++					return
++				}
++				stub.handler().ServeHTTP(w, r)
++			}))
++			defer srv.Close()
++			s, p := newTravelScheduler(t, srv, "acct0001-extra")
++			p.AuthByUID("acct0001-extra").Nickname = "Cat: 12:30"
++			s.RunTravelNow()
++			line := lines.String()
++			ok := strings.Contains(line, tc.path+" ok ")
++			if writes.Load() != 1 || ok != tc.ok || !strings.Contains(line, "travel acct0001: ") || strings.Contains(line, "Cat:") || !tc.ok && (!strings.Contains(line, "stage="+tc.path+" reason=invalid_reply") || strings.Contains(line, "reward=")) {
++				t.Fatalf("writes=%d result=%s", writes.Load(), line)
++			}
++		})
++	}
++}
++func TestTravelExplicitRefusalWithWait(t *testing.T) {
++	for _, tc := range []struct {
++		status   int
++		response string
++		disabled bool
++	}{
++		{403, `{"code":11140,"msg":"账号存在异常行为，已被限制使用"}`, true},
++		{401, `{"error":"invalid_token","error_description":"The access token has been revoked"}`, true},
++		{429, `{"code":429,"msg":"too many requests"}`, false},
++		{503, `{"code":503,"msg":"service unavailable"}`, false},
++	} {
++		var calls atomic.Int32
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			calls.Add(1)
++			w.Header().Set("Retry-After", "3600")
++			w.WriteHeader(tc.status)
++			_, _ = w.Write([]byte(tc.response))
++		}))
++		s, p := newTravelScheduler(t, srv, "acct0001")
++		s.RunTravelNow()
++		s.RunTravelNow()
++		srv.Close()
++		st, ok := p.Status("acct0001")
++		if !ok || st.Disabled != tc.disabled || calls.Load() != 1 || time.Until(s.travelWait["acct0001"]) < 59*time.Minute {
++			t.Errorf("http=%d disabled=%t calls=%d wait=%t", tc.status, st.Disabled, calls.Load(), !s.travelWait["acct0001"].IsZero())
++		}
++	}
++}
+diff --git a/internal/scheduler/travel_test.go b/internal/scheduler/travel_test.go
+index db989486a132b89a44620ee9e74ad60669bca32a..4059aed5d27885985c29f7b3b135cba6f26cf9fb 100644
+--- a/internal/scheduler/travel_test.go
++++ b/internal/scheduler/travel_test.go
+@@ -276,7 +276,7 @@ func TestRunTravelStateMachine(t *testing.T) {
+ 
+ func TestTravelRequiresOpenConfigForEveryAction(t *testing.T) {
+ 	for _, cfg := range []string{
+-		`{"enabled":false,"locations":[{"id":4}]}`, `{"locations":[{"id":4}]}`,
++		`{"enabled":false,"locations":[{"id":4}]}`, `{"enabled":null,"locations":[{"id":4}]}`,
+ 		`{"enabled":true,"locations":[]}`, `{"enabled":true,"locations":null}`,
+ 		`{"enabled":true,"active":false,"locations":[{"id":4}]}`, `{"enabled":true,"locations":[{"id":-1}]}`,
+ 		`{"enabled":true,"locations":[{"id":2}]}`, `{"enabled":true,"locations":[{"id":4,"enabled":false}]}`,
+diff --git a/internal/upstream/travel.go b/internal/upstream/travel.go
+index 818426b713091d96406c2d3f683cf7c27aa79dad..6a76c40d3b54b4eb23ee360be771a816d99d73b9 100644
+--- a/internal/upstream/travel.go
++++ b/internal/upstream/travel.go
+@@ -88,6 +88,9 @@ var (
+ 	ErrTravelUnavailable = errors.New("旅行未开放或目的地不可用")
+ 	ErrBuddySetup        = errors.New("请在官方服务确认协议并完成领养后再开启旅行")
+ 	errTravelReply       = errors.New("无法确认旅行状态")
++	ErrTravelNetwork     = errors.New("旅行请求连接失败或响应中断")
++	ErrTravelSession     = errors.New("旅行账号或登录状态已变化")
++	ErrTravelStale       = errors.New("旅行响应已被缓存")
+ )
+ 
+ // 拒绝相互覆盖的状态键。普通 map 解码会把前一个拒绝信号静默替换掉。
+@@ -122,7 +125,7 @@ func travelFields(raw []byte) map[string]json.RawMessage {
+ // 活动接口的成功回执必须明确。未知、过期或冲突的信号不能授权下一步写操作。
+ func (s *TravelSession) request(ctx context.Context, path string, body map[string]int64) (json.RawMessage, error) {
+ 	if !s.valid() || ctx.Err() != nil {
+-		return nil, errTravelReply
++		return nil, ErrTravelSession
+ 	}
+ 	method := http.MethodGet
+ 	var reader io.Reader
+@@ -142,27 +145,39 @@ func (s *TravelSession) request(ctx context.Context, path string, body map[strin
+ 	c.BillingHeaders(req, a)
+ 	req.Header.Set("Cache-Control", "no-store, no-cache")
+ 	client, err := c.clientFor(a, false)
+-	if err != nil || !s.valid() {
+-		return nil, errTravelReply
++	if err != nil {
++		return nil, ErrTravelNetwork
++	}
++	if !s.valid() {
++		return nil, ErrTravelSession
+ 	}
+ 	httpClient := *client
+ 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+ 	resp, err := httpClient.Do(req)
+ 	if err != nil {
+-		return nil, errTravelReply
++		return nil, ErrTravelNetwork
+ 	}
+ 	defer resp.Body.Close()
+ 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+-	if err != nil || len(raw) > 1<<20 {
++	if err != nil {
++		return nil, ErrTravelNetwork
++	}
++	if len(raw) > 1<<20 {
+ 		return nil, errTravelReply
+ 	}
+ 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+ 		ue.Msg = "旅行请求未成功"
+ 		return nil, ue
+ 	}
+-	if resp.StatusCode != http.StatusOK || (resp.Header.Get("Age") != "" && resp.Header.Get("Age") != "0") {
++	if !s.valid() || ctx.Err() != nil {
++		return nil, ErrTravelSession
++	}
++	if resp.StatusCode != http.StatusOK {
+ 		return nil, errTravelReply
+ 	}
++	if age := resp.Header.Get("Age"); age != "" && age != "0" {
++		return nil, ErrTravelStale
++	}
+ 	env := travelFields(raw)
+ 	switch string(env["code"]) {
+ 	case "0", "200", `"0"`, `"200"`:
+@@ -174,22 +189,43 @@ func (s *TravelSession) request(ctx context.Context, path string, body map[strin
+ 		return nil, errTravelReply
+ 	}
+ 	for _, fields := range []map[string]json.RawMessage{env, data} {
+-		for _, key := range []string{"active", "enabled", "success"} {
+-			if flag, ok := fields[key]; ok && string(flag) != "true" {
+-				return nil, ErrTravelUnavailable
+-			}
++		if !travelEntryOpen(fields) {
++			return nil, ErrTravelUnavailable
+ 		}
+ 		if flag, ok := fields["agreed"]; ok && string(flag) != "true" {
+ 			return nil, ErrBuddySetup
+ 		}
+ 	}
++	// 旧版成功回执可省略提交的 ID；显式回显时必须与本次操作一致。
++	for key, want := range body {
++		for _, alias := range []string{key, strings.ReplaceAll(key, "_", "")} {
++			var got int64
++			if raw, ok := data[alias]; ok && (json.Unmarshal(raw, &got) != nil || got != want) {
++				return nil, errTravelReply
++			}
++		}
++	}
+ 	if path == travelStatusPath {
+ 		if alternate, ok := data["dailylimitreached"]; ok && string(alternate) != string(data["daily_limit_reached"]) {
+ 			return nil, errTravelReply
+ 		}
+-		if id, ok := data["buddy_id"]; ok && (string(id) == "0" || string(id) == "null") {
++		// 空闲时 buddy_id 和 record_id 同为 0；零值不能用于推断是否已有档案。
++		// 另一路字段相互覆盖或 null 不能当成 0 来放行。
++		for _, key := range []string{"buddy_id", "record_id", "server_now", "arrive_at"} {
++			if alt, ok := data[strings.ReplaceAll(key, "_", "")]; ok && !bytes.Equal(alt, data[key]) {
++				return nil, errTravelReply
++			}
++		}
++		if string(data["buddy_id"]) == "null" || string(data["record_id"]) == "null" {
+ 			return nil, errTravelReply
+ 		}
++		if string(data["buddy_id"]) == "0" {
++			var state string
++			if json.Unmarshal(data["state"], &state) != nil || !strings.EqualFold(strings.TrimSpace(state), "idle") ||
++				string(data["record_id"]) != "0" {
++				return nil, errTravelReply
++			}
++		}
+ 	}
+ 	return env["data"], nil
+ }
+@@ -200,20 +236,38 @@ func (s *TravelSession) BuddyInfo(ctx context.Context) (*Buddy, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	var info struct{ Buddy json.RawMessage }
+-	if json.Unmarshal(data, &info) != nil || info.Buddy == nil {
+-		return nil, errTravelReply
+-	}
+-	if string(info.Buddy) == "null" {
++	raw := travelFields(data)["buddy"]
++	if string(raw) == "null" {
+ 		return nil, nil
+ 	}
++	fields := travelFields(raw)
++	if fields == nil {
++		return nil, errTravelReply
++	}
+ 	var b Buddy
+-	if json.Unmarshal(info.Buddy, &b) != nil || b.ID <= 0 {
++	// 当前选中档案用 instance_id，旧响应使用 id。template_id 只标记种类。
++	for _, key := range []string{"instance_id", "id"} {
++		if value, present := fields[key]; present {
++			var id int64
++			if json.Unmarshal(value, &id) != nil || id <= 0 || (b.ID != 0 && b.ID != id) {
++				return nil, errTravelReply
++			}
++			b.ID = id
++		}
++	}
++	if b.ID == 0 {
+ 		return nil, errTravelReply
+ 	}
++	b.Agreed = fields["agreed"]
+ 	if b.Agreed != nil && string(b.Agreed) != "true" {
+ 		return nil, ErrBuddySetup
+ 	}
++	if !travelEntryOpen(fields) {
++		return nil, ErrTravelUnavailable
++	}
++	if len(fields["name"]) > 0 {
++		_ = json.Unmarshal(fields["name"], &b.Name)
++	}
+ 	return &b, nil
+ }
+ 
+@@ -244,7 +298,7 @@ func (s *TravelSession) Status(ctx context.Context) (*TravelState, error) {
+ 	}
+ 	switch st.State {
+ 	case "idle":
+-		if st.DailyLimitReached == nil {
++		if st.DailyLimitReached == nil || st.RecordID != 0 || st.ArriveAt != 0 {
+ 			return nil, errTravelReply
+ 		}
+ 	case "traveling":
+@@ -258,31 +312,38 @@ func (s *TravelSession) Status(ctx context.Context) (*TravelState, error) {
+ 	return &st, nil
+ }
+ 
+-// CheckConfig 只有明确开放且目标仍可用才允许派出。到站只需确认活动开放。
++// 有些活动配置只有 locations 列表。显式否定、null 或类型变化一律不放行。
++func travelEntryOpen(fields map[string]json.RawMessage) bool {
++	for _, key := range []string{"enabled", "active", "success"} {
++		if flag, ok := fields[key]; ok && string(flag) != "true" {
++			return false
++		}
++	}
++	return fields != nil
++}
++
++// CheckConfig 派出前确认服务当前列出指定地点。到站只需确认活动仍开放。
+ func (s *TravelSession) CheckConfig(ctx context.Context, locationID int64) error {
+ 	data, err := s.request(ctx, travelConfigPath, nil)
+ 	if err != nil {
+ 		return err
+ 	}
+-	var cfg struct {
+-		Enabled   bool
+-		Locations []struct {
+-			ID      int64
+-			Enabled json.RawMessage
+-		}
+-	}
+-	if json.Unmarshal(data, &cfg) != nil || !cfg.Enabled || len(cfg.Locations) == 0 {
+-		return ErrTravelUnavailable
++	var locations []json.RawMessage
++	if json.Unmarshal(travelFields(data)["locations"], &locations) != nil {
++		return errTravelReply
+ 	}
++	seen := make(map[int64]bool, len(locations))
+ 	found := false
+-	for _, loc := range cfg.Locations {
+-		if loc.ID <= 0 || (locationID > 0 && loc.ID != locationID) {
+-			continue
++	for _, raw := range locations {
++		loc := travelFields(raw)
++		var id int64
++		if json.Unmarshal(loc["id"], &id) != nil || id <= 0 || seen[id] {
++			return errTravelReply
+ 		}
+-		if locationID > 0 && (found || (loc.Enabled != nil && string(loc.Enabled) != "true")) {
+-			return ErrTravelUnavailable
++		seen[id] = true
++		if (locationID == 0 || locationID == id) && travelEntryOpen(loc) {
++			found = true
+ 		}
+-		found = true
+ 	}
+ 	if !found {
+ 		return ErrTravelUnavailable
+@@ -298,8 +359,8 @@ func (s *TravelSession) Depart(ctx context.Context, locationID int64) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	var result struct{ State string }
+-	if json.Unmarshal(data, &result) != nil || (result.State != "" && !strings.EqualFold(strings.TrimSpace(result.State), "traveling")) {
++	var state string
++	if raw, ok := travelFields(data)["state"]; ok && (json.Unmarshal(raw, &state) != nil || !strings.EqualFold(strings.TrimSpace(state), "traveling")) {
+ 		return errTravelReply
+ 	}
+ 	return nil

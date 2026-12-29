@@ -1221,7 +1221,7 @@ async def messages(request: Request):
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
             # 客户端视角：Anthropic 客户端实际收到的报文（翻译后的形态）。
             # 与 `payload`（上游原文）是两份东西，抓包页要能对着看。
-            client_doc = {'type': 'error', **failure.body} if failure and failure.pool_error else None
+            client_doc = {'type': 'error', **failure.body} if failure and failure.structured_error else None
             if status_code < 400:
                 try:
                     client_doc = to_anthropic_response(
@@ -1239,7 +1239,7 @@ async def messages(request: Request):
                 trace_id=trace_id, client_response=client_doc,
             )
             if failure:
-                if failure.pool_error:
+                if failure.structured_error:
                     return JSONResponse(client_doc, status_code=status_code, headers=failure.headers)
                 response = _err(
                     responses._upstream_error_text(failure.body, fallback=failure.text[:500]),
@@ -1283,13 +1283,13 @@ async def messages(request: Request):
     status_code = resp.status_code
     account_fields = gateway._account_fields(resp, backfill=backfill)
 
-    if status_code >= 400:
+    failure, chunks = await gateway._stream_handshake(resp, client, limit=MAX_SSE_BUFFER)
+    if failure:
         # 握手已经失败，不能再向客户端宣告 HTTP 200。仍保留兼容客户端期待的
         # error → message_stop 事件顺序。真正开流后的错误由下方生成器处理。
-        failure = await gateway._read_http_failure(resp, client, limit=MAX_SSE_BUFFER)
         latency = int((time.time() - started) * 1000)
         error = failure.text[:500]
-        if failure.pool_error:
+        if failure.structured_error:
             account_fields = gateway._account_fields(resp, failure, backfill=backfill)
             content = _error_stream({'type': 'error', **failure.body})
         else:
@@ -1338,7 +1338,7 @@ async def messages(request: Request):
         last_activity_at = time.monotonic()
 
         try:
-            async for piece in streamdecode.translated_chunks(resp):
+            async for piece in streamdecode.translated_chunks(chunks):
                 if await request.is_disconnected():
                     error_text = gateway.CLIENT_DISCONNECTED
                     abort = True
@@ -1353,7 +1353,7 @@ async def messages(request: Request):
                         first_frame_buf = ''
                     elif '\n' in first_frame_buf:
                         first_frame_buf = first_frame_buf.rsplit('\n', 1)[1]
-                if 'data:' in piece:
+                if streamdecode.has_data_activity(pending, piece):
                     last_activity_at = time.monotonic()
                 if idle_limit > 0 and time.monotonic() - last_activity_at > idle_limit:
                     error_text = 'upstream idle for %ds without content' % idle_limit
@@ -1389,7 +1389,7 @@ async def messages(request: Request):
                     # 上游可能**中途**回一个 error 帧（形如 {"error":{...}}，没有
                     # choices）。整帧丢弃会让客户端只收到 message_start 加一个空
                     # 回答——必须显式转成 Anthropic 的 error 事件并中止。
-                    err_obj = gateway._stream_event_error(obj)
+                    err_obj = gateway._stream_event_error(obj, getattr(resp, 'headers', None))
                     if err_obj:
                         stream_error = err_obj
                         msg = err_obj.get('message')
@@ -1398,7 +1398,7 @@ async def messages(request: Request):
                         # 上游 StreamHint 变体的产物）。拼在 message 后面一起发给
                         # 客户端——SSE 的 error 事件只有 message 一个字段位，
                         # 丢掉它等于让「该怎么办」这句建议消失。
-                        mid_hint = gateway._error_hint(obj)
+                        mid_hint = None if err_obj.get('type') == 'rate_limit_error' else gateway._error_hint(obj)
                         if mid_hint:
                             error_text = f'{error_text}（{mid_hint}）'[:500]
                         abort = True
@@ -1430,7 +1430,7 @@ async def messages(request: Request):
                     'type': 'error',
                     'error': {'type': 'rate_limit_error' if stream_error and
                               stream_error['code'] == 'rate_limit_exceeded' else 'api_error',
-                              'message': error_text},
+                              'message': error_text, **gateway._rate_fields(stream_error)},
                 })
                 client_stream.feed(err_event.decode('utf-8', 'ignore'))
                 yield err_event

@@ -34,6 +34,11 @@ def identity(acct: dict) -> str:
     return digest(acct['uid'], acct.get('_stored_realm', acct['realm']), acct.get('enterprise_id', ''))
 
 
+def access_generation(acct: dict) -> str:
+    """只匹配原账号的这次访问凭证。仅更新刷新时间或刷新令牌不能恢复访问权限。"""
+    return digest(identity(acct), acct['access_token'], str(acct.get('expires_at') or 0))
+
+
 def new_owner(acct: dict) -> dict:
     # 每次重新开启均生成新代次，旧请求不能写回新的绑定。
     return dict(owner=identity(acct), file=digest(acct['file']), epoch=uuid.uuid4().hex)
@@ -54,6 +59,13 @@ def _validate(entry: dict) -> None:
         raise ValueError('固定接单记录损坏')
     if 'auth' in entry and entry['auth'] not in upstreamerrors.AUTH_REASONS:
         raise ValueError('固定接单认证原因异常')
+    if 'expired_access' in entry and 'renewal_refused' in entry:
+        raise ValueError('固定接单续期记录冲突')
+    for key in ('expired_access', 'renewal_refused'):
+        allowed = ('token_expired', 'session_dead') if key == 'renewal_refused' else ('token_expired',)
+        if key in entry and (not isinstance(entry[key], str) or not _HEX.fullmatch(entry[key])
+                             or entry.get('auth', 'token_expired') not in allowed):
+            raise ValueError('固定接单过期凭证记录异常')
     if 'auth_until' in entry and ('auth' not in entry or not _valid_time(entry['auth_until'])):
         raise ValueError('固定接单认证等待记录异常')
     if (('until' in entry or 'reason' in entry)
@@ -152,6 +164,10 @@ class Binding:
             entry['auth'] = rt.auth_failure
             if not rt.disabled:
                 entry['auth_until'] = rt.auth_until
+        if rt.renewal_refused and not rt.disabled and rt.auth_failure in ('', 'token_expired', 'session_dead'):
+            entry['renewal_refused'] = rt.renewal_refused
+        elif rt.expired_credential and not rt.disabled and rt.auth_failure in ('', 'token_expired'):
+            entry['expired_access'] = rt.expired_credential
         if rt.cool_until > now and _valid_reason(rt.cool_reason):
             entry.update(until=rt.cool_until, reason=rt.cool_reason)
         blocks = {m: [until, why] for m, (until, why) in rt.model_blocks.items() if until > now}

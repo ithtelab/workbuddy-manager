@@ -321,6 +321,8 @@ export interface UpstreamStatus {
     cn: SingleAccountSlot;
     global: SingleAccountSlot;
   };
+  /** 每版已固定的接单账号数，包含等待恢复的名额。limit 是保留的配置值。 */
+  active_accounts?: {limit: number; cn: number; global: number};
   redis_mode?: string;
   sticky_sessions?: number;
   error?: string;
@@ -804,6 +806,8 @@ export interface CreatedApiToken extends ApiToken {
 export interface RequestLog {
   id: number;
   ts: number;
+  /** 请求发生时日志记录的版本。旧接口未返回时不拿当前页面版本补填。 */
+  realm?: 'cn' | 'global';
   key_id: number | null;
   key_name: string | null;
   ip: string;

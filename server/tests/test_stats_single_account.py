@@ -63,3 +63,23 @@ class SingleAccountCapacityTest(unittest.IsolatedAsyncioTestCase):
         out = await self._read([{}, {'realm': None}, {'realm': 'cn'}, {'realm': 'unknown'}],
                                single_account={'enabled': True})
         self.assertEqual(out['capacity'], 3)
+
+    async def test_fixed_counts_cap_capacity_not_actual_inflight(self) -> None:
+        accounts = ([{'in_flight': 3}] * 4) + [{'realm': 'global', 'in_flight': 2}]
+        for active, single, capacity in (
+            ({'limit': 2, 'cn': 0, 'global': 0}, False, 8),
+            ({'limit': 2, 'cn': 1, 'global': 1}, True, 5),
+            ({'limit': 0, 'cn': 0, 'global': 0}, False, 14),
+            ({'limit': 100, 'cn': 4, 'global': 1}, False, 14),
+            ({'limit': True, 'cn': 0, 'global': 0}, False, 14),
+            ({'limit': 2, 'cn': -1, 'global': 0}, False, 14),
+            ({'limit': 2}, False, 14),
+            (None, False, 14),
+        ):
+            with self.subTest(active=active, single=single):
+                out = await self._read(accounts, pool={'active_account_limit': 1},
+                                       single_account={'enabled': single}, active_accounts=active)
+                self.assertEqual(out['capacity'], capacity)
+                self.assertEqual(out['busy_accounts'], 5)
+                self.assertEqual(out['inflight'], 14)
+                self.assertEqual(out['accounts_total'], 5)

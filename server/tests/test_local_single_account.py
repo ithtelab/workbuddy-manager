@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import tempfile
 import time
@@ -14,7 +15,7 @@ from starlette.requests import Request
 
 from server import config, db, upstreamsvc
 from server.routers import gateway
-from server.services import accountrisk, credits, grouppool, realm, spendguard, tencent, wb2api
+from server.services import accountrisk, credits, grouppin, grouppool, realm, spendguard, tencent, wb2api
 from server.tests.test_issue510_group_key_routing import _sse_chat_bytes
 
 
@@ -76,6 +77,227 @@ class SingleGroupFixture:
 
 
 class SingleGroupTest(SingleGroupFixture, unittest.IsolatedAsyncioTestCase):
+    def expired_copy(self, path: Path) -> None:
+        data = json.loads(self.a.read_text(encoding='utf-8'))
+        data['auth'].update(expiresAt=int(time.time()) - 600, accessToken='test-token-old-copy')
+        path.write_text(json.dumps(data), encoding='utf-8')
+
+    async def test_expired_copy_before_first_request_cannot_replace_fixed_file(self):
+        self.expired_copy(self.directory / 'workbuddy-0.json')
+        self.assertEqual((await self.chat()).status_code, 200)
+        stored = self.raw()
+        self.assertEqual(json.loads(stored)['cn']['file'], grouppin.digest(self.a.name))
+        grouppool.reset_state()
+        self.assertEqual(self.status()['single_account']['cn'], {'state': 'ready', 'uid': 'aaa-long'})
+        self.assertEqual((await self.chat('second', 'new')).status_code, 200)
+        self.assertEqual(self.raw(), stored)
+        self.assertEqual(self.calls, ['aaa-long-uid'] * 2)
+
+    async def test_first_request_does_not_renew_an_expired_copy_before_using_live_file(self):
+        path = self.directory / 'workbuddy-0.json'
+        self.expired_copy(path)
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['auth']['refreshToken'] = 'old-refresh-fixture'
+        data['weight'] = 100
+        path.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(grouppool, '_try_refresh_account_token', return_value=False) as refresh:
+            self.assertEqual((await self.chat()).status_code, 200)
+            refresh.assert_not_awaited()
+        self.assertEqual(json.loads(self.raw())['cn']['file'], grouppin.digest(self.a.name))
+        self.assertEqual(self.calls, ['aaa-long-uid'])
+
+    async def test_unbound_conflicting_copies_do_not_elect_by_filename(self):
+        self.b.unlink()
+        data = json.loads(self.a.read_text(encoding='utf-8'))
+        data['auth']['accessToken'] = 'test-token-other'
+        for expiry in (4102444800, 0):
+            data['auth']['expiresAt'] = expiry
+            self.b.write_text(json.dumps(data), encoding='utf-8')
+            self.assertEqual(self.status()['single_account']['cn'],
+                             {'state': 'unavailable', 'reason': 'unavailable'})
+            self.assertEqual((await self.chat()).json()['error']['reason'], 'unavailable')
+            self.assertEqual(self.raw(), '{}')
+            self.assertFalse(self.calls)
+        data['credit_reserve'] = 50
+        self.b.write_text(json.dumps(data), encoding='utf-8')
+        self.assertEqual((await self.chat()).json()['error']['code'], 'credit_reserve')
+        self.assertFalse(self.calls)
+        self.put('independent')
+        self.assertEqual(self.status()['single_account']['cn'], {'state': 'idle'})
+        self.assertEqual((await self.chat()).status_code, 200)
+        self.assertEqual(self.calls, ['independent'])
+
+    async def test_late_copy_does_not_take_over_chat_search_or_catalogue(self):
+        self.assertEqual((await self.chat()).status_code, 200)
+        self.expired_copy(self.directory / 'workbuddy-0.json')
+        self.assertEqual((await self.chat()).status_code, 200)
+        self.assertEqual((await self.client.post('/v1/tools/search', json={'query': 'test'})).status_code, 200)
+        with mock.patch.object(tencent, 'fetch_models', return_value=(True, [{'id': 'test'}])) as fetch:
+            self.assertEqual((await self.client.get('/v1/models')).status_code, 200)
+            self.assertEqual(fetch.await_args.args[0]['file'], self.a.name)
+        self.assertEqual(self.calls, ['aaa-long-uid'] * 3)
+
+    async def test_fixed_status_counts_only_proven_files_and_credits_once(self):
+        from fastapi.encoders import jsonable_encoder
+        from server.routers import balance
+
+        self.b.unlink()
+        snapshot = {'accounts': [{'uid': 'aaa-long-uid', 'credits': 123}]}
+        self.enterContext(mock.patch.object(credits, 'snapshot_entries', return_value=snapshot))
+        self.enterContext(mock.patch.object(balance.upstreamsvc, 'resolve_for_key', return_value=self.group))
+        for case in ('ambiguous', 'one_live', 'bound', 'broken'):
+            with self.subTest(case=case):
+                if case == 'one_live':
+                    self.expired_copy(self.b)
+                elif case == 'broken':
+                    self.a.write_text('{"account":', encoding='utf-8')
+                else:
+                    self.b.write_bytes(self.a.read_bytes())
+                grouppool.reset_state()
+                status = self.status()
+                valid = case in ('one_live', 'bound')
+                self.assertEqual(status['total'], int(valid))
+                self.assertEqual(status['healthy'], int(valid))
+                self.assertEqual(status['realm_totals']['cn']['healthy'], int(valid))
+                with mock.patch.object(balance, '_pool_cache', {}):
+                    self.assertEqual(await balance._pool_credits({}, 'cn'), 123 if valid else 0)
+
+                encoded = json.dumps(jsonable_encoder(status))
+                for path in (self.a, self.b):
+                    self.assertNotIn(path.name, encoded)
+                    self.assertNotIn(grouppin.digest(path.name), encoded)
+                self.assertNotIn('test-token-', encoded)
+                self.assertNotIn('private-id', encoded)
+                rows = wb2api.merge_pool_status(wb2api.list_auth_accounts(self.directory), status, self.directory)
+                self.assertEqual([row['file'] for row in rows if row['in_pool']], [self.a.name] if valid else [])
+                for row in rows:
+                    if row['in_pool']:
+                        self.assertEqual(row['credits'], 123)
+                    else:
+                        self.assertIsNone(row['credits'])
+                        self.assertEqual(row['invalid_reason_code'], 'ambiguous_identity')
+                if case == 'one_live':
+                    self.assertEqual(self.raw(), '{}')
+                    self.assertEqual((await self.chat()).status_code, 200)
+        self.assertEqual(self.calls, ['aaa-long-uid'])
+
+    async def test_fixed_status_matches_file_and_normalized_enterprise(self):
+        original = json.loads(self.a.read_text(encoding='utf-8'))
+        for enterprise in (123, ' org-1 '):
+            original['account']['enterpriseId'] = enterprise
+            self.a.write_text(json.dumps(original), encoding='utf-8')
+            status = self.status()
+            rows = wb2api.list_auth_accounts(self.directory)
+            account = next(a for a in rows if a['file'] == self.a.name)
+            changed = {**account, 'enterprise_id': 'different'}
+            wb2api.merge_pool_status([account, changed], status, self.directory)
+            self.assertTrue(account['in_pool'])
+            self.assertFalse(changed['in_pool'])
+            self.assertEqual(changed['invalid_reason_code'], 'ambiguous_identity')
+
+    async def test_broken_replaced_or_ambiguous_pin_never_dispatches_a_copy(self):
+        self.assertEqual((await self.chat()).status_code, 200)
+        stored = self.raw()
+        original = self.a.read_bytes()
+        copy = self.directory / 'workbuddy-0.json'
+        copy.write_bytes(original)
+        for condition in ('broken', 'replaced', 'paused', 'ambiguous'):
+            with self.subTest(condition=condition):
+                if condition == 'broken':
+                    self.a.write_text('{"account":', encoding='utf-8')
+                elif condition == 'replaced':
+                    self.a.write_bytes(self.b.read_bytes())
+                elif condition == 'paused':
+                    self.a.write_bytes(original)
+                    paused = self.a.rename(str(self.a) + '.disabled')
+                else:
+                    paused.rename(self.directory / 'workbuddy-clone.json')
+                grouppool.reset_state()
+                self.assertEqual(self.status()['single_account']['cn'],
+                                 {'state': 'unavailable', 'reason': 'unavailable'})
+                self.assertEqual((await self.chat()).json()['error']['reason'], 'unavailable')
+                self.assertEqual(self.raw(), stored)
+                self.assertEqual(self.calls, ['aaa-long-uid'])
+
+    async def test_unique_file_rename_preserves_revocation_and_login_generation(self):
+        self.assertEqual((await self.chat()).status_code, 200)
+        grouppool._classify_failure(self.gkey, 'aaa-long-uid', 'm', 401, 401, '', auth_signal='token_revoked')
+        stored = self.raw()
+        moved = self.a.rename(self.directory / 'workbuddy-moved.json')
+        grouppool.reset_state()
+        self.assertEqual(self.status()['single_account']['cn']['state'], 'reauth')
+        self.assertEqual(self.raw(), stored)
+        self.assertEqual((await self.chat()).json()['error']['reason'], 'reauth')
+        self.assertEqual(json.loads(self.raw())['cn'],
+                         {**json.loads(stored)['cn'], 'file': grouppin.digest(moved.name)})
+        grouppool.reset_state()
+        self.assertTrue(grouppool.local_account_disabled(self.group, 'aaa-long-uid'))
+        self.assertEqual(self.calls, ['aaa-long-uid'])
+        grouppool.clear_local_relogin(self.group, 'aaa-long-uid')
+        self.a = moved
+        self.expired_copy(self.directory / 'workbuddy-aaa-long-uid.json')
+        self.assertEqual((await self.chat()).status_code, 200)
+        self.assertEqual(self.calls, ['aaa-long-uid'] * 2)
+
+    async def test_unbound_status_distinguishes_empty_expired_and_ready_realms(self):
+        for path in (self.a, self.b):
+            path.rename(str(path) + '.disabled')
+        self.put('expired', exp=int(time.time()) - 60)
+        slots = self.status()['single_account']
+        self.assertEqual(slots['cn'], {'state': 'reauth', 'reason': 'reauth'})
+        self.assertEqual(slots['global'], {'state': 'unavailable', 'reason': 'empty'})
+        for zone in ('cn', 'global'):
+            response = await self.chat(zone + ':m')
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()['error']['reason'], slots[zone]['reason'])
+        self.put('eligible')
+        self.assertEqual(self.status()['single_account']['cn'], {'state': 'idle'})
+        self.assertEqual(self.raw(), '{}')
+        self.assertFalse(self.calls)
+
+    async def test_unbound_status_only_reports_proven_pauses_and_waits(self):
+        now = int(time.time())
+        pauses = {'aaa-long-uid': {'until': now + 60, 'needs_review': True},
+                  'bbb-long-uid': {'until': now + 300, 'needs_review': False}}
+        until = datetime.datetime.fromtimestamp(now + 300, datetime.timezone.utc).isoformat()
+        with mock.patch.object(accountrisk, 'local_pauses', return_value=pauses):
+            self.assertEqual(self.status()['single_account']['cn'],
+                             {'state': 'paused', 'reason': 'paused', 'until': until})
+            self.assertEqual((await self.chat()).json()['error']['reason'], 'paused')
+            pauses['bbb-long-uid']['needs_review'] = True
+            self.assertEqual(self.status()['single_account']['cn'], {'state': 'paused', 'reason': 'paused'})
+            pauses.pop('bbb-long-uid')
+            self.assertEqual(self.status()['single_account']['cn'], {'state': 'idle'})
+
+        a = grouppool._runtime_for(self.gkey, 'aaa-long-uid')
+        b = grouppool._runtime_for(self.gkey, 'bbb-long-uid')
+        a.wait_until(now + 300, '14018 credit exhausted')
+        b.wait_until(now + 900, '429 rate limit')
+        self.assertEqual(self.status()['single_account']['cn'],
+                         {'state': 'cooling', 'reason': 'cooling', 'until': until})
+        self.assertEqual((await self.chat()).json()['error']['reason'], 'cooling')
+        b.disabled = True
+        self.assertEqual(self.status()['single_account']['cn'], {'state': 'unavailable', 'reason': 'unavailable'})
+        self.assertEqual(self.raw(), '{}')
+        self.assertFalse(self.calls)
+
+    async def test_conflicting_pause_marker_is_not_a_handoff_in_status(self):
+        self.assertEqual((await self.chat()).status_code, 200)
+        pinned = self.raw()
+        Path(str(self.a) + '.disabled').write_bytes(self.a.read_bytes())
+        for broken in (False, True):
+            if broken:
+                self.a.write_text('{"account":', encoding='utf-8')
+            self.assertEqual(self.status()['single_account']['cn'],
+                             {'state': 'unavailable', 'reason': 'unavailable'})
+            self.assertEqual((await self.chat()).json()['error']['reason'], 'unavailable')
+        self.a.unlink()
+        self.assertEqual(self.status()['single_account']['cn'], {'state': 'idle'})
+        self.b.rename(str(self.b) + '.disabled')
+        self.assertEqual(self.status()['single_account']['cn'], {'state': 'unavailable', 'reason': 'empty'})
+        self.assertEqual(self.raw(), pinned)
+        self.assertEqual(self.calls, ['aaa-long-uid'])
+
     async def test_stable_across_conversations_requests_and_restarts(self):
         self.assertEqual(self.status()['single_account']['cn'], {'state': 'idle'})
         self.assertEqual(self.raw(), '{}')
@@ -253,6 +475,7 @@ class SingleGroupTest(SingleGroupFixture, unittest.IsolatedAsyncioTestCase):
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             self.a.rename(str(self.a) + '.disabled')
+            self.assertEqual(self.status()['single_account']['cn'], {'state': 'busy', 'reason': 'busy'})
             self.assertEqual((await self.chat('another')).json()['error']['reason'], 'busy')
             self.assertEqual(self.calls, ['aaa-long-uid'])
         finally:
@@ -260,6 +483,7 @@ class SingleGroupTest(SingleGroupFixture, unittest.IsolatedAsyncioTestCase):
             first = await task
         self.assertEqual(first.status_code, 429)
         self.behavior = None
+        self.assertEqual(self.status()['single_account']['cn'], {'state': 'idle'})
         self.assertEqual((await self.chat()).status_code, 200)
         self.assertEqual(self.calls[-1], 'bbb-long-uid')
         self.b.rename(str(self.b) + '.disabled')
