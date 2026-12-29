@@ -180,6 +180,17 @@ class StreamErrorLoggingTest(unittest.TestCase):
                     self.assertEqual(self._midstream(path, error), (status, code))
                     self.assertEqual(db.query_one('SELECT COUNT(*) FROM request_logs')[0], before + 1)
 
+    def test_model_busy_midstream_is_logged_with_the_real_wait(self):
+        for path in ('/v1/chat/completions', '/v1/messages', '/v1/responses'):
+            with self.subTest(path=path):
+                self.assertEqual(self._midstream(path, {'code': '14003', 'reason': 'model_busy',
+                                                        'message': 'private-body', 'retry_after': 29}),
+                                 (429, 'rate_limit_exceeded'))
+                last = json.loads(self._last_error())
+                self.assertEqual(last['error']['reason'], 'model_busy')
+                self.assertEqual(last['error']['retry_after'], 29)
+                self.assertNotIn('private-', self._last_error())
+
     def test_stream_small_error_body_is_recorded(self) -> None:
         """核心判据：小错误体（<4000 字节）也必须落进日志。"""
         r = self._chat(stream=True)

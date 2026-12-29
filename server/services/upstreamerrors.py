@@ -76,7 +76,47 @@ def _token_signal(text: str, explicit: bool = False) -> str:
     return 'token_revoked' if revoked else 'token_expired'
 
 
-def _bearer_signal(headers) -> str:
+_ACCESS_EXPIRED = re.compile(
+    r'^(?:(?:the |this )?(?:(?:access|bearer)[ _-]?)?token (?:has been |was |has |is )?expired'
+    r'|expired (?:access|bearer)[ _-]?token|(?:访问|存取)?(?:令牌|权杖|權杖|token)\s*(?:已[经經]?)?[过過]期)'
+    r'(?:$|[.,;:!。，；：！])')
+_NOT_ACCESS = re.compile(
+    r'\b(?:refresh|device|id|session)[ _-]?token\b|\brt\b|刷新(?:令牌|凭证|憑證|token)|更新權杖|续期凭证'
+    r'|设备令牌|会话令牌|revok|撤[销銷]|吊[销銷]|未[过過]期|\b(?:not|never) expired\b|expired (?:or|and)\b|[?？]'
+    r'|request illegal|account (?:is )?banned|invalid[ _-]?grant|too many requests|rate[ _-]?limit'
+    r'|异常行为|異常行為|请求过于频繁|限流')
+
+
+def _access_envelope_allows(text: str) -> bool:
+    """仅在明确报告过期时再核对原始信封，避免重复键盖掉拒绝或禁止重试的指示。"""
+    if not text.startswith(('{', '[', '"')):
+        return True
+
+    def unique_fields(pairs):
+        if len({k.casefold() for k, _ in pairs}) != len(pairs):
+            raise ValueError
+        return dict(pairs)
+
+    try:
+        obj = json.loads(text, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(obj, dict) or obj.get('choices') or obj.get('success') is True:
+        return False
+    error = obj.get('error')
+    for node in (obj, error, obj.get('data'), obj.get('extError'),
+                 error.get('data') if isinstance(error, dict) else None):
+        if not isinstance(node, dict):
+            continue
+        if any(k in node and type(node[k]) not in (int, str) for k in ('code', 'errCode', 'error_code')):
+            return False
+        policy = node.get('retry_policy', {})
+        if not isinstance(policy, dict) or policy.get('retry', True) is not True:
+            return False
+    return True
+
+
+def _bearer_signal(headers, *, access_only: bool = False) -> str:
     """各 challenge 互相隔离。只取 Bearer invalid_token 的描述，不存储原头。"""
     if not isinstance(headers, Mapping):
         return ''
@@ -98,11 +138,24 @@ def _bearer_signal(headers) -> str:
             val = val.strip()
             if val.startswith('"') != val.endswith('"'):
                 continue
+            if access_only and key.strip().casefold() in current:
+                current['_ambiguous'] = True
             current[key.strip().casefold()] = val.strip('"').casefold()
-    signals = {_token_signal(fields.get('error_description', ''), explicit=True)
-               for fields in challenges if fields.get('error') == 'invalid_token'}
+    signals = set()
+    for fields in challenges:
+        if fields.get('error') != 'invalid_token':
+            continue
+        desc = fields.get('error_description', '').strip()
+        signal = _token_signal(desc, explicit=True)
+        if access_only and signal == 'token_expired' and (
+                fields.get('_ambiguous') or _NOT_ACCESS.search(desc)
+                or not (_ACCESS_EXPIRED.match(desc) or desc == 'expired')):
+            signal = ''
+        signals.add(signal)
     if 'token_revoked' in signals:
         return 'token_revoked'
+    if access_only and len(signals) > 1:
+        return 'auth_rejected'
     if 'token_expired' in signals:
         return 'token_expired'
     return 'auth_rejected' if signals else ''
@@ -134,7 +187,7 @@ def _auth_fields(obj: dict, codes: set[str], messages: list[str]) -> None:
                 messages.append(item[:2048].casefold())
 
 
-def auth_signal(status: int, text: str | bytes, headers=None) -> str:
+def auth_signal(status: int, text: str | bytes, headers=None, *, access_only: bool = False) -> str:
     """区分凭据拒绝与认证网关故障。后者只终止本次请求，不写入账号状态。"""
     if status not in (200, 400, 401, 403):
         return ''
@@ -143,7 +196,10 @@ def auth_signal(status: int, text: str | bytes, headers=None) -> str:
     text = (text or '').lstrip('\ufeff \t\r\n')
     # 代理错误页和登录跳转页可回显任意业务码、异常文案，只有明确的凭据挑战头可信。
     if status in (401, 403) and text.startswith('<') and _html_document(text):
-        return _bearer_signal(headers) or 'auth_gateway_unavailable'
+        signal = _bearer_signal(headers, access_only=access_only)
+        if access_only and signal == 'token_expired':
+            return 'auth_gateway_unavailable'
+        return signal or 'auth_gateway_unavailable'
     try:
         obj = json.loads(text)
     except (TypeError, ValueError, RecursionError):
@@ -182,14 +238,26 @@ def auth_signal(status: int, text: str | bytes, headers=None) -> str:
             or '账号因安全策略限制' in message or '帳號因安全策略限制' in message):
         return 'account_restricted'
     if status == 401:
-        codes.add(_bearer_signal(headers))
+        codes.add(_bearer_signal(headers, access_only=access_only))
+    explicit_expiry = bool(codes & {'token_expired', 'expired_token'})
     codes.add(_token_signal(message, explicit='invalid_token' in codes))
+    if access_only and any(_ACCESS_EXPIRED.match(m.strip()) for m in messages):
+        explicit_expiry = True
+        codes.add('token_expired')
     if 'token_revoked' in codes:
         return 'token_revoked'
     if (codes & {'session_dead', '12153', 'invalid_grant'} or 'offline user session not found' in message
             or re.match(r'^\s*(?:code\s*[:=]\s*)?12153(?:\s|[:：]|$)', message)):
         return 'session_dead'
     if codes & {'token_expired', 'expired_token'}:
+        # 转发处的过期信号会让下一个独立请求使用本账号的刷新凭证。
+        # 刷新授权自身失效、拒绝重试、冲突的业务码或含糊描述均不能授权此操作。
+        if access_only:
+            clear = explicit_expiry or ('invalid_token' in codes and any(m.strip() == 'expired' for m in messages))
+            allowed = {'', '0', '200', '400', '401', 'invalid_token', 'token_expired', 'expired_token'}
+            if (status == 403 or not clear or codes - allowed or _NOT_ACCESS.search(message)
+                    or not _access_envelope_allows(text)):
+                return 'auth_rejected'
         return 'token_expired'
     if status == 401 or codes & {'401', 'auth_rejected', 'unauthorized', 'invalid_token'}:
         return 'auth_rejected'
@@ -197,6 +265,82 @@ def auth_signal(status: int, text: str | bytes, headers=None) -> str:
 
 
 _DAY = 86400
+_MODEL_BUSY = re.compile(
+    r'^(?:model busy|this model is currently saturated|模型繁忙)(?:$|[.,;:!。，；：！])', re.I)
+
+
+def _rate_node(data: object) -> dict | None:
+    """只展开一层旧网关的 error.message。不扫描请求回显、模型回答或任意字符串。"""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(data, dict) or data.get('choices'):
+        return None
+    source = data['error'] if isinstance(data.get('error'), dict) else data
+
+    def codes(node: dict) -> set[str]:
+        return {str(node[k]).strip() for k in ('code', 'errCode', 'error_code') if k in node}
+
+    if source is not data and codes(data) - {'', '0', '200', '400', '429', '14003'}:
+        return None
+    for more in (data.get('data'), data.get('extError'), source.get('data')):
+        if isinstance(more, dict) and codes(more) - {'', '0', '200', '14003'}:
+            return None
+    if any(node.get('reason') not in (None, '', 'model_busy') for node in (data, source)):
+        return None
+    keys = codes(source)
+    if keys == {'rate_limit_exceeded'} and source.get('reason') == 'model_busy':
+        return source
+    message = source.get('message')
+    if (source is not data and keys <= {'429', 'rate_limit_exceeded', ''}
+            and isinstance(message, str) and message.lstrip().startswith('{')):
+        try:
+            nested = json.loads(message)
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(nested, dict) or nested.get('choices')
+                or nested.get('reason') not in (None, '', 'model_busy')):
+            return None
+        source = nested
+        keys = codes(source)
+    return source if keys == {'14003'} else None
+
+
+def provider_rate(data: object) -> str:
+    """14003 也用于普通频控。仅同一错误节点明确说明模型繁忙时才按模型退避。"""
+    source = _rate_node(data)
+    if source is None:
+        return ''
+    busy = source.get('reason') == 'model_busy'  # 新网关的固定原因，含流中错误
+    for field in ('msg', 'message', 'displayMsg', 'displayTips'):
+        value = source.get(field)
+        for detail in (value.values() if isinstance(value, dict) else (value,)):
+            if not isinstance(detail, str):
+                continue
+            lower = detail[:2048].casefold()
+            if any(marker in lower for marker in (
+                    'request illegal', 'account banned', '账号访问受限', '帳號訪問受限',
+                    'insufficient credit', '积分耗尽', '积分不足')):
+                return ''
+            if _MODEL_BUSY.match(detail.strip()):
+                busy = True
+    return 'model_busy' if busy else 'rate_limit'
+
+
+def provider_rate_error(reason: str, wait: int | None) -> dict:
+    """只向调用方返回固定原因和已验证的秒数，不回显原始诊断、账号或请求标识。"""
+    message = '模型繁忙' if reason == 'model_busy' else '上游请求过于频繁'
+    message += f'，请 {wait} 秒后再试。' if wait else '，请稍后再试。'
+    error: dict = {'type': 'rate_limit_error', 'code': 'rate_limit_exceeded', 'message': '14003: ' + message}
+    if reason == 'model_busy':
+        error['reason'] = reason
+    if wait:
+        error['retry_after'] = wait
+    return error
+
+
 _RESET_CLOCK = re.compile(
     r'(?:将在|reset(?:s)?\s+at)\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})'
     r'(?:\s*(UTC|GMT|Z)(?:\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?)?', re.I)
@@ -258,6 +402,13 @@ def retry_seconds(headers, text: str = '', *, now: float | None = None) -> int |
     except (ValueError, RecursionError):
         data = None
     if isinstance(data, dict):
+        if (source := _rate_node(data)) is not None:
+            # #617 旧网关把整个业务错误序列化到 error.message。只取其等待字段，
+            # 不从元数据或任意文本里的时钟猜测模型恢复时间。
+            nodes = (data, data.get('error'), source)
+            waits = (_positive(obj.get('retry_after')) for node in nodes if isinstance(node, dict)
+                     for obj in (node, node.get('retry_policy')) if isinstance(obj, dict))
+            return max((wait for wait in waits if 0 < wait <= _DAY), default=None)
         sources = [data, data.get('retry_policy'), data.get('data'), data.get('error')]
         for obj in sources:
             if isinstance(obj, dict):

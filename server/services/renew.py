@@ -201,6 +201,16 @@ def _unsaved_rotation(key: bytes, *, changed: bool = False) -> _RefreshResult:
     }
 
 
+def _echoed_expired_access(auth: dict, fields: dict) -> bool:
+    """旧 AT 已过期时，只有另一枚 AT 或明确的新有效期才能恢复访问。"""
+    if fields.get('access_token') != auth.get('access_token'):
+        return False
+    now = time.time()
+    prior = wb2api.account_expiry(auth.get('expires_at'))
+    expiry = wb2api.account_expiry(fields.get('expires_at'))
+    return (auth.get('_access_expired') is True or 0 < prior <= now) and (expiry <= now or expiry == prior)
+
+
 async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -> _RefreshResult:
     # 只对同一个账号的续期互斥。上游会在持有同一把锁时换取并落盘一次性令牌。
     try:
@@ -234,7 +244,8 @@ async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -
                     or expiry > wb2api.account_expiry(auth.get('expires_at'))))
                 if (str(current['uid']).strip() and tencent._valid_refresh_token(current['access_token'])
                         and (not current['refresh_token'] or tencent._valid_refresh_token(current['refresh_token']))
-                        and (current['access_token'] != auth.get('access_token') or extended) and expiry > now):
+                        and (current['access_token'] != auth.get('access_token') or extended) and expiry > now
+                        and not _echoed_expired_access(auth, current)):
                     fields = {k: current[k] for k in ('access_token', 'refresh_token', 'domain', 'expires_at',
                                                        'refresh_succeeded_at')}
                     note_saved_expiry(fields)
@@ -312,9 +323,7 @@ async def _refresh_attempt(filename: str, base_dir: Path | None, auth: dict, key
         ok, message, fields = await tencent.refresh_token(auth)
     except Exception as exc:  # 单个请求异常不能中断整批
         ok, message, fields = False, f'刷新失败（{type(exc).__name__}），请稍后再试', {'refresh_transient': True}
-    if (ok and fields.get('access_token') == auth.get('access_token')
-            and 0 < auth['expires_at'] <= time.time()
-            and wb2api.account_expiry(fields.get('expires_at')) <= time.time()):
+    if ok and _echoed_expired_access(auth, fields):
         # HTTP 200 可能只回显过期 AT。保留已轮换的 RT，不能清除会话失败计数、
         # 覆盖过期时间，或把原样返回的过期 AT 当作已恢复的可用凭证。
         rotated = fields.get('refresh_token')
@@ -431,7 +440,11 @@ async def refresh_and_save(filename: str, base_dir: Path | None, auth: dict) -> 
                 _inflight.pop(key)
 
         task.add_done_callback(discard)
-    return await asyncio.shield(task)
+    result = await asyncio.shield(task)
+    # 共享的定时续期可能早于访问令牌过期通知开始。按调用者的过期状态再核对一次。
+    if result[0] and _echoed_expired_access(auth, result[2]):
+        return False, '共享续期未返回有效的访问令牌，请重新读取后再试', {'refresh_skipped': True}
+    return result
 
 
 def _renew_groups() -> dict[Path, dict]:

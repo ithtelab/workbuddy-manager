@@ -676,7 +676,7 @@ export default function AccountsPage() {
     const addr = String(cur.base_url || '').trim();
     return addr !== '' && addr === String(def.base_url || '').trim();
   }, [groupId, groups, values.pool?.local_group_pool]);
-  const localSingle = sharedInstance ? groups.find((g) => g.id === groupId)?.local_single_account : undefined;
+  const localSingle = sharedInstance ? groups.find((g) => g.id === groupId)?.local_single_account === true : undefined;
 
   /**
    * 按当前版本过滤。

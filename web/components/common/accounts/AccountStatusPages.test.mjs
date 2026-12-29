@@ -68,7 +68,8 @@ async function mount(t, page, services) {
   });
 
   let heartbeat;
-  const tr = (key, params) => key === 'officialUsage.partial' ? key + ' ' + params.count : key;
+  const tr = (key, params) => key === 'officialUsage.partial' ? key + ' ' + params.count :
+    key === 'activeLimit.assigned' ? `assigned ${params.used}/${params.limit}` : key;
   const none = () => null;
   const box = ({children}) => children;
   const blank = new Proxy({}, {get: () => none});
@@ -1122,6 +1123,43 @@ test('changing groups shows the local runtime, rejects a late balance and detect
   await heartbeat();
   assert.match(document.body.textContent, /singleAccount.waiting/);
   assert.doesNotMatch(document.body.textContent, /local123/);
+});
+
+test('assignment counts are realm-scoped, shared groups never inherit the upstream fixed limit', async t => {
+  const groups = [
+    {id: null, is_default: true, name: 'Default', auth_dir: '/main'},
+    {id: 3, name: 'Local', auth_dir: '/local', enabled: true, local_group_pool: true},
+  ];
+  const reads = [];
+  await mount(t, 'accounts', {
+    groups, list: async id => ({accounts: [account], local_group_pool: id === 3}),
+    credits: async () => credit(99),
+    status: async id => {
+      reads.push(id);
+      return {...status, single_account: {enabled: false}, active_accounts: {limit: 2, cn: 1, global: 2}};
+    },
+  });
+  assert.match(document.body.textContent, /realm.cnassigned 1\/2/);
+  assert.doesNotMatch(document.body.textContent, /assigned 2\/2/);
+  await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent === 'Local').click());
+  assert.doesNotMatch(document.body.textContent, /assigned \d/);
+  assert.deepEqual(reads, [null, 3]);
+});
+
+test('dashboard displays only counts from compatible upstream groups using existing requests', async t => {
+  const reads = [];
+  await mount(t, 'dashboard', {
+    groups: [1, 2, 3].map(id => ({id, name: 'group-' + id, auth_dir: 'group-' + id, local_group_pool: id === 3})),
+    list: async () => ({accounts: [account]}), credits: async () => credit(25),
+    status: async id => {
+      reads.push(id);
+      return {...status, single_account: {enabled: false},
+        active_accounts: id === 2 ? undefined : {limit: 4, cn: id, global: 4}};
+    },
+  });
+  assert.deepEqual(reads, [1, 2, 3]);
+  assert.match(document.body.textContent, /realm.cnassigned 1\/4/);
+  assert.doesNotMatch(document.body.textContent, /assigned [234]\/4/);
 });
 
 test('empty check-in results and a credentials change drop old balances, even with a pending refresh', async t => {

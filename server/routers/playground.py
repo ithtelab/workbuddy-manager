@@ -15,11 +15,11 @@ import logging
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import config, security, upstreamsvc
-from ..services import upstreamtimeout
+from ..services import streamdecode, upstreamtimeout
 from ..iputil import client_ip
 from . import gateway
 
@@ -154,7 +154,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
             parsed = json.loads(raw)
             if not isinstance(parsed, dict):
                 raise ValueError('invalid response')
-            event = gateway._stream_event_error(parsed)
+            event = gateway._stream_event_error(parsed, resp.headers)
             if not event and (not isinstance(parsed.get('choices'), list) or parsed.get('error')):
                 # 未知的错误封套可能包含请求头或调试字段，不能作为成功对话透传。
                 raise ValueError('invalid chat completion')
@@ -169,6 +169,9 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         if event:
             status, detail = gateway._stream_log_result(resp.status_code, None, event)
             record(status, detail)
+            if event.get('type') == 'rate_limit_error':
+                return JSONResponse({'error': event}, status_code=status,
+                                    headers=gateway._retry_after_header(event.get('retry_after')))
             return gateway._oai_error(event['message'][:320], status, 'api_error', event['code'])
         usage = parsed.get('usage') if isinstance(parsed.get('usage'), dict) else {}
         record(resp.status_code, None, usage=usage, **gateway._account_fields(resp))
@@ -184,7 +187,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         """
         usage: dict = {}
         pending = bytearray()
-        decoder = gateway._sse_decoder()
+        decoder = streamdecode.decoder()
         errors: list[dict] = []
         error_text: str | None = None
         first_token_ms: int | None = None
@@ -205,7 +208,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
                 if end < 0:
                     return
                 pending.extend(b'\n')
-                _, saw_content = gateway._scan_sse(decoder.decode(pending), usage, errors)
+                _, saw_content = gateway._scan_sse(decoder.decode(pending), usage, errors, resp.headers)
                 pending.clear()
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)

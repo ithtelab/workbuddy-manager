@@ -36,6 +36,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic as _model_clock
 from typing import AsyncIterator
 
 import anyio
@@ -73,7 +74,8 @@ _MODEL_RATE_REASON = grouppin.MODEL_RATE
 # 第一个错误事件中，也不能把合成的 502 当成账号故障去冷却整组（#440）。
 _REQUEST_REJECTIONS = frozenset({'11-128', '11128', '11158'})
 _CHAT_BAD_REQUEST_CODES = frozenset({'11101', '11133', '11148'}) | _REQUEST_REJECTIONS
-_WAIT_STATUS = {'402': 402, '14018': 402, '403': 403, '429': 429, '6004': 429, '6020': 429, '503': 503}
+_WAIT_STATUS = {'402': 402, '14018': 402, '403': 403, '429': 429, '6004': 429, '6020': 429,
+                '14003': 429, 'rate_limit_exceeded': 429, '503': 503}
 
 AGENTTOOL_BASE_CN = 'https://www.workbuddy.cn'
 AGENTTOOL_BASE_GLOBAL = 'https://www.workbuddy.ai'
@@ -93,6 +95,7 @@ class _AccountRuntime:
     auth_until: float = 0.0
     auth_failure: str = ''
     expired_credential: str = field(default='', repr=False)
+    renewal_refused: str = field(default='', repr=False)
     login_generation: object = field(default_factory=object, repr=False)
     # bare_model -> (until_ts, reason)
     model_blocks: dict[str, tuple[float, str]] = field(default_factory=dict)
@@ -132,6 +135,10 @@ class _AccountRuntime:
         self.auth_until = 0
         self.auth_failure = ''
         self.expired_credential = ''
+        self.renewal_refused = ''
+
+    def renewal_blocked(self, acct: dict) -> bool:
+        return bool(self.renewal_refused and self.renewal_refused == grouppin.access_generation(acct))
 
 
 _lock = threading.RLock()
@@ -139,6 +146,8 @@ _lock = threading.RLock()
 _runtime_by_group: dict[str, dict[str, _AccountRuntime]] = {}
 # group_key -> {(realm, sticky_key): (uid, last_active_ts)}
 _sticky_by_group: dict[str, dict[tuple[str, str], tuple[str, float]]] = {}
+# 14003 明确给出的模型繁忙等待属于分组和版本，不是任何账号的失败记录。
+_model_busy_until: dict[tuple[str, str, str], float] = {}
 
 
 def reset_state() -> None:
@@ -146,6 +155,7 @@ def reset_state() -> None:
     with _lock:
         _runtime_by_group.clear()
         _sticky_by_group.clear()
+        _model_busy_until.clear()
 
 
 def _group_key(upstream: dict) -> str:
@@ -181,6 +191,10 @@ def _attach_pin(gkey: str, acct: dict, snap: grouppin.Snapshot, record: dict) ->
         if (rt.pin and rt.pin.key == snap.key and rt.pin.record['owner'] == record['owner']
                 and rt.pin.record['epoch'] != record['epoch']):
             rt.relogin()
+        if 'expired_access' in record or (rt.pin and 'expired_access' in rt.pin.record):
+            rt.expired_credential = record.get('expired_access', '')
+        if 'renewal_refused' in record or (rt.pin and 'renewal_refused' in rt.pin.record):
+            rt.renewal_refused = record.get('renewal_refused', '')
         rt.pin = grouppin.Binding(snap.key, realm, record)
         now = time.time()
         auth = record.get('auth', '')
@@ -223,24 +237,74 @@ def _restore_holds(snap: grouppin.Snapshot, gkey: str, accounts: list[dict]) -> 
             rt.pin = None
 
 
-def _pin_file_present(group: dict, record: dict) -> bool:
-    return any(grouppin.digest(path.name) == record['file'] for path in Path(group['auth_dir']).iterdir())
+def _pin_owner(group: dict, accounts: list[dict], realm: str, record: dict) -> tuple[dict | None, bool]:
+    """返回已绑定的活动文件和冲突标记。同一身份的备份不能抢占原文件。"""
+    alternatives = []
+    for acct in accounts:
+        if (acct['realm'] != realm or acct['file'].endswith('.disabled')
+                or grouppin.identity(acct) != record['owner']):
+            continue
+        if grouppin.digest(acct['file']) == record['file']:
+            return acct, False
+        alternatives.append(acct)
+
+    # 解析失败、身份更换、版本更换或停用标记冲突时，原文件仍在。
+    # 它可能已被账号加载器过滤，必须直接核对目录，不能误判为主动删除。
+    for path in Path(group['auth_dir']).iterdir():
+        if grouppin.digest(path.name) == record['file']:
+            return None, True
+        if (alternatives and path.name.endswith('.disabled')
+                and grouppin.digest(path.name.removesuffix('.disabled')) == record['file']):
+            return None, True
+    # 改名只接受唯一的同身份文件。没有匹配项才允许管理员停用或删除后的交接。
+    if len(alternatives) == 1:
+        return alternatives[0], False
+    return None, bool(alternatives)
 
 
-def _restore_pins(group: dict, accounts: list[dict], *, receipt: bool = False) -> dict[str, dict | None]:
+def _initial_pin_files(accounts: list[dict], now: float) -> tuple[list[dict], set[str]]:
+    """未绑定时不按文件顺序、权重或能否尝试续期猜测同一身份的有效会话。"""
+    by_uid: dict[str, list[dict]] = {}
+    for acct in accounts:
+        by_uid.setdefault(acct['uid'], []).append(acct)
+    if len(by_uid) == len(accounts):
+        return accounts, set()
+    selected = []
+    conflicts = set()
+    for uid, copies in by_uid.items():
+        # 加载时已排除跨版本/企业的同 UID，再保留积分冲突的专用诊断。
+        if len(copies) == 1 or copies[0].get('credit_reserve_conflict'):
+            selected.append(copies[0])
+            continue
+        live = [a for a in copies if not 0 < a['expires_at'] <= now]
+        if len(live) == 1 and live[0]['expires_at'] > now and tencent._valid_refresh_token(live[0]['access_token']):
+            selected.append(live[0])
+        else:
+            conflicts.add(uid)
+    return selected, conflicts
+
+
+def _restore_pins(group: dict, accounts: list[dict], *, receipt: bool = False,
+                  ambiguous: set[str] | None = None) -> dict[str, dict | None]:
     """只恢复已有绑定。状态、重登与探测都不应替首个请求决定接单账号。"""
     pins: dict[str, dict | None] = {}
     if group.get('local_single_account') is True:
         snap = grouppin.read(grouppin.scope(group), receipt=receipt)
         _restore_holds(snap, _group_key(group), accounts)
         for realm, record in snap.records.items():
-            acct = next((a for a in accounts if a['realm'] == realm
-                         and grouppin.identity(a) == record['owner']), None)
-            if acct:
-                _attach_pin(_group_key(group), acct, snap, record)
-            elif not _pin_file_present(group, record):
-                continue  # 已删除的账号不再接单，由下一次请求选择新账号。
-            pins[realm] = acct
+            owner, conflict = _pin_owner(group, accounts, realm, record)
+            # 停用文件仍需恢复原身份的认证状态，供后台显示和重登，不能参与选号。
+            tracked = owner or next((a for a in accounts if a['realm'] == realm
+                                     and grouppin.identity(a) == record['owner']), None)
+            if tracked:
+                _attach_pin(_group_key(group), tracked, snap, record)
+            if conflict and ambiguous is not None:
+                # 原文件损坏、换人或被停用后，剩下的副本不能被统计成健康账号。
+                if tracked:
+                    ambiguous.add(tracked['uid'])
+                ambiguous.update(a['uid'] for a in accounts if grouppin.digest(a['file']) == record['file'])
+            if owner or conflict:
+                pins[realm] = owner
     return pins
 
 
@@ -870,6 +934,12 @@ def _classify_failure(
     if 300 <= status_code < 400:
         return 'auth_gateway_unavailable'
     signal = auth_signal or tencent._dispatch_auth_signal(status_code, raw_text, headers, code)
+    if not signal and (200 <= status_code < 300 or status_code in (400, 429)):
+        rate = upstreamerrors.provider_rate(raw_text)
+        if rate == 'model_busy' and bare_model:
+            return 'model_busy'
+        if rate:
+            code_str = '429'
     if not signal and status_code not in (401, 402, 403, 429, 503):
         status_code = _WAIT_STATUS.get(code_str, status_code)
     if signal in ('auth_realm_unavailable', 'account_changed'):
@@ -894,11 +964,22 @@ def _classify_failure(
             rt.last_err = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
             # 并发请求的晚到结果不能降低保护等级，尤其不能让重登清掉策略限制。
             if not rt.disabled or signal == 'account_restricted':
+                if (signal == 'token_expired' and rt.auth_until > now
+                        and rt.auth_failure not in ('', 'token_expired')):
+                    return rt.auth_failure
                 rt.auth_failure = signal
-                # 只记住已确认过期的这份凭证。下一次独立请求可在原账号上预续期，
-                # 期间通过后台续期或重新登录取得的新凭证不受影响。
-                if signal == 'token_expired' and attempt and status_code and attempt.account.get('refresh_token'):
-                    rt.expired_credential = grouppin.digest(attempt.account.get('access_token', ''))
+                rt.expired_credential = ''
+                if signal == 'session_dead' and not status_code and attempt and attempt.account.get('_access_expired'):
+                    rt.renewal_refused = grouppin.access_generation(attempt.account)
+                if signal == 'token_expired' and attempt and attempt.account.get('refresh_token'):
+                    # 刷新接口本身拒绝（status_code=0），或刚换发的 AT 仍立即报过期。
+                    # 不反复强刷，不重放，待同号真正换证或管理员重新登录。
+                    generation = grouppin.access_generation(attempt.account)
+                    if not status_code or attempt.account.get('_access_expired') or rt.renewal_refused == generation:
+                        rt.renewal_refused = generation
+                    else:
+                        rt.expired_credential = generation
+                        rt.renewal_refused = ''
                 if signal in ('account_restricted', 'token_revoked'):
                     rt.disabled = True
                     rt.auth_until = 0
@@ -1003,9 +1084,13 @@ def _note_success(gkey: str, uid: str, attempt: _Attempt | None = None) -> None:
             return
         rt.success_count += 1
         rt.consecutive_fails = 0
-        if not rt.disabled and rt.auth_until <= now:
+        # 同一凭证更早发出的慢请求可能在过期回执之后成功，不能撤销预续期。
+        stale = attempt and (rt.renewal_blocked(attempt.account) or (
+            rt.expired_credential and rt.expired_credential == grouppin.access_generation(attempt.account)))
+        if not rt.disabled and rt.auth_until <= now and not stale:
             rt.auth_failure = ''
             rt.expired_credential = ''
+            rt.renewal_refused = ''
         rt.last_success = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
 
 
@@ -1181,6 +1266,51 @@ def _unavailable(reason: str, label: str = '', retry_at: float | None = None) ->
                              reason=reason, account_label=label, retry_at=retry_at)
 
 
+def _model_wait_seconds(gkey: str, realm: str, model: str, wait: int | None = None) -> int | None:
+    """只在收到明确时长时缓存，晚到的短等待不能缩短原期限。"""
+    with _lock:
+        if not wait and not _model_busy_until:
+            return None
+        now = _model_clock()
+        key = (gkey, realm, model)
+        until = _model_busy_until.get(key, 0)
+        seconds = max(wait or 0, math.ceil(until - now)) or None
+        if wait:
+            until = max(until, now + wait)
+            # 不留存超长模型名，不挤掉还有效的等待。
+            if len(_model_busy_until) >= 1024 and key not in _model_busy_until:
+                for stale in [k for k, end in _model_busy_until.items() if end <= now]:
+                    del _model_busy_until[stale]
+            if (realm in ('cn', 'global') and 0 < len(model) <= 512
+                    and (len(_model_busy_until) < 1024 or key in _model_busy_until)):
+                _model_busy_until[key] = until
+        if until <= now:
+            _model_busy_until.pop(key, None)
+        return seconds
+
+
+def local_model_busy_wait(upstream: dict, realm: str, model: str) -> int | None:
+    """手动探测直连上游，也应遵守该分组、版本、模型尚未结束的等待。"""
+    return _model_wait_seconds(_group_key(upstream), realm, model)
+
+
+def note_local_model_busy(upstream: dict, realm: str, model: str, wait: int) -> None:
+    """把手动探测收到的明确等待共享给同址组的后续请求。"""
+    if type(wait) is int and 0 < wait <= 86400 and upstreamsvc.uses_local_group_pool(upstream):
+        _model_wait_seconds(_group_key(upstream), realm, model, wait)
+
+
+def _model_busy(gkey: str, realm: str, model: str, *, received: bool = False,
+                wait: int | None = None, label: str = '') -> _GroupResponse | None:
+    seconds = _model_wait_seconds(gkey, realm, model, wait)
+    if not received and seconds is None:
+        return None
+    return _GroupResponse(
+        429, json_data={'error': upstreamerrors.provider_rate_error('model_busy', seconds)},
+        headers={'retry-after': str(seconds)} if seconds else None, account_label=label,
+    )
+
+
 def _auth_error(signal: str, label: str, *, gkey: str = '', uid: str = '') -> _GroupResponse:
     if signal == 'account_changed':
         return _oai_err_response(upstreamerrors.ACCOUNT_CHANGED, 503, code=signal, account_label=label)
@@ -1228,6 +1358,8 @@ def _blocked_reason(rt: _AccountRuntime, acct: dict, bare_model: str, now: float
         return ('reauth' if rt.auth_failure == 'token_revoked' else 'restricted'), None
     if rt.manual_disabled:
         return 'paused', None
+    if rt.renewal_blocked(acct):
+        return 'reauth', None
     if rt.auth_until > now:
         if rt.auth_failure == 'auth_rejected' or (rt.auth_failure == 'token_expired' and acct['refresh_token']):
             return 'cooling', max(rt.auth_until, rt.cool_until)
@@ -1304,6 +1436,10 @@ def _failure_outcome(
     key = str(code).strip()
     wait = upstreamerrors.retry_seconds(headers, raw)
     retry_at = time.time() + wait if wait else None
+    if verdict == 'model_busy':
+        realm = attempt.account['realm'] if attempt else ''
+        return {'kind': 'no_retry', 'reason': verdict, 'response': _model_busy(
+            gkey, realm, bare_model, received=True, wait=wait, label=label)}
     if verdict == 'request_rejected':
         channel = tencent._is_channel_check(code, raw)
         reason = '上游渠道校验未通过' if channel else '上游拒绝了本次请求'
@@ -1368,14 +1504,18 @@ def _first_event_failure(
     """首个 SSE 错误事件必须按其结构化业务字段定性，不能把后续正常内容当成错误描述。"""
     if raw.lstrip().startswith('data:'):
         raw = raw.lstrip()[5:].splitlines()[0].strip()
+    if upstreamerrors.provider_rate(raw):
+        return _failure_outcome(gkey, uid, bare_model, 200, code, message, raw, path, label,
+                                headers=headers, attempt=attempt)
     key = str(code).strip()
     if key in _WAIT_STATUS:
         return _failure_outcome(gkey, uid, bare_model, _WAIT_STATUS[key], code, message, raw, path,
                                 label, headers=headers, attempt=attempt)
     status = 400 if key in _CHAT_BAD_REQUEST_CODES else 502
-    signal = upstreamerrors.auth_signal(200, raw)
+    signal = upstreamerrors.auth_signal(200, raw, access_only=True)
     if not signal:
-        signal = upstreamerrors.auth_signal(200, json.dumps({'error': {'code': code, 'message': message}}))
+        signal = upstreamerrors.auth_signal(
+            200, json.dumps({'error': {'code': code, 'message': message}}), access_only=True)
     return _failure_outcome(gkey, uid, bare_model, status, code, message, raw, path, label,
                             headers=headers, auth_signal=signal, attempt=attempt)
 
@@ -1397,18 +1537,22 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
             snap = grouppin.read(grouppin.scope(group))
             _restore_holds(snap, gkey, scoped)
             record = snap.records.get(realm)
-            owner = next((a for a in scoped if record and grouppin.identity(a) == record['owner']), None)
+            owner, conflict = _pin_owner(group, scoped, realm, record) if record else (None, False)
             if _draining(gkey, realm, owner):
                 return [], _unavailable('busy')
+            if conflict:
+                return [], _unavailable('unavailable')
             if owner:
+                # 仅请求准入时迁移文件名摘要，保留登录代次、撤销和所有等待。
+                file_id = grouppin.digest(owner['file'])
+                if file_id != record['file']:
+                    record = {**record, 'file': file_id}
+                    snap.replace(realm, record)
                 _attach_pin(gkey, owner, snap, record)
                 return [owner], None
-            if record:
-                # 原文件仍在但解析失败、被替换或版本变化，不能当作管理员删除。
-                if _pin_file_present(group, record):
-                    return [], _unavailable('unavailable')
             paused = set(accountrisk.local_pauses(group['auth_dir']))
             now = time.time()
+            scoped, conflicts = _initial_pin_files(scoped, now)
             eligible = [
                 a for a in scoped
                 if a['uid'] not in paused and not a.get('credit_reserve_conflict')
@@ -1418,6 +1562,8 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
             if not eligible:
                 if scoped and all(a.get('credit_reserve_conflict') for a in scoped):
                     return [], _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
+                if conflicts:
+                    return [], _unavailable('unavailable')
                 return [], _pool_error(gkey, scoped, realm, model, paused=paused)
             owner = max(eligible, key=lambda a: a['pick_weight'])
             record = grouppin.new_owner(owner)
@@ -1575,11 +1721,15 @@ class GroupPoolClient:
     ) -> tuple[bool, _GroupResponse | None]:
         """仅为本地到期、之前明确报告过期或缺失的访问令牌预续期。"""
         acct = attempt.account
-        if acct['access_token'] and not 0 < acct['expires_at'] <= time.time():
-            with _lock:
-                expired = _runtime_for(gkey, acct['uid']).expired_credential
-            if not expired or not acct.get('refresh_token') or expired != grouppin.digest(acct['access_token']):
-                return False, None
+        with _lock:
+            rt = _runtime_for(gkey, acct['uid'])
+            if rt.renewal_blocked(acct):
+                return False, _unavailable('reauth', label)
+            expired = rt.expired_credential
+        if expired and acct.get('refresh_token') and expired == grouppin.access_generation(acct):
+            acct['_access_expired'] = True
+        elif acct['access_token'] and not 0 < acct['expires_at'] <= time.time():
+            return False, None
         if not _can_dispatch(self.upstream, gkey, attempt, model):
             return False, _auth_error('account_changed', label)
         if not await _try_refresh_account_token(acct):
@@ -1608,6 +1758,8 @@ class GroupPoolClient:
             return _oai_err_response(str(exc), 400, err_type='invalid_request_error', code='invalid_tool_choice')
         group_dir = self._auth_dir()
         gkey = _group_key(self.upstream)
+        if busy := _model_busy(gkey, target_realm, bare_model):
+            return busy
         accounts = _load_group_accounts(group_dir)
         accounts, failure = _pinned_candidates(self.upstream, gkey, accounts, target_realm, bare_model)
         if failure is not None:
@@ -1762,6 +1914,9 @@ class GroupPoolClient:
                 if rejection := _preflight_rejection(guard, gkey, uid, label, attempt):
                     return {'kind': 'no_retry', 'response': rejection}
                 return {'kind': spendguard.CODE}
+            # 等待预检期间，另一个请求可能刚收到此模型的等待指令。
+            if busy := _model_busy(gkey, acct['realm'], bare_model):
+                return {'kind': 'no_retry', 'response': busy}
             if not _can_dispatch(self.upstream, gkey, attempt, bare_model):
                 return {'kind': 'no_retry', 'response': _auth_error('account_changed', label)}
             path = paths[idx]
@@ -1800,22 +1955,20 @@ class GroupPoolClient:
                 if stream_err is not None:
                     s_code = stream_err.get('code')
                     s_raw = str(stream_err.get('raw') or stream_err.get('message') or '')
-                    if stream_err.get('partial'):
-                        # 路径兼容重试同样可能重复计费。已生成内容后只更新运行态。
-                        _first_event_failure(gkey, uid, bare_model, s_code,
-                                             str(stream_err.get('message') or ''), s_raw, path, label,
-                                             headers=resp.headers, attempt=attempt)
-                        return {
-                            'kind': 'no_retry',
-                            'response': _oai_err_response(
-                                '上游已生成部分内容后返回错误，未重放请求。',
-                                502, err_type='upstream_error',
-                                code='upstream_stream_error', account_label=label,
-                            ),
-                        }
-                    return _first_event_failure(
+                    outcome = _first_event_failure(
                         gkey, uid, bare_model, s_code, str(stream_err.get('message') or ''),
                         s_raw, path, label, headers=resp.headers, attempt=attempt)
+                    if not stream_err.get('partial') or outcome.get('reason') == 'model_busy':
+                        return outcome
+                    # 部分输出后禁止任何重放。明确的模型繁忙已是 no_retry，保留其等待信息。
+                    return {
+                        'kind': 'no_retry',
+                        'response': _oai_err_response(
+                            '上游已生成部分内容后返回错误，未重放请求。',
+                            502, err_type='upstream_error',
+                            code='upstream_stream_error', account_label=label,
+                        ),
+                    }
 
                 _note_success(gkey, uid, attempt)
                 return {
@@ -2182,7 +2335,7 @@ class GroupPoolClient:
                                              code='quota_web_search', account_label=label, retry_at=rt.cool_until)
                 if code in _WAIT_STATUS:
                     status_code = _WAIT_STATUS[code]
-                elif signal := upstreamerrors.auth_signal(status_code, text, resp.headers):
+                elif signal := upstreamerrors.auth_signal(status_code, text, resp.headers, access_only=True):
                     verdict = _classify_failure(gkey, uid, '', status_code, signal, text,
                                                 headers=resp.headers, auth_signal=signal, attempt=attempt)
                     return _auth_error(verdict, label, gkey=gkey, uid=uid)
@@ -2249,7 +2402,7 @@ async def _close_group_stream(resp: httpx.Response | None, client: httpx.AsyncCl
 
 
 async def _read_initial_data(chunks: AsyncIterator[bytes]) -> bytes:
-    """只在首行 data: 被传输层拆开时补读，不能把半个 JSON 当作成功开流。
+    """首行 data: 或 JSON 业务拒绝被传输层拆开时补读，不能把半个 JSON 当作成功开流。
 
     完整行和保活帧立即转交网关。最多预读到首行结束或 64 KiB，已读字节完整
     保留，即使最后一块还包含下一个事件也绝不截断。
@@ -2259,7 +2412,7 @@ async def _read_initial_data(chunks: AsyncIterator[bytes]) -> bytes:
     if b'\n' in first or b'\r' in first or len(first) >= limit:
         return first
     prefix = first.lstrip()
-    if not prefix or not (prefix.startswith(b'data:') or b'data:'.startswith(prefix)):
+    if not prefix or not (prefix.startswith((b'data:', b'{')) or b'data:'.startswith(prefix)):
         return first
     buf = bytearray(first)
     # 零星发送的残缺首行会不断重置 HTTP 的 read timeout，仍需总时长上限。
@@ -2285,7 +2438,7 @@ class _StreamErrorObserver:
                 self.pending.extend(line)
             if not line.endswith((b'\r', b'\n')):
                 continue
-            if not self.skip and (b'"code"' in self.pending or b'"error"' in self.pending):
+            if not self.skip and any(k in self.pending for k in (b'"code"', b'"error"', b'"errCode"', b'"error_code"')):
                 text = self.pending.decode('utf-8', errors='replace')
                 error = _detect_first_chunk_error(text)
                 if error:
@@ -2321,6 +2474,8 @@ def _detect_first_chunk_error(text: str) -> tuple[object, str, str] | None:
             return obj.get('code'), str(err), payload
         if obj.get('code') not in (None, 0, 200, '0', '200'):
             return obj.get('code'), str(obj.get('msg') or obj.get('message') or ''), payload
+        if upstreamerrors.provider_rate(obj):
+            return 14003, '', payload
     return None
 
 
@@ -2335,27 +2490,53 @@ def upstream_client(upstream: dict | None, timeout: float, *, connect: float = 5
     return config.http_client(timeout, connect=connect)
 
 
-def _pin_status(gkey: str, realm: str, pins: dict, pauses: dict, now: float) -> dict:
-    acct = pins.get(realm)
-    if _draining(gkey, realm, acct):
+def _pin_status(gkey: str, realm: str, pins: dict, accounts: list[dict], pauses: dict, now: float) -> dict:
+    """有绑定时只看当前账号。未绑定时仅检查本版本能否接单，不选号、不建立粘性。"""
+    owner = pins.get(realm)
+    if _draining(gkey, realm, owner):
         return {'state': 'busy', 'reason': 'busy'}
-    if acct is None:
-        return {'state': 'unavailable', 'reason': 'unavailable'} if realm in pins else {'state': 'idle'}
-    uid = acct['uid']
-    rt = _runtime_for(gkey, uid)
-    result = {'uid': uid[:8]}
-    reason, until = _blocked_reason(rt, acct, '', now)
-    if acct.get('credit_reserve_conflict'):
-        reason, until = 'unavailable', None
-    elif uid in pauses and not rt.disabled:
-        reason, until = 'paused', pauses[uid].get('until')
-    elif reason == 'unavailable' and rt.healthy_for_model(now, ''):
-        return {**result, 'state': 'ready'}
+    if owner is None and realm in pins:
+        return {'state': 'unavailable', 'reason': 'unavailable'}
+
+    result = {'uid': owner['uid'][:8]} if owner else {}
+    reasons: set[str] = set()
+    earliest = None
+    if owner:
+        candidates = [owner]
+    else:
+        candidates, conflict = _initial_pin_files([a for a in accounts if a['realm'] == realm], now)
+        if conflict:
+            reasons.add('unavailable')
+    for acct in candidates:
+        uid = acct['uid']
+        rt = _runtime_for(gkey, uid)
+        reason, until = _blocked_reason(rt, acct, '', now)
+        if acct.get('credit_reserve_conflict'):
+            reason, until = 'unavailable', None
+        elif uid in pauses and not rt.disabled:
+            pause = pauses[uid]
+            reason = 'paused'
+            # 等待人工复核时，计时结束不代表恢复接单。
+            until = None if pause.get('needs_review') else max(pause['until'], until or 0)
+        elif reason == 'unavailable' and rt.healthy_for_model(now, ''):
+            return {**result, 'state': 'ready' if owner else 'idle'}
+        reasons.add(reason)
+        if until and until > now and (earliest is None or until < earliest):
+            earliest = until
+
+    if not reasons:
+        return {'state': 'unavailable', 'reason': 'empty'}
+    if len(reasons) == 1:
+        reason = next(iter(reasons))
+    elif reasons <= {'cooling', 'credit_exhausted'}:
+        reason = 'cooling'
+    else:
+        return {'state': 'unavailable', 'reason': 'unavailable'}
     state = reason if reason in ('busy', 'cooling', 'reauth', 'paused') else 'unavailable'
     if reason == 'credit_exhausted':
         state = 'cooling'
-    if until and until > now:
-        result['until'] = _dt.datetime.fromtimestamp(until, _dt.timezone.utc).isoformat()
+    if earliest is not None:
+        result['until'] = _dt.datetime.fromtimestamp(earliest, _dt.timezone.utc).isoformat()
     return {**result, 'state': state, 'reason': reason}
 
 
@@ -2405,13 +2586,16 @@ def group_pool_status(upstream: dict) -> dict:
     with _lock:
         if single['enabled']:
             try:
-                pins = _restore_pins(upstream, accounts + inactive)
+                pins = _restore_pins(upstream, accounts + inactive, ambiguous=ambiguous)
             except grouppin.READ_ERRORS:
                 pins = {'cn': None, 'global': None}
             for realm in ('cn', 'global'):
-                if pins.get(realm) and pins[realm] in inactive:
-                    pins.pop(realm)
-                single[realm] = _pin_status(gkey, realm, pins, pauses, now)
+                single[realm] = _pin_status(gkey, realm, pins, accounts, pauses, now)
+            # 余额按 UID 归属。已绑定的只认原文件，其他身份沿用首次接单的判据。
+            owners = {a['uid']: a for a in pins.values() if a}
+            accounts = [a for a in accounts if a['uid'] not in ambiguous and owners.get(a['uid'], a) is a]
+            accounts, conflicts = _initial_pin_files(accounts, now)
+            ambiguous.update(conflicts)
         for acct in inactive:
             rt = _runtime_by_group.get(gkey, {}).get(acct['uid'])
             if (rt and rt.auth_failure in upstreamerrors.AUTH_REASONS
@@ -2428,7 +2612,7 @@ def group_pool_status(upstream: dict) -> dict:
             rt = _runtime_for(gkey, uid)
             risk = pauses.get(uid)
             cool_until = max(rt.auth_until, rt.cool_until, risk['until'] if risk else 0)
-            expired = 0 < acct['expires_at'] <= now and not acct['refresh_token']
+            expired = (0 < acct['expires_at'] <= now and not acct['refresh_token']) or rt.renewal_blocked(acct)
             is_cooling = cool_until > now or risk is not None or expired
             cool_rem = max(0, math.ceil(cool_until - now))
             rate_models = [
@@ -2450,7 +2634,7 @@ def group_pool_status(upstream: dict) -> dict:
             else:
                 healthy += 1
                 bucket['healthy'] += 1
-            pool_accounts.append({
+            row = {
                 'uid': uid,
                 'nickname': acct['nickname'],
                 'realm': acct['realm'],
@@ -2474,7 +2658,8 @@ def group_pool_status(upstream: dict) -> dict:
                 'consecutive_fails': rt.consecutive_fails,
                 'last_success': rt.last_success,
                 'last_err': rt.last_err,
-            })
+            }
+            pool_accounts.append(wb2api.LocalPoolAccount(row, acct) if single['enabled'] else row)
 
     return {
         'connected': True,

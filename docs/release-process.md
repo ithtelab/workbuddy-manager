@@ -108,6 +108,12 @@ v2.17.0 追加 0111。保留积分核对分组与冻结金额，余额显示兼�
 `be471c73172ef5b0eb2964d9b44f9fdeb972c21c297deaccbc7b64cc9703e8a1`，源码标识为
 `90e651e650d279e702268160044cf5554743de64bf1baa57c98eb34b59dd75cd`。
 
+v2.18.0 追加 0112 和 0113。0112 核对猫咪档案、行程状态、活动地点和操作回执。
+0113 处理访问令牌提前过期、目录副本归属、模型繁忙等待和固定接单人数。
+发布附件 SHA-256 为
+`37574241fba9be49b4d60bc0aee3d028b4f0f6dc02c8c86f778f5e5ec5e55635`，源码标识为
+`9876af07262fba2634c968d230c3c6080bda8b99f523b98696b813de09e162e4`。
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、

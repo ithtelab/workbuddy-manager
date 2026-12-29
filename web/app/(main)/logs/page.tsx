@@ -3,7 +3,7 @@
 import {useCallback, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
-import {requestLogHint} from '@/lib/request-log-hint';
+import {requestLogDiagnosis} from '@/lib/request-log-hint';
 import {notify} from '@/lib/toast';
 import {keyApi, logApi, accountApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -217,7 +217,7 @@ export default function LogsPage() {
   const {realm} = useRealm();
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<RequestLog | null>(null);
-  const hint = detail && requestLogHint(detail.status, detail.error);
+  const diagnosis = detail && detail.status >= 400 ? requestLogDiagnosis(detail) : null;
 
   const [keyId, setKeyId] = useState('all');
   const [status, setStatus] = useState('all');
@@ -845,13 +845,29 @@ export default function LogsPage() {
           </DrawerHeader>
           {detail && (
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-8 text-xs">
-              {hint && (
-                <aside className="flex gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-900 dark:text-amber-100">
-                  <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-                  <div className="min-w-0 break-words">
-                    <h3 className="font-medium">{t('logs.troubleshooting')}</h3>
-                    <p>{t(hint)}</p>
+              {diagnosis && (
+                <aside className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-900 dark:text-amber-100">
+                  <div className="min-w-0 flex-1 basis-56 break-words">
+                    <h3 className="flex items-center gap-1.5 font-medium">
+                      <TriangleAlert aria-hidden="true" className="size-4 shrink-0" />
+                      HTTP {detail.status}
+                      {diagnosis.hint && <span>{t('logs.troubleshooting')}</span>}
+                    </h3>
+                    {diagnosis.hint && <p className="mt-1">{t(diagnosis.hint)}</p>}
+                    {diagnosis.retryAfter && (
+                      <p className="mt-1 font-medium tabular-nums">
+                        {t('logs.retryAfter', {seconds: diagnosis.retryAfter})}
+                      </p>
+                    )}
                   </div>
+                  <CopyButton
+                    value={diagnosis.summary}
+                    label={t('logs.copyDiagnosis')}
+                    variant="outline"
+                    size="sm"
+                    showLabel
+                    className="h-auto min-h-9 max-w-full whitespace-normal rounded-full py-1.5 text-xs text-foreground"
+                  />
                 </aside>
               )}
               {([

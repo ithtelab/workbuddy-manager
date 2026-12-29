@@ -85,6 +85,17 @@ class PlaygroundStreamStatusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([part async for part in response.body_iterator]), 3)
         self.assertEqual(json.loads(self.check_log(429))['error']['code'], 'rate_limit_exceeded')
 
+    async def test_model_busy_in_http_200_json_retains_wait(self):
+        self.upstream(json.dumps({'code': 14003, 'displayMsg': {'zh': '模型繁忙，请稍后重试'},
+                                  'requestId': SECRET, 'retry_policy': {'retry_after': 30}}).encode(),
+                      content_type='application/json')
+        response = await self.call()
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(response.headers['retry-after'], '30')
+        self.assertNotIn(SECRET, response.body.decode())
+        self.assertEqual(json.loads(response.body)['error']['reason'], 'model_busy')
+        self.assertEqual(json.loads(self.check_log(429))['error']['retry_after'], 30)
+
     async def test_group_observation_survives_missing_error_frame(self):
         self.upstream(CONTENT, observed='token_revoked')
         response = await self.call()

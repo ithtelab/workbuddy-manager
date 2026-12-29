@@ -142,6 +142,39 @@ KIND_LABELS = {
 # 明确表示「什么都没做，也不算失败」的前缀
 _SKIP_MARKERS = ('skip', 'skipped')
 
+# 旅行巡检只记录阶段、原因和可选的状态码。上游原文也会进入数据库和结果列的
+# 提示框，因此必须在计算积分和入库之前校验整行，不能只在翻译时处理。
+_TRAVEL_STAGES = {
+    'info': '猫咪档案', 'status': '行程状态', 'config': '旅行配置',
+    'depart': '派出结果', 'claim': '领奖结果',
+}
+_TRAVEL_REASONS = {
+    'invalid_reply': '无法识别响应',
+    'network': '网络请求失败',
+    'session_changed': '账号或会话已变更',
+    'stale': '收到缓存响应',
+    'mismatch': '行程与猫咪档案不符',
+    'denied': '上游拒绝了请求',
+    'paused': '上游要求暂停',
+    'unavailable': '当前不可用',
+    'setup': '请在官方服务核对协议和领养状态',
+    'upstream': '上游请求失败',
+}
+_TRAVEL_SKIP_PREFIX = re.compile(r'skip\s*\(\s*travel\b', re.I)
+_TRAVEL_SKIP = re.compile(
+    rf'skip \(travel stage=({"|".join(_TRAVEL_STAGES)}) reason=({"|".join(_TRAVEL_REASONS)})'
+    r'(?: http=([1-5][0-9]{2}))?(?: code=([0-9]{1,8}(?:-[0-9]{1,4})?))?\)'
+)
+
+
+def _safe_travel_skip(message: str) -> str:
+    if message in _MESSAGE_EXACT or _TRAVEL_SKIP.fullmatch(message):
+        return message
+    if re.search(r'\bstage=(?:depart|claim)\b', message, re.I):
+        return 'skip (travel result unconfirmed)'
+    return 'skip (travel status unconfirmed)'
+
+
 _POLL_SECONDS = 45
 
 
@@ -319,6 +352,16 @@ def parse_line(line: str) -> dict | None:
             except (ValueError, OverflowError, OSError):
                 pass  # 不使用采集时间替代，避免把旧记录当作新故障。
 
+    # 先收窄旅行诊断，避免尾部意外附带的脚本日志或 reward 字段被当成另一项任务。
+    if 'travel' in body and _TRAVEL_SKIP_PREFIX.search(body):
+        m = _TASK_LINE.search(body)
+        if m and m.group(2) == 'travel' and _TRAVEL_SKIP_PREFIX.match(m.group(4)):
+            uid = _normalize_uid(m.group(3))
+            if uid:
+                message = _safe_travel_skip(m.group(4).strip())
+                credits, level = _classify(message, m.group(1))
+                return _event(ts, 'travel', uid, level, credits, message)
+
     # 脚本类任务（开学季 / 夜猫）：`<kind>: ok (...)` 与 `WARN: <kind> (...): err`
     # 先判——它们的 kind 不在 _KINDS 里，不会被下面的形态误吞；
     # 但放在最前面更省事，也便于将来扩更多脚本类任务。
@@ -414,7 +457,8 @@ def strip_docker_ts(line: str) -> str:
 # 不动数据库里存的原文——排查问题时要能看到上游原话。
 #   (匹配文本, 中文模板)  模板里的 {n} 会被捕获组依次填充
 _MESSAGE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r'claim ok record=(\d+) reward=(\d+)'), '领奖成功：第 {0} 次行程，获得 {1} 积分'),
+    # record 是上游行程 ID，不能当作账号累计旅行次数。
+    (re.compile(r'claim ok record=(\d+) reward=(\d+)'), '行程 {0} 领奖成功，获得 {1} 积分'),
     (re.compile(r'adopt ok \(\+(\d+) credits?\)'), '领养成功：获得 {0} 积分'),
     (re.compile(r'depart ok location=(\d+)'), '已派出旅行（目的地 {0}）'),
     (re.compile(r'claim skipped \(arrived but no record_id\)'), '领奖跳过：已到站但无记录 ID'),
@@ -469,6 +513,7 @@ _MESSAGE_EXACT = {
     'skip (travel status unconfirmed)': '无法确认旅行状态，已跳过',
     'skip (travel request paused)': '上游限制了旅行请求，已暂停',
     'skip (travel result unconfirmed)': '未能确认本次旅行操作结果，请在官方服务核实',
+    'skip (traveling record=0)': '跳过：旅行进行中',
     'buddy-info': '获取 Buddy 信息失败',
     'agreement': '签署协议失败',
     'adopt': '领养失败',
@@ -520,6 +565,19 @@ def translate_message(message: str) -> str:
     raw = (message or '').strip()
     if not raw:
         return raw
+
+    if _TRAVEL_SKIP_PREFIX.match(raw):
+        raw = _safe_travel_skip(raw)
+        match = _TRAVEL_SKIP.fullmatch(raw)
+        if match:
+            stage, reason, http, code = match.groups()
+            label, detail = _TRAVEL_STAGES[stage], _TRAVEL_REASONS[reason]
+            if stage == 'config' and reason == 'unavailable':
+                detail = _MESSAGE_EXACT['skip (travel unavailable)']
+            codes = (f' · HTTP {http}' if http else '') + (f' · code={code}' if code else '')
+            if stage in ('depart', 'claim'):
+                return f'{label}未确认 · {detail}。请先核对，避免重复操作{codes}'
+            return f'{label} · {detail}，已跳过{codes}'
 
     # 被截断时先剥掉标记，翻完再补回；否则标记里的中文会干扰判断
     m_trunc = _TRUNC_RE.match(raw)

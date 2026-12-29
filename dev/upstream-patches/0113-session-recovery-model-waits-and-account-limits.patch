@@ -1,0 +1,4430 @@
+diff --git a/cmd/server/active_accounts_test.go b/cmd/server/active_accounts_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a356c100357ea1aa4e97ddd595439e5cefc41703
+--- /dev/null
++++ b/cmd/server/active_accounts_test.go
+@@ -0,0 +1,60 @@
++package main
++
++import (
++	"encoding/json"
++	"path/filepath"
++	"testing"
++
++	"workbuddy2api/internal/pool"
++)
++
++func TestActiveAccountConfigReloadAndValidation(t *testing.T) {
++	t.Setenv("WB2A_CROSS_REALM", "")
++	path := filepath.Join(t.TempDir(), "config.json")
++	p := pool.New("")
++	defer p.Close()
++	var watch singleAccountWatch
++	for _, tc := range []struct {
++		doc    string
++		single bool
++		limit  int
++	}{
++		{`{}`, false, 0},
++		{`{"pool":{"active_account_limit":1}}`, false, 1},
++		{`{"pool":{"active_account_limit":2}}`, false, 2},
++		{`{"pool":{"active_account_limit":100,"single_account":true}}`, true, 100},
++	} {
++		writeSingleAccountConfig(t, path, tc.doc)
++		cfg, err := Load(path)
++		if err != nil || cfg.Pool.ActiveAccountLimit != tc.limit || cfg.Pool.SingleAccount != tc.single {
++			t.Fatalf("config %s: %v", tc.doc, err)
++		}
++		raw, err := json.Marshal(cfg.Pool)
++		var values map[string]any
++		if err != nil || json.Unmarshal(raw, &values) != nil || values["active_account_limit"] != float64(tc.limit) {
++			t.Fatal("limit did not round trip")
++		}
++		watch.poll(path, p)
++		if p.ActiveStatus().Limit != tc.limit || p.SingleAccountEnabled() != tc.single || p.FixedAccountsEnabled() != (tc.single || tc.limit > 0) {
++			t.Fatalf("policy did not reload %s", tc.doc)
++		}
++	}
++	for _, invalid := range []string{"null", "false", "true", "[]", "{}", "-1", "101", "1.5", "2.0", "1e1", `"3"`, `5,"ACTIVE_ACCOUNT_LIMIT":2`, `4,"active_account_limit":0`} {
++		doc := `{"pool":{"single_account":false,"active_account_limit":` + invalid + `}}`
++		writeSingleAccountConfig(t, path, doc)
++		if _, err := Load(path); err == nil {
++			t.Errorf("accepted invalid limit %s", invalid)
++		}
++		watch.poll(path, p)
++		if p.ActiveStatus().Limit != 100 || !p.SingleAccountEnabled() {
++			t.Fatal("bad input changed live policy")
++		}
++	}
++	for _, doc := range []string{`{"pool":{"active_account_limit":0}}`, `{"pool":{"active_account_limit":4}}`, `{"pool":{}}`} {
++		writeSingleAccountConfig(t, path, doc)
++		watch.poll(path, p)
++		if p.FixedAccountsEnabled() != (doc == `{"pool":{"active_account_limit":4}}`) || p.SingleAccountEnabled() {
++			t.Fatalf("policy reset failed %s", doc)
++		}
++	}
++}
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index 28a171fb036df29a3395460096e73e1201116b31..f650f36d6619c6e2d88d6ef69ee99e914121bc15 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -175,6 +175,7 @@ type Config struct {
+ 		// LargeRequestBudgetWindow 预算的滑动窗口，默认 "120s"。
+ 		LargeRequestBudgetWindow string `json:"large_request_budget_window"`
+ 		SingleAccount            bool   `json:"single_account"`       // 每个版本固定一个接单账号，默认关，支持热加载
++		ActiveAccountLimit       int    `json:"active_account_limit"` // 每个版本固定接单人数上限，0 关闭，单账号模式优先
+ 		CrossRealm               string `json:"cross_realm"`          // 跨域负载均衡："off"（默认）/ "merge" / "cn_first"
+ 		CreditFloor              int64  `json:"credit_floor"`         // 保底积分（issue #364）：低于该值的账号只作最后候选，0 = 关闭
+ 		MaxInFlight              int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
+diff --git a/cmd/server/single_account_reload.go b/cmd/server/single_account_reload.go
+index 2e2a3ff36f37316bf812e79e093f0832efd4fc47..ac982143d4cb892260c99f3a6d3da84205dac0df 100644
+--- a/cmd/server/single_account_reload.go
++++ b/cmd/server/single_account_reload.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"log"
+ 	"os"
++	"strconv"
+ 	"time"
+ 
+ 	"workbuddy2api/internal/pool"
+@@ -22,10 +23,22 @@ func (k *poolFlag) UnmarshalJSON(b []byte) error {
+ 	return nil
+ }
+ 
++type poolLimit struct{ seen bool }
++
++func (k *poolLimit) UnmarshalJSON(b []byte) error {
++	n, err := strconv.Atoi(string(b))
++	if k.seen || err != nil || n < 0 || n > pool.MaxActiveAccountLimit {
++		return errors.New("pool.active_account_limit 只能出现一次，且必须为 0 到 100 的整数")
++	}
++	k.seen = true
++	return nil
++}
++
+ func validatePoolFlags(raw []byte) error {
+ 	type fields struct {
+-		SingleAccount poolFlag `json:"single_account"`
+-		ExpiringFirst poolFlag `json:"expiring_first"`
++		SingleAccount      poolFlag  `json:"single_account"`
++		ActiveAccountLimit poolLimit `json:"active_account_limit"`
++		ExpiringFirst      poolFlag  `json:"expiring_first"`
+ 	}
+ 	// 旧配置可以缺键。显式 null 表示写入异常，不能当作有效的关闭指令。
+ 	doc := &struct {
+@@ -42,7 +55,7 @@ func validatePoolFlags(raw []byte) error {
+ 
+ // 启动时先应用开关，再创建会话路由。退出时保证监听已结束，才允许关闭账号池。
+ func startSingleAccountConfig(path string, cfg *Config, p *pool.Pool, interval time.Duration) func() {
+-	p.SetSingleAccount(cfg.Pool.SingleAccount)
++	p.SetAccountPolicy(cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit)
+ 	if path == "" {
+ 		return func() {}
+ 	}
+@@ -72,7 +85,7 @@ type singleAccountWatch struct {
+ 	warned bool
+ }
+ 
+-// 只更新接单开关。面板可能原子替换同大小、同修改时间的配置。
++// 只更新接单规则。面板可能原子替换同大小、同修改时间的配置。
+ // 首次轮询也核对内容，涵盖启动读取到监听就绪之间的写入。
+ func (w *singleAccountWatch) poll(path string, p *pool.Pool) {
+ 	raw, err := os.ReadFile(path)
+@@ -87,14 +100,13 @@ func (w *singleAccountWatch) poll(path string, p *pool.Pool) {
+ 	cfg, err := decodeConfig(raw)
+ 	if err != nil {
+ 		if !w.warned {
+-			log.Print("WARN: 配置无效，保留当前单账号设置")
++			log.Print("WARN: 配置无效，保留当前接单设置")
+ 			w.warned = true
+ 		}
+ 		return
+ 	}
+ 	w.last, w.warned = sum, false
+-	if cfg.Pool.SingleAccount != p.SingleAccountEnabled() {
+-		p.SetSingleAccount(cfg.Pool.SingleAccount)
+-		log.Printf("单账号设置已热加载 pool.single_account=%t", cfg.Pool.SingleAccount)
++	if p.SetAccountPolicy(cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit) {
++		log.Printf("接单设置已热加载 pool.single_account=%t pool.active_account_limit=%d", cfg.Pool.SingleAccount, cfg.Pool.ActiveAccountLimit)
+ 	}
+ }
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index 56f4941f16fd394602a5bb66ab9a8e6a9bf36a42..037bf53511286626d10629d6df50c8e9252a402b 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -639,8 +639,7 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	// Preserve the legacy duplicate rule only for unprotected accounts.
+-	// A stale copy of the same UID must never negate an operator's reserve.
++	// 保护积分的重复文件一律拒绝。其余重复文件保留给账号池核对历史绑定。
+ 	seenUID := make(map[string]*Auth, len(files))
+ 	conflicts := make(map[string]bool)
+ 	var out []*Auth
+@@ -675,9 +674,9 @@ func LoadDirWithReader(dir string, read func(string) ([]byte, error), onDisabled
+ 		if prev := seenUID[a.UID]; prev != nil {
+ 			if a.CreditReserve > 0 || prev.CreditReserve > 0 || conflicts[a.UID] {
+ 				conflicts[a.UID] = true
+-				log.Printf("WARN: uid %s duplicated across %q and %q，配置了保留积分，本次不加载，请移走重复账号文件", logfmt.UID8(a.UID), prev.FilePath, f)
++				log.Printf("WARN: uid %s duplicated across %q and %q，配置了保留积分，本次不加载，请移走重复账号文件", logfmt.UID8(a.UID), filepath.Base(prev.FilePath), filepath.Base(f))
+ 			} else {
+-				log.Printf("WARN: uid %s duplicated across %q and %q，保留后加载的配置", logfmt.UID8(a.UID), prev.FilePath, f)
++				log.Printf("WARN: uid %s duplicated across %q and %q，请核对账号目录并移走多余副本", logfmt.UID8(a.UID), filepath.Base(prev.FilePath), filepath.Base(f))
+ 			}
+ 		}
+ 		seenUID[a.UID] = a
+diff --git a/internal/pool/access_expiry.go b/internal/pool/access_expiry.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..843a49351b06244905435dce1f900fac529ac426
+--- /dev/null
++++ b/internal/pool/access_expiry.go
+@@ -0,0 +1,127 @@
++package pool
++
++import (
++	"crypto/sha256"
++	"sync"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// 本地到期日不能覆盖资源接口明确给出的访问令牌过期。只在内存中
++// 标记当前凭据，不篡改账号文件上的到期时间，也不把令牌摘要写入状态。
++type accessGeneration struct {
++	owner              ReplyScope
++	access, refresh    [32]byte
++	expires, succeeded int64
++}
++
++type accessExpiry struct {
++	dispatch sync.Mutex // 仅覆盖该代提前续期和回执入账，不持有池锁等待。
++	session  accessGeneration
++	renewed  bool // 已因提前过期换发过一次，须先收到业务成功才能再次提前换发。
++	refused  bool // 续期被拒或新令牌随即失效，本代停止提前换发，保留正常保活和重登恢复。
++}
++
++// snapshot 必须来自 RefreshSnapshot，不能读取调用中的共享凭据字段。
++func generationOf(snapshot *auth.Auth) accessGeneration {
++	return accessGeneration{ScopeOf(snapshot), sha256.Sum256([]byte(snapshot.AccessToken)),
++		sha256.Sum256([]byte(snapshot.RefreshToken)), snapshot.ExpiresAt, snapshot.RefreshSucceededAt}
++}
++
++// NoteAccessExpiry records the refusal without counting concurrent replies as
++// independent session failures. An old response can neither request a refresh
++// nor extend a cooldown on a newer login.
++func (p *Pool) NoteAccessExpiry(a *auth.Auth, current func() bool, wait time.Duration) bool {
++	if a == nil || current == nil || supersededOnDisk(a, "401 token expired") {
++		return false
++	}
++	before := a.RefreshSnapshot()
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	e := p.selectedLocked(a.UID, a, current)
++	if e == nil || e.disabled || !a.RealmAllowed() {
++		return false
++	}
++	if wait > 0 {
++		p.cooldownSoftRateLocked(e, 0, time.Now().Add(wait), "access expired (retry-after)")
++	}
++	if !auth.ValidRefreshCredential(before.RefreshToken) || !auth.ValidRefreshCredential(before.AccessToken) {
++		return false
++	}
++	session := generationOf(before)
++	if prev := e.expiredAccess; prev != nil && prev.session == session {
++		if prev.renewed {
++			prev.renewed, prev.refused = false, true
++		}
++		return true
++	}
++	e.expiredAccess = &accessExpiry{session: session}
++	return true
++}
++
++// Only compare private snapshots. A concurrent refresh can rotate just the
++// refresh token or extend the lifetime without changing the access token.
++func (p *Pool) pendingAccessLocked(a, before *auth.Auth) *accessExpiry {
++	if a == nil || before == nil {
++		return nil
++	}
++	e := p.selectedLocked(a.UID, a)
++	if e == nil || e.expiredAccess == nil || e.expiredAccess.renewed ||
++		e.expiredAccess.session != generationOf(before) {
++		return nil
++	}
++	return e.expiredAccess
++}
++
++// Scheduled work cannot use a known-expired access token, including one whose
++// refresh failed. Keep its regular renewal schedule unchanged.
++func (p *Pool) PendingAccessRefresh(a, before *auth.Auth) bool {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	return p.pendingAccessLocked(a, before) != nil
++}
++
++// AcquireAccessRefresh closes the gap between the end of the refresh flight
++// and accounting for its result. A late caller must see a refusal before it
++// can begin another exchange. Never hold the pool lock during that wait.
++func (p *Pool) AcquireAccessRefresh(a, before *auth.Auth) (release func(), refused bool) {
++	if a == nil || before == nil {
++		return nil, false
++	}
++	p.mu.RLock()
++	e := p.selectedLocked(a.UID, a)
++	// An exchange can commit a new RT and timestamp while retaining the
++	// rejected AT. Wait for the outcome before accepting that same AT.
++	if e == nil || e.expiredAccess == nil || e.expiredAccess.renewed ||
++		e.expiredAccess.session.access != sha256.Sum256([]byte(before.AccessToken)) {
++		p.mu.RUnlock()
++		return nil, false
++	}
++	pending := e.expiredAccess
++	p.mu.RUnlock()
++	pending.dispatch.Lock()
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	if current := p.pendingAccessLocked(a, a.RefreshSnapshot()); current != pending {
++		pending.dispatch.Unlock()
++		return nil, current != nil && current.refused
++	}
++	return pending.dispatch.Unlock, pending.refused
++}
++
++// A successful exchange alone does not prove a newly issued token works.
++// Suppress a forced exchange loop if the service immediately rejects it too.
++func (p *Pool) NoteAccessRenewed(a, before *auth.Auth) bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	e := p.selectedLocked(a.UID, a)
++	if e == nil || e.expiredAccess == nil || e.expiredAccess.renewed ||
++		e.expiredAccess.session != generationOf(before) {
++		return false
++	}
++	next := generationOf(a.RefreshSnapshot())
++	changed := next.access != e.expiredAccess.session.access
++	e.expiredAccess = &accessExpiry{session: next, renewed: changed, refused: !changed}
++	return changed
++}
+diff --git a/internal/pool/active_accounts.go b/internal/pool/active_accounts.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5eb45ed0be733982492e64b2d2630bc662935f31
+--- /dev/null
++++ b/internal/pool/active_accounts.go
+@@ -0,0 +1,209 @@
++package pool
++
++import (
++	"slices"
++	"strings"
++	"time"
++)
++
++const MaxActiveAccountLimit = 100
++
++// ActiveAccountStatus reports membership, not current health. A waiting account
++// still owns its place. Never expose the additional account IDs in /status.
++type ActiveAccountStatus struct {
++	Limit  int `json:"limit"`
++	CN     int `json:"cn"`
++	Global int `json:"global"`
++}
++
++func (p *Pool) ActiveStatus() ActiveAccountStatus {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	count := func(realm string) int {
++		if p.singleAccount {
++			if p.primaryLocked(realm) != nil || (p.primary[realm] != "" && p.heldStateLocked(realm) != "") {
++				return 1
++			}
++			return 0
++		}
++		if p.activeLimit == 0 {
++			return 0
++		}
++		return len(p.active[realm])
++	}
++	return ActiveAccountStatus{Limit: p.activeLimit, CN: count("cn"), Global: count("global")}
++}
++
++// SetAccountPolicy applies both options under one lock. Switching between
++// policies cannot briefly expose the entire pool to concurrent requests.
++func (p *Pool) SetAccountPolicy(single bool, limit int) bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.setAccountPolicyLocked(single, limit)
++}
++
++func (p *Pool) setAccountPolicyLocked(single bool, limit int) bool {
++	if limit < 0 || limit > MaxActiveAccountLimit || (p.policySet && p.singleAccount == single && p.activeLimit == limit) {
++		return false
++	}
++	// No new membership until leases from a broader policy have finished.
++	if (single && !p.singleAccount) || (!single && limit > 0 && (p.activeLimit == 0 || limit < p.activeLimit)) {
++		for _, e := range p.byUID {
++			p.drainLocked(e)
++		}
++	}
++	p.singleAccount, p.activeLimit, p.policySet = single, limit, true
++	p.alignActiveLocked()
++	return true
++}
++
++// A configuration can change while the service is down. Preserve the first
++// members on shrink, and carry the current single owner across mode changes.
++func (p *Pool) alignActiveLocked() {
++	if !p.policySet {
++		return
++	}
++	if !p.fixedAccountsLocked() {
++		if len(p.primary)+len(p.active) > 0 {
++			p.primary, p.active = nil, nil
++			p.dirty.Store(true)
++		}
++		return
++	}
++	for _, realm := range []string{"cn", "global"} {
++		owners := p.active[realm]
++		if p.singleAccount {
++			if p.primary[realm] == "" && len(owners) > 0 {
++				if p.primary == nil {
++					p.primary = make(map[string]string)
++				}
++				p.primary[realm] = owners[0]
++			}
++			if len(owners) > 0 {
++				delete(p.active, realm)
++				p.dirty.Store(true)
++			}
++			continue
++		}
++		if uid := p.primary[realm]; uid != "" {
++			owners = []string{uid}
++			// A manually stopped single account may still have a pending
++			// lease. Retire it on transition but continue to wait for it.
++			if e := p.byUID[uid]; e != nil && e.manualDisabled {
++				p.drainLocked(e)
++				owners = nil
++			}
++			delete(p.primary, realm)
++			p.dirty.Store(true)
++		}
++		if len(owners) > p.activeLimit {
++			owners = owners[:p.activeLimit]
++			p.dirty.Store(true)
++		}
++		if len(owners) > 0 {
++			if p.active == nil {
++				p.active = make(map[string][]string)
++			}
++			p.active[realm] = owners
++		} else {
++			delete(p.active, realm)
++		}
++	}
++}
++
++func (p *Pool) fixedAccountsLocked() bool { return p.singleAccount || p.activeLimit > 0 }
++
++// FixedAccountsEnabled applies to both policies. SingleAccountEnabled still
++// means the explicit single_account switch when displaying settings.
++func (p *Pool) FixedAccountsEnabled() bool {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	return p.fixedAccountsLocked()
++}
++
++// A direct UID, sticky session, probe or lease cannot elect a new member.
++func (p *Pool) boundLocked(e *entry) bool {
++	realm := e.a.NativeRealm()
++	if p.singleAccount {
++		return p.primaryLocked(realm) == e
++	}
++	return p.activeLimit > 0 && p.heldStateLocked(realm) == "" && slices.Contains(p.active[realm], e.a.UID)
++}
++
++// Slots are returned only by an explicit administrative action or a verified
++// directory change. Failed requests, cooldowns and corrupt files never enter here.
++func (p *Pool) dropActiveLocked(uid string) bool {
++	changed := false
++	for realm, members := range p.active {
++		if i := slices.Index(members, uid); i >= 0 {
++			p.active[realm] = slices.Delete(members, i, i+1)
++			if len(p.active[realm]) == 0 {
++				delete(p.active, realm)
++			}
++			changed = true
++		}
++	}
++	if changed {
++		p.dirty.Store(true)
++	}
++	return changed
++}
++
++// Do not turn a partially filled roster into implicit failover. Even a limit
++// on a different model, a pending login check or a quarantined file prevents
++// expansion until the existing members are healthy again.
++func (p *Pool) canGrowLocked(realm string, now time.Time) bool {
++	members := p.active[realm]
++	if p.singleAccount || p.activeLimit <= len(members) || p.heldStateLocked(realm) != "" {
++		return false
++	}
++	for _, uid := range members {
++		e := p.byUID[uid]
++		if e == nil || e.a.NativeRealm() != realm || !e.healthy(now) || e.inFlight.Load() != 0 ||
++			e.sessionDeadFails > 0 || e.consecutiveFails > 0 || e.fails > 0 || e.softStreak > 0 {
++			return false
++		}
++		if e.expiredAccess != nil && e.expiredAccess.session == generationOf(e.a.RefreshSnapshot()) {
++			return false
++		}
++		for _, mc := range e.modelCooldowns {
++			if mc.active(now) {
++				return false
++			}
++		}
++	}
++	return true
++}
++
++// Commit the complete set in the same critical section as the first selection.
++// The first choice uses the normal weighted/expiry policy. Other seats use
++// the same prefiltered candidates, with stable tie breaking across restarts.
++func (p *Pool) growActiveLocked(selected *entry, candidates []*entry) {
++	realm := selected.a.NativeRealm()
++	if p.active == nil {
++		p.active = make(map[string][]string)
++	}
++	members := p.active[realm]
++	before := len(members)
++	add := func(e *entry) {
++		if len(members) < p.activeLimit && !slices.Contains(members, e.a.UID) {
++			members = append(members, e.a.UID)
++		}
++	}
++	add(selected)
++	if len(members) < p.activeLimit {
++		slices.SortFunc(candidates, func(a, b *entry) int { return strings.Compare(a.a.UID, b.a.UID) })
++		for _, e := range candidates {
++			if len(members) >= p.activeLimit {
++				break
++			}
++			add(e)
++		}
++	}
++	if len(members) != before {
++		p.active[realm] = members
++		// Persist before the first dispatch. Windows installers and containers
++		// may stop without a graceful Close between periodic flushes.
++		p.saveLocked()
++	}
++}
+diff --git a/internal/pool/active_accounts_test.go b/internal/pool/active_accounts_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9afbf42bcf421c865c05d55ef9913acda6ec5781
+--- /dev/null
++++ b/internal/pool/active_accounts_test.go
+@@ -0,0 +1,371 @@
++package pool
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func activeFixture(t *testing.T, path string, n, limit int) (*Pool, []*auth.Auth) {
++	t.Helper()
++	p := New(path)
++	t.Cleanup(p.Close)
++	accounts := make([]*auth.Auth, 0, n)
++	for i := 0; i < n; i++ {
++		uid := fmt.Sprintf("member-%d", i)
++		accounts = append(accounts, &auth.Auth{UID: uid, AccessToken: "private-access-" + uid, FilePath: "workbuddy-" + uid + ".json"})
++	}
++	p.SyncToDir(accounts)
++	p.SetAccountPolicy(false, limit)
++	return p, accounts
++}
++
++func TestActiveAccountConcurrentFirstBatchAndSticky(t *testing.T) {
++	p, accounts := activeFixture(t, "", 8, 2)
++	for i := range 5 {
++		p.Add(&auth.Auth{UID: fmt.Sprintf("global-%d", i), Domain: "www.workbuddy.ai"})
++	}
++	if p.PickByUIDForModel(accounts[0].UID, "first") != nil || p.Lease(accounts[0]) != nil || p.CanDispatch(accounts[0], "first") {
++		t.Fatal("stale direct request elected a member")
++	}
++	if !p.ServableNow() || p.WeightedPickAmong(p.AvailableUIDsForRealm("cn"), "first") == "" || p.ActiveStatus() != (ActiveAccountStatus{Limit: 2}) {
++		t.Fatal("read changed membership")
++	}
++	var wg sync.WaitGroup
++	for i := range 128 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			realm := []string{"global", "cn"}[i%2]
++			m := fmt.Sprintf("model-%d", i%7)
++			a := p.PickExcludingForRealm(nil, m, realm)
++			if a == nil || a.NativeRealm() != realm || !p.CanDispatch(a, m) {
++				t.Errorf("bad realm or selection %s", realm)
++				return
++			}
++			release := p.Lease(a)
++			if release == nil {
++				t.Error("missing lease")
++				return
++			}
++			defer release()
++			members := p.AvailableUIDsForModelRealm(m, realm)
++			if len(members) != 2 || !slices.Contains(members, a.UID) {
++				t.Errorf("membership drift %v", members)
++			}
++			if p.PickExcludingForRealm(map[string]bool{a.UID: true}, m, realm) != nil {
++				t.Error("request replayed")
++			}
++		}()
++	}
++	wg.Wait()
++	if got := p.ActiveStatus(); got != (ActiveAccountStatus{Limit: 2, CN: 2, Global: 2}) {
++		t.Fatal(got)
++	}
++	if raw, _ := json.Marshal(p.ActiveStatus()); string(raw) != `{"limit":2,"cn":2,"global":2}` {
++		t.Fatalf("identity exposed: %s", raw)
++	}
++	for _, a := range accounts {
++		bound := slices.Contains(p.AvailableUIDsForRealm("cn"), a.UID)
++		if (p.PickByUIDForModel(a.UID, "m") != nil) != bound ||
++			(p.WeightedPickAmong([]string{a.UID}, "m") != "") != bound ||
++			p.CanDispatch(a, "m") != bound || p.Acquire(a.UID) != bound {
++			t.Fatal("member access mismatch", a.UID)
++		}
++		if bound {
++			p.Release(a.UID)
++		}
++	}
++}
++
++func TestActiveAccountPartialNoExpansionOnFailure(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		block  func(p *Pool, uid string)
++		reason string
++	}{
++		{"limited", func(p *Pool, uid string) {
++			p.CooldownSoftRate(uid, time.Minute, time.Now().Add(3*time.Hour), "429 rate limit")
++		}, "cooling"},
++		{"model", func(p *Pool, uid string) {
++			p.CooldownSoftForModel(uid, time.Minute, time.Now().Add(3*time.Hour), "m", "6004")
++		}, "model_cooling"},
++		{"revoked", func(p *Pool, uid string) { p.Disable(uid, "401 token revoked") }, "reauth"},
++		{"restricted", func(p *Pool, uid string) { p.Disable(uid, "account restricted by upstream (policy restriction)") }, "restricted"},
++		{"auth_failure", func(p *Pool, uid string) { p.NoteAuthFailure(uid, "401 auth rejected") }, ""},
++		{"breaker", func(p *Pool, uid string) { p.SetBreaker(1, time.Hour, time.Hour); p.NoteError(uid) }, "cooling"},
++		{"paused", func(p *Pool, uid string) { p.PauseRefreshRateLimited(uid, time.Hour) }, "paused"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p, all := activeFixture(t, "", 1, 2)
++			p.SetSoftRateMax(time.Minute)
++			a := p.Pick("m")
++			if a != all[0] || p.ActiveStatus().CN != 1 {
++				t.Fatal("initial pick")
++			}
++			tc.block(p, a.UID)
++			p.Add(&auth.Auth{UID: "standby"})
++			p.Add(&auth.Auth{UID: "world", Domain: "www.workbuddy.ai"})
++			reason, wait := p.Unavailability("cn", "m")
++			if reason != tc.reason {
++				t.Fatalf("reason=%q want %q", reason, tc.reason)
++			}
++			if (tc.name == "model" || tc.name == "limited") && (wait < 2*time.Hour || p.RetryAfter("cn", "m") < 2*time.Hour) {
++				t.Fatalf("service hold shortened %v", wait)
++			}
++			if got := p.Pick("m"); (got != nil && got != a) || (tc.reason != "" && got != nil) {
++				t.Fatal("moved or sent while blocked")
++			}
++			if got := p.Pick("different"); got != nil && got != a {
++				t.Fatal("unrelated model expanded roster")
++			}
++			if p.ActiveStatus().CN != 1 || p.PickByUIDForModel("standby", "m") != nil {
++				t.Fatal("failure expanded roster")
++			}
++		})
++	}
++}
++
++func TestActiveAccountBusyAndAdministrativeReplacement(t *testing.T) {
++	for _, remove := range []bool{false, true} {
++		p, accounts := activeFixture(t, "", 5, 2)
++		p.SetMaxInFlight(1)
++		a := p.Pick("m")
++		leaseA := p.Lease(a)
++		b := p.Pick("m")
++		leaseB := p.Lease(b)
++		if leaseA == nil || leaseB == nil || p.Pick("m") != nil || p.ServableNow() {
++			t.Fatal("capacity mismatch")
++		}
++		requireWait(t, p, "m", "busy", time.Time{})
++		leaseB()
++		if remove {
++			keep := slices.DeleteFunc(slices.Clone(accounts), func(other *auth.Auth) bool { return other == a })
++			p.SyncToDir(keep)
++		} else {
++			p.SetManualDisabled(a.UID, true, "maintenance")
++			if p.AuthByUID(a.UID) != a || !p.TaskCurrent(a) {
++				t.Fatal("manual pause changed task eligibility")
++			}
++		}
++		if p.Pick("m") != nil || p.CanDispatch(a, "m") || p.ActiveStatus().CN != 1 {
++			t.Fatal("filled before old lease drained")
++		}
++		leaseA()
++		if p.Pick("m") == nil {
++			t.Fatal("no replacement")
++		}
++		current := p.AvailableUIDs()
++		if len(current) != 2 || slices.Contains(current, a.UID) || !slices.Contains(current, b.UID) {
++			t.Fatal(current)
++		}
++		if remove {
++			p.Add(a)
++		} else {
++			p.SetManualDisabled(a.UID, false, "")
++		}
++		if p.PickByUIDForModel(a.UID, "m") != nil || !slices.Equal(current, p.AvailableUIDs()) {
++			t.Fatal("restored member displaced replacement")
++		}
++	}
++}
++
++func TestActiveAccountPolicyHotChangeAndExpiry(t *testing.T) {
++	p, a, b, _ := expiryPair(t)
++	old := p.Lease(a)
++	if old == nil || !p.SetAccountPolicy(false, 2) || p.Pick("m") != nil {
++		t.Fatal("mode change did not drain")
++	}
++	old()
++	if p.Pick("m") != b || p.ActiveStatus().CN != 2 {
++		t.Fatal("first expiring member not chosen")
++	}
++	done := p.Lease(a)
++	if done == nil || !p.SetAccountPolicy(false, 1) || p.Pick("m") != nil {
++		t.Fatal("shrinking admitted new work before drain")
++	}
++	done()
++	if p.Pick("m") != b || p.PickByUIDForModel(a.UID, "m") != nil {
++		t.Fatal("shrink did not preserve first choice")
++	}
++	p.SetAccountPolicy(true, 2)
++	if p.Pick("m") != b || p.ActiveStatus() != (ActiveAccountStatus{Limit: 2, CN: 1}) || p.SetAccountPolicy(true, 2) {
++		t.Fatal("single precedence")
++	}
++	p.SetSingleAccount(false)
++	if p.Pick("m") == nil || p.ActiveStatus().CN != 2 || p.SingleStatus().Enabled {
++		t.Fatal("configured limit not restored")
++	}
++	p.SetAccountPolicy(false, 0)
++	if p.FixedAccountsEnabled() || p.ActiveStatus() != (ActiveAccountStatus{}) || p.PickByUIDForModel(a.UID, "m") != a {
++		t.Fatal("default scheduling not restored")
++	}
++}
++
++func TestActiveAccountRestartAndQuarantine(t *testing.T) {
++	state := filepath.Join(t.TempDir(), "state.json")
++	p, all := activeFixture(t, state, 4, 2)
++	a := p.Pick("m")
++	roster := p.AvailableUIDs()
++	raw, err := os.ReadFile(state)
++	if err != nil || strings.Contains(string(raw), "private-access-") || !strings.Contains(string(raw), "active_by_realm") {
++		t.Fatalf("first dispatch not durably recorded, err=%v", err)
++	}
++	p.syncToDir(all, map[string]bool{authFileID(a.FilePath): true}, nil)
++	if len(p.AvailableUIDs()) != 1 || p.ActiveStatus().CN != 2 || p.Pick("m") == nil {
++		t.Fatal("broken file changed membership or blocked healthy member")
++	}
++	p.Close()
++	q := New(state)
++	defer q.Close()
++	q.SetAccountPolicy(false, 2)
++	q.syncToDir(all, map[string]bool{authFileID(a.FilePath): true}, nil)
++	if len(q.AvailableUIDs()) != 1 || q.ActiveStatus().CN != 2 {
++		t.Fatal("lost quarantine")
++	}
++	q.SyncToDir(all)
++	if !slices.Equal(roster, q.AvailableUIDs()) {
++		t.Fatal("restart replaced members")
++	}
++	for _, uid := range roster {
++		q.CooldownSoftRate(uid, time.Minute, time.Now().Add(time.Hour), "429 rate limit")
++	}
++	q.Close()
++	r, _ := activeFixture(t, state, 4, 2)
++	if r.Pick("m") != nil || r.ActiveStatus().CN != 2 || r.RetryAfter("cn", "m") < 59*time.Minute {
++		t.Fatal("restart bypassed held roster")
++	}
++}
++
++func TestActiveAccountPendingAccessAndLeaseHoldVacancies(t *testing.T) {
++	p, accounts := activeFixture(t, "", 1, 2)
++	p.SetMaxInFlight(1)
++	a := accounts[0]
++	a.RefreshToken = "private-refresh"
++	a.FilePath = ""
++	if p.Pick("m") != a {
++		t.Fatal("no first member")
++	}
++	done := p.Lease(a)
++	if done == nil {
++		t.Fatal("lease unavailable")
++	}
++	p.Add(&auth.Auth{UID: "standby"})
++	if p.Pick("m") != nil || p.ActiveStatus().CN != 1 {
++		t.Fatal("pending request expanded roster")
++	}
++	done()
++	if !p.NoteAccessExpiry(a, func() bool { return true }, 0) {
++		t.Fatal("expiry fixture did not register")
++	}
++	if p.Pick("m") != a || p.ActiveStatus().CN != 1 {
++		t.Fatal("pending refresh expanded roster")
++	}
++}
++
++func TestActiveAccountStoppedPrimaryOnModeChange(t *testing.T) {
++	p, _ := activeFixture(t, "", 4, 2)
++	p.SetSingleAccount(true)
++	a := p.Pick("m")
++	done := p.Lease(a)
++	if done == nil {
++		t.Fatal("lease unavailable")
++	}
++	p.SetManualDisabled(a.UID, true, "manual stop")
++	p.SetSingleAccount(false)
++	if p.Pick("m") != nil || p.ActiveStatus().CN != 0 {
++		t.Fatal("retired primary admitted work during drain")
++	}
++	done()
++	if p.Pick("m") == nil || p.ActiveStatus().CN != 2 || slices.Contains(p.AvailableUIDs(), a.UID) {
++		t.Fatal("retired primary blocked new independent dispatch")
++	}
++}
++
++func TestActiveAccountInitialBatchEligibility(t *testing.T) {
++	p, a := activeFixture(t, "", 6, 6)
++	p.SetManualDisabled(a[0].UID, true, "manual stop")
++	p.Disable(a[1].UID, "401 token revoked")
++	p.PauseRefreshRateLimited(a[2].UID, time.Hour)
++	p.CooldownSoftForModel(a[3].UID, time.Hour, time.Now().Add(time.Hour), "m", "6004")
++	p.CooldownSoftRate(a[4].UID, time.Hour, time.Now().Add(time.Hour), "429")
++	if p.Pick("m") != a[5] || p.ActiveStatus().CN != 1 {
++		t.Fatal("first batch included protected accounts")
++	}
++}
++
++func TestActiveAccountStickyRefillChecksRealmAndExistingGuards(t *testing.T) {
++	p, accounts := activeFixture(t, "", 4, 1)
++	a := p.Pick("m")
++	other := slices.DeleteFunc(slices.Clone(accounts), func(e *auth.Auth) bool { return e == a })
++	p.SetCreditFloor(20)
++	p.SetCredits(other[0].UID, 5)
++	p.CooldownSoftForModel(other[1].UID, time.Hour, time.Now().Add(time.Hour), "m", "6004")
++	p.Add(&auth.Auth{UID: "global", Domain: "www.workbuddy.ai"})
++	p.SetAccountPolicy(false, 3)
++	if p.PickByUIDForModel(a.UID, "m") != a || p.PickStickyForRealm(a.UID, "m", "global") != nil ||
++		p.PickStickyForRealm(other[2].UID, "m", "cn") != nil || p.ActiveStatus().CN != 1 {
++		t.Fatal("stale session or direct UID changed membership")
++	}
++	if p.PickStickyForRealm(a.UID, "m", "cn") != a || p.ActiveStatus() != (ActiveAccountStatus{Limit: 3, CN: 2}) ||
++		p.PickByUIDForModel(other[2].UID, "m") != other[2] {
++		t.Fatal("valid session did not fill eligible seat")
++	}
++	p.Disable(a.UID, "401 auth rejected")
++	p.SetCredits(other[0].UID, 50)
++	if p.PickStickyForRealm(other[2].UID, "m", "cn") == nil || p.ActiveStatus().CN != 2 {
++		t.Fatal("rejection expanded roster through sticky dispatch")
++	}
++}
++
++func TestActiveAccountLateMountAndSnapshot(t *testing.T) {
++	for _, redis := range []bool{false, true} {
++		root := t.TempDir()
++		state, dir := filepath.Join(root, "state.json"), filepath.Join(root, "auths")
++		if err := os.Mkdir(dir, 0700); err != nil {
++			t.Fatal(err)
++		}
++		for i := range 4 {
++			writeAuthFile(t, dir, fmt.Sprintf("global-%d", i), "fixture")
++		}
++		store := &memStore{}
++		p, stop, err := newWatched(state, dir, store, time.Hour)
++		if err != nil {
++			t.Fatal(err)
++		}
++		p.SetAccountPolicy(false, 2)
++		if a := p.Pick("m"); a == nil || a.NativeRealm() != "global" {
++			t.Fatal("expected global member")
++		}
++		want := p.AvailableUIDsForRealm("global")
++		stop()
++		p.Close()
++		if redis {
++			sf := readInitialState(t, state)
++			store.loadData, err = json.Marshal(snapshot{stateFile: sf, SavedAt: time.Now().Add(time.Hour)})
++			if err != nil {
++				t.Fatal(err)
++			}
++			store.loadOK = true
++			if err := os.Remove(state); err != nil {
++				t.Fatal(err)
++			}
++		}
++		q := New("")
++		q.stateFp = state
++		q.SetStore(store)
++		q.SetAccountPolicy(false, 2)
++		if _, ok := q.restoreAuthDir(dir); !ok || q.ActiveStatus() != (ActiveAccountStatus{Limit: 2, Global: 2}) || !slices.Equal(q.AvailableUIDsForRealm("global"), want) {
++			t.Fatalf("lost roster after late mount (redis=%t)", redis)
++		}
++		q.Close()
++	}
++}
+diff --git a/internal/pool/availability.go b/internal/pool/availability.go
+index 52f8504d3f5013cf9a88b2e92c4c42c88cec0ea0..feb8db656f2b5626407a28bb712bb533c1e993a7 100644
+--- a/internal/pool/availability.go
++++ b/internal/pool/availability.go
+@@ -24,7 +24,7 @@ func (p *Pool) Unavailability(realm, model string) (reason string, wait time.Dur
+ }
+ 
+ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string, time.Duration) {
+-	if p.singleAccount {
++	if p.fixedAccountsLocked() {
+ 		if held := p.heldStateLocked(realm); held != "" {
+ 			return held, 0
+ 		}
+@@ -33,12 +33,21 @@ func (p *Pool) unavailabilityLocked(realm, model string, now time.Time) (string,
+ 		}
+ 	}
+ 	reason := "empty"
++	for _, uid := range p.active[realm] {
++		if p.byUID[uid] == nil {
++			reason = "unavailable"
++			break
++		}
++	}
+ 	var wait time.Duration
+ 	var recoverableBlock bool
+ 	for _, e := range p.byUID {
+ 		if realm != "" && e.a.NativeRealm() != realm {
+ 			continue
+ 		}
++		if !p.permitsLocked(e) {
++			continue
++		}
+ 		r, d := p.entryWaitLocked(e, model, now)
+ 		if r == "" {
+ 			return "", 0
+@@ -107,7 +116,7 @@ func (p *Pool) entryWaitLocked(e *entry, model string, now time.Time) (string, t
+ 				}
+ 			}
+ 			deadline := mc.deadline()
+-			if !p.singleAccount && missing {
++			if !p.fixedAccountsLocked() && missing {
+ 				// The next request may clear a stale model lookup. The cache
+ 				// TTL is not an upstream wait. Keep any independent 6004 reset.
+ 				deadline = mc.ResetAt
+diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
+index 3c44f8978378cec5e46bc36ce6ddbe33693096b5..4605da86304767e8b02009156a96291acf5ad7ed 100644
+--- a/internal/pool/cooldown.go
++++ b/internal/pool/cooldown.go
+@@ -265,10 +265,12 @@ func (p *Pool) ClearModelBlocksForRealm(model, realm string) int {
+ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Time, reason string, scope ...ReplyScope) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+-	e := p.cooldownTargetLocked(uid, scope)
+-	if e == nil {
+-		return
++	if e := p.cooldownTargetLocked(uid, scope); e != nil {
++		p.cooldownSoftRateLocked(e, base, resetAt, reason)
+ 	}
++}
++
++func (p *Pool) cooldownSoftRateLocked(e *entry, base time.Duration, resetAt time.Time, reason string) {
+ 	now := time.Now()
+ 	until := resetAt
+ 	if !resetAt.After(now) {
+@@ -285,7 +287,7 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
+ 	if e.rateLimit != nil && !until.After(e.rateLimit.Until) {
+ 		return
+ 	}
+-	if resetAt.After(now) || p.singleAccount || e.creditCooling(now) || e.disabled {
++	if resetAt.After(now) || p.fixedAccountsLocked() || e.creditCooling(now) || e.disabled {
+ 		e.rateLimit = &accountRateLimit{Until: until, Reason: reason}
+ 	}
+ 	if !e.disabled && !e.creditCooling(now) && until.After(e.until) {
+@@ -361,7 +363,7 @@ func clearModelBlock(e *entry, model string, mc modelCooldown, now time.Time) {
+ // 调用方必须已持有 p.mu。
+ func (p *Pool) cappedSoftUntilLocked(now, resetAt time.Time) time.Time {
+ 	cap := now.Add(p.softRateMaxOr())
+-	if !p.singleAccount && resetAt.After(cap) {
++	if !p.fixedAccountsLocked() && resetAt.After(cap) {
+ 		return cap
+ 	}
+ 	if resetAt.After(now) {
+diff --git a/internal/pool/directory_identity.go b/internal/pool/directory_identity.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f2cb1ef8b88910f47dbcd1f9facf5282959f056
+--- /dev/null
++++ b/internal/pool/directory_identity.go
+@@ -0,0 +1,103 @@
++package pool
++
++import (
++	"log"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// 在池锁外建立索引。相同 UID 可能有多份文件，目录读取顺序不能作为登录新旧的证据。
++type authDirectory struct {
++	latest, byFile map[string]*auth.Auth
++	duplicates     map[string][]*auth.Auth
++}
++
++func indexAuthDirectory(accounts []*auth.Auth) authDirectory {
++	d := authDirectory{
++		latest:     make(map[string]*auth.Auth, len(accounts)),
++		byFile:     make(map[string]*auth.Auth, len(accounts)),
++		duplicates: make(map[string][]*auth.Auth),
++	}
++	for _, a := range accounts {
++		if id := authFileID(a.FilePath); id != "" {
++			d.byFile[id] = a
++		}
++		if prev := d.latest[a.UID]; prev != nil && (a.FilePath != "" || prev.FilePath != "") {
++			if d.duplicates[a.UID] == nil {
++				d.duplicates[a.UID] = []*auth.Auth{prev}
++			}
++			d.duplicates[a.UID] = append(d.duplicates[a.UID], a)
++		}
++		d.latest[a.UID] = a
++	}
++	return d
++}
++
++// 没有可信文件记录时，仅在同一归属、只有一个未过期凭证且其余均明确过期时才可确认。
++func onlyCurrentFile(files []*auth.Auth, now int64) *auth.Auth {
++	scope := ScopeOf(files[0])
++	var current *auth.Auth
++	for _, a := range files {
++		if !scope.Matches(a) {
++			return nil
++		}
++		expires := a.ExpiresAtValue()
++		if expires <= 0 {
++			return nil
++		}
++		if expires > now {
++			if current != nil || !auth.ValidRefreshCredential(a.AccessTokenValue()) {
++				return nil
++			}
++			current = a
++		}
++	}
++	return current
++}
++
++// 核对原文件。登录代次、原文件中的新凭据仍交由 upsertLocked 处理。
++func (d authDirectory) resolve(uid string, previous *entry, now int64) *auth.Auth {
++	var original *auth.Auth
++	if previous != nil && previous.fileID != "" {
++		original = d.byFile[previous.fileID]
++		if original != nil && original.UID != uid {
++			return nil // 原路径已属于另一个账号，不能继续使用旁边的同 UID 副本。
++		}
++	}
++	copies := d.duplicates[uid]
++	if len(copies) == 0 {
++		return d.latest[uid] // 单一文件改名、删除和明确停用继续使用原有规则。
++	}
++	for _, a := range copies {
++		// 直接调用 SyncToDir 时不能放宽目录加载器对重复保留积分的限制。
++		if a.FilePath == "" || a.CreditReserve != 0 {
++			return nil
++		}
++	}
++	if previous == nil || previous.fileID == "" {
++		original = onlyCurrentFile(copies, now)
++	}
++	if original != nil && previous != nil && previous.billingID != "" && previous.billingID != ScopeOf(original).billingID() {
++		return nil
++	}
++	return original
++}
++
++// 目录冲突和文件损坏一样隔离，不能按删除处理，否则会遗失禁用、冷却和原接单名额。
++func (d authDirectory) reconcileLocked(previous map[string]*entry) map[string]bool {
++	conflicts := make(map[string]bool)
++	now := time.Now().Unix()
++	for uid := range d.latest {
++		if selected := d.resolve(uid, previous[uid], now); selected != nil {
++			d.latest[uid] = selected
++		} else {
++			conflicts[uid] = true
++			delete(d.latest, uid)
++		}
++	}
++	if len(conflicts) != 0 {
++		log.Printf("WARN: [watch] %d 个账号的重复文件或归属存在冲突，已暂停加载，请核对账号目录", len(conflicts))
++	}
++	return conflicts
++}
+diff --git a/internal/pool/directory_identity_test.go b/internal/pool/directory_identity_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4344f23482ae790cdd6963759df997529b9d96e8
+--- /dev/null
++++ b/internal/pool/directory_identity_test.go
+@@ -0,0 +1,249 @@
++package pool
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func putDirectoryFixture(t *testing.T, path, uid, enterprise, realm, access string, expires int64) {
++	t.Helper()
++	body, err := json.Marshal(map[string]any{
++		"account": map[string]string{"uid": uid, "enterpriseId": enterprise},
++		"auth":    map[string]any{"accessToken": access, "realm": realm, "expiresAt": expires},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, body, 0600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func startDirectoryFixture(t *testing.T, dir string) *Pool {
++	t.Helper()
++	p, stop, err := NewWatched(filepath.Join(dir, "state.json"), dir, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	stop()
++	t.Cleanup(p.Close)
++	p.SetSingleAccount(true)
++	return p
++}
++
++func readDirectoryFixture(t *testing.T, p *Pool, dir string) {
++	t.Helper()
++	if _, ok := p.reloadAuthDir(dir); !ok {
++		t.Fatal("directory read failed")
++	}
++}
++
++func TestSingleAccountDirectoryIgnoresLateCopy(t *testing.T) {
++	dir := t.TempDir()
++	main := filepath.Join(dir, "workbuddy-main.json")
++	copyPath := filepath.Join(dir, "workbuddy-z.json")
++	now := time.Now().Unix()
++	putDirectoryFixture(t, main, "u1", "org", "cn", "current", now+3600)
++	p := startDirectoryFixture(t, dir)
++	first := p.Pick("m")
++	if first == nil || first.FilePath != main {
++		t.Fatal("fixture not bound")
++	}
++	done := p.Lease(first)
++	if done == nil {
++		t.Fatal("fixture not leased")
++	}
++	defer done()
++	putDirectoryFixture(t, copyPath, "u1", "org", "cn", "old", now-500)
++	readDirectoryFixture(t, p, dir)
++	if p.AuthByUID("u1") != first || !p.CanDispatch(first, "m") || p.SingleStatus().CN.State != "ready" {
++		t.Fatal("new stale copy displaced the leased owner")
++	}
++	done()
++	p.Flush()
++	p.Close()
++	p = startDirectoryFixture(t, dir)
++	current := p.Pick("new-model")
++	if current == nil || current.FilePath != main || current.ExpiresAtValue() <= now {
++		t.Fatal("restart selected stale copy")
++	}
++	putDirectoryFixture(t, copyPath, "u1", "org", "cn", "different", now+7200)
++	putDirectoryFixture(t, main, "u1", "org", "cn", "relogin", now+5400)
++	readDirectoryFixture(t, p, dir)
++	next := p.Pick("m")
++	if next == nil || next.FilePath != main || next.AccessTokenValue() != "relogin" || p.CanDispatch(current, "m") {
++		t.Fatal("actual replacement at original path was ignored")
++	}
++	p.DisableFor(next, "401 token revoked")
++	putDirectoryFixture(t, main, "u1", "org", "cn", "newer", now+9000)
++	readDirectoryFixture(t, p, dir)
++	if p.Pick("m") != nil || p.SingleStatus().CN.State != "reauth" {
++		t.Fatal("file changes erased revocation")
++	}
++	p.Flush()
++	p.Close()
++	p = startDirectoryFixture(t, dir)
++	if p.Pick("m") != nil || p.SingleStatus().CN.State != "reauth" {
++		t.Fatal("restart erased revocation")
++	}
++	if changed, ok := p.ReviveSession("u1"); !changed || !ok {
++		t.Fatal("confirmed login was not applied")
++	}
++	if a := p.Pick("m"); a == nil || a.FilePath != main || a.AccessTokenValue() != "newer" {
++		t.Fatal("login chose a different file")
++	}
++}
++
++func TestSingleAccountColdDuplicateIsUnambiguous(t *testing.T) {
++	now := time.Now().Unix()
++	for _, c := range []struct {
++		name, realm, org string
++		otherExpiry      int64
++		want             bool
++	}{
++		{"expired", "cn", "org", now - 300, true},
++		{"two-live", "cn", "org", now + 7200, false},
++		{"unknown", "cn", "org", 0, false},
++		{"other-realm", "global", "org", now - 300, false},
++		{"other-enterprise", "cn", "different", now - 300, false},
++	} {
++		t.Run(c.name, func(t *testing.T) {
++			dir := t.TempDir()
++			main := filepath.Join(dir, "workbuddy-main.json")
++			copyPath := filepath.Join(dir, "workbuddy-z.json")
++			putDirectoryFixture(t, main, "u1", "org", "cn", "current", now+3600)
++			putDirectoryFixture(t, copyPath, "u1", c.org, c.realm, "unknown", c.otherExpiry)
++			p := startDirectoryFixture(t, dir)
++			if c.want {
++				if a := p.Pick("m"); a == nil || a.FilePath != main {
++					t.Fatal("did not retain the only live credential")
++				}
++				return
++			}
++			if p.AuthByUID("u1") != nil || p.Pick("m") != nil {
++				t.Fatal("picked based on filename order alone")
++			}
++			if err := os.Remove(copyPath); err != nil {
++				t.Fatal(err)
++			}
++			readDirectoryFixture(t, p, dir)
++			if a := p.Pick("m"); a == nil || a.FilePath != main {
++				t.Fatal("failed to recover after conflict removed")
++			}
++		})
++	}
++}
++
++func TestSingleAccountDuplicatePreservesDamagedPin(t *testing.T) {
++	now := time.Now().Unix()
++	for _, mode := range []string{"broken", "different-uid", "different-org", "different-realm", "ambiguous-rename"} {
++		t.Run(mode, func(t *testing.T) {
++			dir := t.TempDir()
++			main := filepath.Join(dir, "workbuddy-main.json")
++			alias := filepath.Join(dir, "workbuddy-z.json")
++			putDirectoryFixture(t, main, "u1", "org", "cn", "original", now+3600)
++			p := startDirectoryFixture(t, dir)
++			if p.Pick("m") == nil {
++				t.Fatal("fixture not bound")
++			}
++			putDirectoryFixture(t, alias, "u1", "org", "cn", "copy", now+7200)
++			putDirectoryFixture(t, filepath.Join(dir, "workbuddy-other.json"), "u2", "org", "cn", "second", now+2000)
++			switch mode {
++			case "broken":
++				if err := os.WriteFile(main, []byte("{"), 0600); err != nil {
++					t.Fatal(err)
++				}
++			case "different-uid":
++				putDirectoryFixture(t, main, "u3", "org", "cn", "changed", now+7200)
++			case "different-org":
++				putDirectoryFixture(t, main, "u1", "new-org", "cn", "changed", now+7200)
++			case "different-realm":
++				putDirectoryFixture(t, main, "u1", "org", "global", "changed", now+7200)
++			case "ambiguous-rename":
++				if err := os.Rename(main, filepath.Join(dir, "workbuddy-copy.json")); err != nil {
++					t.Fatal(err)
++				}
++			}
++			readDirectoryFixture(t, p, dir)
++			if p.AuthByUID("u1") != nil || p.Pick("m") != nil || p.SingleStatus().CN.State != "unavailable" {
++				t.Fatal("ambiguous original silently handed off")
++			}
++			if p.AuthByUID("u2") == nil {
++				t.Fatal("unrelated account dropped")
++			}
++			p.Flush()
++			p.Close()
++			p = startDirectoryFixture(t, dir)
++			if p.AuthByUID("u1") != nil || p.Pick("m") != nil {
++				t.Fatal("restart lost original file identity")
++			}
++			putDirectoryFixture(t, main, "u1", "org", "cn", "repaired", now+3700)
++			readDirectoryFixture(t, p, dir)
++			if a := p.Pick("m"); a == nil || a.FilePath != main || a.AccessTokenValue() != "repaired" {
++				t.Fatal("repair did not restore original")
++			}
++		})
++	}
++}
++
++func TestSingleAccountDirectoryRenameKeepsWaitAndReserve(t *testing.T) {
++	dir := t.TempDir()
++	main := filepath.Join(dir, "workbuddy-main.json")
++	moved := filepath.Join(dir, "workbuddy-moved.json")
++	now := time.Now()
++	putDirectoryFixture(t, main, "u1", "org", "cn", "original", now.Unix()+3600)
++	p := startDirectoryFixture(t, dir)
++	if p.Pick("m") == nil {
++		t.Fatal("missing original")
++	}
++	p.CooldownSoftRate("u1", time.Minute, now.Add(10*time.Minute), "429 rate limit")
++	if err := os.Rename(main, moved); err != nil {
++		t.Fatal(err)
++	}
++	readDirectoryFixture(t, p, dir)
++	current := p.AuthByUID("u1")
++	if current == nil || current.FilePath != moved || p.Pick("m") != nil || p.RetryAfter("cn", "m") < 9*time.Minute {
++		t.Fatal("renaming the sole file did not preserve the actual wait")
++	}
++	protected := &auth.Auth{
++		UID: "u1", EnterpriseID: "org", FilePath: main, AccessToken: "duplicate",
++		ExpiresAt: now.Unix() + 7200, CreditReserve: 25,
++	}
++	p.SyncToDir([]*auth.Auth{protected, current})
++	if p.AuthByUID("u1") != nil || p.SingleStatus().CN.State != "unavailable" {
++		t.Fatal("active duplicate negated a credit reserve")
++	}
++	readDirectoryFixture(t, p, dir)
++	if p.RetryAfter("cn", "m") < 9*time.Minute || p.Pick("m") != nil {
++		t.Fatal("temporary file conflict discarded the server wait")
++	}
++}
++
++func TestSingleAccountDuplicateNeverResumesPausedFile(t *testing.T) {
++	dir := t.TempDir()
++	main := filepath.Join(dir, "workbuddy-main.json")
++	now := time.Now().Unix()
++	putDirectoryFixture(t, main, "u1", "org", "cn", "original", now+3600)
++	p := startDirectoryFixture(t, dir)
++	if p.Pick("m") == nil {
++		t.Fatal("missing original")
++	}
++	if err := os.Rename(main, main+".disabled"); err != nil {
++		t.Fatal(err)
++	}
++	putDirectoryFixture(t, filepath.Join(dir, "workbuddy-z.json"), "u1", "org", "cn", "spare", now+4000)
++	readDirectoryFixture(t, p, dir)
++	if p.AuthByUID("u1") != nil || p.Pick("m") != nil {
++		t.Fatal("secondary file displaced an explicit pause")
++	}
++	p.Close()
++	p = startDirectoryFixture(t, dir)
++	if p.AuthByUID("u1") != nil || p.Pick("m") != nil {
++		t.Fatal("restart forgot the pause")
++	}
++}
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index bde5896dbd45a6ca62de9dada30bf220c3658ce7..1860d44a3795fd188f5491eb4bc6413f479b634a 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -182,6 +182,7 @@ type entry struct {
+ 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
+ 	// 手工复活）同样落盘，重启后不残留旧计数。
+ 	sessionDeadFails int
++	expiredAccess    *accessExpiry // 当前会话收到的明确过期信号；不写入池快照。
+ 	// 只记当前计费归属的成功续期时间，绝不把令牌或令牌摘要带入快照。
+ 	// nil 表示旧快照缺少基线，0 表示已确认当时尚未记过成功续期。
+ 	refreshAt *int64
+@@ -582,6 +583,7 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
+ 
+ // stateFile 持久化格式。
+ type stateFile struct {
++	Active   map[string][]string     `json:"active_by_realm,omitempty"`
+ 	Primary  map[string]string       `json:"primary_by_realm,omitempty"`
+ 	Accounts map[string]stateAccount `json:"accounts"`
+ }
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index 777576f5c78cd5b37fac3624ac90d1a0a0e5aa4b..7aefc58d7c13832ee62ebf39689cb42d64cb1c1d 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -8,6 +8,7 @@ import (
+ 	"log"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"strings"
+ 	"time"
+ 
+@@ -142,6 +143,7 @@ func (p *Pool) load() {
+ 	}
+ 	p.applyAccountsLocked(sf.Accounts)
+ 	p.primary = sf.Primary
++	p.active = sf.Active
+ }
+ 
+ // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
+@@ -273,6 +275,8 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
+ 	p.byUID = map[string]*entry{}
+ 	p.applyAccountsLocked(s.Accounts)
+ 	p.primary = s.Primary
++	p.active = s.Active
++	p.alignActiveLocked()
+ }
+ 
+ // ensureInitialStateLocked 为首次有账号的池发布真实的本地快照（#598）。
+@@ -433,6 +437,12 @@ func (p *Pool) stateOverviewLocked() stateFile {
+ 	now := time.Now()
+ 	sf := stateFile{Accounts: map[string]stateAccount{}}
+ 	for _, realm := range []string{"cn", "global"} {
++		if len(p.active[realm]) > 0 {
++			if sf.Active == nil {
++				sf.Active = make(map[string][]string)
++			}
++			sf.Active[realm] = slices.Clone(p.active[realm])
++		}
+ 		if uid := p.primary[realm]; uid != "" {
+ 			if sf.Primary == nil {
+ 				sf.Primary = make(map[string]string)
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+index a2f6d8d80979c1240dde5d23666b13141ecf61c3..98242616834abe228cfe9aaf5d8b9889179b7d94 100644
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -5,6 +5,7 @@ import (
+ 	"log"
+ 	"math"
+ 	"math/rand/v2"
++	"slices"
+ 	"sort"
+ 	"time"
+ 
+@@ -49,9 +50,13 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	if p.heldStateLocked(realm) != "" {
+ 		return nil
+ 	}
+-	primary := p.primaryLocked(realm)
++	// Full rosters never admit a standby on a request-level retry.
++	if !p.singleAccount && p.activeLimit > 0 && len(tried) > 0 {
++		return nil
++	}
++	grow := p.canGrowLocked(realm, now)
+ 	realmOK := func(e *entry) bool {
+-		return (realm == "" || e.a.NativeRealm() == realm) && (primary == nil || e == primary)
++		return (realm == "" || e.a.NativeRealm() == realm) && (grow || p.permitsLocked(e))
+ 	}
+ 	healthyOf := func(e *entry) bool { return realmOK(e) && e.healthy(now) }
+ 	if reqModel != "" {
+@@ -85,7 +90,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 		}
+ 	}
+ 	if len(cands) == 0 {
+-		if p.singleAccount {
++		if p.fixedAccountsLocked() {
+ 			return nil
+ 		} // 固定模式不得在全冷却时提前重试
+ 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
+@@ -98,6 +103,10 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	// 抽签权重共享同一基准，两个阶段权重可比（旧实现 pickWeighted 在 eligible 子集
+ 	// 上重取 max，全集最大 credits 号被 minPickGap 挤出后子集 max 偏小，剩余号的
+ 	// credits 比例整体膨胀 k=全集max/子集max，credits 项相对 idle/success 被放大）。
++	var roster []*entry
++	if grow {
++		roster = slices.Clone(cands)
++	}
+ 	var maxCredits int64
+ 	for _, e := range cands {
+ 		if e.credits > maxCredits {
+@@ -242,6 +251,9 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 		log.Printf("[pool] cost explore model=%s realm=%q acct=%s window=%s",
+ 			reqModel, realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
+ 	}
++	if grow {
++		p.growActiveLocked(e, roster)
++	}
+ 	p.pinLocked(e)
+ 	e.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
+ 	p.pickSeq++
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index f9bde7baec27ce2c5e45b12f44eb5a016cff3c09..5b63a82239a647a97c47fb8b517da26ade52f6f9 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -4,6 +4,7 @@ package pool
+ 
+ import (
+ 	"maps"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -22,7 +23,10 @@ type Pool struct {
+ 	mu            sync.RWMutex
+ 	byUID         map[string]*entry
+ 	singleAccount bool
+-	primary       map[string]string // 按版本固定的 UID，与持久化状态一起恢复
++	policySet     bool // 首次完整读取账号目录可能晚于启动配置
++	activeLimit   int
++	active        map[string][]string // 每个版本的固定成员，按入组选取顺序
++	primary       map[string]string   // 按版本固定的 UID，与持久化状态一起恢复
+ 	stateFp       string
+ 	dirty         atomic.Bool // 内存有变更待落盘
+ 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
+@@ -294,7 +298,7 @@ func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
+ 	if e == nil || !e.a.RealmAllowed() {
+ 		return nil
+ 	}
+-	if p.singleAccount && (p.primaryLocked(e.a.NativeRealm()) != e || !e.healthy(time.Now())) {
++	if p.fixedAccountsLocked() && (!p.boundLocked(e) || !e.healthy(time.Now())) {
+ 		return nil
+ 	}
+ 	limit := p.inFlightLimit(e)
+@@ -400,13 +404,13 @@ func (p *Pool) drainLocked(e *entry) {
+ }
+ 
+ func (p *Pool) heldStateLocked(realm string) string {
+-	if !p.singleAccount {
++	if !p.fixedAccountsLocked() {
+ 		return ""
+ 	}
+ 	if len(p.draining[realm]) > 0 {
+ 		return "busy"
+ 	}
+-	if p.quarantined[p.primary[realm]] != nil {
++	if p.singleAccount && p.quarantined[p.primary[realm]] != nil {
+ 		return "unavailable"
+ 	}
+ 	return ""
+@@ -443,23 +447,26 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
+ }
+ 
+ func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool) {
+-	latest := make(map[string]*auth.Auth, len(auths))
+-	for _, a := range auths {
+-		latest[a.UID] = a
+-	}
++	directory := indexAuthDirectory(auths)
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
++	previous := p.stateEntriesLocked()
++	conflicts := directory.reconcileLocked(previous)
++	latest := directory.latest
+ 	changed := false
+-	for uid, e := range p.stateEntriesLocked() {
++	for uid, e := range previous {
+ 		// 旧快照没有 file_id。对暂时找不到对应凭据的旧记录先保留状态，
+ 		// 全部文件可读后再核对，避免升级时误删冷却或停用标记。
+ 		unknown := e.fileID == "" && latest[uid] == nil
+-		broken := rejected[e.fileID] || (unknown && len(rejected) > 0)
++		broken := conflicts[uid] || rejected[e.fileID] || (unknown && len(rejected) > 0)
+ 		paused := disabled[e.fileID] || (unknown && len(disabled) > 0)
+ 		if broken || paused {
+ 			delete(latest, uid)
+ 			// 只有明确停用才交还主号名额。解析失败或两种文件并存时保持原绑定。
+ 			if paused && !broken {
++				if p.dropActiveLocked(uid) {
++					changed = true
++				}
+ 				for realm, primary := range p.primary {
+ 					if primary == uid {
+ 						delete(p.primary, realm)
+@@ -474,6 +481,7 @@ func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool)
+ 			changed = true
+ 		} else if latest[uid] == nil {
+ 			p.drainLocked(e)
++			p.dropActiveLocked(uid)
+ 			delete(p.byUID, uid)
+ 			delete(p.quarantined, uid)
+ 			for realm, primary := range p.primary {
+@@ -530,6 +538,12 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 			p.dirty.Store(true)
+ 		}
+ 	}
++	for realm, members := range p.active {
++		if realm != a.NativeRealm() && slices.Contains(members, a.UID) {
++			p.dropActiveLocked(a.UID)
++			break
++		}
++	}
+ 	if e.creditExpiry != nil && e.a != a {
+ 		// 更换账号对象时不沿用绑定原会话的临期信息。
+ 		e.creditExpiry, e.creditsExpiring = nil, 0
+diff --git a/internal/pool/single_account.go b/internal/pool/single_account.go
+index bd3bbf2f3006a1a1c56062f6066c87ea314d9751..512324506fa425f4c0e5552f70aea1d22ab0c512 100644
+--- a/internal/pool/single_account.go
++++ b/internal/pool/single_account.go
+@@ -25,17 +25,7 @@ type SingleAccountStatus struct {
+ func (p *Pool) SetSingleAccount(enabled bool) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+-	if enabled && !p.singleAccount {
+-		// 热开启时可能还有多个普通池账号在处理请求。完成前不建立新绑定。
+-		for _, e := range p.byUID {
+-			p.drainLocked(e)
+-		}
+-	}
+-	p.singleAccount = enabled
+-	if !enabled && len(p.primary) > 0 {
+-		p.primary = nil
+-		p.dirty.Store(true)
+-	}
++	p.setAccountPolicyLocked(enabled, p.activeLimit)
+ }
+ 
+ func (p *Pool) SingleAccountEnabled() bool {
+@@ -58,12 +48,15 @@ func (p *Pool) primaryLocked(realm string) *entry {
+ }
+ 
+ func (p *Pool) permitsLocked(e *entry) bool {
+-	if !p.singleAccount {
++	if !p.fixedAccountsLocked() {
+ 		return true
+ 	}
+ 	if p.heldStateLocked(e.a.NativeRealm()) != "" {
+ 		return false
+ 	}
++	if !p.singleAccount {
++		return len(p.active[e.a.NativeRealm()]) == 0 || p.boundLocked(e)
++	}
+ 	primary := p.primaryLocked(e.a.NativeRealm())
+ 	return primary == nil || primary == e
+ }
+@@ -86,10 +79,10 @@ func (p *Pool) pinLocked(e *entry) {
+ // 两个版本都有同名模型时，未指定版本的请求固定走国内版；仅有国际版时
+ // 使用国际版。不可用也不在两个身份之间回退。显式版本及专属模型不变。
+ func (p *Pool) singleRealmLocked(realm string) string {
+-	if !p.singleAccount || realm != "" {
++	if !p.fixedAccountsLocked() || realm != "" {
+ 		return realm
+ 	}
+-	if p.heldStateLocked("cn") != "" {
++	if p.heldStateLocked("cn") != "" || len(p.active["cn"]) != 0 {
+ 		return "cn"
+ 	}
+ 	for _, e := range p.byUID {
+@@ -152,11 +145,11 @@ func (p *Pool) CanDispatch(a *auth.Auth, model string) bool {
+ 		return false
+ 	}
+ 	now := time.Now()
+-	if !p.singleAccount {
++	if !p.fixedAccountsLocked() {
+ 		// 当前请求可能已经占用了最后一个租约，不再检查名额。
+ 		return e.dispatchAllowed(now, model)
+ 	}
+-	return p.primaryLocked(a.NativeRealm()) == e && e.healthyForModel(now, model)
++	return p.boundLocked(e) && e.healthyForModel(now, model)
+ }
+ 
+ // ReplaceDisconnected 在上游尚未收到请求且本地配置的连接无法建立时，
+@@ -200,7 +193,7 @@ func (p *Pool) ReplaceDisconnected(a *auth.Auth, model string, configured []stri
+ func (p *Pool) RetryAfter(realm, model string) time.Duration {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
+-	if !p.singleAccount {
++	if !p.fixedAccountsLocked() {
+ 		return 0
+ 	}
+ 	_, wait := p.unavailabilityLocked(p.singleRealmLocked(realm), model, time.Now())
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index 2c55b70849262ded95c323b9851a543f7c00f4fd..1d4da000b50dba19413b2238f9a5010ab3b00e56 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -79,6 +79,10 @@ func (p *Pool) noteAuthFailure(uid, reason string, selected *auth.Auth, guard ..
+ 	if e == nil || e.disabled {
+ 		return false
+ 	}
++	if reason == sessionDeadReason && selected != nil && e.expiredAccess != nil &&
++		!e.expiredAccess.renewed && e.expiredAccess.session == generationOf(selected.RefreshSnapshot()) {
++		e.expiredAccess.refused = true
++	}
+ 	e.sessionDeadFails++
+ 	if e.sessionDeadFails < sessionDeadThreshold {
+ 		e.failedSession = &observed
+@@ -156,6 +160,9 @@ func (p *Pool) SetManualDisabled(uid string, disabled bool, reason string) (foun
+ 		return true, false
+ 	}
+ 	p.setManualDisabledLocked(e, disabled, reason)
++	if disabled && p.dropActiveLocked(uid) {
++		p.drainLocked(e)
++	}
+ 	return true, true
+ }
+ 
+@@ -428,6 +435,9 @@ func (p *Pool) noteSuccess(uid string, selected *auth.Auth, guard ...func() bool
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	if e := p.selectedLocked(uid, selected, guard...); e != nil {
++		if e.expiredAccess != nil && e.expiredAccess.renewed && selected != nil {
++			e.expiredAccess = nil
++		}
+ 		e.successCount++
+ 		e.lastSuccess = time.Now()
+ 		e.fails = 0
+@@ -510,14 +520,30 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
+ // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
+ // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
+ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
++	return p.pickByUIDForModel(uid, model, "", false)
++}
++
++// PickStickyForRealm validates the request's realm before updating a binding.
++// Only a real request for an existing member may refill vacant seats.
++func (p *Pool) PickStickyForRealm(uid, model, realm string) *auth.Auth {
++	return p.pickByUIDForModel(uid, model, realm, true)
++}
++
++func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Auth {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	e, ok := p.byUID[uid]
+ 	if !ok {
+ 		return nil
+ 	}
++	if sticky {
++		realm = p.singleRealmLocked(realm)
++		if realm != "" && e.a.NativeRealm() != realm {
++			return nil
++		}
++	}
+ 	now := time.Now()
+-	if (p.singleAccount && p.primaryLocked(e.a.NativeRealm()) != e) || !e.healthyForModel(now, model) {
++	if (p.fixedAccountsLocked() && !p.boundLocked(e)) || !e.healthyForModel(now, model) {
+ 		return nil
+ 	}
+ 	if p.inFlightFull(e) {
+@@ -528,6 +554,18 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+ 	if !p.singleAccount && !p.creditFloorOKLocked(e) {
+ 		return nil
+ 	}
++	if sticky && p.canGrowLocked(e.a.NativeRealm(), now) {
++		// The bound account already passed the credit floor, so lower-balance
++		// candidates would also be excluded by the ordinary picker.
++		var candidates []*entry
++		for _, other := range p.byUID {
++			if other.a.NativeRealm() == e.a.NativeRealm() && other.healthyForModel(now, model) &&
++				!p.inFlightFull(other) && p.creditFloorOKLocked(other) {
++				candidates = append(candidates, other)
++			}
++		}
++		p.growActiveLocked(e, candidates)
++	}
+ 	e.lastUsed = now
+ 	// 粘性路径同样推进 usedSeq/pickSeq：粘性重度使用的账号在 LRU 兜底
+ 	// （pick 按 usedSeq 选最旧）眼中不再是"最旧"，与 pick 的严格全序语义对齐
+@@ -736,7 +774,7 @@ func (p *Pool) rateLimitedModelsLocked(e *entry, now time.Time) []RateLimitedMod
+ 		mc := e.modelCooldowns[m]
+ 		if mc.active(now) {
+ 			until := mc.effectiveUntil(now)
+-			if p.singleAccount {
++			if p.fixedAccountsLocked() {
+ 				until = mc.deadline()
+ 			}
+ 			row := RateLimitedModel{
+diff --git a/internal/pool/watch.go b/internal/pool/watch.go
+index 5978eea30edf78cf1ed58f11fc984b7e16d5f536..3b8f6c3c2f62cdc162b7eb5073c850223b301d1e 100644
+--- a/internal/pool/watch.go
++++ b/internal/pool/watch.go
+@@ -128,6 +128,8 @@ func (p *Pool) restoreAuthDir(dir string) (string, bool) {
+ 	p.byUID = pending.byUID
+ 	p.quarantined = pending.quarantined
+ 	p.primary = pending.primary
++	p.active = pending.active
++	p.alignActiveLocked()
+ 	p.persistFails = pending.persistFails
+ 	if pending.dirty.Load() {
+ 		p.dirty.Store(true)
+diff --git a/internal/scheduler/access_expiry_test.go b/internal/scheduler/access_expiry_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c897e077eff4ea7974e90f7d8f64aec94578788b
+--- /dev/null
++++ b/internal/scheduler/access_expiry_test.go
+@@ -0,0 +1,56 @@
++package scheduler
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++)
++
++// A resource may reject the access token long before the local date. Remember
++// the evidence across tasks. Do not introduce extra background renewals.
++func TestScheduledEarlyAccessExpiry(t *testing.T) {
++	for _, phase := range []string{"checkin", "travel", "activity"} {
++		t.Run(phase, func(t *testing.T) {
++			var requests, refreshes atomic.Int32
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				requests.Add(1)
++				if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++					refreshes.Add(1)
++				}
++				w.WriteHeader(401)
++				fmt.Fprint(w, `{"error":"invalid_token","error_description":"access token expired"}`)
++			}))
++			defer srv.Close()
++			s, p := newTravelScheduler(t, srv, "one")
++			a := p.AuthByUID("one")
++			switch phase {
++			case "checkin":
++				s.RunCheckinNow()
++			case "travel":
++				s.RunTravelNow()
++			case "activity":
++				s.cfg.ActivityReportCount = 1
++				s.runActivity(context.Background())
++			}
++			if !p.PendingAccessRefresh(a, a.RefreshSnapshot()) || requests.Load() != 1 || refreshes.Load() != 0 {
++				t.Fatalf("pending=%t requests=%d refreshes=%d", p.PendingAccessRefresh(a, a.RefreshSnapshot()), requests.Load(), refreshes.Load())
++			}
++			s.RunTravelNow()
++			out, err := s.CheckinAll()
++			st, _ := p.Status(a.UID)
++			if err != nil || len(out) != 1 || out[0].Status != CheckinSkipped || requests.Load() != 1 || st.AuthFailures != 0 || st.Disabled {
++				t.Fatalf("out=%v error=%v requests=%d state=%+v", out, err, requests.Load(), st)
++			}
++			a.Lock()
++			a.RefreshToken = "new-login"
++			a.Unlock()
++			if !s.taskAccessReady(a) {
++				t.Fatal("a new login inherited old expiry evidence")
++			}
++		})
++	}
++}
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index 4db00aca765dfee3daabd828e528e242ecf6870b..645efd9881df2180dd4869b6f07cc30b8a12362b 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -510,6 +510,9 @@ func (s *Scheduler) noteAuthFailure(a *auth.Auth, err error, refresh bool, curre
+ 	if !errors.As(err, &ue) || !upstream.IsAuthFailure(ue.Kind) || upstream.SharedRefreshFailure(err) {
+ 		return
+ 	}
++	if !refresh && ue.AccessExpired() && s.cfg.Pool.NoteAccessExpiry(a, current, ue.RetryAfter) {
++		return
++	}
+ 	reason := upstream.AuthFailureReason(ue.Kind)
+ 	if ue.Kind == upstream.ErrAccountRestricted {
+ 		// 账号策略覆盖同一归属的凭据轮换或设置更新，但不能跨企业、跨版本回写。
+@@ -621,6 +624,12 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			skipChanged(oc)
+ 			continue
+ 		}
++		if s.cfg.Pool.PendingAccessRefresh(a, a.RefreshSnapshot()) {
++			oc.Status, oc.Detail = CheckinSkipped, "access token expired, waiting for renewal"
++			skipN++
++			out = append(out, oc)
++			continue
++		}
+ 		// 状态查询、签到和余额读取绑定同一会话。重试不能跨越凭据轮换。
+ 		current := a.AccessUnchanged()
+ 		scope := pool.ScopeOf(a)
+@@ -724,11 +733,12 @@ func joinDetail(existing, add string) string {
+ // taskAccessReady 用于不执行续期的步骤。未知时间沿用旧账号语义，
+ // 已明确过期或自动停用的凭据不能再发往活动接口。
+ func (s *Scheduler) taskAccessReady(a *auth.Auth) bool {
+-	if a == nil || a.SkipTasks || a.AccessTokenValue() == "" || !s.cfg.Pool.TaskCurrent(a) {
++	if a == nil || a.SkipTasks || !s.cfg.Pool.TaskCurrent(a) {
+ 		return false
+ 	}
+-	exp := a.RefreshTiming().ExpiresAt
+-	return exp <= 0 || exp > time.Now().Unix()
++	before := a.RefreshSnapshot()
++	return before.AccessToken != "" && (before.ExpiresAt <= 0 || before.ExpiresAt > time.Now().Unix()) &&
++		!s.cfg.Pool.PendingAccessRefresh(a, before)
+ }
+ 
+ // 一次活动跨多个 HTTP 调用。任一步被拒绝、取消、重登、停用或到期后，
+@@ -742,6 +752,9 @@ func (s *Scheduler) activityGuard(ctx context.Context, a *auth.Auth) func(error)
+ 			if !errors.As(err, &ue) || ue.Status >= 500 || taskRefused(err) {
+ 				stopped = true
+ 			}
++			if ue.AccessExpired() {
++				s.cfg.Pool.NoteAccessExpiry(a, unchanged, ue.RetryAfter)
++			}
+ 			if ue != nil && (ue.Status == 429 || ue.Kind == upstream.ErrSoftRate || ue.RetryAfter > 0) {
+ 				s.activityWait[scope] = time.Now().Add(max(5*time.Minute, ue.RetryAfter))
+ 			}
+diff --git a/internal/server/access_expiry_test.go b/internal/server/access_expiry_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5113becefc72cac8bf902b7385b455199309d4b4
+--- /dev/null
++++ b/internal/server/access_expiry_test.go
+@@ -0,0 +1,367 @@
++package server
++
++import (
++	"context"
++	"net/http"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func earlyExpiryAccount() *auth.Auth {
++	a := reserveAuth("early-expiry", 0)
++	a.RefreshToken = "private-refresh"
++	return a
++}
++
++func earlyExpiryReply() *http.Response {
++	return policyReply(401, `{"error":"invalid_token","error_description":"access token expired"}`,
++		`Bearer error="invalid_token", error_description="the access token has expired"`)
++}
++
++func earlyExpiryRenewal() *http.Response {
++	return policyReply(200, `{"code":0,"data":{"accessToken":"fresh-local","refreshToken":"rotated-refresh","expiresIn":3600}}`, "")
++}
++
++func earlyExpiryChat(body string) *http.Response {
++	res := policyReply(200, body, "")
++	res.Header.Set("Content-Type", "text/event-stream")
++	return res
++}
++
++func TestEarlyAccessExpiryNextIndependentRequest(t *testing.T) {
++	for _, tc := range []struct {
++		path, request, ok string
++		frame             bool
++	}{
++		{policyChat, reserveChatBody, sseOK, false},
++		{policyChat, reserveChatBody, sseOK, true},
++		{policyImage, policyImageBody, imageOK, false},
++		{policyVideo, policyVideoBody, videoSubmitOK, false},
++		{policySearch, reserveSearchBody, searchOK, false},
++	} {
++		t.Run(tc.path, func(t *testing.T) {
++			a := earlyExpiryAccount()
++			var protected, exchanges atomic.Int32
++			h := newSearchHandler(policyClient(func(r *http.Request) *http.Response {
++				if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++					exchanges.Add(1)
++					return earlyExpiryRenewal()
++				}
++				if protected.Add(1) == 1 {
++					if tc.frame {
++						return earlyExpiryChat("data: " + `{"error":{"code":"token_expired","message":"access token expired"}}` + "\n\ndata: [DONE]\n\n")
++					}
++					return earlyExpiryReply()
++				}
++				if !strings.Contains(r.Header.Get("Authorization"), "fresh-local") {
++					t.Error("reused an expired credential")
++				}
++				if tc.path == policyChat {
++					return earlyExpiryChat(tc.ok)
++				}
++				return policyReply(200, tc.ok, "")
++			}), a)
++			first := postWithReserve(h, tc.path, tc.request)
++			st, _ := h.cfg.Pool.Status(a.UID)
++			if first.Code != 503 || !strings.Contains(first.Body.String(), `"code":"token_expired"`) || exchanges.Load() != 0 || protected.Load() != 1 ||
++				st.AuthFailures != 0 || st.Disabled || st.InFlight != 0 || !h.cfg.Pool.PendingAccessRefresh(a, a.RefreshSnapshot()) {
++				t.Fatalf("expiry response=%d body=%s exchanges=%d requests=%d state=%+v", first.Code, first.Body, exchanges.Load(), protected.Load(), st)
++			}
++			next := postWithReserve(h, tc.path, tc.request)
++			st, _ = h.cfg.Pool.Status(a.UID)
++			if next.Code != 200 || exchanges.Load() != 1 || protected.Load() != 2 || st.Disabled || st.InFlight != 0 || h.cfg.Pool.PendingAccessRefresh(a, a.RefreshSnapshot()) {
++				t.Fatalf("next response=%d body=%s exchanges=%d requests=%d state=%+v", next.Code, next.Body, exchanges.Load(), protected.Load(), st)
++			}
++		})
++	}
++}
++
++func TestConcurrentEarlyAccessExpirySharesRefresh(t *testing.T) {
++	const requests = 5
++	a := earlyExpiryAccount()
++	var stale, fresh, exchanges atomic.Int32
++	barrier := make(chan struct{})
++	h := newSearchHandler(policyClient(func(r *http.Request) *http.Response {
++		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++			exchanges.Add(1)
++			return earlyExpiryRenewal()
++		}
++		if strings.Contains(r.Header.Get("Authorization"), "fresh-local") {
++			fresh.Add(1)
++			return earlyExpiryChat(sseOK)
++		}
++		if stale.Add(1) == requests {
++			close(barrier)
++		}
++		select {
++		case <-barrier:
++		case <-time.After(5 * time.Second):
++			t.Error("not all concurrent requests reached the protected endpoint")
++		}
++		return earlyExpiryReply()
++	}), a)
++	for _, want := range []int{503, 200} {
++		codes := make(chan int, requests)
++		for range requests {
++			go func() { codes <- postWithReserve(h, policyChat, reserveChatBody).Code }()
++		}
++		for range requests {
++			if code := <-codes; code != want {
++				t.Errorf("response=%d want=%d", code, want)
++			}
++		}
++		st, _ := h.cfg.Pool.Status(a.UID)
++		if st.Disabled || st.AuthFailures != 0 || st.InFlight != 0 || stale.Load() != requests || (want == 503 && exchanges.Load() != 0) {
++			t.Fatalf("status=%d stale=%d exchanges=%d state=%+v", want, stale.Load(), exchanges.Load(), st)
++		}
++	}
++	if fresh.Load() != requests || exchanges.Load() != 1 {
++		t.Fatalf("fresh=%d exchanges=%d", fresh.Load(), exchanges.Load())
++	}
++}
++
++func TestEarlyAccessExpiryIgnoresReplacement(t *testing.T) {
++	for _, when := range []string{"in place", "before response", "after response"} {
++		t.Run(when, func(t *testing.T) {
++			a, b := earlyExpiryAccount(), earlyExpiryAccount()
++			b.RefreshToken = "replacement"
++			p := testPoolWith(a)
++			var protected, exchanges atomic.Int32
++			client := policyClient(func(r *http.Request) *http.Response {
++				if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++					exchanges.Add(1)
++					return earlyExpiryRenewal()
++				}
++				if protected.Add(1) > 1 {
++					return earlyExpiryChat(sseOK)
++				}
++				switch when {
++				case "in place":
++					a.Lock()
++					a.RefreshToken = b.RefreshToken
++					a.Unlock()
++				case "before response":
++					p.SyncToDir([]*auth.Auth{b})
++				}
++				return earlyExpiryReply()
++			})
++			h := NewHandler(Config{Pool: p, Upstream: client})
++			first := postWithReserve(h, policyChat, reserveChatBody)
++			if when == "after response" {
++				p.SyncToDir([]*auth.Auth{b})
++			}
++			current := p.AuthByUID(a.UID)
++			if first.Code != 503 || current.RefreshTokenValue() != b.RefreshToken || p.PendingAccessRefresh(current, current.RefreshSnapshot()) {
++				t.Fatalf("an old failure followed the new login, response=%d", first.Code)
++			}
++			next := postWithReserve(h, policyChat, reserveChatBody)
++			st, _ := p.Status(a.UID)
++			if next.Code != 200 || exchanges.Load() != 0 || protected.Load() != 2 || st.AuthFailures != 0 || st.Disabled {
++				t.Fatalf("response=%d exchanges=%d requests=%d state=%+v", next.Code, exchanges.Load(), protected.Load(), st)
++			}
++		})
++	}
++}
++
++func TestEarlyAccessExpiryWaitAndRejection(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		status int
++		body   string
++		wait   bool
++	}{
++		{"wait", 401, `{"code":"token_expired"}`, true},
++		{"refresh revoked", 401, `{"code":"token_revoked"}`, false},
++		{"refresh denied", 401, `{"code":12153}`, false},
++		{"refresh rate", 429, `{"message":"too many requests"}`, false},
++		{"refresh unavailable", 503, `{"message":"temporarily unavailable"}`, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a := earlyExpiryAccount()
++			var exchanges, protected atomic.Int32
++			h := newSearchHandler(policyClient(func(r *http.Request) *http.Response {
++				if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++					exchanges.Add(1)
++				} else {
++					protected.Add(1)
++					if !tc.wait {
++						return earlyExpiryReply()
++					}
++				}
++				res := policyReply(tc.status, tc.body, "")
++				if tc.wait || tc.status == 429 || tc.status == 503 {
++					res.Header.Set("Retry-After", "120")
++				}
++				return res
++			}), a)
++			first := postWithReserve(h, policyChat, reserveChatBody)
++			if first.Code != 503 || exchanges.Load() != 0 || tc.wait && first.Header().Get("Retry-After") == "" {
++				t.Fatalf("first=%d retry=%s exchanges=%d", first.Code, first.Header().Get("Retry-After"), exchanges.Load())
++			}
++			want := int32(1)
++			if tc.wait {
++				want = 0
++			}
++			for range 2 {
++				res := postWithReserve(h, policyChat, reserveChatBody)
++				st, _ := h.cfg.Pool.Status(a.UID)
++				if (res.Code != 503 && res.Code != 429) || exchanges.Load() != want || protected.Load() != 1 || st.InFlight != 0 {
++					t.Fatalf("status=%d exchanges=%d requests=%d state=%+v", res.Code, exchanges.Load(), protected.Load(), st)
++				}
++			}
++		})
++	}
++}
++
++func TestEarlyAccessExpiryCannotForceRepeatedExchange(t *testing.T) {
++	a := earlyExpiryAccount()
++	var protected, exchanges atomic.Int32
++	h := newSearchHandler(policyClient(func(r *http.Request) *http.Response {
++		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++			exchanges.Add(1)
++			return earlyExpiryRenewal()
++		}
++		protected.Add(1)
++		return earlyExpiryReply()
++	}), a)
++	for range 3 {
++		res := postWithReserve(h, policyChat, reserveChatBody)
++		if res.Code != 503 {
++			t.Errorf("response=%d", res.Code)
++		}
++	}
++	if exchanges.Load() != 1 || protected.Load() != 2 {
++		t.Fatalf("exchanges=%d requests=%d", exchanges.Load(), protected.Load())
++	}
++}
++
++func TestConcurrentEarlyAccessExpiryUnchangedAccess(t *testing.T) {
++	for _, tc := range []struct{ name, body, refresh string }{
++		{"rotated refresh", `{"code":0,"data":{"accessToken":"test-early-expiry","refreshToken":"rotated-only","expiresIn":3600}}`, "rotated-only"},
++		{"timestamp only", `{"code":0,"data":{"accessToken":"test-early-expiry","expiresIn":3600}}`, "private-refresh"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a := earlyExpiryAccount()
++			var protected, exchanges atomic.Int32
++			h := newSearchHandler(policyClient(func(r *http.Request) *http.Response {
++				if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++					exchanges.Add(1)
++					return policyReply(200, tc.body, "")
++				}
++				protected.Add(1)
++				return earlyExpiryReply()
++			}), a)
++			assertConcurrentEarlyExpiryStops(t, h)
++			if exchanges.Load() != 1 || protected.Load() != 1 || a.RefreshTokenValue() != tc.refresh {
++				t.Fatalf("exchanges=%d requests=%d retained RT=%v", exchanges.Load(), protected.Load(), a.RefreshTokenValue() == tc.refresh)
++			}
++		})
++	}
++}
++
++func TestConcurrentEarlyAccessExpiryRejectedOnce(t *testing.T) {
++	a := earlyExpiryAccount()
++	var protected, exchanges atomic.Int32
++	h := newSearchHandler(policyClient(func(r *http.Request) *http.Response {
++		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++			exchanges.Add(1)
++			return policyReply(401, `{"code":12153}`, "")
++		}
++		protected.Add(1)
++		return earlyExpiryReply()
++	}), a)
++	assertConcurrentEarlyExpiryStops(t, h)
++	st, _ := h.cfg.Pool.Status(a.UID)
++	if exchanges.Load() != 1 || protected.Load() != 1 || st.AuthFailures != 1 || st.Disabled || st.InFlight != 0 {
++		t.Fatalf("exchanges=%d requests=%d state=%+v", exchanges.Load(), protected.Load(), st)
++	}
++}
++
++func assertConcurrentEarlyExpiryStops(t *testing.T, h *Handler) {
++	t.Helper()
++	first := postWithReserve(h, policyChat, reserveChatBody)
++	if first.Code != 503 {
++		t.Fatalf("first=%d", first.Code)
++	}
++	const n = 20
++	codes := make(chan int, n)
++	start := make(chan struct{})
++	for range n {
++		go func() { <-start; codes <- postWithReserve(h, policyChat, reserveChatBody).Code }()
++	}
++	close(start)
++	for range n {
++		if code := <-codes; code != 503 {
++			t.Errorf("unexpected code=%d", code)
++		}
++	}
++}
++
++func TestEarlyAccessExpiryKnownVideoOwner(t *testing.T) {
++	a := earlyExpiryAccount()
++	var polls, exchanges atomic.Int32
++	h := newSearchHandler(policyClient(func(r *http.Request) *http.Response {
++		switch {
++		case strings.HasSuffix(r.URL.Path, "/token/refresh"):
++			exchanges.Add(1)
++			return earlyExpiryRenewal()
++		case strings.HasSuffix(r.URL.Path, "/videos/generations"):
++			return policyReply(200, videoSubmitOK, "")
++		}
++		if polls.Add(1) == 1 {
++			return earlyExpiryReply()
++		}
++		if !strings.Contains(r.Header.Get("Authorization"), "fresh-local") {
++			t.Error("video poll sent an expired credential")
++		}
++		return policyReply(200, videoTaskDone, "")
++	}), a)
++	submitAsync(t, h)
++	first := getVideo(t, h, videoTestTaskID)
++	if first.Code != 503 || polls.Load() != 1 || exchanges.Load() != 0 {
++		t.Fatalf("first=%d body=%s polls=%d exchanges=%d", first.Code, first.Body, polls.Load(), exchanges.Load())
++	}
++	h.queryVideoTask(context.Background(), videoTestTaskID, a, false)
++	if polls.Load() != 1 || exchanges.Load() != 0 {
++		t.Fatal("a follow-on poll or probe used an expired credential")
++	}
++	h.videoLedger.mu.Lock()
++	h.videoLedger.m[videoTestTaskID].LastQueryAt = time.Time{}
++	h.videoLedger.mu.Unlock()
++	next := getVideo(t, h, videoTestTaskID)
++	if next.Code != 200 || polls.Load() != 2 || exchanges.Load() != 1 {
++		t.Fatalf("next=%d body=%s polls=%d exchanges=%d", next.Code, next.Body, polls.Load(), exchanges.Load())
++	}
++}
++
++func TestEarlyAccessExpiryDuringBalancePreflight(t *testing.T) {
++	a := earlyExpiryAccount()
++	a.CreditReserve = 5
++	var checks, work, exchanges atomic.Int32
++	h := newSearchHandler(policyClient(func(r *http.Request) *http.Response {
++		if strings.HasSuffix(r.URL.Path, "/token/refresh") {
++			exchanges.Add(1)
++			return earlyExpiryRenewal()
++		}
++		if strings.Contains(r.URL.Path, "/billing/") {
++			if checks.Add(1) == 1 {
++				return earlyExpiryReply()
++			}
++			return policyReply(200, `{"code":0,"data":{"Packages":[{"PackageCode":"test","CapacityUnit":"credits","CycleTotalCapacity":80,"CycleUsedCapacity":0,"CycleRemainCapacity":80}]}}`, "")
++		}
++		work.Add(1)
++		return policyReply(200, searchOK, "")
++	}), a)
++	first := postWithReserve(h, policySearch, reserveSearchBody)
++	if first.Code != 503 || exchanges.Load() != 0 || checks.Load() != 1 || work.Load() != 0 {
++		t.Fatalf("first=%d body=%s exchanges=%d checks=%d work=%d", first.Code, first.Body, exchanges.Load(), checks.Load(), work.Load())
++	}
++	next := postWithReserve(h, policySearch, reserveSearchBody)
++	if next.Code != 200 || exchanges.Load() != 1 || checks.Load() != 2 || work.Load() != 1 {
++		t.Fatalf("next=%d body=%s exchanges=%d checks=%d work=%d", next.Code, next.Body, exchanges.Load(), checks.Load(), work.Load())
++	}
++}
+diff --git a/internal/server/active_accounts_test.go b/internal/server/active_accounts_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d8fc16340d73092d9fb74169d19a462fe62e2f9
+--- /dev/null
++++ b/internal/server/active_accounts_test.go
+@@ -0,0 +1,141 @@
++package server
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"slices"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/session"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestActiveAccountNoReplayWithMultipleMembers(t *testing.T) {
++	const chat = "/v1/chat/completions"
++	for _, tc := range []struct {
++		path, body string
++		code       int
++		reply      string
++	}{
++		{chat, reserveChatBody, 429, "rate limited"},
++		{chat, reserveChatBody, 401, "login refused"},
++		{chat, reserveChatBody, 403, `{"code":12153,"msg":"session dead"}`},
++		{chat, reserveChatBody, 502, "upstream unavailable"},
++		{"/v1/tools/search", reserveSearchBody, 429, "limit"},
++		{"/v1/tools/search", reserveSearchBody, 401, "refused"},
++		{"/v1/images/generations", `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`, 401, "refused"},
++		{"/v1/videos/generations", `{"model":"cn:minimax-video-h3","prompt":"x","seconds":4,"wait":false}`, 429, "limit"},
++	} {
++		t.Run(fmt.Sprintf("%s_%d", tc.path, tc.code), func(t *testing.T) {
++			c := upstream.New()
++			var calls atomic.Int32
++			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
++				calls.Add(1)
++				return singleResponse(tc.code, tc.reply), nil
++			})
++			c.ChatHTTP.Transport, c.HTTP.Transport = tr, tr
++			h := newSearchHandler(c, reserveAuth("alpha001-private", 0), reserveAuth("bravo002-private", 0), reserveAuth("charlie3-private", 0))
++			p := h.cfg.Pool
++			p.SetAccountPolicy(false, 2)
++			if p.Pick("glm-5.2") == nil {
++				t.Fatal("no first member")
++			}
++			before := p.AvailableUIDsForRealm("cn")
++			w := postWithReserve(h, tc.path, tc.body)
++			if w.Code < 400 || calls.Load() != 1 || len(before) != 2 || p.ActiveStatus().CN != 2 {
++				t.Fatalf("status=%d calls=%d members=%+v", w.Code, calls.Load(), p.ActiveStatus())
++			}
++			for _, uid := range p.AvailableUIDsForRealm("cn") {
++				if !slices.Contains(before, uid) {
++					t.Fatal("standby added after failure")
++				}
++			}
++		})
++	}
++}
++
++func TestActiveAccountSessionStatusAndBusyMedia(t *testing.T) {
++	a, b, c := reserveAuth("alpha001-private", 0), reserveAuth("bravo002-private", 0), reserveAuth("charlie3-private", 0)
++	p := testPoolWith(a, b, c)
++	fake := &reserveTransport{}
++	sess := session.New(session.Config{TTL: time.Minute, Store: newBindStore(), Available: func() []string { return []string{a.UID, b.UID, c.UID} }})
++	h := NewHandler(Config{Pool: p, Session: sess, Upstream: fake.client(), MaxRotate: 3})
++	p.SetMaxInFlight(1)
++	p.SetAccountPolicy(false, 2)
++	readStatus := func(limit, cn int) {
++		t.Helper()
++		r := httptest.NewRequest("GET", "/status", nil)
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, r)
++		var payload struct {
++			Active map[string]any `json:"active_accounts"`
++		}
++		if json.Unmarshal(w.Body.Bytes(), &payload) != nil || w.Code != 200 || len(payload.Active) != 3 || payload.Active["limit"] != float64(limit) || payload.Active["cn"] != float64(cn) || payload.Active["global"] != float64(0) {
++			t.Fatalf("unexpected projection %+v", payload.Active)
++		}
++	}
++	readStatus(2, 0)
++	p.Pick("glm-5.2")
++	roster := p.AvailableUIDsForRealm("cn")
++	if len(roster) != 2 {
++		t.Fatal("missing members")
++	}
++	readStatus(2, 2)
++	var outsider string
++	for _, uid := range []string{a.UID, b.UID, c.UID} {
++		if !slices.Contains(roster, uid) {
++			outsider = uid
++		}
++	}
++	for i, uid := range append(roster, outsider) {
++		sess.Bind("conv-1", uid)
++		w := postWithReserve(h, "/v1/chat/completions", reserveChatBody)
++		if w.Code != 200 || fake.sent.Load() != int32(i+1) {
++			t.Fatalf("chat %d %s", w.Code, w.Body)
++		}
++		st, _ := p.Status(uid)
++		if (i < 2 && st.SuccessCount != 1) || (i == 2 && st.SuccessCount != 0) {
++			t.Fatalf("sticky assignment mismatch, request %d count %d", i, st.SuccessCount)
++		}
++	}
++	for _, uid := range roster {
++		done := p.Lease(p.AuthByUID(uid))
++		if done == nil {
++			t.Fatal("missing lease")
++		}
++		defer done()
++	}
++	w := postWithReserve(h, "/v1/images/generations", `{"model":"cn:hunyuan-image-alpha","prompt":"x"}`)
++	if w.Code != 503 || fake.sent.Load() != 3 {
++		t.Fatalf("no standby allowed for busy roster: code=%d sent=%d", w.Code, fake.sent.Load())
++	}
++	readStatus(2, 2)
++	p.SetAccountPolicy(true, 2)
++	readStatus(2, 1)
++	p.SetAccountPolicy(false, 0)
++	readStatus(0, 0)
++}
++
++func TestActiveAccountMergedModelsStayInRealm(t *testing.T) {
++	for _, mode := range []string{"merge", "cn_first"} {
++		h, p := newCrossRealmTestHandler(t, mode)
++		p.SetAccountPolicy(false, 2)
++		a := h.pickForEffectiveRealm(nil, "m", "", mode)
++		if a == nil || a.NativeRealm() != "cn" {
++			t.Fatal("ambiguous model did not stay domestic")
++		}
++		for _, uid := range p.AvailableUIDsForRealm("cn") {
++			p.CooldownSoftRate(uid, time.Minute, time.Now().Add(time.Hour), "429")
++		}
++		if h.pickForEffectiveRealm(nil, "m", "", mode) != nil {
++			t.Fatal("used another realm on domestic cooldown")
++		}
++		if b := h.pickForEffectiveRealm(nil, "m", "global", ""); b == nil || b.NativeRealm() != "global" {
++			t.Fatal("blocked explicit independent global request")
++		}
++	}
++}
+diff --git a/internal/server/credit_reserve.go b/internal/server/credit_reserve.go
+index 5137931b973d37bc3fcc75bd7e11e5c3229681f8..5110e6ba34a53a35ea47cd8c780f933e6b97a105 100644
+--- a/internal/server/credit_reserve.go
++++ b/internal/server/credit_reserve.go
+@@ -20,7 +20,9 @@ import (
+ type creditChecks struct {
+ 	denied                      int
+ 	elapsed                     time.Duration
++	modelWait                   time.Duration
+ 	refusal                     *upstream.Error
++	renewal                     *refreshFailure
+ 	authUID, authNick, authLine string
+ }
+ 
+@@ -30,7 +32,7 @@ const (
+ )
+ 
+ func (c *creditChecks) more(ctx context.Context) bool {
+-	return c.refusal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
++	return c.modelWait == 0 && c.refusal == nil && c.renewal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
+ }
+ 
+ func (c *creditChecks) reject() bool {
+@@ -105,7 +107,7 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
+ 	if errors.As(err, &ue) && ue.StopsReplay() {
+ 		c.refusal = ue
+ 		if upstream.StopAuthDispatch(ue.Kind) {
+-			h.noteAuthFailure(a, ue.Kind, false, origin)
++			h.noteAuthFailure(a, ue, false, origin)
+ 		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrWafBlock || ue.Kind == upstream.ErrHardCredit {
+ 			h.applyErrorPolicy(a.UID, ue.Kind, "", "", ue, origin.scope)
+ 		}
+@@ -122,7 +124,7 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
+ // has finished. Release before handling the response (including video polls).
+ // Media without a reserve keeps the original concurrency rules outside fixed mode.
+ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, search bool, model string, send func()) bool {
+-	if search || a.CreditReserve != 0 || h.cfg.Pool.SingleAccountEnabled() {
++	if search || a.CreditReserve != 0 || h.cfg.Pool.FixedAccountsEnabled() {
+ 		release := h.cfg.Pool.Lease(a)
+ 		if release == nil {
+ 			if a.CreditReserve != 0 {
+@@ -132,9 +134,24 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
+ 		}
+ 		defer release()
+ 	}
++	if ctx.Err() != nil {
++		return false
++	}
++	if failure := h.prepareSession(a, model, false); failure != nil {
++		c.renewal = failure
++		c.authUID, c.authNick, c.authLine = a.UID, a.Nickname, a.ProxyName
++		return false
++	}
+ 	if !c.allow(ctx, h, a, "", nil) || !h.cfg.Pool.CanDispatch(a, model) {
+ 		return false
+ 	}
++	// 预检期间其他在途请求可能刚收到模型等待。与聊天一样，在实际提交前重查。
++	if !search {
++		c.modelWait = h.busyModels.wait(busyModel{a.NativeRealm(), model}, 0, time.Now())
++		if c.modelWait > 0 {
++			return false
++		}
++	}
+ 	send()
+ 	return true
+ }
+@@ -142,18 +159,24 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
+ func (c *creditChecks) refusalStatus(w http.ResponseWriter) int {
+ 	ue := c.refusal
+ 	setRetryAfter(w, ue.RetryAfter)
+-	if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue || ue.Status == http.StatusTooManyRequests {
++	if ue.Kind.Throttled() || ue.Status == http.StatusTooManyRequests {
+ 		return http.StatusTooManyRequests
+ 	}
+ 	return http.StatusServiceUnavailable
+ }
+ 
+ func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatStat) bool {
+-	if c.refusal == nil {
++	if c.modelWait > 0 {
++		writeModelBusy(w, st, c.modelWait)
++		return true
++	}
++	if c.refusal == nil && c.renewal == nil {
+ 		return false
+ 	}
+ 	st.uid, st.nick, st.line = c.authUID, c.authNick, c.authLine
+-	if upstream.StopAuthDispatch(c.refusal.Kind) {
++	if c.renewal != nil {
++		st.status = c.renewal.write(w, false)
++	} else if upstream.StopAuthDispatch(c.refusal.Kind) {
+ 		st.status = http.StatusServiceUnavailable
+ 		writeAuthFailure(w, c.refusal)
+ 	} else {
+diff --git a/internal/server/cross_realm_test.go b/internal/server/cross_realm_test.go
+index 11051d75a858d9865b339f4302fd7cf4a51243c0..ed91b1163502896e65d4568b2388f5ee1349c682 100644
+--- a/internal/server/cross_realm_test.go
++++ b/internal/server/cross_realm_test.go
+@@ -153,15 +153,14 @@ func TestCrossRealmHotPathDoesNotBlockOnSlowCatalog(t *testing.T) {
+ 		&auth.Auth{UID: "u-gl", AccessToken: "at-gl", Domain: "www.workbuddy.ai", ExpiresAt: 9999999999},
+ 	)
+ 	slow := false
+-	doneSlow := make(chan struct{})
++	releaseSlow := make(chan struct{})
+ 	up := &upstream.Client{
+ 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+ 			if slow {
+-				time.Sleep(800 * time.Millisecond)
++				// Both probes share one gate. Only the test may close it.
+ 				select {
+-				case <-doneSlow:
+-				default:
+-					close(doneSlow)
++				case <-releaseSlow:
++				case <-time.After(800 * time.Millisecond):
+ 				}
+ 			}
+ 			return &http.Response{
+@@ -199,6 +198,17 @@ func TestCrossRealmHotPathDoesNotBlockOnSlowCatalog(t *testing.T) {
+ 	dynamicModelsCache.fetched = time.Now().Add(-2 * time.Hour)
+ 	dynamicModelsCache.Unlock()
+ 	slow = true
++	t.Cleanup(func() {
++		close(releaseSlow)
++		// Let the background refresh finish before restoring the cache.
++		deadline := time.Now().Add(3 * time.Second)
++		for h.cnCatalogRefreshing.Load() || h.glCatalogRefreshing.Load() {
++			if time.Now().After(deadline) {
++				t.Fatal("background catalog refresh did not finish")
++			}
++			time.Sleep(time.Millisecond)
++		}
++	})
+ 	start := time.Now()
+ 	r, b, m := h.ResolveEffectiveModel("deepseek-v4.1-flash")
+ 	elapsed := time.Since(start)
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 9ea5c9e7f421a1174c9208671357b016fa821503..1ee0654c80025bd8e945daad8cb30ce0e15e6589 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -115,7 +115,8 @@ type Handler struct {
+ 	cfg Config
+ 	mux *http.ServeMux
+ 	// wafIP 只汇总独立请求的 WAF 403，用于区分账号和出口网络故障。
+-	wafIP wafIPGate
++	wafIP      wafIPGate
++	busyModels modelBackoff
+ 
+ 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
+ 	largeMu   sync.Mutex
+@@ -331,6 +332,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+ 	writeJSON(w, http.StatusOK, map[string]any{
+ 		"accounts":            h.accountStatuses(),
+ 		"single_account":      h.cfg.Pool.SingleStatus(),
++		"active_accounts":     h.cfg.Pool.ActiveStatus(),
+ 		"prompt_reload":       h.cfg.PromptReload && h.cfg.ModelRules != nil,
+ 		"prompt_reload_error": h.cfg.PromptReload && h.cfg.ModelRules != nil && h.cfg.ModelRules.ReloadFailed(),
+ 		"total":               total,
+@@ -638,7 +640,7 @@ func (h *Handler) catalogAccount(realm string) (*auth.Auth, func()) {
+ 		return nil, nil
+ 	}
+ 	release := func() {}
+-	if p.SingleAccountEnabled() {
++	if p.FixedAccountsEnabled() {
+ 		release = p.Lease(a)
+ 		if release == nil {
+ 			return nil, nil
+@@ -768,7 +770,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
+ 	// 裸名 → ("cn", 原串)，CN 现状零回归。
+ 	realm, bareModel, crossMode := h.ResolveEffectiveModel(peek.Model)
+-	single := h.cfg.Pool.SingleAccountEnabled()
++	single := h.cfg.Pool.FixedAccountsEnabled()
+ 	routeChanged := false
+ 	if single {
+ 		realm = h.cfg.Pool.SingleRealm(realm)
+@@ -809,7 +811,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		stickyKey = session.StickyFallbackKey(body)
+ 	}
+ 	stickyUID := ""
+-	if !single && h.cfg.Session != nil && stickyKey != "" {
++	if !h.cfg.Pool.SingleAccountEnabled() && h.cfg.Session != nil && stickyKey != "" {
+ 		// 传给 ResolveForModel 的是**完整**模型名（peek.Model，含 realm 前缀）。
+ 		// 粘性命中校验走 injected AvailableForModel 闭包 → 闭包内部 resolveModel 剥前缀
+ 		// 得 realm+bare，再按 realm 过滤可用集合。若传已剥前缀的 bareModel，闭包对裸名
+@@ -940,12 +942,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	for i := 0; i < h.cfg.MaxRotate; i++ {
+ 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+ 		var acct *auth.Auth
+-		single = single || h.cfg.Pool.SingleAccountEnabled()
++		single = single || h.cfg.Pool.FixedAccountsEnabled()
+ 		if single && len(tried) > 0 && !routeChanged {
+ 			break
+ 		}
+-		if !single && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+-			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
++		if !h.cfg.Pool.SingleAccountEnabled() && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
++			acct = h.cfg.Pool.PickStickyForRealm(stickyUID, bareModel, realm)
+ 			if acct == nil || (realm != "" && acct.NativeRealm() != realm) {
+ 				acct = nil
+ 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+@@ -988,6 +990,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			st.status = http.StatusServiceUnavailable
+ 			break
+ 		}
++		dispatchRealm := acct.NativeRealm()
++		if h.modelBusy(w, st, dispatchRealm, bareModel, nil) {
++			return
++		}
+ 		tried[acct.UID] = true
+ 
+ 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
+@@ -1005,63 +1011,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			continue // 最后一个名额被并发抢走 → 换号
+ 		}
+ 
+-		// 令牌临近过期，先按本次决策的凭据续期。失败时停止原请求，不换号重发。
+-		if before := acct.RefreshSnapshot(); before.NeedsRefresh(h.cfg.RefreshSkew) {
+-			origin := captureIdentity(acct)
+-			if err := h.cfg.Upstream.RefreshTokenIfCurrent(acct, before, nil); err != nil {
+-				st.uid, st.nick = acct.UID, acct.Nickname
+-				var ue *upstream.Error
+-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate {
+-					releaseHeld()
+-					st.status = http.StatusTooManyRequests
+-					setRetryAfter(w, ue.RetryAfter)
+-					writeOpenAIError(w, st.status, "refresh_rate_limited", "Token refresh is rate limited. Please wait before retrying.")
+-					return
+-				}
+-				if wait, _ := upstream.RefreshBackoff(err); wait > 0 {
+-					releaseHeld()
+-					st.status = http.StatusServiceUnavailable
+-					setRetryAfter(w, wait)
+-					if ue != nil && ue.Kind == upstream.ErrAuthGateway {
+-						writeAuthFailure(w, ue)
+-					} else {
+-						writeOpenAIError(w, st.status, "refresh_unavailable", "Token refresh is temporarily unavailable. Please retry after the indicated delay.")
+-					}
+-					return
+-				}
+-				if errors.Is(err, auth.ErrRefreshLockBusy) {
+-					releaseHeld()
+-					st.status = http.StatusServiceUnavailable
+-					writeOpenAIError(w, st.status, "refresh_busy", "Account refresh is in progress. Please try again shortly.")
+-					return
+-				}
+-				if errors.Is(err, upstream.ErrRefreshSuperseded) {
+-					fail(acct.UID)
+-					st.status = http.StatusServiceUnavailable
+-					writeOpenAIError(w, st.status, "account_changed", "The account changed while refreshing. Please try again.")
+-					return
+-				}
+-				shared := upstream.SharedRefreshFailure(err)
+-				if ue != nil && upstream.StopAuthDispatch(ue.Kind) {
+-					if !shared {
+-						h.noteAuthFailure(acct, ue.Kind, true, origin)
+-					}
+-					st.status = http.StatusServiceUnavailable
+-					fail(acct.UID)
+-					writeAuthFailure(w, ue)
+-					return
+-				}
+-				releaseHeld()
+-				st.status = http.StatusServiceUnavailable
+-				writeOpenAIError(w, st.status, "refresh_unavailable", "Token refresh did not complete. Check the account status before retrying.")
+-				return
+-			}
+-			if h.cfg.Pool.AuthByUID(acct.UID) != acct {
++		// 只在独立请求的预检阶段续期。原请求遭拒后就此结束，不重新派发。
++		if failure := h.prepareSession(acct, bareModel, true); failure != nil {
++			st.uid, st.nick = acct.UID, acct.Nickname
++			if failure.unbind {
+ 				fail(acct.UID)
+-				st.status = http.StatusServiceUnavailable
+-				writeOpenAIError(w, st.status, "account_changed", "The account changed while refreshing. Please try again.")
+-				return
++			} else {
++				releaseHeld()
+ 			}
++			st.status = failure.write(w, false)
++			return
+ 		}
+ 
+ 		if !guard.allow(r.Context(), h, acct, bareModel, body) {
+@@ -1072,6 +1031,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			i-- // No generation was attempted.
+ 			continue
+ 		}
++		// 续期或余额检查期间，另一个在途请求可能刚收到等待指示。
++		if h.modelBusy(w, st, dispatchRealm, bareModel, nil) {
++			return
++		}
+ 		st.uid = acct.UID
+ 		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
+ 		st.nick = acct.Nickname
+@@ -1091,7 +1054,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			fail(acct.UID)
+ 			break
+ 		}
+-		single = single || h.cfg.Pool.SingleAccountEnabled()
++		single = single || h.cfg.Pool.FixedAccountsEnabled()
+ 		dispatch := h.cfg.Upstream.ChatStreamContext
+ 		ctx := r.Context()
+ 		var trace dispatchTrace
+@@ -1139,7 +1102,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		if uerr != nil {
+ 			kind := uerr.Kind
+ 			if upstream.StopAuthDispatch(kind) {
+-				h.noteAuthFailure(acct, kind, false, origin)
++				h.noteAuthFailure(acct, uerr, false, origin)
+ 				fail(acct.UID)
+ 				st.status = http.StatusServiceUnavailable
+ 				writeAuthFailure(w, uerr)
+@@ -1285,6 +1248,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			if len(respBody) > 0 {
+ 				uerr.Msg = string(respBody)
+ 			}
++			if h.modelBusy(w, st, dispatchRealm, bareModel, uerr) {
++				return
++			}
+ 			lastErr = uerr
+ 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr, origin.scope)
+ 			fail(acct.UID)
+@@ -1305,7 +1271,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				return
+ 			}
+ 			h.cfg.Pool.BlockModelClear(acct.UID, bareModel, origin.scope)
+-			if !single && stickyKey != "" && h.cfg.Session != nil && !rotateMode {
++			if !h.cfg.Pool.SingleAccountEnabled() && stickyKey != "" && h.cfg.Session != nil && !rotateMode {
+ 				h.cfg.Session.Bind(stickyKey, acct.UID)
+ 			}
+ 		}
+@@ -1316,15 +1282,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
+ 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
+ 			// 组装请求上下文做判定）。
+-			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
++			busyReply := false
++			sErr := upstream.StreamWithFirstError(w, stats, upstream.ChatRetryAfter(rc), upstream.FrameHintFunc(func() upstream.HintContext {
+ 				return h.hintContext(bareModel, reqHasImage)
+-			}))
++			}), func(first *upstream.Error) bool {
++				busyReply = h.modelBusy(w, st, dispatchRealm, bareModel, first)
++				return busyReply
++			})
+ 			if sErr == nil {
+ 				noteSuccess()
+ 			} else if errors.As(sErr, &uerr) {
+-				// 已发出 SSE 头，错误帧由 StreamHint 写入。仅记录失败，不重发请求。
+-				st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
+-				fail(acct.UID)
++				// 已开流时只记录失败，不重发请求或重复写入错误。
++				if !busyReply && !h.modelBusy(nil, st, dispatchRealm, bareModel, uerr) {
++					st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
++					fail(acct.UID)
++				}
+ 			} else if upstream.IsEmptyStreamError(sErr) {
+ 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
+ 				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
+@@ -1375,6 +1347,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		rc.Close()
+ 		if err != nil {
+ 			if errors.As(err, &uerr) {
++				if h.modelBusy(w, st, dispatchRealm, bareModel, uerr) {
++					return
++				}
+ 				st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
+ 				fail(acct.UID)
+ 				if upstream.IsAuthFailure(uerr.Kind) {
+@@ -1590,8 +1565,8 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 			return
+ 		}
+ 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block", scope...)
+-	case upstream.ErrUpstreamQueue:
+-		// 排队是全局队列，不冷却、不计数、不禁用。返回 429 让客户端等待。
++	case upstream.ErrUpstreamQueue, upstream.ErrModelBusy:
++		// 排队和模型繁忙都不应冷却、计数或禁用账号。
+ 	case upstream.ErrNotFound:
+ 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
+ 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
+@@ -1902,7 +1877,7 @@ func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm st
+ }
+ 
+ func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {
+-	if h.cfg.Pool.SingleAccountEnabled() {
++	if h.cfg.Pool.FixedAccountsEnabled() {
+ 		return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
+ 	}
+ 	if crossMode == "cn_first" {
+diff --git a/internal/server/images.go b/internal/server/images.go
+index 7eaa1e6fb9edb2252229bb81e87188c60aae420f..b24df85728b6cc46ff7d6cdd8a3b53eba28c8e85 100644
+--- a/internal/server/images.go
++++ b/internal/server/images.go
+@@ -77,7 +77,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 	tried := map[string]bool{}
+ 	var guard creditChecks
+ 	var lastErr error
+-	single := h.cfg.Pool.SingleAccountEnabled()
++	single := h.cfg.Pool.FixedAccountsEnabled()
+ 	for attempt := 0; attempt < imageAttempts; attempt++ {
+ 		if r.Context().Err() != nil {
+ 			lastErr = r.Context().Err()
+@@ -88,6 +88,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 		if a == nil {
+ 			break
+ 		}
++		if h.modelBusy(w, st, realm, bare, nil) {
++			return
++		}
+ 		tried[a.UID] = true
+ 		var data []byte
+ 		var origin dispatchIdentity
+@@ -101,7 +104,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 				data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
+ 			}
+ 		}) {
+-			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
++			if single || h.cfg.Pool.FixedAccountsEnabled() || !guard.more(r.Context()) {
+ 				break
+ 			}
+ 			attempt-- // No submission was attempted.
+@@ -111,13 +114,16 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 			lastErr = err
+ 			var ue *upstream.Error
+ 			if errors.As(err, &ue) {
++				if h.modelBusy(w, st, realm, bare, ue) {
++					return
++				}
+ 				if status := h.rejectMediaRequest(w, a, bare, ue, origin); status != 0 {
+ 					st.status = status
+ 					return
+ 				}
+ 			}
+ 			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+-			if single || h.cfg.Pool.SingleAccountEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
++			if single || h.cfg.Pool.FixedAccountsEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
+ 				break
+ 			}
+ 			continue
+@@ -205,7 +211,7 @@ func imageMode(edit bool) string {
+ func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model string, ue *upstream.Error, origin dispatchIdentity) int {
+ 	// 某些端点会把明确的会话失效或账号限制装在 HTTP 200、400 或 404 中。
+ 	if upstream.StopAuthDispatch(ue.Kind) {
+-		h.noteAuthFailure(a, ue.Kind, false, origin)
++		h.noteAuthFailure(a, ue, false, origin)
+ 		writeAuthFailure(w, ue)
+ 		return http.StatusServiceUnavailable
+ 	}
+@@ -241,7 +247,7 @@ func (h *Handler) writeMediaFailure(w http.ResponseWriter, realm, model string,
+ 		setRetryAfter(w, ue.RetryAfter)
+ 		if explicitCreditRefusal(ue) {
+ 			status = http.StatusServiceUnavailable
+-		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue {
++		} else if ue.Kind.Throttled() {
+ 			status = http.StatusTooManyRequests
+ 		} else if ue.Status >= 400 {
+ 			status = ue.Status
+diff --git a/internal/server/model_busy.go b/internal/server/model_busy.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..71ddccdc72074003ab93b69bb57ab57701ac04a8
+--- /dev/null
++++ b/internal/server/model_busy.go
+@@ -0,0 +1,93 @@
++package server
++
++import (
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++
++	"workbuddy2api/internal/upstream"
++)
++
++// #617：模型容量不足的等待只属于该版本的这个模型。同一个网关里的其他账号
++// 不能把等待缩短或跳过。只记截止时间，不留上次请求的账号、原文或请求 ID。
++type busyModel struct{ realm, model string }
++
++type modelBackoff struct {
++	mu    sync.Mutex
++	until map[busyModel]time.Time
++}
++
++const maxBusyModels = 1024
++
++// 只记上游明确给出的等待。并发响应可能乱序，短等待不能覆盖尚未结束的长等待。
++// 不让客户端控制的模型名无界占用内存，或挤掉其他仍有效的等待。
++func (b *modelBackoff) wait(key busyModel, delay time.Duration, now time.Time) time.Duration {
++	if delay < 0 || delay > upstream.MaxRetryAfter {
++		delay = 0
++	}
++	if (key.realm != "cn" && key.realm != "global") || key.model == "" || len(key.model) > 512 {
++		return delay
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if until, ok := b.until[key]; ok {
++		if remaining := until.Sub(now); remaining > 0 && remaining >= delay {
++			return min(remaining, upstream.MaxRetryAfter)
++		}
++		delete(b.until, key)
++	}
++	if delay == 0 {
++		return 0
++	}
++	if len(b.until) >= maxBusyModels {
++		for k, until := range b.until {
++			if !until.After(now) {
++				delete(b.until, k)
++			}
++		}
++		if len(b.until) >= maxBusyModels {
++			return delay
++		}
++	}
++	if b.until == nil {
++		b.until = make(map[busyModel]time.Time)
++	}
++	key.model = strings.Clone(key.model)
++	b.until[key] = now.Add(delay)
++	return delay
++}
++
++// ue 为空时在选号后、查询余额或派发前检查。已开流的错误由 StreamHint 发送，
++// 这里只记录等待和真实的统计状态码。模型繁忙时保留已有会话绑定。
++func (h *Handler) modelBusy(w http.ResponseWriter, st *chatStat, realm, model string, ue *upstream.Error) bool {
++	var delay time.Duration
++	if ue != nil {
++		if ue.Kind != upstream.ErrModelBusy {
++			return false
++		}
++		delay = ue.RetryAfter
++	}
++	wait := h.busyModels.wait(busyModel{realm, model}, delay, time.Now())
++	if wait == 0 && ue == nil {
++		return false
++	}
++	writeModelBusy(w, st, wait)
++	return true
++}
++
++func writeModelBusy(w http.ResponseWriter, st *chatStat, wait time.Duration) {
++	st.status = http.StatusTooManyRequests
++	if w != nil {
++		detail := map[string]any{
++			"type": "api_error", "code": "rate_limit_exceeded", "reason": upstream.ErrModelBusy.String(),
++			"message":      "14003: The upstream model is busy. Please wait before retrying.",
++			"gateway_hint": upstream.GatewayHint(upstream.ErrModelBusy, "", upstream.HintContext{}),
++		}
++		if wait > 0 {
++			setRetryAfter(w, wait)
++			detail["retry_after"] = int64((wait-1)/time.Second) + 1
++		}
++		writeJSON(w, st.status, map[string]any{"error": detail})
++	}
++}
+diff --git a/internal/server/model_busy_test.go b/internal/server/model_busy_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d9f29cb0dd90721ef694541e6d60e2f63cdc3c7
+--- /dev/null
++++ b/internal/server/model_busy_test.go
+@@ -0,0 +1,337 @@
++package server
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/session"
++)
++
++// #617 的业务码、等待策略和多语言提示。请求标识已替换。
++const busy617 = `{"code":14003,"msg":"too many requests","requestId":"sample","retry_policy":{"retry":true,"retry_after":30},"displayMsg":{"en":"Model busy. Please switch models or retry later","zh":"模型繁忙，请换模型或稍后重试","zh-hant":"模型繁忙，請更換模型或稍後重試"}}`
++
++func TestModelBusyRespectExplicitWait(t *testing.T) {
++	for _, single := range []bool{true, false} {
++		for _, status := range []int{429, 200, 400} {
++			t.Run(fmt.Sprintf("%d/single-%v", status, single), func(t *testing.T) {
++				calls := 0
++				up := policyClient(func(r *http.Request) *http.Response {
++					calls++
++					if calls == 1 {
++						return policyReply(status, busy617, "")
++					}
++					return sseResponse(200, sseOK)
++				})
++				a, b := reserveAuth("a", 0), reserveAuth("b", 0)
++				h := newSearchHandler(up, a, b)
++				h.cfg.Pool.SetSingleAccount(single)
++				store := newBindStore()
++				h.cfg.Session = session.New(session.Config{TTL: time.Minute, Store: store, Available: func() []string { return []string{a.UID, b.UID} }})
++				h.cfg.Session.Bind("conv-1", a.UID)
++				for i, body := range []string{reserveChatBody, `{"model":"cn:glm-5.2","messages":[],"stream":true}`} {
++					rec := postWithReserve(h, policyChat, body)
++					wait, _ := strconv.Atoi(rec.Header().Get("Retry-After"))
++					var out struct{ Error struct{ Code, Reason string } }
++					if rec.Code != 429 || strings.Contains(rec.Body.String(), "sample") || wait < 28 || wait > 30 || calls != 1 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Error.Code != "rate_limit_exceeded" || out.Error.Reason != "model_busy" {
++						t.Errorf("attempt=%d got status=%d wait=%d calls=%d body=%s", i, rec.Code, wait, calls, rec.Body)
++					}
++					for _, st := range h.cfg.Pool.List() {
++						if st.Cooling || st.Disabled || st.InFlight != 0 || st.AuthFailures != 0 || st.ErrTotal != 0 || len(st.RateLimitedModels) > 0 || st.SuccessCount != 0 {
++							t.Errorf("account changed: %+v", st)
++						}
++					}
++				}
++				if !single {
++					if uid, bound := store.lastUID("conv-1"); !bound || uid != a.UID {
++						t.Error("model busy removed an existing binding")
++					}
++				}
++				rec := postWithReserve(h, policyChat, strings.Replace(reserveChatBody, "glm-5.2", "other-model", 1))
++				if rec.Code != 200 || calls != 2 {
++					t.Errorf("other model incorrectly affected: calls=%d status=%d body=%s", calls, rec.Code, rec.Body)
++				}
++			})
++		}
++	}
++}
++
++func TestModelBusyAtStreamStart(t *testing.T) {
++	for _, tc := range []struct {
++		label, content string
++		status         int
++	}{
++		{"first data", "data: " + busy617 + "\n\n", 429},
++		{"first event", "event: error\ndata: " + busy617 + "\n\n", 429},
++		{"first JSON", busy617 + "\n", 429},
++		{"after ping", ": connected\n\ndata: " + busy617 + "\n\n", 200},
++	} {
++		t.Run(tc.label, func(t *testing.T) {
++			calls := 0
++			up := policyClient(func(*http.Request) *http.Response {
++				calls++
++				return sseResponse(200, tc.content+"data: [DONE]\n\n")
++			})
++			h := newSearchHandler(up, reserveAuth("one", 0), reserveAuth("two", 0))
++			r := postWithReserve(h, policyChat, `{"model":"glm-5.2","messages":[],"stream":true}`)
++			body := r.Body.String()
++			if r.Code != tc.status || calls != 1 || strings.Contains(body, "sample") || !strings.Contains(body, `"reason":"model_busy"`) || !strings.Contains(body, `"retry_after":30`) {
++				t.Fatalf("status=%d calls=%d body=%s", r.Code, calls, body)
++			}
++			if tc.status == 429 {
++				if r.Result().Header.Get("Retry-After") != "30" || r.Result().Header.Get("Content-Type") != "application/json" || !json.Valid(r.Body.Bytes()) || strings.Contains(body, "[DONE]") {
++					t.Fatalf("first error failed: headers %v, %s", r.Result().Header, body)
++				}
++			} else if strings.Count(body, "[DONE]") != 1 || !strings.HasPrefix(body, ": ping\n\n") || r.Result().Header.Get("Content-Type") != "text/event-stream" {
++				t.Fatalf("committed stream corrupted: headers %v, %s", r.Result().Header, body)
++			}
++			if r := postWithReserve(h, policyChat, reserveChatBody); r.Code != 429 || calls != 1 {
++				t.Fatalf("hold lost: %d, calls=%d", r.Code, calls)
++			}
++		})
++	}
++}
++
++func TestModelBusyStreamHeaderPriority(t *testing.T) {
++	for _, tc := range []struct {
++		name, prefix string
++		stream       bool
++		status       int
++	}{
++		{"first", "", true, 429},
++		{"committed", ": ping\n\n", true, 200},
++		{"aggregate", "", false, 429},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			up := policyClient(func(*http.Request) *http.Response {
++				calls++
++				resp := sseResponse(200, tc.prefix+"data: "+busy617+"\n\n")
++				resp.Header.Set("Retry-After", "85")
++				return resp
++			})
++			h := newSearchHandler(up, reserveAuth("one", 0))
++			r := postWithReserve(h, policyChat, fmt.Sprintf(`{"model":"glm-5.2","messages":[],"stream":%v}`, tc.stream))
++			if r.Code != tc.status || !strings.Contains(r.Body.String(), `"retry_after":85`) || tc.status == 429 && r.Result().Header.Get("Retry-After") != "85" {
++				t.Fatalf("code=%d headers=%v body=%s", r.Code, r.Result().Header, r.Body)
++			}
++			r = postWithReserve(h, policyChat, reserveChatBody)
++			wait, _ := strconv.Atoi(r.Header().Get("Retry-After"))
++			if calls != 1 || r.Code != 429 || wait < 83 || wait > 85 {
++				t.Fatalf("calls=%d status=%d wait=%d", calls, r.Code, wait)
++			}
++		})
++	}
++}
++
++func TestModelBusyStreamingAndAggregated(t *testing.T) {
++	for _, stream := range []bool{false, true} {
++		for _, private := range []bool{false, true} {
++			t.Run(fmt.Sprintf("stream-%v/redacted-%v", stream, private), func(t *testing.T) {
++				calls := 0
++				payload := busy617
++				if private {
++					payload = strings.Replace(payload, `"requestId":"sample"`, `"accessToken":"private-marker"`, 1)
++				}
++				up := policyClient(func(*http.Request) *http.Response {
++					calls++
++					return sseResponse(200, "data: "+`{"choices":[{"index":0,"delta":{"content":"start"}}]}`+"\n\nevent: error\ndata: "+payload+"\n\ndata: [DONE]\n\n")
++				})
++				h := newSearchHandler(up, reserveAuth("stream-a", 0), reserveAuth("stream-b", 0))
++				r := postWithReserve(h, policyChat, fmt.Sprintf(`{"model":"glm-5.2","messages":[],"stream":%v}`, stream))
++				body := r.Body.String()
++				if calls != 1 || strings.Contains(body, "private-marker") || strings.Contains(body, "sample") || !strings.Contains(body, `"reason":"model_busy"`) || !strings.Contains(body, "model is busy") {
++					t.Fatalf("classification or redaction failed: status=%d calls=%d body=%s", r.Code, calls, body)
++				}
++				if stream {
++					if r.Code != 200 || strings.Count(body, "[DONE]") != 1 || !strings.Contains(body, `"retry_after":30`) || !strings.Contains(body, "14003") {
++						t.Fatalf("wrong SSE response: %d %s", r.Code, body)
++					}
++				} else if r.Code != 429 || r.Header().Get("Retry-After") != "30" {
++					t.Fatalf("aggregate lost the throttle: status=%d header=%v", r.Code, r.Header())
++				}
++				r = postWithReserve(h, policyChat, reserveChatBody)
++				if calls != 1 || r.Code != 429 || strings.Contains(r.Body.String(), "sample") {
++					t.Fatalf("SSE error not retained safely: calls=%d status=%d body=%s", calls, r.Code, r.Body)
++				}
++				for _, st := range h.cfg.Pool.List() {
++					if st.InFlight != 0 || st.Cooling || st.Disabled || st.SuccessCount != 0 || st.ErrTotal != 0 {
++						t.Fatalf("pool changed: %+v", st)
++					}
++				}
++			})
++		}
++	}
++}
++
++func TestModelBusyHeldBeforeCreditCheckAcrossGenerationEndpoints(t *testing.T) {
++	for _, api := range []struct{ path, body string }{{policyChat, reserveChatBody}, {policyImage, policyImageBody}, {policyVideo, policyVideoBody}} {
++		t.Run(api.path, func(t *testing.T) {
++			var checks, sent int
++			up := policyClient(func(r *http.Request) *http.Response {
++				if strings.Contains(r.URL.Path, "resource-summary") {
++					checks++
++					return policyReply(200, `{"code":0,"data":{"Packages":[{"PackageCode":"test","CapacityUnit":"credits","CycleTotalCapacity":100,"CycleUsedCapacity":0,"CycleRemainCapacity":100}]}}`, "")
++				}
++				sent++
++				return policyReply(429, busy617, "")
++			})
++			h := newSearchHandler(up, reserveAuth("first", 10), reserveAuth("second", 10))
++			for range 3 {
++				rec := postWithReserve(h, api.path, api.body)
++				if rec.Code != 429 || checks != 1 || sent != 1 || rec.Header().Get("Retry-After") == "" || !strings.Contains(rec.Body.String(), `"reason":"model_busy"`) {
++					t.Fatalf("code=%d checked=%d sent=%d body=%s", rec.Code, checks, sent, rec.Body)
++				}
++			}
++		})
++	}
++}
++
++func TestModelBusyWhileCheckingCredit(t *testing.T) {
++	for _, api := range []struct{ path, body, model string }{
++		{policyChat, reserveChatBody, "glm-5.2"},
++		{policyImage, policyImageBody, "hunyuan-image-alpha"},
++		{policyVideo, policyVideoBody, "minimax-video-h3"},
++	} {
++		t.Run(api.path, func(t *testing.T) {
++			fake := &reserveTransport{balance: "100"}
++			h := newSearchHandler(fake.client(), reserveAuth("first", 10), reserveAuth("second", 10))
++			fake.onCheck = func() {
++				// 模拟另一个在途请求在余额检查时收到 14003。
++				h.busyModels.wait(busyModel{"cn", api.model}, 30*time.Second, time.Now())
++			}
++			rec := postWithReserve(h, api.path, api.body)
++			if rec.Code != 429 || fake.probes.Load() != 1 || fake.sent.Load() != 0 || rec.Header().Get("Retry-After") == "" || !strings.Contains(rec.Body.String(), `"reason":"model_busy"`) {
++				t.Fatalf("code=%d checked=%d sent=%d body=%s", rec.Code, fake.probes.Load(), fake.sent.Load(), rec.Body)
++			}
++			for _, st := range h.cfg.Pool.List() {
++				if st.InFlight != 0 {
++					t.Fatalf("unreleased lease: %+v", st)
++				}
++			}
++		})
++	}
++}
++
++func TestModelBusyRealmAndRestrictionIsolation(t *testing.T) {
++	cn, global := reserveAuth("one-cn", 0), reserveAuth("one-global", 0)
++	global.Domain = "www.workbuddy.ai"
++	calls := 0
++	up := policyClient(func(r *http.Request) *http.Response {
++		calls++
++		if r.Header.Get("X-User-Id") == global.UID {
++			return sseResponse(200, sseOK)
++		}
++		return policyReply(429, busy617, "")
++	})
++	up.GlobalEnabled = true
++	h := NewHandler(Config{Pool: testPoolWith(cn, global), Upstream: up, GlobalEnabled: true})
++	for _, tc := range []struct {
++		model              string
++		status, roundtrips int
++	}{{"cn:glm-5.2", 429, 1}, {"global:glm-5.2", 200, 2}, {"glm-5.2", 429, 2}} {
++		r := postWithReserve(h, policyChat, strings.Replace(reserveChatBody, "glm-5.2", tc.model, 1))
++		if r.Code != tc.status || calls != tc.roundtrips {
++			t.Fatalf("model=%s code=%d calls=%d body=%s", tc.model, r.Code, calls, r.Body)
++		}
++	}
++	h.cfg.Pool.Disable(cn.UID, "account restricted by upstream (policy restriction)")
++	r := postWithReserve(h, policyChat, reserveChatBody)
++	if r.Code != 503 || r.Header().Get("Retry-After") != "" || calls != 2 || !strings.Contains(r.Body.String(), `"reason":"restricted"`) {
++		t.Fatalf("restriction hidden by temporary service status: code=%d calls=%d body=%s", r.Code, calls, r.Body)
++	}
++}
++
++func TestModelBusyExpiryAndLateReplies(t *testing.T) {
++	var b modelBackoff
++	k := busyModel{"cn", "same"}
++	now := time.Now()
++	const initial = 30 * time.Second
++	if b.wait(k, initial, now) != initial || b.wait(k, 2*time.Second, now.Add(time.Second)) != initial-time.Second ||
++		b.wait(k, 0, now.Add(initial)) != 0 || len(b.until) != 0 {
++		t.Fatal("late reply shortened the wait or the model did not recover")
++	}
++	for i := range maxBusyModels + 2 {
++		b.wait(busyModel{"cn", strconv.Itoa(i)}, initial, now)
++	}
++	if len(b.until) != maxBusyModels || b.wait(busyModel{"cn", "0"}, 0, now) != initial {
++		t.Fatal("active waits were evicted or backoff grew unbounded")
++	}
++	b.wait(k, initial, now.Add(initial))
++	if len(b.until) != 1 {
++		t.Fatal("expired holds were not evicted")
++	}
++}
++
++func TestModelBusyHTTPConcurrentWaitAndRecovery(t *testing.T) {
++	var count atomic.Int32
++	up := policyClient(func(*http.Request) *http.Response {
++		if count.Add(1) == 1 {
++			return policyReply(429, busy617, "")
++		}
++		return sseResponse(200, sseOK)
++	})
++	h := newSearchHandler(up, reserveAuth("one", 0), reserveAuth("two", 0))
++	ts := httptest.NewServer(h)
++	defer ts.Close()
++	c := ts.Client()
++	c.Timeout = 5 * time.Second
++	post := func(want int, cached bool) {
++		res, err := c.Post(ts.URL+policyChat, "application/json", strings.NewReader(reserveChatBody))
++		if err != nil {
++			t.Error(err)
++			return
++		}
++		defer res.Body.Close()
++		body, err := io.ReadAll(res.Body)
++		if err != nil || res.StatusCode != want {
++			t.Errorf("status=%d body=%s err=%v", res.StatusCode, body, err)
++			return
++		}
++		if want == 429 {
++			wait, _ := strconv.Atoi(res.Header.Get("Retry-After"))
++			if wait < 1 || wait > 30 || !strings.Contains(string(body), `"reason":"model_busy"`) || (cached && strings.Contains(string(body), "sample")) {
++				t.Errorf("wait=%d cached=%t body=%s", wait, cached, body)
++			}
++		}
++	}
++	post(429, false)
++	var wg sync.WaitGroup
++	for range 16 {
++		wg.Add(1)
++		go func() { defer wg.Done(); post(429, true) }()
++	}
++	wg.Wait()
++	if count.Load() != 1 {
++		t.Fatalf("busy model sent %d calls", count.Load())
++	}
++	// Advance the local backoff clock past the observed deadline without waiting in CI.
++	h.busyModels.wait(busyModel{"cn", "glm-5.2"}, 0, time.Now().Add(31*time.Second))
++	post(200, false)
++	if count.Load() != 2 {
++		t.Fatalf("new request did not resume: %d", count.Load())
++	}
++}
++
++func TestModelBusyNeverRepeatsWithoutTrustedDelay(t *testing.T) {
++	for _, status := range []int{200, 400, 429} {
++		calls := 0
++		up := policyClient(func(*http.Request) *http.Response {
++			calls++
++			return policyReply(status, `{"code":14003,"displayMsg":{"zh":"模型繁忙"},"retry_policy":{"retry":true,"retry_after":"-1"}}`, "")
++		})
++		h := newSearchHandler(up, reserveAuth("first", 0), reserveAuth("other", 0))
++		r := postWithReserve(h, policyChat, reserveChatBody)
++		if calls != 1 || r.Code != 429 || r.Header().Get("Retry-After") != "" || len(h.busyModels.until) != 0 {
++			t.Fatalf("status=%d calls=%d body=%s", r.Code, calls, r.Body)
++		}
++	}
++}
+diff --git a/internal/server/probe.go b/internal/server/probe.go
+index fbfdb7134c7f7d34f4db779af383ddac1efcccc7..ad4123e6e4117b7d5457ca7ad329add8dc4ea146 100644
+--- a/internal/server/probe.go
++++ b/internal/server/probe.go
+@@ -136,7 +136,7 @@ func (p *taskProber) pause(now time.Time, wait time.Duration, limited bool) {
+ 
+ func (h *Handler) probeCandidates() []string {
+ 	p := h.cfg.Pool
+-	if !p.SingleAccountEnabled() {
++	if !p.FixedAccountsEnabled() {
+ 		return p.AvailableUIDs()
+ 	}
+ 	// 未知 task_id 不足以建立新绑定，更不能据此跨版本或遍历其他账号。
+@@ -159,7 +159,7 @@ func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, t
+ 	}
+ 	uids := h.probeCandidates()
+ 	if len(uids) == 0 {
+-		if h.cfg.Pool.SingleAccountEnabled() {
++		if h.cfg.Pool.FixedAccountsEnabled() {
+ 			return nil, errProbeUnavailable
+ 		}
+ 		return nil, errProbeNotFound
+@@ -204,16 +204,16 @@ func (h *Handler) probeAccounts(ctx context.Context, p *taskProber, id string, t
+ }
+ 
+ func isTaskRateLimit(ue *upstream.Error) bool {
+-	return ue != nil && (ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue)
++	return ue != nil && ue.Kind.Throttled()
+ }
+ 
+ func probeNotMine(err error) bool {
+ 	var ue *upstream.Error
+-	if !errors.As(err, &ue) || upstream.IsAuthFailure(ue.Kind) {
++	if !errors.As(err, &ue) || upstream.IsAuthFailure(ue.Kind) || isTaskRateLimit(ue) {
+ 		return false
+ 	}
+ 	switch ue.Kind {
+-	case upstream.ErrWafBlock, upstream.ErrSoftRate, upstream.ErrUpstreamQueue, upstream.ErrHardCredit:
++	case upstream.ErrWafBlock, upstream.ErrHardCredit:
+ 		return false
+ 	}
+ 	return ue.Status == http.StatusNotFound || ue.Status == http.StatusForbidden || ue.Status == http.StatusBadRequest
+diff --git a/internal/server/session_preflight.go b/internal/server/session_preflight.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0b1ddcae1d77706dbb097dc9df183d1bd20cc6d
+--- /dev/null
++++ b/internal/server/session_preflight.go
+@@ -0,0 +1,109 @@
++package server
++
++import (
++	"errors"
++	"net/http"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/upstream"
++)
++
++// All surfaces stop at a failed preflight. Only a classified, sanitized
++// authentication failure may be passed through to the response writer.
++type refreshFailure struct {
++	code, message string
++	refusal       *upstream.Error
++	wait          time.Duration
++	unbind        bool
++}
++
++func (f *refreshFailure) Error() string {
++	if f.refusal != nil {
++		return f.refusal.Kind.String()
++	}
++	return f.code
++}
++
++func (f *refreshFailure) write(w http.ResponseWriter, search bool) int {
++	status := http.StatusServiceUnavailable
++	setRetryAfter(w, f.wait)
++	if f.refusal != nil {
++		if search {
++			writeSearchAuthFailure(w, f.refusal)
++		} else {
++			writeAuthFailure(w, f.refusal)
++		}
++		return status
++	}
++	if f.code == "refresh_rate_limited" {
++		status = http.StatusTooManyRequests
++	}
++	if search {
++		writeJSON(w, status, map[string]string{"error": f.message, "code": f.code})
++	} else {
++		writeOpenAIError(w, status, f.code, f.message)
++	}
++	return status
++}
++
++// Chat already checks the local refresh window. Search and media opt in only
++// for a confirmed early expiry, so ordinary submissions incur no new network
++// requests. Keep the existing refresh flight, disk lock and credential checks.
++func (h *Handler) prepareSession(a *auth.Auth, model string, checkLocal bool) *refreshFailure {
++	p := h.cfg.Pool
++	before := a.RefreshSnapshot()
++	release, refused := p.AcquireAccessRefresh(a, before)
++	if release != nil {
++		defer release()
++	}
++	expired := func() *refreshFailure {
++		return &refreshFailure{code: "token_expired", message: "The upstream token expired and the session could not be renewed. Please sign in again.", unbind: true}
++	}
++	if refused {
++		return expired()
++	}
++	if release == nil && (!checkLocal || !before.NeedsRefresh(h.cfg.RefreshSkew)) {
++		return nil
++	}
++	changed := func() *refreshFailure {
++		return &refreshFailure{code: "account_changed", message: "The account changed while refreshing. Please try again.", unbind: true}
++	}
++	if !p.CanDispatch(a, model) {
++		return changed()
++	}
++	origin := captureIdentity(a)
++	err := h.cfg.Upstream.RefreshTokenIfCurrent(a, before, p.NoteRefreshSuccessFor)
++	if err == nil {
++		if !p.CanDispatch(a, model) {
++			return changed()
++		}
++		if release != nil && !p.NoteAccessRenewed(a, before) {
++			return expired()
++		}
++		return nil
++	}
++	var ue *upstream.Error
++	if errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate {
++		return &refreshFailure{code: "refresh_rate_limited", message: "Token refresh is rate limited. Please wait before retrying.", wait: ue.RetryAfter}
++	}
++	if wait, _ := upstream.RefreshBackoff(err); wait > 0 {
++		if ue != nil && ue.Kind == upstream.ErrAuthGateway {
++			return &refreshFailure{refusal: ue, wait: wait}
++		}
++		return &refreshFailure{code: "refresh_unavailable", message: "Token refresh is temporarily unavailable. Please retry after the indicated delay.", wait: wait}
++	}
++	if errors.Is(err, auth.ErrRefreshLockBusy) {
++		return &refreshFailure{code: "refresh_busy", message: "Account refresh is in progress. Please try again shortly."}
++	}
++	if errors.Is(err, upstream.ErrRefreshSuperseded) {
++		return changed()
++	}
++	if ue != nil && upstream.StopAuthDispatch(ue.Kind) {
++		if !upstream.SharedRefreshFailure(err) {
++			h.noteAuthFailure(a, ue, true, origin)
++		}
++		return &refreshFailure{refusal: ue, unbind: true}
++	}
++	return &refreshFailure{code: "refresh_unavailable", message: "Token refresh did not complete. Check the account status before retrying."}
++}
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+index 9d0afa7e44e066aad86dce475a9dda4611a7dc08..6081edd20074611c6c1de09ffe7d4c061514edc1 100644
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -62,7 +62,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	route := r.PathValue("realm")
+-	single := h.cfg.Pool.SingleAccountEnabled() || route != "" || r.Header.Get("X-WB-Search-Attempts") == "1"
++	single := h.cfg.Pool.FixedAccountsEnabled() || route != "" || r.Header.Get("X-WB-Search-Attempts") == "1"
+ 	if (req.Realm != "" && req.Realm != "cn" && req.Realm != "global") || (route != "" && route != req.Realm) {
+ 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or inconsistent search realm"})
+ 		return
+@@ -128,7 +128,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 			setSearchAccount(w, r, acct.UID)
+ 			resp, err = h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
+ 		}) {
+-			if h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
++			if h.cfg.Pool.FixedAccountsEnabled() || !guard.more(r.Context()) {
+ 				break
+ 			}
+ 			if acct.CreditReserve > 0 {
+@@ -140,7 +140,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		var uerr *upstream.Error
+ 		if errors.As(err, &uerr) {
+ 			if upstream.StopAuthDispatch(uerr.Kind) {
+-				h.noteAuthFailure(acct, uerr.Kind, false, origin)
++				h.noteAuthFailure(acct, uerr, false, origin)
+ 				writeSearchAuthFailure(w, uerr)
+ 				return
+ 			}
+@@ -154,10 +154,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 				return
+ 			}
+ 			// 任何模式都保留上游的等待或拒绝，不重新提交搜索。
+-			if single || h.cfg.Pool.SingleAccountEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
++			if single || h.cfg.Pool.FixedAccountsEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
+ 				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
+ 				status := uerr.Status
+-				if uerr.Kind == upstream.ErrSoftRate || uerr.Kind == upstream.ErrUpstreamQueue {
++				if uerr.Kind.Throttled() {
+ 					status = http.StatusTooManyRequests
+ 				} else if status < 400 || status > 599 {
+ 					status = http.StatusBadGateway
+@@ -211,7 +211,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 				if h.availability(w, req.Realm, "", nil) == "" {
+ 					setRetryAfter(w, resp.RetryAfter)
+ 				}
+-				if single || h.cfg.Pool.SingleAccountEnabled() {
++				if single || h.cfg.Pool.FixedAccountsEnabled() {
+ 					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
+ 				} else {
+ 					// 保留旧版多账号调用方使用的字符串错误码。
+@@ -233,6 +233,11 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	if guard.renewal != nil {
++		setSearchAccount(w, r, guard.authUID)
++		guard.renewal.write(w, true)
++		return
++	}
+ 	if guard.refusal != nil {
+ 		setSearchAccount(w, r, guard.authUID)
+ 		if upstream.StopAuthDispatch(guard.refusal.Kind) {
+@@ -263,5 +268,8 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func writeSearchAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
++	if ue.AccessExpired() {
++		setRetryAfter(w, ue.RetryAfter)
++	}
+ 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": ue.Msg, "code": ue.Kind.String()})
+ }
+diff --git a/internal/server/upstream_policy.go b/internal/server/upstream_policy.go
+index a0a3ecb44ee55d451b8ff04c2c32687d9916e8c2..202d5026072d563377e062fbe3966217f5f88832 100644
+--- a/internal/server/upstream_policy.go
++++ b/internal/server/upstream_policy.go
+@@ -21,11 +21,15 @@ func captureIdentity(a *auth.Auth) dispatchIdentity {
+ 
+ // 只接受这一次请求使用的凭据。延迟的拒绝不能覆盖已经替换的登录状态。
+ // 账号访问受限、凭据撤销、访问令牌过期与普通 401 各自保留独立原因。
+-func (h *Handler) noteAuthFailure(a *auth.Auth, kind upstream.ErrKind, refresh bool, origin dispatchIdentity) {
++func (h *Handler) noteAuthFailure(a *auth.Auth, ue *upstream.Error, refresh bool, origin dispatchIdentity) {
++	kind := ue.Kind
+ 	reason := upstream.AuthFailureReason(kind)
+ 	if a == nil || reason == "" {
+ 		return
+ 	}
++	if !refresh && ue.AccessExpired() && h.cfg.Pool.NoteAccessExpiry(a, origin.current, ue.RetryAfter) {
++		return
++	}
+ 	if kind == upstream.ErrAccountRestricted {
+ 		// 账号级访问限制与这一次访问令牌的有效期无关。
+ 		h.cfg.Pool.Disable(a.UID, reason, origin.scope)
+@@ -39,6 +43,9 @@ func (h *Handler) noteAuthFailure(a *auth.Auth, kind upstream.ErrKind, refresh b
+ // 客户端通过了网关鉴权。上游凭据问题不能映射成客户端 API Key 错误，
+ // 也不能透传响应头、上游原文或其他账号信息。
+ func writeAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
++	if ue.AccessExpired() {
++		setRetryAfter(w, ue.RetryAfter)
++	}
+ 	writeOpenAIErrorHint(w, http.StatusServiceUnavailable, ue.Kind.String(), ue.Msg,
+ 		upstream.GatewayHint(ue.Kind, ue.Msg, upstream.HintContext{}))
+ }
+@@ -52,12 +59,12 @@ func explicitCreditRefusal(ue *upstream.Error) bool {
+ // 流式转发和聚合共享分类，且都只处理一次。已收到响应帧，不能重新派发。
+ func (h *Handler) noteChatFrameError(a *auth.Auth, model string, ue *upstream.Error, origin dispatchIdentity) int {
+ 	if upstream.IsAuthFailure(ue.Kind) {
+-		h.noteAuthFailure(a, ue.Kind, false, origin)
++		h.noteAuthFailure(a, ue, false, origin)
+ 		return http.StatusServiceUnavailable
+ 	}
+ 	h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue, origin.scope)
+ 	switch ue.Kind {
+-	case upstream.ErrSoftRate, upstream.ErrUpstreamQueue:
++	case upstream.ErrSoftRate, upstream.ErrUpstreamQueue, upstream.ErrModelBusy:
+ 		return http.StatusTooManyRequests
+ 	case upstream.ErrHardCredit, upstream.ErrWafBlock, upstream.ErrAccountFault:
+ 		return http.StatusServiceUnavailable
+diff --git a/internal/server/videos.go b/internal/server/videos.go
+index 2a9540bfe7422852ae5d0bda19923a68f5692776..45a9b031c4d555f4337a12d30cf4e2dfcaae7931 100644
+--- a/internal/server/videos.go
++++ b/internal/server/videos.go
+@@ -421,7 +421,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 	tried := map[string]bool{}
+ 	var guard creditChecks
+ 	var lastErr error
+-	single := h.cfg.Pool.SingleAccountEnabled()
++	single := h.cfg.Pool.FixedAccountsEnabled()
+ 	for attempt := 0; attempt < videoAttempts; attempt++ {
+ 		if r.Context().Err() != nil {
+ 			lastErr = r.Context().Err()
+@@ -432,6 +432,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 		if a == nil {
+ 			break
+ 		}
++		if h.modelBusy(w, st, realm, bare, nil) {
++			return
++		}
+ 		tried[a.UID] = true
+ 		var data []byte
+ 		var origin dispatchIdentity
+@@ -441,7 +444,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 
+ 			data, err = h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
+ 		}) {
+-			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
++			if single || h.cfg.Pool.FixedAccountsEnabled() || !guard.more(r.Context()) {
+ 				break
+ 			}
+ 			attempt-- // No submission was attempted.
+@@ -451,13 +454,16 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 			lastErr = err
+ 			var ue *upstream.Error
+ 			if errors.As(err, &ue) {
++				if h.modelBusy(w, st, realm, bare, ue) {
++					return
++				}
+ 				if status := h.rejectMediaRequest(w, a, bare, ue, origin); status != 0 {
+ 					st.status = status
+ 					return
+ 				}
+ 			}
+ 			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+-			if single || h.cfg.Pool.SingleAccountEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
++			if single || h.cfg.Pool.FixedAccountsEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
+ 				break
+ 			}
+ 			continue
+@@ -677,7 +683,7 @@ func (h *Handler) awaitVideo(ctx context.Context, a *auth.Auth, taskID string, w
+ 	for {
+ 		state, _, _, err := h.videoLedger.pollSharedContext(ctx, taskID, func() (upstream.VideoTaskState, string, string, error) {
+ 			h.videoLedger.markQuery(taskID)
+-			return h.queryVideoTask(ctx, taskID, a)
++			return h.queryVideoTask(ctx, taskID, a, false)
+ 		})
+ 		if err != nil {
+ 			return last, err
+@@ -843,25 +849,37 @@ func writeVideoTaskRefusal(w http.ResponseWriter, st *chatStat, ue *upstream.Err
+ }
+ 
+ // 只由合并后的实际查询写入一次状态。多个同步等待者不重复累计失败。
+-func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth) (upstream.VideoTaskState, string, string, error) {
++func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth, independent bool) (upstream.VideoTaskState, string, string, error) {
+ 	p := h.cfg.Pool
+ 	if st, ok := p.Status(a.UID); !ok || st.Disabled || st.ManualDisabled || !p.CanDispatch(a, "") {
+ 		return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
+ 	}
+-	if p.SingleAccountEnabled() {
++	if p.FixedAccountsEnabled() {
+ 		release := p.Lease(a)
+ 		if release == nil {
+ 			return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
+ 		}
+ 		defer release()
+ 	}
++	// 仅已知归属的独立查询可触发提前续期。同步等待和未知任务探测不能用
++	// 失效的凭据继续查询，也不能借查询发起额外的换发请求。
++	if ctx.Err() != nil {
++		return upstream.VideoTaskState{}, a.UID, a.Nickname, ctx.Err()
++	}
++	if independent {
++		if failure := h.prepareSession(a, "", false); failure != nil {
++			return upstream.VideoTaskState{}, a.UID, a.Nickname, failure
++		}
++	} else if p.PendingAccessRefresh(a, a.RefreshSnapshot()) {
++		return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
++	}
+ 	origin := captureIdentity(a)
+ 	data, err := h.cfg.Upstream.VideoTaskContext(ctx, a, taskID)
+ 	if err != nil {
+ 		var ue *upstream.Error
+ 		if errors.As(err, &ue) {
+ 			if upstream.IsAuthFailure(ue.Kind) {
+-				h.noteAuthFailure(a, ue.Kind, false, origin)
++				h.noteAuthFailure(a, ue, false, origin)
+ 			} else if isTaskRateLimit(ue) {
+ 				h.videoLedger.noteLimited(taskID, max(videoRateLimitBackoff, ue.RetryAfter))
+ 			}
+@@ -948,7 +966,7 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
+ 	scope := pool.ScopeOf(acct)
+ 	state, uid, nick, err := h.videoLedger.pollSharedContext(r.Context(), taskID, func() (upstream.VideoTaskState, string, string, error) {
+ 		h.videoLedger.markQuery(taskID)
+-		return h.queryVideoTask(r.Context(), taskID, acct)
++		return h.queryVideoTask(r.Context(), taskID, acct, true)
+ 	})
+ 	if err == nil {
+ 		st.uid, st.nick, st.line, st.model, st.task = uid, nick, acct.ProxyName, owner.Model, taskID
+@@ -968,6 +986,12 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
+ 		return
+ 	}
+ 
++	var renewal *refreshFailure
++	if errors.As(err, &renewal) {
++		st.uid, st.nick, st.task = uid, nick, taskID
++		st.status = renewal.write(w, false)
++		return
++	}
+ 	var ue *upstream.Error
+ 	if errors.Is(err, errProbeUnavailable) {
+ 		st.status = http.StatusServiceUnavailable
+diff --git a/internal/server/videos_probe.go b/internal/server/videos_probe.go
+index c6291dc7bd62259159f67851482272de488d4439..a8f6979cab4ffa3cb09a9940ee1ea3c7f9cea735 100644
+--- a/internal/server/videos_probe.go
++++ b/internal/server/videos_probe.go
+@@ -37,7 +37,7 @@ func (h *Handler) probeVideoTask(ctx context.Context, taskID string) (upstream.V
+ 	var scope pool.ReplyScope
+ 	a, err := h.probeAccounts(ctx, &h.videoProbe, taskID, func(a *auth.Auth) error {
+ 		scope = pool.ScopeOf(a)
+-		result, _, _, err := h.queryVideoTask(ctx, taskID, a)
++		result, _, _, err := h.queryVideoTask(ctx, taskID, a, false)
+ 		if err != nil {
+ 			if probeNotMine(err) {
+ 				return errProbeNotMine
+diff --git a/internal/upstream/access_expiry.go b/internal/upstream/access_expiry.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2e41e0a0ea0c2d9840bfbf1bb478575c87acbb5
+--- /dev/null
++++ b/internal/upstream/access_expiry.go
+@@ -0,0 +1,90 @@
++package upstream
++
++import (
++	"encoding/json"
++	"net/http"
++	"regexp"
++	"strings"
++)
++
++// AccessExpired is evidence from a protected resource, never permission to
++// replay a request. A refusal of the refresh endpoint itself must stay terminal.
++func (e *Error) AccessExpired() bool {
++	return e != nil && e.Kind == ErrTokenExpired && e.accessExpired
++}
++
++var (
++	ambiguousExpiry    = regexp.MustCompile(`(?i)\b(?:expired (?:or|and) invalid|invalid (?:or|and) expired)\b|过期或无效|无效或过期`)
++	otherCredential    = regexp.MustCompile(`(?i)\b(?:refresh|device|id|verification|session)[ _-]?token\b|\b(?:rt|session)\b|刷新令牌|刷新凭证|刷新憑證|更新權杖|设备令牌|会话过期|工作階段過期`)
++	accessTokenExpired = regexp.MustCompile(`(?i)(?:\b(?:access|bearer)[ _-]?|^(?:the )?)token (?:has been |was |has |is )?expired\b|\bexpired (?:access|bearer) token\b|(?:访问|存取|^)(?:令牌|權杖)(?:已|已经|已經)?(?:过期|過期)`)
++)
++
++// Embedded errors can include a stricter policy than the outer envelope.
++func (s *errorSignals) readAccessPolicy(raw json.RawMessage) {
++	var policy struct {
++		Retry *bool           `json:"retry"`
++		Wait  json.RawMessage `json:"retry_after"`
++	}
++	if json.Unmarshal(raw, &policy) != nil || (policy.Retry != nil && !*policy.Retry) {
++		s.accessConflict = true
++		return
++	}
++	s.accessWait = max(s.accessWait, retrySeconds(policy.Wait))
++}
++
++func conflictingExpiry(text string) bool {
++	return otherCredential.MatchString(text) || ambiguousExpiry.MatchString(text) || tokenRevoked.MatchString(text) ||
++		strings.Contains(strings.ToLower(text), "not expired") || strings.Contains(text, "未过期") || strings.Contains(text, "未過期")
++}
++
++// A repeated field can conceal revocation, a 429 or an explicit no-retry
++// directive. Inspect only error envelopes, never embedded user content.
++func unambiguousExpiryNode(raw []byte, depth int) bool {
++	if len(raw) == 0 || raw[0] != '{' {
++		return true
++	}
++	if depth > 3 {
++		return false
++	}
++	node, ok := uniqueResponseObject(raw)
++	if !ok {
++		return false
++	}
++	for _, key := range []string{"error", "data", "exterror", "retry_policy"} {
++		if !unambiguousExpiryNode(node[key], depth+1) {
++			return false
++		}
++	}
++	return true
++}
++
++func (s errorSignals) accessExpiry(status int, headers http.Header, body string) bool {
++	if status != http.StatusBadRequest && status != http.StatusUnauthorized && (status < 200 || status >= 300) {
++		return false
++	}
++	if s.accessConflict || conflictingExpiry(s.text) {
++		return false
++	}
++	if age := headers.Get("Age"); age != "" && age != "0" {
++		return false
++	}
++	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
++	if !unambiguousExpiryNode([]byte(trimmed), 0) {
++		return false
++	}
++	expired := s.named == ErrTokenExpired || accessTokenExpired.MatchString(strings.TrimSpace(s.text))
++	if status == http.StatusUnauthorized {
++		for name, values := range headers {
++			if !strings.EqualFold(name, "WWW-Authenticate") {
++				continue
++			}
++			for _, value := range values {
++				if conflictingExpiry(value) {
++					return false
++				}
++				expired = expired || bearerFailure(value) == ErrTokenExpired
++			}
++		}
++	}
++	return expired
++}
+diff --git a/internal/upstream/access_expiry_test.go b/internal/upstream/access_expiry_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..21a85dcb2c0091c9b85dd994c64e4347759760ab
+--- /dev/null
++++ b/internal/upstream/access_expiry_test.go
+@@ -0,0 +1,69 @@
++package upstream
++
++import (
++	"net/http"
++	"testing"
++	"time"
++)
++
++func TestAccessExpiryRequiresExplicitEvidence(t *testing.T) {
++	for _, tc := range []struct {
++		name            string
++		status          int
++		body, challenge string
++		want            bool
++	}{
++		{"bearer", 401, "", `Bearer error="invalid_token", error_description="the access token has expired"`, true},
++		{"access", 401, `{"error":"invalid_token","error_description":"access token expired"}`, "", true},
++		{"code", 200, `{"error":{"code":"token_expired"}}`, "", true},
++		{"expired_token", 400, `{"code":"expired_token"}`, "", true},
++		{"cn", 401, `{"message":"访问令牌已过期"}`, "", true},
++		{"generic 401", 401, `{"error":"invalid_token"}`, "", false},
++		{"refresh", 401, `{"code":"token_expired","message":"refresh token expired"}`, "", false},
++		{"refresh bearer", 401, "", `Bearer error="invalid_token", error_description="refresh token expired"`, false},
++		{"no retry", 401, `{"code":"token_expired","retry_policy":{"retry":false}}`, "", false},
++		{"revoked", 401, `{"code":"token_revoked","message":"access token expired"}`, "", false},
++		{"session", 401, `{"code":12153,"message":"access token expired"}`, "", false},
++		{"unknown code", 401, `{"code":123456,"message":"access token expired"}`, "", false},
++		{"restricted", 401, `{"code":"account_restricted","message":"access token expired"}`, "", false},
++		{"forbidden", 403, `{"code":"token_expired"}`, "", false},
++		{"rate limited", 429, `{"code":"token_expired"}`, "", false},
++		{"gateway error", 502, `{"code":"token_expired"}`, "", false},
++		{"success", 200, `{"code":0,"data":{"message":"access token expired"}}`, "", false},
++		{"negation", 401, `{"message":"access token is not expired"}`, "", false},
++		{"device token", 401, `{"message":"device token expired"}`, "", false},
++		{"ambiguous", 401, `{"message":"access token expired or invalid"}`, "", false},
++		{"duplicate code", 401, `{"code":12153,"code":"token_expired"}`, "", false},
++		{"duplicate nested code", 401, `{"error":{"code":"token_revoked","code":"token_expired"}}`, "", false},
++		{"duplicate retry", 401, `{"code":"token_expired","retry_policy":{"retry":false,"retry":true}}`, "", false},
++		{"mixed challenges", 401, "", `Bearer error="invalid_token", error_description="access token expired", Bearer error="invalid_token", error_description="refresh token expired"`, false},
++		{"other token", 401, `{"message":"verification token expired"}`, "", false},
++		{"conflicting refresh code", 401, `{"code":"refresh_token_expired","message":"token expired"}`, "", false},
++		{"conflicting status", 401, `{"code":401,"error":{"code":429,"message":"access token expired"}}`, "", false},
++		{"nested no retry", 401, `{"error":{"code":"token_expired","retry_policy":{"retry":false}}}`, "", false},
++		{"mixed revocation", 401, `{"code":"token_expired","message":"access token expired or revoked"}`, "", false},
++		{"contradiction", 401, `{"code":"token_expired","message":"access token not expired"}`, "", false},
++		{"refresh CN", 401, `{"code":"token_expired","message":"刷新令牌已过期"}`, "", false},
++		{"refresh acronym", 401, `{"code":"token_expired","message":"RT expired"}`, "", false},
++		{"session challenge", 401, "", `Bearer error="invalid_token", error_description="session expired"`, false},
++		{"gateway with bearer", 401, "<html>401 Authorization Required</html>", `Bearer error="invalid_token", error_description="token expired"`, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			hdr := http.Header{}
++			if tc.challenge != "" {
++				hdr.Set("WWW-Authenticate", tc.challenge)
++			}
++			e := HTTPError(tc.status, hdr, tc.body)
++			if got := e.AccessExpired(); got != tc.want {
++				t.Fatalf("AccessExpired=%t want=%t err=%v", got, tc.want, e)
++			}
++		})
++	}
++}
++
++func TestEarlyAccessExpiryNestedWait(t *testing.T) {
++	e := HTTPError(401, nil, `{"error":{"code":"token_expired","retry_policy":{"retry_after":120}}}`)
++	if !e.AccessExpired() || e.RetryAfter != 2*time.Minute {
++		t.Fatalf("missing nested wait: %+v", e)
++	}
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index fbbb486096f4bf8eb4ab5088614d554aabf9dc2b..d0381fbbe5a2ac256ef9dd1150bfe5352feec609 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -68,6 +68,7 @@ const (
+ 	ErrAccountRestricted
+ 	ErrAuthGateway // 身份网关的 HTML 拒绝页。停止本次请求，不记为凭据失败。
+ 	ErrAuthRealm   // 本地配置停用了凭据所属版本。不得把凭据发往其它版本。
++	ErrModelBusy   // 14003 且上游明确指向模型容量。等待不应罚到账号或其它模型。
+ )
+ 
+ func (k ErrKind) String() string {
+@@ -118,6 +119,8 @@ func (k ErrKind) String() string {
+ 		return "auth_gateway_unavailable"
+ 	case ErrAuthRealm:
+ 		return "auth_realm_unavailable"
++	case ErrModelBusy:
++		return "model_busy"
+ 	case ErrClient:
+ 		return "client"
+ 	default:
+@@ -183,6 +186,7 @@ type Error struct {
+ 	// 响应的一等公民，与 Kind/Status/Msg 同居信封而非另开解析层。
+ 	RetryAfter    time.Duration
+ 	retryDisabled bool // 原始信封明确禁止重试，脱敏或截断后仍需保留。
++	accessExpired bool // 仅作下一次独立请求的续期依据，不可据此重发当前请求。
+ 	gatewayPage   bool // 不透传 HTML 网关页，避免回显账号或请求信息。
+ }
+ 
+@@ -692,6 +696,14 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
+ 	if status == http.StatusTooManyRequests && IsUpstreamQueue(body) {
+ 		return ErrUpstreamQueue
+ 	}
++	// #617 的 14003 同时带有通用的 "too many requests" 和明确的模型繁忙提示。
++	// 只在同一错误节点提供两项证据时缩小等待范围，不按请求标识或正文猜测。
++	if (status >= 200 && status < 300 || status == http.StatusBadRequest || status == http.StatusTooManyRequests) &&
++		signals.modelBusy && !signals.otherCode && signals.authKind(http.StatusBadRequest, nil) == ErrNone &&
++		!hardRule.hit(signals.text, signals.text) && !strings.Contains(signals.text, "积分耗尽") &&
++		!strings.Contains(signals.text, "account banned") {
++		return ErrModelBusy
++	}
+ 	// status==429 先于 hardRule（fork-scan-absorb T-3）：限流响应 body
+ 	// 高频携带 "quota exceeded"/"额度不足" 等跨两界措辞，hardRule 先判会误归
+ 	// ErrHardCredit 硬冷却到次日 04:00。402 真余额在上层已判；非 429 的 quota
+@@ -1586,7 +1598,7 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 			if StopAuthDispatch(ue.Kind) {
+ 				return nil, resp.StatusCode, []byte(ue.Msg), ue
+ 			}
+-			if ue.gatewayPage {
++			if ue.gatewayPage || ue.Kind == ErrModelBusy {
+ 				raw = []byte(ue.Msg)
+ 			} else if SafeErrorBody(string(raw)) != string(raw) {
+ 				raw = []byte(ue.RedactedBody())
+@@ -1601,7 +1613,11 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
+ 		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
+ 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
+-		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
++		body := monitorBody(resp.Body, c.IdleTimeout, cancel)
++		if wait, ok := ParseRetryAfter(resp.Header); ok {
++			body = &chatRetryBody{body, wait}
++		}
++		return body, resp.StatusCode, nil, nil
+ 	}
+ }
+ 
+diff --git a/internal/upstream/dispatch_policy.go b/internal/upstream/dispatch_policy.go
+index dc9a29c1f085cc1f0f020940c73bdf2787a260e1..28c12c910621425662e699998c2a832218bb1d5e 100644
+--- a/internal/upstream/dispatch_policy.go
++++ b/internal/upstream/dispatch_policy.go
+@@ -2,17 +2,23 @@ package upstream
+ 
+ import "net/http"
+ 
++// Throttled groups the client-facing 429 responses. Only ErrSoftRate
++// consumes an account-level or per-account model cooldown.
++func (kind ErrKind) Throttled() bool {
++	return kind == ErrSoftRate || kind == ErrUpstreamQueue || kind == ErrModelBusy
++}
++
+ // StopsReplay 表示服务端已经明确拒绝、限流或要求等待。此时不能对原请求
+ // 自动切换账号、路径、压缩方式或内容重试。认证错误仍由 StopAuthDispatch 记账。
+ func (e *Error) StopsReplay() bool {
+ 	if e == nil {
+ 		return false
+ 	}
+-	if e.retryDisabled || e.RetryAfter > 0 || e.Code == "11158" || StopAuthDispatch(e.Kind) {
++	if e.retryDisabled || e.RetryAfter > 0 || e.Code == "11158" || e.Code == "14003" || StopAuthDispatch(e.Kind) || e.Kind.Throttled() {
+ 		return true
+ 	}
+ 	switch e.Kind {
+-	case ErrSoftRate, ErrUpstreamQueue, ErrHardCredit, ErrWafBlock, ErrAccountFault, ErrContentBlocked:
++	case ErrHardCredit, ErrWafBlock, ErrAccountFault, ErrContentBlocked:
+ 		return true
+ 	}
+ 	switch e.Status {
+diff --git a/internal/upstream/hint.go b/internal/upstream/hint.go
+index 93afdc7104b8636a06dde4f4140844863c270af5..d78dc0dfa23e70c24baad669244a9c19379116fb 100644
+--- a/internal/upstream/hint.go
++++ b/internal/upstream/hint.go
+@@ -27,6 +27,9 @@ import (
+ // ErrBadParams 皆有可能（Classify 词表不含 11133），hint 层自带判定（hint 是补充
+ // 说明非权威分类，误判代价只是多一条中性补充说明）；其余走 Kind 一对一映射。
+ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
++	if kind == ErrModelBusy {
++		return "the upstream model is busy. Wait before retrying or select another model"
++	}
+ 	// 11133 model_param_invalid 家族（图片回归实测：不支持图片的模型传图，或任意
+ 	// 参数被模型供应商拒绝）。只有请求确实带图、且目录能对该模型做出「不支持图片」
+ 	// 的判定时才给「换模型」指向，否则退中性参数形态（可能是任意参数问题，不点名图片）。
+diff --git a/internal/upstream/http_error.go b/internal/upstream/http_error.go
+index 04fd132ddd92f4f1e2aa906621150525ca113909..c5b11e9220038c726a1771f99660661efa3c65cc 100644
+--- a/internal/upstream/http_error.go
++++ b/internal/upstream/http_error.go
+@@ -47,6 +47,7 @@ func authSummary(kind ErrKind) string {
+ }
+ 
+ var (
++	busyModelMessage    = regexp.MustCompile(`(?i)^(?:model busy|this model is currently saturated|模型繁忙)(?:$|[.。!！,，:：;；])`)
+ 	numericBusinessCode = regexp.MustCompile(`^[0-9]{1,8}(-[0-9]{1,4})?$`)
+ 	secretMarker        = regexp.MustCompile(`(?i)authorization|(?:access|refresh|device|id)[_. -]?token|(?:api|private|secret)[_. -]?key|password|passphrase|client[_-]?secret|\bcookie\b|\bbearer\s+|["']?(?:token|secret)["']?\s*[:=]|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.|(?:https?|socks5h?)://[^\s/@]+@`)
+ 	tokenRevoked        = regexp.MustCompile(`(?i)\brevoked\b|撤销|吊销|撤銷|吊銷`)
+@@ -64,6 +65,10 @@ func (e *Error) RedactedBody() string {
+ 		code = e.Code
+ 	}
+ 	fields := map[string]any{"message": "Upstream error details redacted.", "code": code}
++	if e.Kind == ErrModelBusy {
++		fields["message"] = "Model busy."
++		fields["reason"] = e.Kind.String()
++	}
+ 	if e.RetryAfter > 0 && e.RetryAfter <= MaxRetryAfter {
+ 		fields["retry_after"] = int64((e.RetryAfter-1)/time.Second) + 1
+ 	}
+@@ -93,12 +98,17 @@ func SafeErrorBody(body string) string {
+ // Extract only the business envelope. Request IDs, echoed prompts, choices
+ // and successful data can contain strings resembling error codes.
+ type errorSignals struct {
+-	failed  bool
+-	code    string
+-	text    string
+-	named   ErrKind
+-	revoked bool
+-	page    ErrKind
++	accessConflict bool
++	accessWait     time.Duration
++	failed         bool
++	code           string
++	text           string
++	named          ErrKind
++	revoked        bool
++	page           ErrKind
++	modelBusy      bool
++	otherCode      bool
++	busyWait       time.Duration
+ }
+ 
+ func readErrorSignals(body string) errorSignals {
+@@ -143,13 +153,21 @@ func responseSignals(status int, body string) errorSignals {
+ 	if json.Unmarshal([]byte(trimmed), &root) != nil {
+ 		return s
+ 	}
+-	s.readNode(root)
++	s.readNode(root, true)
+ 	s.failed = s.failed || string(root["success"]) == "false"
+ 	if raw := root["error"]; len(raw) != 0 && string(raw) != "null" && string(raw) != `""` && string(raw) != "false" && string(raw) != "0" {
+ 		var node map[string]json.RawMessage
+ 		if json.Unmarshal(raw, &node) == nil {
+ 			s.failed = s.failed || len(node) > 0
+-			s.readNode(node)
++			// A transport status may wrap a more specific error. Do not
++			// discard conflicting business codes or alias fields.
++			if (s.code == "400" || s.code == "429") && root["errCode"] == nil && root["error_code"] == nil {
++				s.otherCode = false
++			}
++			s.readNode(node, true)
++			if s.modelBusy {
++				s.busyWait = modelBusyWait(node)
++			}
+ 			s.readNested(node["data"])
+ 		} else if raw[0] != '[' {
+ 			s.failed = true
+@@ -164,22 +182,33 @@ func responseSignals(status int, body string) errorSignals {
+ 		s.readNested(root["data"])
+ 		s.readNested(root["extError"])
+ 	}
++	if s.modelBusy {
++		// An error node may be nested while its retry policy is attached to
++		// the response itself. Never look inside data or another request.
++		s.busyWait = max(s.busyWait, modelBusyWait(root))
++	}
+ 	return s
+ }
+ 
+ func (s *errorSignals) readNested(raw json.RawMessage) {
+ 	var node map[string]json.RawMessage
+ 	if len(raw) != 0 && json.Unmarshal(raw, &node) == nil {
+-		s.readNode(node)
++		s.readNode(node, false)
+ 	}
+ }
+ 
+-func (s *errorSignals) readNode(node map[string]json.RawMessage) {
++func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool) {
++	if policy := node["retry_policy"]; len(policy) > 0 {
++		s.readAccessPolicy(policy)
++	}
+ 	// Never infer revocation from the field name, a string, or a success payload.
+ 	s.revoked = s.revoked || string(node["externalRevocation"]) == "true"
++	var busyCode bool
+ 	for _, key := range []string{"code", "errCode", "error_code"} {
+ 		if raw := node[key]; len(raw) != 0 {
+-			s.readCode(raw)
++			if s.readCode(raw) == "14003" && envelope {
++				busyCode = true
++			}
+ 		}
+ 	}
+ 	for _, key := range []string{"msg", "message", "error_description", "displayMsg", "displayTips"} {
+@@ -190,6 +219,9 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage) {
+ 		var msg string
+ 		if json.Unmarshal(raw, &msg) == nil {
+ 			s.text += " " + strings.ToLower(msg)
++			if busyCode && key != "error_description" && busyModelMessage.MatchString(strings.TrimSpace(msg)) {
++				s.modelBusy = true
++			}
+ 		} else {
+ 			var translations map[string]string
+ 			if json.Unmarshal(raw, &translations) == nil {
+@@ -197,6 +229,9 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage) {
+ 				for _, t := range translations {
+ 					text.WriteByte(' ')
+ 					text.WriteString(strings.ToLower(t))
++					if busyCode && key != "error_description" && busyModelMessage.MatchString(strings.TrimSpace(t)) {
++						s.modelBusy = true
++					}
+ 				}
+ 				s.text += text.String()
+ 			}
+@@ -204,18 +239,33 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage) {
+ 	}
+ }
+ 
+-func (s *errorSignals) readCode(raw json.RawMessage) {
++func modelBusyWait(node map[string]json.RawMessage) time.Duration {
++	var policy struct {
++		Wait json.RawMessage `json:"retry_after"`
++	}
++	_ = json.Unmarshal(node["retry_policy"], &policy)
++	return max(retrySeconds(node["retry_after"]), retrySeconds(policy.Wait))
++}
++
++func (s *errorSignals) readCode(raw json.RawMessage) string {
+ 	var code string
+ 	if json.Unmarshal(raw, &code) != nil {
+ 		if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
+-			return
++			return ""
+ 		}
+ 		code = string(raw)
+ 	}
+ 	code = strings.ToLower(strings.TrimSpace(code))
+ 	switch code {
+ 	case "", "null", "0", "200", "ok", "success":
+-		return
++		return ""
++	case "token_expired", "expired_token", "invalid_token", "401":
++		// These codes can describe an expired access token. Check the
++		// complete response before allowing a subsequent renewal.
++	default:
++		s.accessConflict = true
++	}
++	switch code {
+ 	case "account_restricted":
+ 		s.named = ErrAccountRestricted
+ 	case "token_revoked":
+@@ -238,6 +288,8 @@ func (s *errorSignals) readCode(raw json.RawMessage) {
+ 		}
+ 	}
+ 	s.failed = true
++	s.otherCode = s.otherCode || code != "14003"
++	return code
+ }
+ 
+ func (s errorSignals) restricted() bool {
+@@ -407,14 +459,31 @@ func HTTPError(status int, header http.Header, body string) *Error {
+ 		// Retry-After header is still handled by retryWait.
+ 		body = ""
+ 	}
+-	e := &Error{Kind: kind, Status: status, Code: signals.code, RetryAfter: retryWait(header, body)}
++	e := &Error{Kind: kind, Status: status, Code: signals.code}
++	if kind == ErrModelBusy {
++		e.Code = "14003"
++		// Do not take a request-wide wait from echoed data or free-form text.
++		if delay, ok := ParseRetryAfter(header); ok {
++			e.RetryAfter = delay
++		} else {
++			e.RetryAfter = signals.busyWait
++		}
++	} else {
++		e.RetryAfter = retryWait(header, body)
++	}
+ 	e.retryDisabled = RetryDisabled([]byte(body))
+ 	e.gatewayPage = signals.page != ErrNone
++	if kind == ErrTokenExpired && !e.retryDisabled && !e.gatewayPage {
++		e.accessExpired = signals.accessExpiry(status, header, body)
++		if e.accessExpired {
++			e.RetryAfter = max(e.RetryAfter, signals.accessWait)
++		}
++	}
+ 	if StopAuthDispatch(kind) {
+ 		e.Msg = authSummary(kind)
+ 	} else if signals.page == ErrWafBlock {
+ 		e.Msg = "The upstream gateway blocked this request."
+-	} else if SafeErrorBody(body) != body {
++	} else if kind == ErrModelBusy || SafeErrorBody(body) != body {
+ 		e.Msg = e.RedactedBody()
+ 	} else {
+ 		e.Msg = truncate(body, 200)
+@@ -422,6 +491,16 @@ func HTTPError(status int, header http.Header, body string) *Error {
+ 	return e
+ }
+ 
++func retrySeconds(raw json.RawMessage) time.Duration {
++	s := strings.Trim(string(raw), `"`)
++	if isAllDigits(s) {
++		if d, ok := parseRetryNumber(s, "Retry-After"); ok {
++			return d
++		}
++	}
++	return 0
++}
++
+ func retryWait(h http.Header, body string) time.Duration {
+ 	if d, ok := ParseRetryAfter(h); ok {
+ 		return d
+@@ -441,11 +520,8 @@ func retryWait(h http.Header, body string) time.Duration {
+ 	if strings.Contains(body, "retry_after") {
+ 		_ = json.Unmarshal([]byte(body), &envelope)
+ 		for _, raw := range []json.RawMessage{envelope.Wait, envelope.Policy.Wait, envelope.Data.Wait, envelope.Error.Wait} {
+-			s := strings.Trim(string(raw), `"`)
+-			if isAllDigits(s) {
+-				if d, ok := parseRetryNumber(s, "Retry-After"); ok && d > 0 {
+-					return d
+-				}
++			if d := retrySeconds(raw); d > 0 {
++				return d
+ 			}
+ 		}
+ 	}
+diff --git a/internal/upstream/model_busy_test.go b/internal/upstream/model_busy_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfa0c0eb0575580d37c167892101b04b8505a1c3
+--- /dev/null
++++ b/internal/upstream/model_busy_test.go
+@@ -0,0 +1,83 @@
++package upstream
++
++import (
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestModelBusyEvidence(t *testing.T) {
++	cases := []struct {
++		name   string
++		status int
++		body   string
++		want   ErrKind
++		wait   time.Duration
++	}{
++		{"actual envelope", 429, `{"code":14003,"msg":"too many requests","retry_policy":{"retry":true,"retry_after":30},"displayMsg":{"zh":"模型繁忙，请换模型或稍后重试"}}`, ErrModelBusy, 30 * time.Second},
++		{"string", 200, `{"code":"14003","displayMsg":{"zh-hant":"模型繁忙，請更換模型或稍後重試"},"retry_after":"7"}`, ErrModelBusy, 7 * time.Second},
++		{"nested", 200, `{"error":{"code":14003,"message":"Model busy. Please switch models or retry later","retry_policy":{"retry_after":"12"}}}`, ErrModelBusy, 12 * time.Second},
++		{"outer policy", 429, `{"error":{"code":"14003","msg":"Model busy."},"retry_policy":{"retry_after":12}}`, ErrModelBusy, 12 * time.Second},
++		{"status wrapper", 429, `{"code":429,"error":{"code":"14003","msg":"Model busy."},"retry_after":7}`, ErrModelBusy, 7 * time.Second},
++		{"ambiguous", 429, `{"code":429,"error":{"code":"14003","msg":"Model busy.","errCode":6004}}`, ErrSoftRate, 0},
++		{"account refusal", 429, `{"code":14003,"msg":"Account banned","displayTips":{"zh":"模型繁忙"}}`, ErrSoftRate, 0},
++		{"tips", 400, `{"errCode":"14003","displayTips":{"en":"This model is currently saturated. It is not a network issue."}}`, ErrModelBusy, 0},
++		{"no invented wait", 429, `{"code":14003,"msg":"Model busy","data":{"retry_after":3600},"retry_after":"NaN","retry_policy":{"retry_after":86401}}`, ErrModelBusy, 0},
++		{"max", 429, `{"code":14003,"msg":"Model busy","retry_after":86400}`, ErrModelBusy, MaxRetryAfter},
++		{"ordinary", 429, `{"code":14003,"msg":"Too many requests. Please retry after a while"}`, ErrSoftRate, 0},
++		{"id", 429, `{"requestId":"14003","msg":"Model busy."}`, ErrSoftRate, 0},
++		{"echo", 429, `{"code":14003,"request":{"message":"Model busy."}}`, ErrSoftRate, 0},
++		{"echoed data", 429, `{"code":14003,"data":{"code":14003,"msg":"Model busy."}}`, ErrSoftRate, 0},
++		{"different node", 429, `{"code":14003,"error":{"message":"Model busy."}}`, ErrSoftRate, 0},
++		{"different code", 429, `{"code":140030,"msg":"Model busy."}`, ErrSoftRate, 0},
++		{"generic rate", 429, `{"code":14003,"msg":"Model busywork limit exceeded"}`, ErrSoftRate, 0},
++		{"expired", 401, `{"code":14003,"msg":"Model busy.","error":"token_expired"}`, ErrTokenExpired, 0},
++		{"denied", 403, `{"code":14003,"msg":"Model busy.","displayMsg":{"zh":"账号访问受限"}}`, ErrAccountRestricted, 0},
++		{"credit", 429, `{"code":14018,"msg":"Model busy."}`, ErrHardCredit, 0},
++		{"wrong status", 402, `{"code":14003,"message":"Model busy."}`, ErrHardCredit, 0},
++		{"metered", 429, `{"code":14003,"msg":"Model busy.","error":{"code":6004}}`, ErrSoftRate, 0},
++		{"queued", 429, `{"code":6020,"msg":"Model busy."}`, ErrUpstreamQueue, 0},
++		{"session", 400, `{"code":14003,"msg":"Model busy.","data":{"code":12153}}`, ErrSessionDead, 0},
++		{"channel", 429, `{"code":14003,"msg":"request illegal","displayMsg":{"zh":"模型繁忙"}}`, ErrAccountFault, 0},
++		{"successful data", 200, `{"code":0,"data":{"code":14003,"message":"Model busy."}}`, ErrNone, 0},
++		{"choice", 200, `{"choices":[{"message":{"content":"Model busy.","code":14003}}]}`, ErrNone, 0},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			ue := HTTPError(tc.status, nil, tc.body)
++			if tc.want == ErrNone {
++				if ue != nil {
++					t.Fatal(ue)
++				}
++				return
++			}
++			if ue == nil || ue.Kind != tc.want || ue.RetryAfter != tc.wait {
++				t.Fatalf("got %+v, want %v wait %v", ue, tc.want, tc.wait)
++			}
++			if tc.want == ErrModelBusy && (ue.Code != "14003" || !ue.StopsReplay() || !ue.Kind.Throttled() || ue.Kind.String() != "model_busy" || !strings.Contains(GatewayHint(ue.Kind, ue.Msg, HintContext{}), "model is busy")) {
++				t.Fatalf("wrong public classification %+v", ue)
++			}
++		})
++	}
++}
++
++func TestModelBusyCodeOnlyCannotAuthorizeReplay(t *testing.T) {
++	// 14003 可以是普通限流。缺少模型繁忙文案不应自动换号或改写原请求重试。
++	for _, status := range []int{200, 400, 429} {
++		ue := HTTPError(status, nil, `{"code":14003}`)
++		if ue == nil || ue.Kind == ErrModelBusy || !ue.StopsReplay() {
++			t.Fatalf("status=%d err=%+v", status, ue)
++		}
++	}
++}
++
++func TestModelBusyHeaderPriorityAndPrivacy(t *testing.T) {
++	const body = `{"code":14003,"displayMsg":{"zh":"模型繁忙"},"retry_policy":{"retry_after":30},"accessToken":"private-marker"}`
++	for value, want := range map[string]time.Duration{"75": 75 * time.Second, "0": 30 * time.Second, "86401": 30 * time.Second, "1.1": 30 * time.Second, "-1": 30 * time.Second} {
++		ue := HTTPError(429, http.Header{"Retry-After": {value}}, body)
++		if ue == nil || ue.Kind != ErrModelBusy || ue.RetryAfter != want || strings.Contains(ue.Msg, "private-marker") || FrameKind(ue.Msg) != ErrModelBusy {
++			t.Fatalf("header %q: %+v", value, ue)
++		}
++	}
++}
+diff --git a/internal/upstream/refresh_response.go b/internal/upstream/refresh_response.go
+index a2e0b0abbf5daabff224f6978b4b7a425038f79a..b96bd4dee15232e482c2eb046949e75e1c97643a 100644
+--- a/internal/upstream/refresh_response.go
++++ b/internal/upstream/refresh_response.go
+@@ -116,7 +116,7 @@ func invalidRefreshReply(status int, wait time.Duration) error {
+ 
+ // Decode an object without silently accepting repeated keys. Match the panel's
+ // case folding, but keep snake_case and camelCase separate to detect conflicts.
+-func refreshObject(raw []byte) (map[string]json.RawMessage, bool) {
++func uniqueResponseObject(raw []byte) (map[string]json.RawMessage, bool) {
+ 	if !json.Valid(raw) {
+ 		return nil, false
+ 	}
+@@ -138,6 +138,14 @@ func refreshObject(raw []byte) (map[string]json.RawMessage, bool) {
+ 		}
+ 		out[name] = value
+ 	}
++	return out, true
++}
++
++func refreshObject(raw []byte) (map[string]json.RawMessage, bool) {
++	out, ok := uniqueResponseObject(raw)
++	if !ok {
++		return nil, false
++	}
+ 	for _, name := range []string{"code", "errcode", "error_code"} {
+ 		if code := out[name]; code != nil {
+ 			switch strings.ToLower(string(code)) {
+diff --git a/internal/upstream/sse.go b/internal/upstream/sse.go
+index 8a8965227e1d1e8fcc849b821c7dccc37321d542..7afe6c9166619cb479f19da7c0fd09c2d6cc4241 100644
+--- a/internal/upstream/sse.go
++++ b/internal/upstream/sse.go
+@@ -15,6 +15,29 @@ import (
+ 	"workbuddy2api/internal/session"
+ )
+ 
++// HTTP 200 的 SSE 也可能带 Retry-After。只保留经校验的秒数，不持有响应头，
++// 仅在后续读到确切的模型繁忙错误帧时应用。
++type chatRetryBody struct {
++	io.ReadCloser
++	wait time.Duration
++}
++
++// ChatRetryAfter 在将响应交给统计读取器前取得上游等待时间。
++func ChatRetryAfter(r io.Reader) time.Duration {
++	if body, ok := r.(*chatRetryBody); ok {
++		return body.wait
++	}
++	return 0
++}
++
++func (frame *chatEvent) applyRetryHeader(wait time.Duration) {
++	if e := frame.failure; e != nil && e.Kind == ErrModelBusy && wait > 0 && wait <= MaxRetryAfter {
++		e.RetryAfter = wait
++		e.Msg = e.RedactedBody()
++		frame.data = e.Msg
++	}
++}
++
+ // errEmptyStream 上游返回 200 但没有有效 SSE 数据帧（空流/只有注释/[DONE]）。
+ // 用哨兵错误替代裸 fmt.Errorf：StreamHint 的调用方（handler 流式路径）需要区分
+ // 「上游空流」与「客户端断连写失败」——空流是上游缺陷，应记 502 观测；写失败是
+@@ -161,6 +184,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 			return nil, err
+ 		}
+ 		if frame.failure != nil {
++			frame.applyRetryHeader(ChatRetryAfter(r))
+ 			return nil, frame.failure
+ 		}
+ 		if frame.data == "[DONE]" {
+@@ -587,6 +611,12 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
+ // StreamHint 遇到上游错误时向客户端发一帧错误和一个 [DONE]，
+ // 并返回 *Error 供调用方登记失败。hintFn 只接收经脱敏的错误帧。
+ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) error {
++	return StreamWithFirstError(w, r, ChatRetryAfter(r), hintFn, nil)
++}
++
++// StreamWithFirstError 允许调用方在首个事件就是明确错误时，直接写入带状态码的
++// HTTP 响应。返回 true 表示已写回，仍向调用方返回原始分类。心跳也算已开流。
++func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Duration, hintFn func(string) string, firstError func(*Error) bool) error {
+ 	h := w.Header()
+ 	h.Set("Content-Type", "text/event-stream")
+ 	h.Set("Cache-Control", "no-cache")
+@@ -727,6 +757,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string)
+ 
+ 	br := bufio.NewReaderSize(r, 64*1024)
+ 	validFrames := 0
++	first := true
+ 	for {
+ 		frame, err := nextSSEFrame(br)
+ 		if err == io.EOF {
+@@ -748,6 +779,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string)
+ 			sawDone = true
+ 			break
+ 		}
++		if frame.failure != nil {
++			frame.applyRetryHeader(retryAfter)
++			if first && firstError != nil && firstError(frame.failure) {
++				return frame.failure
++			}
++		}
++		first = false
+ 		if frame.comment {
+ 			// 保留心跳，不回传上游注释中可能出现的凭据。
+ 			if _, werr := io.WriteString(w, ": ping\n\n"); werr != nil {
+diff --git a/internal/upstream/sse_reader.go b/internal/upstream/sse_reader.go
+index b2e8ca0a503b90386d4626e05d7824f881879b94..5b8bffc5db09f8dca93e1b9af84b3c7db4f75fb2 100644
+--- a/internal/upstream/sse_reader.go
++++ b/internal/upstream/sse_reader.go
+@@ -154,7 +154,9 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
+ 			"type": "upstream_error", "code": ue.Kind.String(), "message": ue.Msg,
+ 		}})
+ 		data = string(b)
+-	} else if SafeErrorBody(data) != data {
++	} else if ue.Kind == ErrModelBusy || SafeErrorBody(data) != data {
++		// Model errors carry a public reason and validated retry delay, never
++		// identifiers from a previous request or an echoed prompt.
+ 		data = ue.RedactedBody()
+ 	} else if _, nested := obj["error"].(map[string]any); !nested {
+ 		if obj["message"] == nil {

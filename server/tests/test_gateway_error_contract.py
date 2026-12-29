@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import os
@@ -169,6 +170,68 @@ class StreamHttpFailureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.status, 404)
         self.assertEqual(failure.body['error']['message'], payload['error']['message'])
 
+    async def test_json_peek_does_not_buffer_sse_or_modify_success(self):
+        for mime, chunks, consumed in (
+            ('text/event-stream', [b': ping\n\n', b'data: [DONE]\n\n'], 0),
+            ('application/json', [b': ping\n\n', b'data: [DONE]\n\n'], 1),
+            ('application/json', [b'{"choices":', b'[]}'], 2),
+            ('application/json', [b'{' + b'x' * 65, b'overflow'], 1),
+        ):
+            with self.subTest(mime=mime, chunks=chunks):
+                seen = []
+
+                async def read():
+                    for chunk in chunks:
+                        seen.append(chunk)
+                        yield chunk
+
+                resp = mock.Mock(status_code=200, headers={'content-type': mime},
+                                 aiter_bytes=read, aclose=mock.AsyncMock())
+                client = mock.Mock(aclose=mock.AsyncMock())
+                failure, output = await gateway._stream_handshake(resp, client, limit=64)
+                self.assertIsNone(failure)
+                self.assertEqual(len(seen), consumed)
+                self.assertEqual([item async for item in output], chunks)
+                self.assertEqual(seen, chunks)
+                client.aclose.assert_not_awaited()
+                resp.aclose.assert_not_awaited()
+
+    async def test_split_json_rejection_with_leading_whitespace(self):
+        async def read():
+            yield b' \r\n'
+            yield b' {"code":14003,'
+            yield b'"msg":"Model busy."}'
+
+        resp = mock.Mock(status_code=200, headers={'content-type': 'application/json'},
+                         aiter_bytes=read, aclose=mock.AsyncMock())
+        client = mock.Mock(aclose=mock.AsyncMock())
+        failure, output = await gateway._stream_handshake(resp, client)
+        self.assertIsNone(output)
+        self.assertEqual(failure.status, 429)
+        self.assertEqual(failure.body['error']['reason'], 'model_busy')
+        client.aclose.assert_awaited_once()
+        resp.aclose.assert_awaited_once()
+
+    async def test_broken_or_cancelled_json_peek_releases_both_resources(self):
+        for exc in (asyncio.CancelledError(), OSError('private-diagnostic')):
+            async def read():
+                yield b'{"error":'
+                raise exc
+
+            resp = mock.Mock(status_code=200, headers={'content-type': 'application/json'},
+                             aiter_bytes=read, aclose=mock.AsyncMock())
+            client = mock.Mock(aclose=mock.AsyncMock())
+            if isinstance(exc, asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await gateway._stream_handshake(resp, client)
+            else:
+                failure, chunks = await gateway._stream_handshake(resp, client)
+                self.assertIsNone(chunks)
+                self.assertEqual(failure.status, 502)
+                self.assertNotIn('private-', failure.text)
+            client.aclose.assert_awaited_once()
+            resp.aclose.assert_awaited_once()
+
 
 class OaiErrorHeaderTest(unittest.TestCase):
     def test_retry_after_lands_on_response(self) -> None:
@@ -206,16 +269,16 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                               ensure_ascii=False),
     }}, ensure_ascii=False)
 
+    def setUp(self) -> None:
+        # 各组协议样本独立计数，避免在同一分钟内共用一个测试密钥的滑动窗口。
+        self.enterContext(mock.patch.object(gateway, '_rate', OrderedDict()))
+
     @classmethod
     def setUpClass(cls) -> None:
         from fastapi.testclient import TestClient
 
         from server import config, db, keysvc
 
-        # 测试库均从密钥 1 开始，不能共用进程内的滑动窗口。
-        window = mock.patch.object(gateway, '_rate', OrderedDict())
-        window.start()
-        cls.addClassCleanup(window.stop)
         cls._tmp = tempfile.TemporaryDirectory()
         cls._dir = Path(cls._tmp.name)
         cls._orig = (config.DB_PATH, config.USERS_FILE, config.STATIC_DIR)
@@ -344,6 +407,36 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
         self.assertEqual(r.status_code, 429)
         self.assertGreater(int(r.headers['retry-after']), 7000)
 
+    def test_model_busy_envelopes_preserve_reason_and_wait_across_protocols(self) -> None:
+        from server import db
+        from server.tests.test_model_busy import busy, legacy
+
+        current = {'error': {'code': 'rate_limit_exceeded', 'reason': 'model_busy',
+                             'message': 'private-response', 'gateway_hint': 'private-diagnostic'}}
+        for path in ('/v1/chat/completions', '/v1/messages', '/v1/responses'):
+            for stream in (False, True):
+                for status, data, header, wait in ((429, legacy(), '', 30), (429, current, '14', 14),
+                                                   (400, busy(), '43', 43), (200, busy(), '', 30)):
+                    with self.subTest(path=path, stream=stream, status=status, header=header):
+                        with mock.patch.object(gateway.tap_svc, 'capture') as capture:
+                            r = self._post(self._body(stream=stream), status, json.dumps(data),
+                                           path, retry_after=header)
+                        self.assertEqual(r.status_code, 429)
+                        self.assertEqual(r.headers.get('retry-after'), str(wait))
+                        if stream and path == '/v1/messages':
+                            self.assertLess(r.text.index('event: error'), r.text.index('event: message_stop'))
+                            error = json.loads(next(line[5:] for line in r.text.splitlines()
+                                                    if line.startswith('data:')))['error']
+                        else:
+                            error = r.json()['error']
+                        self.assertEqual(error['type'], 'rate_limit_error')
+                        self.assertEqual(error['code'], 'rate_limit_exceeded')
+                        self.assertEqual(error['reason'], 'model_busy')
+                        self.assertEqual(error['retry_after'], wait)
+                        row = db.query_one('SELECT status, error FROM request_logs ORDER BY id DESC LIMIT 1')
+                        self.assertEqual((row['status'], json.loads(row['error'])['error']), (429, error))
+                        self.assertNotIn('private-', r.text + row['error'] + str(capture.call_args))
+
     def test_error_status_and_diagnostics_agree_across_protocols(self) -> None:
         """不能把上游 503 包成 200，也不能把请求 ID 中的 11102 当成业务码。"""
         from server import db
@@ -451,6 +544,7 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
         from server import db
 
         cases = [('token_revoked', ''), ('account_changed', ''), ('no_healthy_account', 'cooling'),
+                 ('no_healthy_account', 'model_cooling'), ('no_healthy_account', 'busy'),
                  ('no_healthy_account', 'upstream_unreachable'), ('refresh_busy', ''), ('refresh_unavailable', '')]
         for code, reason in cases:
             for path in ('/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/tools/search'):
@@ -468,8 +562,28 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
                         if reason:
                             self.assertIn(reason, r.text)
                         self.assertNotIn('private-', r.text)
+                        self.assertNotIn('retry_after', r.text)
                         row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
                         self.assertNotIn('private-', row['error'])
+                        diagnostic = json.loads(row['error'])['error']
+                        self.assertEqual(diagnostic['code'], code)
+                        if reason in ('cooling', 'model_cooling', 'busy') or code == 'refresh_busy':
+                            self.assertEqual(diagnostic['retry_after'], int(r.headers['retry-after']))
+                        else:
+                            self.assertNotIn('retry_after', diagnostic)
+
+    def test_pool_log_wait_requires_a_valid_delay(self) -> None:
+        from server import db
+
+        raw = json.dumps({'error': {'code': 'no_healthy_account', 'reason': 'cooling',
+                                    'retry_after': -1, 'metadata': {'retry_after': 72}}})
+        for header in ('', '0', '-1', '86401', 'retry in 12s'):
+            with self.subTest(header=header):
+                r = self._post(self._body(), 503, raw, retry_after=header)
+                self.assertEqual(r.status_code, 503)
+                self.assertNotIn('retry-after', r.headers)
+                row = db.query_one('SELECT error FROM request_logs ORDER BY id DESC LIMIT 1')
+                self.assertNotIn('retry_after', row['error'])
 
     def test_credentials_are_not_echoed_by_http_errors(self) -> None:
         from server import db

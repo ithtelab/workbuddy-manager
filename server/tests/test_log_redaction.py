@@ -44,6 +44,28 @@ class RequestLogRedactionTest(unittest.TestCase):
                 self.assertEqual((row['status'], row['prompt_tokens'], row['completion_tokens']),
                                  (401, 3, 5))
 
+    def test_busy_diagnostic_keeps_only_verified_fields(self) -> None:
+        for code in ('rate_limit_exceeded', 14003, '14003'):
+            error = {'code': code, 'message': CHALLENGE, 'requestId': SECRET,
+                     'reason': 'model_busy', 'retry_after': 30}
+            db.add_request_log(ts=1, status=429, error=json.dumps({'error': error}))
+            self.assertEqual(json.loads(self._last()['error']), {
+                'error': {'code': code, 'message': '[redacted]', 'reason': 'model_busy', 'retry_after': 30},
+            })
+        for wait in (True, -1, 0, 86401, 30.1, SECRET, [30], {'value': 30}):
+            error = {'code': 'rate_limit_exceeded', 'message': CHALLENGE,
+                     'metadata': {'reason': 'model_busy', 'retry_after': 30},
+                     'reason': SECRET, 'retry_after': wait}
+            db.add_request_log(ts=1, status=429, error=json.dumps({'error': error}))
+            self.assertEqual(json.loads(self._last()['error']), {
+                'error': {'code': 'rate_limit_exceeded', 'message': '[redacted]'},
+            })
+        error = {'code': 'account_restricted', 'reason': 'model_busy', 'retry_after': 30, 'message': CHALLENGE}
+        db.add_request_log(ts=1, status=503, error=json.dumps({'error': error}))
+        self.assertEqual(json.loads(self._last()['error']), {
+            'error': {'code': 'account_restricted', 'message': '[redacted]'},
+        })
+
     def test_sensitive_forms_and_truncated_messages(self) -> None:
         for value in (
             f'authOrizAtion:\tBasic {SECRET}', f'x-api-key: {SECRET}',

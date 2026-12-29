@@ -96,7 +96,7 @@ class SingleAccountSettingsTest(unittest.TestCase):
         self.restart.assert_called_once()
         saved = self.client.get(_SETTINGS).json()['pool']
         self.assertEqual(saved, {**original['pool'], 'expiring_first': True, 'expiring_soon': '168h',
-                                 'single_account': True})
+                                 'single_account': True, 'active_account_limit': 0})
         self.assertIn('pool.expiring_first=True', self.audit.call_args.args[-1])
         self.assertNotIn('expected_expiring_first', self.audit.call_args.args[-1])
         before = self.path.read_bytes()
@@ -184,6 +184,144 @@ class SingleAccountSettingsTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertCountEqual(pool.map(update, range(2)), ['stale', 'ok'])
         self.assertIs(self.read()['pool']['single_account'], True)
+
+    def test_fixed_limit_defaults_and_joint_hot_reload(self) -> None:
+        original = self.read()
+        default = self.client.get(_SETTINGS).json()['pool']['active_account_limit']
+        self.assertIs(type(default), int)
+        self.assertEqual(default, 0)
+        self.assertEqual(self.read(), original)
+        self.assertEqual(self.calls, [])
+        self.upstream['active_accounts'] = {'limit': 0, 'cn': 0, 'global': 0}
+        body = {'pool': {'single_account': True, 'active_account_limit': 2},
+                'expected_single_account': False, 'expected_active_account_limit': 0}
+        saved = self.client.post(_SETTINGS, json=body)
+        self.assertEqual(saved.status_code, 200)
+        self.assertFalse(saved.json()['reload_scheduled'])
+        self.assertNotIn('reload_hint', saved.json())
+        self.assertNotIn('_watched_only', saved.json())
+        self.assertNotIn('private', saved.text)
+        self.assertEqual(self.read(), {**original, 'pool': {**original['pool'], **body['pool']}})
+        self.assertEqual(len(self.calls), 1)
+        details = self.audit.call_args.args[-1]
+        self.assertIn('pool.single_account=True', details)
+        self.assertIn('pool.active_account_limit=2', details)
+        self.assertNotIn('expected_', details)
+        # 旧客户端只改开关，不能抹掉上限。
+        response = self.save(False).json()
+        self.assertEqual(response['pool']['active_account_limit'], 2)
+        for value in (100, 1, 0):
+            response = self.client.post(_SETTINGS, json={'pool': {'active_account_limit': value}})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.client.get(_SETTINGS).json()['pool']['active_account_limit'], value)
+            self.assertFalse(response.json()['reload_scheduled'])
+        self.restart.assert_not_called()
+        self.control.assert_not_called()
+
+    def test_limit_and_other_changes_restart_once(self) -> None:
+        self.upstream['active_accounts'] = {'limit': 0, 'cn': 0, 'global': 0}
+        pool = {'active_account_limit': 2, 'max_in_flight': 3}
+        result = self.client.post(_SETTINGS, json={'pool': pool}).json()
+        self.assertTrue(result['reload_scheduled'])
+        self.restart.assert_called_once()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_fixed_limit_validation_rejects_aliases_and_invalid_cas_without_changes(self) -> None:
+        before = self.path.read_bytes()
+        for bad in (None, -1, 101, 2.0, True, False, '2', [], {}):
+            for body in ({'pool': {'active_account_limit': bad}},
+                         {'pool': {'active_account_limit': 2}, 'expected_active_account_limit': bad}):
+                with self.subTest(body=body):
+                    result = self.client.post(_SETTINGS, json=body)
+                    self.assertEqual(result.status_code, 400)
+                    self.assertIn('active_account_limit', result.text)
+        for body in ({'pool': {'Active_Account_Limit': 1}},
+                     {'pool': {'ACTIVE_ACCOUNT_LIMIT': 2, 'active_account_limit': 1}},
+                     {'Pool': {'active_account_limit': 1}},
+                     {'pool': {'active_account_limit': 1}, 'EXPECTED_ACTIVE_ACCOUNT_LIMIT': 2},
+                     {'expected_active_account_limit': 0},
+                     {'pool': {'single_account': True}, 'expected_active_account_limit': 1}):
+            self.assertEqual(self.client.post(_SETTINGS, json=body).status_code, 400)
+        self.assertEqual(self.path.read_bytes(), before)
+        for current in ('{"pool":{"Active_Account_Limit":3}}',
+                        '{"Pool":{"active_account_limit":3}}',
+                        '{"pool":{"active_account_limit":2,"active_account_limit":3}}',
+                        '{"pool":{"active_account_limit":2},"pool":{}}'):
+            self.path.write_text(current, encoding='utf-8')
+            result = self.client.post(_SETTINGS, json={'pool': {'active_account_limit': 1}})
+            self.assertEqual(result.status_code, 400)
+            self.assertEqual(self.path.read_text(encoding='utf-8'), current)
+        self.assertEqual(self.calls, [])
+        self.audit.assert_not_called()
+        self.restart.assert_not_called()
+
+    def test_fixed_limit_conflict_and_disk_readback(self) -> None:
+        body = {'pool': {'active_account_limit': 2}, 'expected_active_account_limit': 0,
+                'schedule': {'checkin_hours': [11]}}
+        for value in (3, False, 0.0):
+            self.write({'pool': {'active_account_limit': value}})
+            before = self.path.read_bytes()
+            result = self.client.post(_SETTINGS, json=body)
+            self.assertEqual(result.status_code, 409)
+            self.assertEqual(self.path.read_bytes(), before)
+        self.write({})
+        with patch.object(wb2api, 'load_upstream_config', return_value={'pool': {'active_account_limit': 1}}):
+            self.assertEqual(self.client.post(_SETTINGS, json=body).status_code, 409)
+        self.audit.assert_not_called()
+        self.restart.assert_not_called()
+        self.assertFalse(self.calls)
+
+    def test_fixed_limit_race_has_only_one_winner(self) -> None:
+        def save(value: int) -> str:
+            try:
+                wb2api.save_upstream_config({'pool': {'active_account_limit': value},
+                                             'expected_active_account_limit': 0})
+            except wb2api.UpstreamConfigConflict:
+                return 'stale'
+            return 'saved'
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(save, (2, 3)), ['stale', 'saved'])
+        self.assertIn(self.read()['pool']['active_account_limit'], (2, 3))
+
+    def test_limit_status_uses_only_runtime_and_valid_count_fields(self) -> None:
+        self.write({'pool': {'active_account_limit': 4}})
+        self.upstream['active_accounts'] = {'limit': 2, 'cn': 1, 'global': 2, 'uid': 'test-private'}
+        self.user['role'] = 'viewer'
+        runtime = self.client.get(_STATUS)
+        self.assertEqual(runtime.json()['active_accounts'], {'limit': 2, 'cn': 1, 'global': 2})
+        self.assertNotIn('test-private', runtime.text)
+        self.upstream['single_account']['enabled'] = True
+        self.upstream['active_accounts'] = {'limit': 0, 'cn': 1, 'global': 1}
+        self.assertEqual(self.client.get(_STATUS).json()['active_accounts'], self.upstream['active_accounts'])
+        self.assertEqual(self.client.get(_SETTINGS).json()['pool']['active_account_limit'], 4)
+        body = {'pool': {'active_account_limit': 1}}
+        self.assertEqual(self.client.post(_SETTINGS, json=body).status_code, 403)
+        self.user['role'] = 'admin'
+        self.token = True
+        self.assertEqual(self.client.post(_SETTINGS, json=body).status_code, 403)
+        self.assertEqual(self.read()['pool']['active_account_limit'], 4)
+        self.assertEqual(len(self.calls), 2)
+        self.audit.assert_not_called()
+        self.restart.assert_not_called()
+
+    def test_unverified_limit_support_not_reported_as_applied(self) -> None:
+        body = {'pool': {'active_account_limit': 2}}
+        for state in (None, {}, False, {'limit': 1}, {'limit': -1, 'cn': 0, 'global': 0},
+                      {'limit': 2, 'cn': 0, 'global': 3},
+                      {'limit': True, 'cn': 0, 'global': 0}, {'limit': 2, 'cn': '2', 'global': 0}):
+            with self.subTest(state=state):
+                if state is not None:
+                    self.upstream['active_accounts'] = state
+                saved = self.client.post(_SETTINGS, json=body).json()
+                self.assertEqual(saved['pool']['active_account_limit'], 2)
+                self.assertFalse(saved['reload_scheduled'])
+                self.assertIn('升级', saved['reload_hint'])
+                self.assertNotIn('active_accounts', self.client.get(_STATUS).json())
+        with patch.object(wb2api, 'get_status', side_effect=asyncio.TimeoutError):
+            result = self.client.post(_SETTINGS, json=body).json()
+            self.assertIn('连接', result['reload_hint'])
+        self.restart.assert_not_called()
 
     def test_full_section_edit_uses_actual_change_for_reload(self) -> None:
         config.WB2API_MODE = 'docker'

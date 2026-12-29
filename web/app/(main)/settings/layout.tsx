@@ -67,7 +67,7 @@ import {WatchdogPanel} from '@/components/common/settings/WatchdogPanel';
 import {WeComPanel} from '@/components/common/settings/WeComPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
-import {SingleAccountField} from '@/components/common/settings/SingleAccountField';
+import {SingleAccountField, validAccountLimit} from '@/components/common/settings/SingleAccountField';
 import {RELOAD_SCHEDULED_EVENT} from '@/lib/reload-state';
 import {CopyButton} from '@/components/ui/copy-button';
 import {Button} from '@/components/ui/button';
@@ -233,6 +233,16 @@ const COOLDOWN_FIELDS: Field[] = [
   },
 ];
 
+const ACTIVE_LIMIT: NumField = {
+  key: 'active_account_limit',
+  kind: 'num',
+  label: '固定接单人数',
+  desc: '国内版、国际版各有独立名额。填 0 关闭，最多 100 个。',
+  min: 0,
+  max: 100,
+  def: 0,
+};
+
 const POOL_FIELDS: Field[] = [
   {
     key: 'single_account',
@@ -241,6 +251,7 @@ const POOL_FIELDS: Field[] = [
     desc: '国内版和国际版各选一个账号。同一版本的新请求共用该账号，切换会话或模型也不变。',
     def: false,
   },
+  ACTIVE_LIMIT,
   {
     key: 'cross_realm',
     kind: 'select',
@@ -683,8 +694,15 @@ type FieldValue = boolean | number | string;
 type Fields = Record<string, FieldValue>;
 type PromptSnapshot = ReturnType<typeof promptSnapshot>;
 type Draft = {initial: Fields; fields: Fields; prompt?: PromptSnapshot; rows?: PromptRow[]};
-type SaveBasis = {prompt?: PromptSnapshot; single?: boolean; expiring?: boolean};
+type SaveBasis = {prompt?: PromptSnapshot; single?: boolean; expiring?: boolean; limit?: number};
 type JsonDraft = SaveBasis & {text: string};
+
+function poolBasis(pool: Fields): SaveBasis {
+  return {
+    single: pool.single_account === true, expiring: pool.expiring_first === true,
+    limit: validAccountLimit(pool.active_account_limit) ? pool.active_account_limit : undefined,
+  };
+}
 
 function without<T extends object>(value: T, key: keyof T) {
   const next = {...value};
@@ -702,6 +720,10 @@ function pickValues(fields: Field[], source: Record<string, unknown> | undefined
         out[f.key] = typeof raw === 'boolean' ? raw : f.def;
         break;
       case 'num': {
+        if (f === ACTIVE_LIMIT && raw !== undefined && !validAccountLimit(raw)) {
+          out[f.key] = '';
+          break;
+        }
         const n = typeof raw === 'number' ? raw : Number(raw);
         out[f.key] = Number.isFinite(n) ? n : f.def;
         break;
@@ -780,6 +802,7 @@ function toWire(
       : {ok: false, error: tGlobal('settings.errDuration')};
   }
   if (f.kind === 'num') {
+    if (f === ACTIVE_LIMIT && !validAccountLimit(raw)) return {ok: false, error: tGlobal('activeLimit.invalid')};
     const n = Number(raw);
     if (!Number.isFinite(n)) return {ok: false, error: tGlobal('settings.errNumber')};
     if (n < f.min || n > f.max) {
@@ -954,6 +977,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   const promptBlocked = prompt.invalid || !prompt.revision;
   const promptConflict = !!drafts.prompt && drafts.prompt.prompt?.revision !== prompt.revision;
   const jsonConflict = !!jsonDrafts.prompt && jsonDrafts.prompt.prompt?.revision !== prompt.revision;
+  const limitConflict = !!drafts.pool && drafts.pool.fields.active_account_limit !== drafts.pool.initial.active_account_limit
+    && drafts.pool.initial.active_account_limit !== latest.pool.active_account_limit;
+  const jsonLimitConflict = !!jsonDrafts.pool && jsonDrafts.pool.limit !== poolBasis(latest.pool).limit;
 
   function jsonText(section: WireSection) {
     return jsonDrafts[section]?.text ?? JSON.stringify(section === 'prompt' ? prompt.global : cfg?.[section] ?? {}, null, 2);
@@ -965,8 +991,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       [section]: {
         ...(prev[section] ?? {
           prompt: section === 'prompt' ? prompt : undefined,
-          single: section === 'pool' ? latest.pool.single_account === true : undefined,
-          expiring: section === 'pool' ? latest.pool.expiring_first === true : undefined,
+          ...(section === 'pool' && poolBasis(latest.pool)),
         }),
         text,
       },
@@ -1047,7 +1072,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
   function reportSaved(saved: UpstreamConfig, title: string) {
     if (saved?.reload_scheduled) window.dispatchEvent(new Event(RELOAD_SCHEDULED_EVENT));
     if (saved?.reload_hint) {
-      notify.warn(t('settings.savedManualStep'), saved.reload_hint);
+      notify.warn(t('settings.savedManualStep'), saved.reload_hint.split(/(?<=。)/).map(hint => tp(hint)).join(' '));
       return;
     }
     notify.ok(title, saved?.reload_scheduled ? t('settings.applying') : undefined);
@@ -1109,6 +1134,19 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       }
       body.expected_single_account = before.single;
     }
+    const limit = pool && typeof pool === 'object' && 'active_account_limit' in pool
+      ? pool.active_account_limit : undefined;
+    if (limit !== undefined) {
+      if (!validAccountLimit(limit)) {
+        notify.err(t('activeLimit.invalid'));
+        return false;
+      }
+      if (!validAccountLimit(before.limit) || before.limit !== latest.pool.active_account_limit) {
+        notify.err(t('activeLimit.conflict'));
+        return false;
+      }
+      body.expected_active_account_limit = before.limit;
+    }
     const expiring = pool && typeof pool === 'object' && 'expiring_first' in pool
       ? pool.expiring_first
       : undefined;
@@ -1135,8 +1173,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     try {
       saved = await settingsApi.saveUpstream(body);
     } catch (error) {
-      if (changedPrompt && (error as {response?: {status?: number}})?.response?.status === 409) {
-        notify.err(t('modelPrompts.conflict'));
+      if ((changedPrompt || limit !== undefined) && (error as {response?: {status?: number}})?.response?.status === 409) {
+        notify.err(t(changedPrompt ? 'modelPrompts.conflict' : 'activeLimit.conflict'));
         await reload();
         return false;
       }
@@ -1144,6 +1182,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     }
     if (single !== undefined && saved?.pool?.single_account !== single) {
       notify.err(t('singleAccount.readbackFailed'));
+      await reload();
+      return false;
+    }
+    if (limit !== undefined && saved?.pool?.active_account_limit !== limit) {
+      notify.err(t('activeLimit.readbackFailed'));
       await reload();
       return false;
     }
@@ -1211,7 +1254,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
       const body: Record<string, unknown> = {...topPatch};
       if (Object.keys(patch).length) body[def?.section ?? group] = patch;
       if (await saveSection(body, {
-        prompt: draft.prompt, single: org.single_account === true, expiring: org.expiring_first === true,
+        prompt: draft.prompt, ...poolBasis(org),
       })) {
         setDrafts(prev => prev[group] === draft ? without(prev, group) : prev);
       }
@@ -1242,7 +1285,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
     try {
       const draft = jsonDrafts[field];
       const before = draft ?? {
-        prompt, single: latest.pool.single_account === true, expiring: latest.pool.expiring_first === true,
+        prompt, ...poolBasis(latest.pool),
       };
       if (await saveSection({[field]: parsed}, before)) {
         setJsonDrafts(prev => prev[field] === draft ? without(prev, field) : prev);
@@ -1551,7 +1594,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                       size="sm"
                       variant={dirty ? 'default' : 'outline'}
                       className="rounded-full"
-                      disabled={disabled || (g.id === 'prompt' && promptConflict)}
+                      disabled={disabled || (g.id === 'prompt' && promptConflict) || (g.id === 'pool' && limitConflict)}
                       onClick={() => saveGroup(g.id)}
                     >
                       <Save className="h-3.5 w-3.5" />
@@ -1566,10 +1609,15 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                       : t(`modelPrompts.${promptNotice}`)}
                   </p>
                 )}
+                {g.id === 'pool' && limitConflict && (
+                  <p role="alert" className="mb-2 text-xs text-amber-700 dark:text-amber-400">{t('activeLimit.conflict')}</p>
+                )}
                 {/* 宽屏两列：开关与它对应的时刻/数值字段天然成对，行数减半 */}
                 <div className="grid grid-cols-1 gap-1.5 xl:grid-cols-2">
                   {g.fields.map((f) => {
+                    if (f === ACTIVE_LIMIT) return null; // 与单账号接单共用下方的运行状态
                     if (g.id === 'pool' && f.key === 'single_account') {
+                      const limit = form.pool.active_account_limit;
                       return (
                         <SingleAccountField
                           key={f.key}
@@ -1579,6 +1627,13 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                           saved={upstreamReady && cfg.pool?.single_account === true}
                           disabled={disabled}
                           onCheckedChange={(v) => setField('pool', f.key, v)}
+                          limit={{
+                            label: tp(ACTIVE_LIMIT.label),
+                            description: tp(ACTIVE_LIMIT.desc),
+                            value: typeof limit === 'boolean' ? '' : limit,
+                            saved: upstreamReady ? poolBasis(latest.pool).limit ?? 0 : 0,
+                            onChange: (v) => setField('pool', ACTIVE_LIMIT.key, v),
+                          }}
                         />
                       );
                     }
@@ -1598,7 +1653,8 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                           <div className="text-xs font-medium">{tp(f.label)}</div>
                           <RichText
                             className="mt-0.5 block text-[11px] leading-4 text-muted-foreground"
-                            text={f.key === 'cross_realm' && form.pool.single_account ? t('singleAccount.realmHint') : tp(f.desc)}
+                            text={f.key !== 'cross_realm' ? tp(f.desc) : form.pool.single_account ? t('singleAccount.realmHint')
+                              : Number(form.pool.active_account_limit) > 0 ? t('activeLimit.realmHint') : tp(f.desc)}
                           />
                           {notice && (
                             <p id="pool-priority-notice" role="status" className="mt-1 text-xs leading-5 text-amber-700 dark:text-amber-300">
@@ -1891,7 +1947,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                 </div>
                 {(['cooldown', 'features', 'session_sticky', 'pool', 'prompt', 'server', 'upstream', 'global'] as const).map(name => {
                   const disabled = !isAdmin || busy || !upstreamReady || (name === 'prompt' && promptBlocked);
-                  const conflict = name === 'prompt' && jsonConflict;
+                  const conflict = (name === 'prompt' && jsonConflict) || (name === 'pool' && jsonLimitConflict);
                   const val = jsonText(name);
                   return (
                     <div key={name} className="min-w-0 space-y-2">
@@ -1920,6 +1976,9 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
                         onChange={(e) => editJson(name, e.target.value)}
                         className="bg-background font-mono text-xs"
                       />
+                      {name === 'pool' && jsonLimitConflict && (
+                        <p role="alert" className="text-xs text-amber-700 dark:text-amber-400">{t('activeLimit.conflict')}</p>
+                      )}
                       {name === 'prompt' && isAdmin && (
                         <p className="text-xs leading-5 text-muted-foreground">
                           {promptBlocked ? t('modelPrompts.unreadable') : conflict ? t('modelPrompts.conflict')

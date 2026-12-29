@@ -2329,7 +2329,11 @@ def _package_expiry(item: dict) -> int | None:
     return item.get('_expiry_fallback')
 
 
-async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
+DEFAULT_PROBE_MODEL = 'glm-5.2'
+
+
+async def probe_account(auth: dict, model: str = DEFAULT_PROBE_MODEL, *,
+                        wait_info: dict | None = None) -> tuple[bool, str]:
     """以最小**流式**对话请求探测账号可用性。
 
     必须用流式：上游强制要求 stream=true，非流式会返回
@@ -2439,7 +2443,7 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
                             return False, _probe_failure(resp.status_code, '', response_headers)
                         if idx + 1 < len(paths) and _missing_chat_path(resp.status_code, raw, response_headers):
                             continue
-                        return False, _probe_failure(resp.status_code, raw, response_headers)
+                        return False, _probe_failure(resp.status_code, raw, response_headers, wait_info=wait_info)
                     # SSE 心跳、角色预告和 error 帧都不代表模型可用。
                     # 只在实际输出或正常完成时成功，防止错误探测清掉网关误标。
                     buffer = b''
@@ -2462,9 +2466,10 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
                                 continue
                             if not isinstance(event, dict):
                                 continue
-                            if event.get('error') or event.get('code') not in (None, 0, 200, '0', '200'):
+                            if (event.get('error') or event.get('code') not in (None, 0, 200, '0', '200')
+                                    or upstreamerrors.provider_rate(event)):
                                 return False, _probe_failure(200, raw_event.decode('utf-8', errors='replace'),
-                                                             response_headers)
+                                                             response_headers, wait_info=wait_info)
                             for choice in event.get('choices') or []:
                                 delta = choice.get('delta') or choice.get('message') or {}
                                 if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')) or \
@@ -2477,7 +2482,7 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
                     if buffer.lstrip().startswith((b'{', b'data:')):
                         raw = buffer.lstrip().removeprefix(b'data:').strip().decode('utf-8', errors='replace')
                         if raw.startswith('{'):
-                            return False, _probe_failure(200, raw, response_headers)
+                            return False, _probe_failure(200, raw, response_headers, wait_info=wait_info)
                     return False, '上游未返回有效模型输出'
         return False, '所有候选路径均不可用'
     except Exception as exc:  # noqa: BLE001
@@ -2499,7 +2504,7 @@ def _retry_disabled(raw: str) -> bool:
 
 def _dispatch_auth_signal(status: int, raw: str, headers, code: object) -> str:
     """网关状态与错误信封不一致时停止请求，不据此作废凭据。"""
-    signal = upstreamerrors.auth_signal(status, raw, headers)
+    signal = upstreamerrors.auth_signal(status, raw, headers, access_only=True)
     if not signal and status not in (401, 402, 403, 429, 503) and str(code).strip() in (
             '401', '12153', 'invalid_grant', 'token_revoked', 'token_expired',
             'session_dead', 'auth_rejected', 'account_restricted'):
@@ -2535,11 +2540,12 @@ def _dispatch_rejection(response) -> tuple[int, str, str, int | None] | None:
     if status in (401, 402, 429, 503):
         if status != 429 or key not in ('6004', '6020', '14017', '14018'):
             key = str(status)
-    elif _provider_rate_limit(key, message):
+    elif _provider_rate_limit(key, message) or (
+            not signal and (200 <= status < 300 or status == 400) and upstreamerrors.provider_rate(raw)):
         status, key = 429, '429'
     elif key in ('401', '402', '403', '429', '503'):
         status = int(key)
-    elif key in ('6004', '6020'):
+    elif key in ('6004', '6020', 'rate_limit_exceeded'):
         status = 429
     elif key == '14018':
         status = 402
@@ -2566,19 +2572,26 @@ def _missing_chat_path(status: int, raw: str, headers) -> bool:
                                       '404 not found', '405 method not allowed', 'missing path')
 
 
-def _probe_failure(status: int, raw: str, headers) -> str:
+def _probe_failure(status: int, raw: str, headers, *, wait_info: dict | None = None) -> str:
     if 300 <= status < 400:
         return _probe_auth_message('auth_gateway_unavailable')
     code, message = _parse_error_body(raw, status)
     signal = _dispatch_auth_signal(status, raw, headers, code)
     if signal:
         return _probe_auth_message(signal)
+    if (200 <= status < 300 or status in (400, 429)) and (rate := upstreamerrors.provider_rate(raw)):
+        wait = upstreamerrors.retry_seconds(headers, raw)
+        if rate == 'model_busy' and wait and wait_info is not None:
+            # 只有真实模型探测的结构化回执可建立等待，余额预检和提示文案都不参与。
+            wait_info.update(reason=rate, retry_after=wait)
+        return '上游返回 code=' + upstreamerrors.provider_rate_error(rate, wait)['message']
     key = str(code).strip()
     if status == 503:
         key = '503'
     elif status == 402:
         key = '402'
-    elif _provider_rate_limit(key, message) or (status == 429 and key not in ('6004', '6020', '14017', '14018')):
+    elif (key == 'rate_limit_exceeded' or _provider_rate_limit(key, message)
+          or (status == 429 and key not in ('6004', '6020', '14017', '14018'))):
         key = '429'
     if key in ('11-128', '11128'):
         reason = '渠道校验未通过' if _is_channel_check(code, raw) else '上游拒绝了请求内容或格式'
@@ -2634,7 +2647,7 @@ def classify_probe_result(ok: bool, message: str) -> tuple[str, str | None]:
         return 'no_model', code
     if code in ('12153', '401'):
         return 'auth', code
-    if code in ('6004', '6020', '429'):
+    if code in ('6004', '6020', '14003', '429'):
         return 'rate', code
     if code in ('402', '14018'):
         return 'credit', code
@@ -2650,13 +2663,15 @@ async def probe_model(auth: dict, model: str) -> dict:
     「该账号没有这个模型」——账号本身没问题，不计入错误。
     """
     started = time.time()
-    ok, message = await probe_account(auth, model)
-    status, code = classify_probe_result(ok, message)
+    wait_info: dict = {}
+    ok, message = await probe_account(auth, model, wait_info=wait_info)
+    status, code = ('rate', '14003') if wait_info else classify_probe_result(ok, message)
     return {
         'status': status,
         'code': code,
         'message': message,
         'latency_ms': int((time.time() - started) * 1000),
+        **wait_info,
     }
 
 
@@ -3221,7 +3236,8 @@ def aggregate_chat_sse(
             return None, {'code': None, 'message': str(err), 'raw': payload,
                           'partial': bool(content_parts or reasoning_parts or tool_by_idx)}
 
-        if event.get('code') not in (None, 0, 200) and not event.get('choices'):
+        if not event.get('choices') and (event.get('code') not in (None, 0, 200)
+                                         or upstreamerrors.provider_rate(event)):
             return None, {
                 'code': event.get('code'),
                 'message': str(event.get('msg') or event.get('message') or payload),

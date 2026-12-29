@@ -63,7 +63,7 @@ async function mount(t, pool = {}, admin = true, status = connected, config = {}
     },
     modelMap: async () => ({}), users: async () => [],
   };
-  const tr = key => key;
+  const tr = (key, params) => key === 'activeLimit.assigned' ? `assigned ${params.used}/${params.limit}` : key;
   const notify = Object.fromEntries(['ok', 'warn', 'err', 'info'].map(name => [name, text => api.events.push([name, text])]));
   const modules = {
     react: React, 'react/jsx-runtime': runtime,
@@ -80,8 +80,8 @@ async function mount(t, pool = {}, admin = true, status = connected, config = {}
     '@/components/ui/tabs': {Tabs: ({children}) => children, TabsContent: ({value, children}) => value === 'upstream' && children},
     '@/components/ui/input': {Input: 'input'},
     '@/components/ui/textarea': {Textarea: 'textarea'},
-    '@/components/ui/button': {Button: ({children, onClick, disabled, 'aria-label': label}) =>
-      h('button', {onClick, disabled, 'aria-label': label}, children)},
+    '@/components/ui/button': {Button: ({children, onClick, disabled, 'aria-label': label, 'aria-pressed': pressed}) =>
+      h('button', {onClick, disabled, 'aria-label': label, 'aria-pressed': pressed}, children)},
     '@/components/ui/switch': {Switch: ({onCheckedChange, ...props}) =>
       h('input', {...props, type: 'checkbox', onChange: event => onCheckedChange(event.target.checked)})},
   };
@@ -114,6 +114,140 @@ async function mount(t, pool = {}, admin = true, status = connected, config = {}
   const refresh = () => act(async () => document.dispatchEvent(new window.Event('visibilitychange')));
   return {api, control, text, click, save, advanced, refresh, button};
 }
+
+const poolCard = () => document.querySelector('[data-setting="pool"]');
+const limitInput = () => [...poolCard().querySelectorAll('label[for]')].find(l => l.textContent === '固定接单人数').control;
+const setLimit = value => act(async () => {
+  const input = limitInput();
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new window.Event('input', {bubbles: true}));
+});
+const active = (limit, cn = 0, global = 0) => ({
+  connected: true,
+  single_account: {enabled: false},
+  active_accounts: {limit, cn, global},
+});
+
+test('fixed account limits are opt-in and show confirmed assignments only after a matching reload', async t => {
+  const {api, click, save, button, text, refresh} = await mount(t, {max_in_flight: 4}, true, active(0));
+  assert.equal(limitInput().value, '0');
+  assert.equal(button('activeLimit.off').getAttribute('aria-pressed'), 'true');
+  assert.equal(api.reads, 0);
+  await click(button('activeLimit.two'));
+  assert.equal(limitInput().value, '2');
+  assert.equal(button('activeLimit.two').getAttribute('aria-pressed'), 'true');
+  assert.match(poolCard().textContent, /activeLimit.pending/);
+  await refresh();
+  assert.equal(api.reads, 0);
+  await save();
+  assert.deepEqual(api.writes, [{pool: {active_account_limit: 2}, expected_active_account_limit: 0}]);
+  assert.equal(text(), 'singleAccount.waiting');
+  api.status = active(2, 1, 2);
+  await refresh();
+  assert.equal(text(), 'realm.cnassigned 1/2realm.globalassigned 2/2');
+  await setLimit('100');
+  assert.equal(text(), 'realm.cnassigned 1/2realm.globalassigned 2/2');
+  api.status = active(100, 88, 0);
+  await save();
+  assert.deepEqual(api.writes[1], {pool: {active_account_limit: 100}, expected_active_account_limit: 2});
+  assert.equal(text(), 'realm.cnassigned 88/100realm.globalassigned 0/100');
+  const checks = [];
+  const schedule = window.setTimeout.bind(window);
+  window.setTimeout = (fn, ms) => ms === 6000 ? checks.push(fn) : schedule(fn, ms);
+  await click(button('activeLimit.off'));
+  await save();
+  assert.deepEqual(api.writes[2], {pool: {active_account_limit: 0}, expected_active_account_limit: 100});
+  assert.equal(checks.length, 1);
+  await act(async () => checks.shift()());
+  assert.equal(text(), 'singleAccount.waiting');
+  api.status = active(0);
+  await refresh();
+  assert.equal(text(), undefined);
+  const n = api.reads;
+  await refresh();
+  assert.equal(api.reads, n);
+});
+
+test('single-account mode takes priority, preserves the count, and uses one runtime reader', async t => {
+  const {api, control, click, save, button, text, refresh, advanced} =
+    await mount(t, {active_account_limit: 2}, true, active(2, 1, 2));
+  await click(control());
+  assert.ok(limitInput().disabled && button('activeLimit.two').disabled && button('activeLimit.off').disabled);
+  assert.equal(limitInput().value, '2');
+  api.status = {...connected, active_accounts: {limit: 2, cn: 1, global: 1}};
+  await save();
+  assert.deepEqual(api.writes, [{pool: {single_account: true}, expected_single_account: false}]);
+  assert.match(text(), /singleAccount.ready/);
+  assert.doesNotMatch(text(), /assigned/);
+  const reads = api.reads;
+  await refresh();
+  assert.equal(api.reads, reads + 1);
+  await click(control());
+  assert.match(poolCard().textContent, /activeLimit.resume/);
+  await save();
+  assert.equal(text(), 'singleAccount.stillEnabled');
+  api.status = active(2, 1, 0);
+  await refresh();
+  assert.match(text(), /assigned 1\/2/);
+  const {write} = await advanced();
+  await write({single_account: true, active_account_limit: 7});
+  assert.deepEqual(api.writes.at(-1), {pool: {single_account: true, active_account_limit: 7},
+    expected_single_account: false, expected_active_account_limit: 2});
+  assert.equal(limitInput().value, '7');
+  assert.ok(limitInput().disabled);
+});
+
+test('invalid form and advanced limits are rejected without coercion or writes', async t => {
+  const {api, save, advanced} = await mount(t);
+  for (const value of ['2', '', '-1', '1.5', '101', '1e2']) {
+    await setLimit(value);
+    if (value === '2') continue;
+    assert.equal(limitInput().getAttribute('aria-invalid'), 'true', value);
+    await save();
+    assert.equal(api.writes.length, 0, value);
+  }
+  const {write} = await advanced();
+  for (const value of [false, true, null, {}, [], -1, '2', 0.1, 101]) {
+    await write({active_account_limit: value});
+    assert.equal(api.writes.length, 0);
+    assert.deepEqual(api.events.at(-1), ['err', 'activeLimit.invalid']);
+  }
+});
+
+test('an unavailable or incompatible upstream never reports the configured limit as applied', async t => {
+  const {api, text, refresh, button} = await mount(t, {active_account_limit: 2}, false, {connected: true});
+  assert.ok(limitInput().disabled && button('activeLimit.two').disabled && button('activeLimit.off').disabled);
+  assert.equal(text(), 'activeLimit.unsupported');
+  for (const invalid of [active(2, '1'), active(2, 3), active(2, 1.1), active(2, 0, -1),
+    {...active(2, 2, 0), connected: false}]) {
+    api.status = invalid;
+    await refresh();
+    assert.equal(text(), 'singleAccount.offline');
+  }
+  api.status = active(2, 2, 0);
+  await refresh();
+  assert.match(text(), /assigned 2\/2/);
+});
+
+test('readback failure and concurrent account-limit changes preserve the draft until explicit revert', async t => {
+  const {api, click, save, button} = await mount(t, {}, true, active(0));
+  await click(button('activeLimit.two'));
+  api.saveUpstream = async () => ({pool: {active_account_limit: '2'}});
+  await save();
+  assert.deepEqual(api.events, [['err', 'activeLimit.readbackFailed']]);
+  assert.equal(api.reads, 0);
+  assert.equal(limitInput().value, '2');
+  api.saveUpstream = async () => {
+    api.config = {available: true, pool: {active_account_limit: 4}};
+    throw Object.assign(Error('changed'), {response: {status: 409}});
+  };
+  await save();
+  assert.deepEqual(api.events.at(-1), ['err', 'activeLimit.conflict']);
+  assert.equal(limitInput().value, '2');
+  assert.equal(button('common.save', poolCard()).disabled, true);
+  await click(button('settings.revert', poolCard()));
+  assert.equal(limitInput().value, '4');
+});
 
 test('credit expiry priority is opt-in, preserves other settings and checks JSON edits', async t => {
   const {api, click, save, advanced, control} = await mount(t, {expiring_soon: '0'});

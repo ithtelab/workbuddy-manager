@@ -2,6 +2,23 @@
 from __future__ import annotations
 
 import codecs
+import re
+
+
+_DATA_LINE = re.compile(r'^[ \t]*data:[ \t]*\S', re.MULTILINE)
+
+
+def has_data_activity(pending: str, piece: str) -> bool:
+    """只用有负载的数据行续期。网络可以在字段名、冒号或正文中间断开。"""
+    if pending:
+        # pending 是上一块末尾尚未处理的一行。避免反复拼接长工具参数。
+        head, _, piece = piece.partition('\n')
+        prefix = pending.lstrip(' \t')
+        if prefix.startswith('data:') and head.strip():
+            return True
+        if len(prefix) < 5 and _DATA_LINE.match(prefix + head):
+            return True
+    return _DATA_LINE.search(piece) is not None
 
 
 def decoder():
@@ -9,10 +26,10 @@ def decoder():
     return codecs.getincrementaldecoder('utf-8')(errors='replace')
 
 
-async def translated_chunks(resp):
+async def translated_chunks(chunks):
     reader = decoder()
     terminated = True
-    async for chunk in resp.aiter_bytes():
+    async for chunk in chunks:
         if chunk:
             terminated = chunk.endswith(b'\n')
         yield reader.decode(chunk)

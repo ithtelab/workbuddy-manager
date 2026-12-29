@@ -25,6 +25,10 @@ type ResultRule = [RegExp, (m: RegExpMatchArray) => string];
 const STAGE_LABELS =
   '刷新令牌失败|获取 Buddy 信息失败|签署协议失败|领养失败|派出失败|查询旅行状态失败|领奖失败|保存令牌失败';
 
+// 保持上游状态码原样，便于按任务记录排查。读取失败和写入结果未确认的提示不同。
+const TRAVEL_CODES = /((?: · HTTP [1-5]\d{2})?(?: · code=\d{1,8}(?:-\d{1,4})?)?)/.source;
+const travelFields = (m: RegExpMatchArray) => ({stage: tpStatic(m[1]), reason: tpStatic(m[2]), codes: m[3]});
+
 const RULES: ResultRule[] = [
   // ── 脚本类任务（开学季 / 夜猫）：`执行成功（<脚本>）` / `执行失败（<详情>）` ──
   [/^执行成功（([\s\S]+)）$/, (m) => tStatic('tasks.runResultOk', {script: m[1]})],
@@ -32,6 +36,18 @@ const RULES: ResultRule[] = [
 
   // 保留旧版领养奖励的历史记录及其实际积分数。
   [/^领养成功：获得 (\d+) 积分$/, (m) => tStatic('tasks.travelAdoptionReward', {n: m[1]})],
+
+  [/^已派出旅行（目的地 (\d+)）$/, (m) => tStatic('tasks.travelDeparted', {location: m[1]})],
+  [/^跳过：旅行进行中（行程 (\d+)）$/, (m) => tStatic('tasks.travelInProgress', {record: m[1]})],
+  [/^行程 (\d+) 领奖成功，获得 (\d+) 积分$/, (m) => tStatic('tasks.travelReward', {record: m[1], credits: m[2]})],
+  [
+    new RegExp(`^(猫咪档案|行程状态|旅行配置) · ([^·]+)，已跳过${TRAVEL_CODES}$`),
+    (m) => tStatic('tasks.travelCheckSkipped', travelFields(m)),
+  ],
+  [
+    new RegExp(`^(派出结果|领奖结果)未确认 · ([^·]+)。请先核对，避免重复操作${TRAVEL_CODES}$`),
+    (m) => tStatic('tasks.travelResultUnknown', travelFields(m)),
+  ],
 
   // ── 计划阶段跳过：理由来自上游，是数据，原样保留 ──────────────────
   [/^计划任务未执行[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.runScheduledSkip', {reason: m[1]})],
