@@ -20,17 +20,22 @@
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import ipaddress
 import json
+import logging
 import re
+import sqlite3
 import time
-from contextlib import nullcontext
+import uuid
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, unquote_plus, urlsplit, urlunsplit
 
 from .. import config
 from . import wb2api
-from .filelock import RefreshLockBusy, account_mutation_lock, upstream_config_lock
+from .filelock import RefreshLockBusy, account_mutation_lock, refresh_lock, upstream_config_lock
 from .tencent import _atomic_write_json
 
 # 线路名会出现在账号文件与界面上：限字母、数字与 . _ -（1~32 位）。
@@ -66,6 +71,8 @@ def _load() -> dict:
         raise RouteError(f'上游配置文件无法读取：{exc}') from exc
     if not isinstance(raw, dict):
         raise RouteError('上游配置文件格式异常（顶层不是对象）')
+    if raw.get('proxies') is not None and not isinstance(raw['proxies'], dict):
+        raise RouteError('现有 proxies 不是线路表，请先备份并检查上游配置', 409)
     return raw
 
 
@@ -86,6 +93,7 @@ def _save(cfg: dict) -> None:
             '宿主机部署可执行 chown 让面板用户可写。', 409) from exc
     except ValueError as exc:
         raise RouteError(f'上游配置文件写入失败：{exc}', 409) from exc
+    _prune_health(cfg.get('proxies', {}))
 
 
 def routes() -> dict[str, str]:
@@ -246,10 +254,13 @@ def list_routes(auth_dir: Path | None = None) -> list[dict]:
     enabled = config.proxy_route_enabled()
     accounts = account_rows(auth_dir)
     out: list[dict] = []
-    for name, url in sorted(routes().items()):
+    current = routes()
+    healthy = health(current)
+    for name, url in sorted(current.items()):
         bound = [a for a in accounts if a['proxy'] == name and name != config.DIRECT_ROUTE]
         item = describe(name, url, weight=weights.get(name, 100),
                         enabled=enabled.get(name, True))
+        item['probe'] = healthy.get(name)
         item['bound'] = len(bound)
         item['bound_names'] = [a['nickname'] or a['uid'] for a in bound[:3]]
         out.append(item)
@@ -267,6 +278,10 @@ def _route_url(raw_url: str, stored: str) -> str:
         return stored
     if MASK in raw_url and not stored:
         raise RouteError('地址里还有 ***，请粘贴完整地址')
+    # 在解析占位密码前检查，避免把未编码分隔符前的用户名和数字当成主机和端口。
+    authority = raw_url.strip().partition('://')[2]
+    if re.search(r'[/?#]', authority.removesuffix('/')):
+        raise RouteError('地址不能带路径或参数，用户名和密码中的特殊字符需要 URL 编码')
     return normalize_url(keep_secret(raw_url, stored))
 
 
@@ -584,52 +599,94 @@ def bound_counts(auth_dir: Path | None = None) -> dict[str, int]:
     return out
 
 
-def parse_import(text: str) -> tuple[dict[str, dict], list[str]]:
-    """批量导入：每行 `名字=地址`（也认 `名字 地址` 与 `名字: 地址`）。
-
-    返回 (可导入的表, 逐行问题)。**逐行报问题而不是整批拒绝**：从别处粘贴时
-    常混着空行、注释与重复条目，全拒会让人反复试。
-    """
+def _parse_import(text: str, entries: dict) -> tuple[dict[str, dict], list[str], int]:
+    """先处理具名更新，再给剩余地址分配空位，避免后面的显式名字被占用。"""
     ok: dict[str, dict] = {}
     problems: list[str] = []
-    stored = routes()
-    for lineno, raw_line in enumerate(str(text or '').splitlines(), 1):
+    unnamed: list[str] = []
+    taken = set(entries)
+    for lineno, raw_line in enumerate(str(text or '').lstrip('\ufeff').splitlines(), 1):
         line = raw_line.strip()
         if not line or line.startswith('#'):
             continue
-        match = re.match(r'^([^=\s:]+)\s*[:=]?\s*(\S.*)$', line)
-        if not match:
-            problems.append(f'第 {lineno} 行：认不出格式（应写成 名字=地址）')
-            continue
-        name, url = match.group(1), match.group(2).strip()
         try:
-            clean_name = validate_name(name)
-            clean_url = _route_url(url, stored.get(clean_name, ''))
+            # 协议中的冒号、认证信息中的等号都不是线路名分隔符。
+            if re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', line):
+                unnamed.append(_route_url(line, ''))
+                continue
+            match = re.match(r'^([^=\s:]+)(?:\s*[:=]\s*|\s+)(.*)$', line)
+            if not match:
+                raise RouteError('请填写完整代理地址或 名字=地址')
+            name = validate_name(match.group(1))
+            taken.add(name)
+            url = _route_url(match.group(2).strip(), _stored_url(entries.get(name)))
+            ok[name] = {'url': url}
         except RouteError as exc:
             problems.append(f'第 {lineno} 行：{exc}')
-            continue
-        ok[clean_name] = {'url': clean_url}
-    if not ok and not problems:
+
+    if not ok and not unnamed and not problems:
         problems.append('没有可导入的内容')
-    return ok, problems
+    if not unnamed:
+        return ok, problems, 0
+
+    # 以这次保存后的完整地址去重。同一主机端口可能有多组凭据，不能看脱敏串。
+    seen = {entry['url'] for entry in ok.values()}
+    for name, entry in entries.items():
+        if name not in ok:
+            try:
+                seen.add(normalize_url(_stored_url(entry)))
+            except RouteError:
+                continue  # 旧配置可能无法再次导入，仍为它保留原名
+    pending = [url for url in dict.fromkeys(unnamed) if url not in seen]
+    if pending:
+        # 不能让已丢失线路的账号意外改走一条新导入的线路。
+        taken.update(bound_counts())
+        taken.add(config.DEFAULT_ACCOUNT_PROXY)
+        index = 0
+        for url in pending:
+            while True:
+                index += 1
+                name = f'proxy-{index:03d}'
+                if name not in taken:
+                    break
+            ok[name] = {'url': url}
+    return ok, problems, len(unnamed) - len(pending)
+
+
+def parse_import(text: str) -> tuple[dict[str, dict], list[str]]:
+    """逐行解析完整地址或具名地址，保留原有的预览返回格式。"""
+    table, problems, _ = _parse_import(text, routes())
+    return table, problems
 
 
 @upstream_config_lock()
 def import_routes(text: str) -> dict:
-    table, problems = parse_import(text)
+    # 同一配置上的两个进程都可能挑中 proxy-001。复用按文件名生成的跨进程锁，
+    # 锁住完整的读取、命名与保存，不能锁会被原子替换的配置文件本身。
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(refresh_lock(_config_path()))
+        except RefreshLockBusy as exc:
+            raise RouteError('另一个进程正在导入线路，请稍后重试', 409) from exc
+        except (OSError, ValueError) as exc:
+            raise RouteError('无法锁定线路表，请检查上游配置目录和写入权限', 409) from exc
+        return _import_locked(text)
+
+
+def _import_locked(text: str) -> dict:
+    cfg = _load()
+    entries = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
+    table, problems, skipped = _parse_import(text, entries)
     if len(table) > MAX_IMPORT:
         raise RouteError(f'一次最多导入 {MAX_IMPORT} 条（这次有 {len(table)} 条），请分批')
     changed = False
-    if table:
-        cfg = _load()
-        entries = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
-        for name, entry in table.items():
-            if _update_entry(entries, name, entry['url'])['changed']:
-                changed = True
-        if changed:
-            cfg['proxies'] = entries
-            _save(cfg)
-    return {'imported': len(table), 'problems': problems, 'changed': changed}
+    for name, entry in table.items():
+        if _update_entry(entries, name, entry['url'])['changed']:
+            changed = True
+    if changed:
+        cfg['proxies'] = entries
+        _save(cfg)
+    return {'imported': len(table), 'skipped': skipped, 'problems': problems, 'changed': changed}
 
 
 def pool_settings() -> dict:
@@ -661,34 +718,180 @@ def save_pool_settings(body: dict) -> dict:
     return pool_settings()
 
 
-def record_probe(name: str, result: dict) -> None:
-    """把探测结果记进面板设置：列表刷新后仍能显示「上次测试」的状态。"""
-    try:
-        from .. import db
-        table = db.get_setting('proxy_health', {}) or {}
-        if not isinstance(table, dict):
-            table = {}
-        table[name] = {'ok': bool(result.get('ok')), 'ms': int(result.get('ms') or 0),
-                       'at': int(time.time()),
-                       'exit_ip': str(result.get('exit_ip') or ''),
-                       'error': str(result.get('error') or '')[:200]}
-        if len(table) > 500:
-            keep = sorted(table.items(), key=lambda kv: int(kv[1].get('at') or 0),
-                          reverse=True)[:500]
-            table = dict(keep)
-        db.set_setting('proxy_health', table)
-    except Exception:            # noqa: BLE001 —— 旁路信息，写不进去不影响探测本身
-        pass
+def _probe_source(name: str, url: str) -> str:
+    """同名线路改了地址、凭据或检测目标后不可沿用原出口。摘要仅保存在本机。"""
+    identity = (str(_config_path().absolute()), name, url, config.PROXY_PROBE_URL)
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def health() -> dict[str, dict]:
-    """线路名 → 上次探测结果（没有记录就不出现在返回里）。"""
+@contextmanager
+def _edit_health():
+    """多进程可能同时检测不同线路。事务仅做短暂读改写，不跨网络请求。"""
+    from .. import db
     try:
-        from .. import db
-        table = db.get_setting('proxy_health', {}) or {}
-    except Exception:            # noqa: BLE001
+        with db._lock, db.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            old = db.get_setting('proxy_health', {})
+            table = dict(old) if isinstance(old, dict) else {}
+            yield table
+            if table != old:
+                # 保留最近操作的 500 条，同秒完成时也能保留最新一条。
+                db.set_setting('proxy_health', dict(list(table.items())[-500:]))
+    except (OSError, sqlite3.Error) as exc:
+        raise RouteError('无法保存检测记录，请检查面板数据库后重试', 503) from exc
+
+
+def _prune_health(entries: dict) -> None:
+    """成功写入配置后清掉已移除或换址的历史，包括尚未完成的检测。"""
+    try:
+        with _edit_health() as table:
+            for name, row in list(table.items()):
+                url = _stored_url(entries.get(name))
+                if not url or not isinstance(row, dict) or row.get('_source') != _probe_source(name, url):
+                    del table[name]
+    except RouteError:
+        # 主配置已落盘，不能误报保存失败。读取时仍会逐条核对来源。
+        logging.getLogger(__name__).warning('无法清理旧的代理检测记录')
+
+
+@upstream_config_lock()
+def _begin_probe(name: str, background: bool) -> tuple[str, str]:
+    url = routes().get(name)
+    if not url:
+        raise RouteError(f'线路 {name!r} 不存在', 404)
+    source = _probe_source(name, url)
+    ticket = uuid.uuid4().hex
+    with _edit_health() as table:
+        row = table.pop(name, None)
+        if not isinstance(row, dict) or row.get('_source') != source:
+            row = {'_source': source}
+        now = int(time.time())
+        if background:
+            from . import proxyrefresh
+            # 定时检查与手动操作可能在不同进程。持锁复核，手动结果和在途检测优先。
+            started, last = row.get('_started'), row.get('at')
+            if (not proxyrefresh.get_enabled() or not config.proxy_route_enabled().get(name)
+                    or (type(started) is int and 0 <= now - started < 60)
+                    or (type(last) is int and 0 <= now - last < 86400)):
+                raise RouteError('线路已停用、正在检测或近期已检测', 409)
+        table[name] = {**row, '_pending': ticket, '_started': now}
+    return url, ticket
+
+
+@upstream_config_lock()
+def record_probe(name: str, result: dict, *, ticket: str | None = None,
+                 background: bool = False) -> dict:
+    """同一线路以最后发起的检测为准。删除重建、换址或较晚返回的旧请求均不可写回。"""
+    url = routes().get(name)
+    source = _probe_source(name, url) if url else ''
+    with _edit_health() as table:
+        row = table.pop(name, None)
+        stale = (not isinstance(row, dict) or row.get('_pending') != ticket
+                 or row.get('_source') != source)
+        if (not url or (ticket is not None and stale)
+                or (background and not config.proxy_route_enabled().get(name))):
+            raise RouteError('线路或检测结果已更新，请刷新列表', 409)
+        probe = _probe_result(result, url)
+        table[name] = {**probe, '_source': source}
+    return probe
+
+
+def health(current: dict[str, str] | None = None) -> dict[str, dict]:
+    """只展示与当前配置匹配的检测结果。旧记录无法确认来源，重新检测后恢复。"""
+    from .. import db
+    try:
+        table = db.get_setting('proxy_health', {})
+    except (OSError, sqlite3.Error):
         return {}
-    return table if isinstance(table, dict) else {}
+    if not isinstance(table, dict):
+        return {}
+    out = {}
+    for name, url in (routes() if current is None else current).items():
+        row = table.get(name)
+        if (isinstance(row, dict) and row.get('_source') == _probe_source(name, url)
+                and type(row.get('ok')) is bool and type(row.get('at')) is int):
+            out[name] = _probe_result(row, url, at=row['at'])
+    return out
+
+
+def _probe_target(target: str) -> tuple[str, list[str]]:
+    """供管理员查看目标地址。认证信息、查询串和片段不回显，也不得经地区字段反射。"""
+    from ..logsafe import has_credentials
+
+    parts = urlsplit(target)
+    if (parts.scheme not in ('http', 'https') or not parts.hostname or not target.isprintable()
+            or any(c in parts.hostname for c in ('%', '\\', ' '))):
+        raise ValueError('检测目标无效')
+    host = _host(parts.hostname)
+    if parts.port is not None:
+        host += f':{parts.port}'
+    private = [unquote(x) for x in (parts.username, parts.password) if x]
+    for field in (parts.query, parts.fragment):
+        for item in re.split(r'[&;]', field):
+            value = item.partition('=')[2] if '=' in item else item
+            if value:
+                private.extend((unquote(value), unquote_plus(value)))
+    path = parts.path
+    decoded = unquote(path)
+    if (not decoded.isprintable() or has_credentials(decoded)
+            or re.search(r'[@=?#;\\]|(?:^|/)(?:token|api[_-]?key|key|auth|secret)/|[\w.-]{24,}',
+                         decoded, re.IGNORECASE)):
+        private.extend(x for x in re.split(r'[/=?#;&]', decoded) if x)
+        path = ''
+    return urlunsplit((parts.scheme, host, path, '', '')), private
+
+
+def display_probe_url() -> str:
+    try:
+        return _probe_target(config.PROXY_PROBE_URL)[0]
+    except ValueError:
+        return ''
+
+
+def _probe_result(result: dict, proxy: str, *, at: int | None = None,
+                  target: str | None = None) -> dict:
+    """只保存出口字段和已分类错误。检测目标返回的任意 JSON 和代理异常都不可信。"""
+    from ..logsafe import has_credentials
+
+    try:
+        parts = urlsplit(proxy)
+        _, secrets = _probe_target(target or config.PROXY_PROBE_URL)
+    except ValueError:
+        return {'ok': False, 'ms': 0, 'at': int(time.time()) if at is None else at,
+                'error': '代理或检测目标地址格式不对'}
+    secrets.extend(unquote(x) for x in (parts.username, parts.password) if x)
+
+    def clean(value: object, limit: int = 120) -> str:
+        if not isinstance(value, str) or len(value) > limit or has_credentials(value):
+            return ''
+        text = value.strip()
+        if not text.isprintable() or '@' in text or '<' in text or '>' in text:
+            return ''
+        decoded = unquote(text)
+        if any(s == decoded or (len(s) >= 3 and s in decoded) for s in secrets):
+            return ''
+        return text
+
+    ms = result.get('ms')
+    probe = {'ok': result.get('ok') is True, 'ms': max(0, ms) if type(ms) is int else 0,
+             'at': int(time.time()) if at is None else at}
+    if not probe['ok']:
+        probe['error'] = clean(result.get('error'), 200) or '检测失败'
+        hint = clean(result.get('hint'), 320)
+        if hint:
+            probe['hint'] = hint
+        return probe
+    ip = clean(result.get('exit_ip'), 45)
+    try:
+        probe['exit_ip'] = str(ipaddress.ip_address(ip)) if '%' not in ip else ''
+    except ValueError:
+        probe['exit_ip'] = ''
+    # 自建检查服务可只返回地区。若明确给出了不合法的 IP，不能据此展示归属。
+    valid = bool(probe['exit_ip']) or result.get('exit_ip') in (None, '')
+    for key in ('country', 'city', 'org'):
+        probe[key] = clean(result.get(key)) if valid else ''
+    probe['exit_info'] = ' · '.join(probe[key] for key in ('country', 'city', 'org') if probe[key])
+    return probe
 
 
 def _proxy_error_hint(exc: Exception) -> str:
@@ -696,7 +899,7 @@ def _proxy_error_hint(exc: Exception) -> str:
 
     用户看到的原始错误是 `ProxyError: ... Malformed reply` / `SSL:
     WRONG_VERSION_NUMBER`，很难从中判断「是协议填错、端口填错，还是代理拒绝」。
-    这里只做**归类提示**，原始错误仍原样返回，排障时两者都要看。
+    使用原始错误归类，界面和数据库只保留错误类型和固定提示。
     """
     text = f'{type(exc).__name__}: {exc}'
     low = text.lower()
@@ -723,45 +926,66 @@ def _proxy_error_hint(exc: Exception) -> str:
 
 async def probe_url(proxy: str, *, timeout: float = 8.0,
                     check_url: str | None = None) -> dict:
-    """经这个代理地址发一次轻请求（默认查出口 IP 与归属地）。
-
-    探测失败原因**原样回给界面**：配住宅代理时最该确认的就是「出口到底落在哪」，
-    而失败原因（连不上 / 认证失败 / 超时）正是排查起点。
-    """
+    """只访问配置的检测目标。代理异常可能包含明文密码，只返回类型和固定提示。"""
     import httpx
 
     target = check_url or config.PROXY_PROBE_URL
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(proxy=proxy, timeout=timeout, trust_env=False) as client:
-            resp = await client.get(target)
-        elapsed = int((time.monotonic() - started) * 1000)
-        if resp.status_code != 200:
-            return {'ok': False, 'ms': elapsed, 'error': f'出口返回 HTTP {resp.status_code}'}
-        data = resp.json() if 'json' in resp.headers.get('content-type', '') else {}
-        return {
-            'ok': True,
-            'ms': elapsed,
-            'exit_ip': str(data.get('ip') or data.get('query') or ''),
-            'exit_info': ' · '.join(str(x) for x in (data.get('country'), data.get('city'),
-                                                     data.get('org')) if x),
-        }
-    except Exception as exc:  # noqa: BLE001 —— 探测失败原因原样回给界面
+        # 总时限覆盖慢速分块响应，避免后台任务因单条线路被长期阻塞。
+        async with asyncio.timeout(timeout), httpx.AsyncClient(
+                proxy=proxy, timeout=timeout, trust_env=False) as client:
+            async with client.stream('GET', target) as resp:
+                if resp.status_code != 200:
+                    return {'ok': False, 'ms': int((time.monotonic() - started) * 1000),
+                            'error': f'出口返回 HTTP {resp.status_code}'}
+                body = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if len(body) + len(chunk) > 65536:
+                        return {'ok': False, 'ms': int((time.monotonic() - started) * 1000),
+                                'error': '检测响应过大'}
+                    body.extend(chunk)
+        ms = int((time.monotonic() - started) * 1000)
+        content_type = resp.headers.get('content-type', '').lower()
+        is_json = 'json' in content_type
+        if is_json:
+            data = json.loads(body)
+            if not isinstance(data, dict):
+                return {'ok': False, 'ms': ms, 'error': '检测接口未返回有效对象'}
+            if data.get('success') is False or data.get('error') or data.get('status') in ('fail', 'error'):
+                return {'ok': False, 'ms': ms, 'error': '检测接口返回失败'}
+        else:
+            if 'html' in content_type or body.lstrip().startswith(b'<'):
+                return {'ok': False, 'ms': ms, 'error': '检测接口返回了网页，无法确认出口'}
+            data = {'ip': body.decode('ascii', errors='replace')}
+        probe = _probe_result({
+            'ok': True, 'ms': ms, 'exit_ip': data.get('ip') or data.get('query'),
+            'country': data.get('country') or data.get('countryCode'),
+            'city': data.get('city'), 'org': data.get('org'),
+        }, proxy, target=target)
+        # 默认服务必须提供有效 IP。自建服务可以只测连通性或只返回地区，
+        # 但显式提供的 IP 不合法时不能把错误结果存成一次成功检测。
+        if not probe.get('exit_ip') and (
+                urlsplit(target).hostname == 'ipinfo.io'
+                or (is_json and ('ip' in data or 'query' in data))):
+            return {'ok': False, 'ms': ms, 'error': '检测接口没有返回有效的出口 IP'}
+        return probe
+    except Exception as exc:
         result = {'ok': False, 'ms': int((time.monotonic() - started) * 1000),
-                  'error': f'{type(exc).__name__}: {exc}'}
+                  'error': type(exc).__name__}
         hint = _proxy_error_hint(exc)
         if hint:
             result['hint'] = hint
         return result
 
 
-async def probe_route(name: str, *, timeout: float = 8.0,
+async def probe_route(name: str, *, timeout: float = 8.0, background: bool = False,
                       check_url: str | None = None) -> dict:
-    """按线路名探测（界面列表里的「测试」按钮）。"""
-    url = routes().get(validate_name(name))
-    if not url:
-        raise RouteError(f'线路 {name!r} 不存在', 404)
+    """按线路名检测并保存，读写配置和数据库时不阻塞事件循环。"""
+    name = validate_name(name)
+    url, ticket = await asyncio.to_thread(_begin_probe, name, background)
     if config.SESSION_PLACEHOLDER in url:
-        # 旧版会话模板：拿字面量 `{account}` 去连必然认证失败，换个示例会话名探
+        # 旧版模板只能检测示例会话，实际账号的出口可能不同。
         url = config.render_route_url(url, 'wb-probe')
-    return await probe_url(url, timeout=timeout, check_url=check_url)
+    result = await probe_url(url, timeout=timeout, check_url=check_url)
+    return await asyncio.to_thread(record_probe, name, result, ticket=ticket, background=background)

@@ -359,7 +359,7 @@ export interface CheckinStatus {
 }
 
 export const accountApi = {
-  proxies: () => get<{routes: string[]; default: string}>('/api/proxies'),
+  proxies: () => get<{routes: string[]; default: string; regions?: Record<string, string>}>('/api/proxies?regions=true'),
   /** 上游「账号管理接口」（admin.enabled）开关状态；供解禁队列判断能否真的解封。
    *  非默认分组返回 null（面板读不到那套实例的 config.json）。 */
   adminApiStatus: (upstreamId?: number | null) =>
@@ -1135,7 +1135,8 @@ export const proxyApi = {
       `/api/proxy-routes/${encodeURIComponent(name)}${query ? `?${query}` : ''}`);
   },
   import: (text: string) =>
-    post<ProxyRouteReload & {imported: number; problems: string[]}>('/api/proxy-routes/import', {text}),
+    post<ProxyRouteReload & {imported: number; skipped?: number; problems: string[]}>('/api/proxy-routes/import', {text}),
+  saveProbeDaily: (enabled: boolean) => put<{enabled: boolean}>('/api/settings/proxy-probe', {enabled}),
   probe: (name: string) => post<ProxyProbe>('/api/proxy-routes/probe', {name}),
   /** 绑定管理：全部账号 + 各自绑定的线路（空 = 跟随池策略） */
   bindings: (upstreamId?: number | null) =>

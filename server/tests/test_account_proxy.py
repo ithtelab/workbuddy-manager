@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from server import config, security
@@ -61,6 +61,32 @@ class AccountProxyTest(unittest.TestCase):
     def test_route_list_requires_authentication(self):
         self.app.dependency_overrides.clear()
         self.assertEqual(self.client.get('/api/proxies').status_code, 401)
+
+    def test_proxy_regions_only_include_current_successful_country(self):
+        probes = {
+            'route-a': {'ok': True, 'country': 'JP', 'exit_ip': '192.0.2.1',
+                        'org': 'private', 'city': 'Tokyo', '_source': 'test'},
+            'route-b': {'ok': False, 'country': 'US', 'error': 'private'},
+            'removed': {'ok': True, 'country': 'FR'},
+        }
+        with mock.patch.object(accounts.proxyroutes, 'health', return_value=probes) as health:
+            data = self.client.get('/api/proxies?regions=true').json()
+        health.assert_called_once_with(config.proxy_routes())
+        self.assertEqual(data, {'routes': ['route-a', 'route-b'], 'default': '',
+                                'regions': {'route-a': 'JP'}})
+
+    def test_proxy_regions_omitted_for_api_token_viewer_or_legacy_request(self):
+        def by_token(request: Request):
+            request.state.token_id = 1
+            return {'username': 'token', 'role': 'admin'}
+
+        original = {'routes': ['route-a', 'route-b'], 'default': ''}
+        with mock.patch.object(accounts.proxyroutes, 'health') as health:
+            self.assertEqual(self.client.get('/api/proxies').json(), original)
+            for auth in (by_token, lambda: {'username': 'reader', 'role': 'viewer'}):
+                self.app.dependency_overrides[security.current_user] = auth
+                self.assertEqual(self.client.get('/api/proxies?regions=true').json(), original)
+        health.assert_not_called()
 
     def test_viewer_cannot_change_route(self):
         def viewer():

@@ -29,7 +29,7 @@ from .routers import (
 )
 from .services import (
     accountlog, accountrisk, autoupdate, cooling, creditqueue, dailyplan, dbmaintenance, gatewaycors,
-    globalinit, modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog, wecom,
+    globalinit, modelrecovery, pgsync, proxyrefresh, renew, speedhealth, tasklog, taskrun, watchdog, wecom,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -106,6 +106,7 @@ def _start_services() -> None:
     globalinit.start_scheduler()
     modelrecovery.start_scheduler()
     speedhealth.start_scheduler()
+    proxyrefresh.start_scheduler()
     # 每日任务计划（签到 / 领奖 / 做任务）：管理端自己的调度器，把「一键」动作
     # 做成每天到点自动跑。默认全部关闭，由用户在账号页显式开启（full 有风控风险）。
     dailyplan.start_scheduler()
@@ -136,6 +137,7 @@ async def _stop_services() -> None:
     globalinit.stop_scheduler()
     modelrecovery.stop_scheduler()
     speedhealth.stop_scheduler()
+    await proxyrefresh.stop_scheduler()
     dailyplan.stop_scheduler()
     await creditqueue.stop_scheduler()
     accountlog.stop_collector()
@@ -194,7 +196,7 @@ def _warn_if_exposed() -> None:
 
 app = FastAPI(
     title='WorkBuddy Manager',
-    version='2.18.0',
+    version='2.19.0',
     lifespan=lifespan,
     # 生产环境默认关闭交互式文档与 OpenAPI 描述：
     # 它们会把管理接口全貌（路径、参数、结构）暴露给任何未认证访问者，

@@ -23,7 +23,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from .. import config, db, security
 from ..iputil import client_ip
 from ..services import proxyroutes as routesvc
-from ..services import reload
+from ..services import proxyrefresh, reload
 from . import accounts as accounts_router
 
 router = APIRouter(prefix='/api', tags=['proxies'])
@@ -69,13 +69,11 @@ def list_proxy_routes(upstream_id: int | None = Query(None),
 
     仅会话管理员可读：地址虽然脱了敏，**用户名本身**往往是住宅代理的账号标识
     （例如 `api07…_c_CN_city_Shanghai_s_…`），只读令牌 / 只读账号不该看到它。
-    账号页选线路走的仍是老的 `/api/proxies`（只有名字），不受这里影响。
+    账号页通过 `/api/proxies` 读取名字，会话管理员也可以请求出口地区。
     """
     auth_dir = _auth_dir(upstream_id)
     routes = routesvc.list_routes(auth_dir)
-    healthy = routesvc.health()
     for item in routes:
-        item['probe'] = healthy.get(item['name'])
         # 一条线路上挂太多账号是风控特征（同一个出口 IP 上的号会被上游按 IP 聚类），
         # 界面据此给出提示，阈值 3。
         item['shared_warning'] = item['bound'] >= 3
@@ -85,6 +83,7 @@ def list_proxy_routes(upstream_id: int | None = Query(None),
         'schemes': list(routesvc.SCHEMES),
         'bound_total': sum(item['bound'] for item in routes),
         'pool': routesvc.pool_settings(),
+        'probe_daily': proxyrefresh.get_enabled(),
     }
 
 
@@ -138,13 +137,14 @@ async def delete_proxy_route(name: str, request: Request, force: bool = Query(Fa
 @router.post('/proxy-routes/import')
 async def import_proxy_routes(request: Request, body: dict = Body(...),
                               user: dict = Depends(security.require_session_admin)) -> dict:
-    """批量导入：每行 `名字=地址`；逐行报问题，能导的先导进去。"""
+    """批量导入，每行可写完整代理地址或「名字=地址」。重复裸地址跳过，逐行报错。"""
     text = str(body.get('text') or '')
     if not text.strip():
         raise HTTPException(status_code=400, detail='没有可导入的内容')
     result = await _write_route(routesvc.import_routes, text)
     await asyncio.to_thread(security.audit, user, 'import_proxy_routes', '',
-                            f'导入 {result["imported"]} 条，问题 {len(result["problems"])} 条；'
+                            f'导入 {result["imported"]} 条，跳过重复 {result.get("skipped", 0)} 条；'
+                            f'问题 {len(result["problems"])} 条；'
                             f'来源 {client_ip(request)}')
     return result
 
@@ -152,17 +152,11 @@ async def import_proxy_routes(request: Request, body: dict = Body(...),
 @router.post('/proxy-routes/probe')
 async def probe_proxy_route(body: dict = Body(...),
                             user: dict = Depends(security.require_session_admin)) -> dict:
-    """经某条线路发一次轻请求，回报耗时、出口 IP 与归属地。
-
-    探测是管理员主动发起的，所以失败原因原样返回（与上游探测同一口径）；
-    出口 IP 也会显示出来 —— 配住宅代理时最该确认的就是「出口到底落在哪」。
-    """
+    """管理员发起检测。只回传本次出口、耗时和脱敏的错误分类。"""
     try:
-        result = await routesvc.probe_route(str(body.get('name') or ''))
+        return await routesvc.probe_route(str(body.get('name') or ''))
     except routesvc.RouteError as exc:
         raise _wrap(exc) from exc
-    routesvc.record_probe(str(body.get('name') or ''), result)
-    return result
 
 
 @router.get('/proxy-routes/bindings')
@@ -228,6 +222,18 @@ def auto_assign_route_accounts(name: str, request: Request, body: dict = Body(..
     return result
 
 
+@router.put('/settings/proxy-probe')
+def save_proxy_probe(request: Request, body: dict = Body(...),
+                     user: dict = Depends(security.require_session_admin)) -> dict:
+    """只在会话管理员明确选择后定期检测出口，不调整线路或账号绑定。"""
+    if type(body.get('enabled')) is not bool:
+        raise HTTPException(status_code=400, detail='每日检测开关必须为布尔值')
+    enabled = proxyrefresh.set_enabled(body['enabled'])
+    security.audit(user, 'update_proxy_probe', '',
+                   f'enabled={enabled} 来源 {client_ip(request)}')
+    return {'enabled': enabled}
+
+
 @router.put('/settings/proxy-pool')
 def save_proxy_pool(request: Request, body: dict = Body(...),
                     user: dict = Depends(security.require_session_admin)) -> dict:
@@ -263,7 +269,7 @@ def get_proxy_settings(user: dict = Depends(security.require_session_admin)) -> 
         'env_update_proxy': _masked(str(os.environ.get('WB_UPDATE_PROXY') or '')),
         'effective': _masked(effective),
         'source': source,
-        'probe_url': config.PROXY_PROBE_URL,
+        'probe_url': routesvc.display_probe_url(),
     }
 
 
