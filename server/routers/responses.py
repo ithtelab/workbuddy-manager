@@ -67,6 +67,14 @@ class CustomToolArgumentsError(ValueError):
     """Custom/freeform tool output cannot be executed through a function wrapper."""
 
 
+class _InvalidOutput(ValueError):
+    """上游以成功状态返回了不可用的 Chat 消息。只保留固定摘要。"""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 class _InvalidToolChoice(ValueError):
     """A tool restriction could not be preserved on the Chat request."""
 
@@ -242,12 +250,8 @@ def _custom_tool_names(body: dict) -> set[str]:
     return _ToolBridge(body.get('tools')).custom_names
 
 
-def _custom_input(raw: object) -> str:
-    """Decode the temporary Chat wrapper used for a Responses custom tool.
-
-    The wrapper is deliberately strict: a malformed or ambiguous custom call
-    must fail instead of being emitted as an executable ordinary function call.
-    """
+def _parse_arguments(raw: str):
+    """所有工具统一拒绝重复键与非 JSON 数值，避免客户端执行歧义参数。"""
     def unique_object(pairs):
         result = {}
         for key, value in pairs:
@@ -256,9 +260,17 @@ def _custom_input(raw: object) -> str:
             result[key] = value
         return result
 
+    def reject_constant(value):
+        raise ValueError('invalid JSON constant')
+
+    return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
+def _custom_input(raw: object) -> str:
+    """严格解析自定义工具的临时 Chat 包装，禁止把异常包装当成普通函数执行。"""
     try:
-        value = json.loads(raw, object_pairs_hook=unique_object) if isinstance(raw, str) else raw
-    except (ValueError, TypeError):
+        value = _parse_arguments(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError, RecursionError):
         raise CustomToolArgumentsError(
             'Custom tool arguments must be a JSON object containing only string input.') from None
     if not isinstance(value, dict) or set(value) != {'input'} or not isinstance(value['input'], str):
@@ -1169,24 +1181,12 @@ def _loaded_tool_overview(tools: object, namespace: str = '') -> list[dict]:
 
 
 def _search_arguments(raw: object) -> dict:
-    def unique_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError('duplicate key')
-            result[key] = value
-        return result
-
-    def reject_constant(value):
-        raise ValueError(f'Invalid JSON constant: {value}')
-
     if isinstance(raw, str):
         if len(raw.encode()) > MAX_SEARCH_ARGUMENT_BYTES:
             raise ToolSearchArgumentsError('Tool search arguments exceed the supported limit.')
         try:
-            raw = json.loads(raw, object_pairs_hook=unique_object,
-                             parse_constant=reject_constant)
-        except (ValueError, TypeError) as exc:
+            raw = _parse_arguments(raw)
+        except (ValueError, TypeError, RecursionError) as exc:
             raise ToolSearchArgumentsError('Tool search arguments are not complete JSON.') from exc
     # Client search defines its own argument schema (e.g. query or goal).
     # Validate the transport shape without inventing required schema fields.
@@ -1201,6 +1201,32 @@ def _search_call_item(call_id: str, item_id: str, arguments: object) -> dict:
             'arguments': _search_arguments(arguments)}
 
 
+def _check_turn(finish: str | None, has_text: bool, calls: list[tuple],
+                custom_names: set[str], bridge: _ToolBridge) -> None:
+    """非流式消息与拼装完的流式消息共用终态检查。"""
+    if finish in ('length', 'content_filter'):
+        return  # 保持 incomplete，不执行工具。
+    if finish == 'refusal':
+        raise _InvalidOutput('upstream_refusal', '上游明确拒绝生成回复。')
+    if finish not in (None, 'stop', 'tool_calls'):
+        raise _InvalidOutput('upstream_truncated', '上游响应在完成前中断。')
+    if not calls and (not has_text or finish == 'tool_calls'):
+        raise _InvalidOutput('upstream_empty', '上游未返回可用的正文或工具调用。')
+    if len(calls) > MAX_OUTPUT_ITEMS:
+        raise _InvalidOutput('invalid_tool_arguments', '上游工具调用数量超限。')
+    for name, args in calls:
+        if isinstance(name, str) and name.strip():
+            if name in custom_names or name in bridge.search_names:
+                continue  # 由各自更严格的解析器进行校验和分类。
+            try:
+                parsed = _parse_arguments(args) if isinstance(args, str) else args
+                if isinstance(parsed, dict):
+                    continue
+            except (ValueError, RecursionError):
+                pass
+        raise _InvalidOutput('invalid_tool_arguments', '上游工具名称或参数不完整。')
+
+
 def to_responses_object(
     data: dict,
     model: str,
@@ -1213,9 +1239,14 @@ def to_responses_object(
     """Chat Completions 非流式响应 → Responses 响应体。"""
     custom_tool_names = custom_tool_names or set()
     bridge = bridge or _ToolBridge([])
-    choice = (data.get('choices') or [{}])[0] if isinstance(data.get('choices'), list) else {}
-    message = choice.get('message') or {}
+    choices = data.get('choices')
+    choice = choices[0] if isinstance(choices, list) and choices else {}
+    if not isinstance(choice, dict) or not isinstance(choice.get('message', {}), dict):
+        raise _InvalidOutput('upstream_invalid_body', '上游返回了无法解析的响应。')
+    message = choice.get('message', {})
     finish = str(choice.get('finish_reason') or 'stop')
+    if message.get('refusal') and finish != 'content_filter':
+        finish = 'refusal'
 
     output: list[dict] = []
     # 推理项放在最前（与流式的顺序一致：思考在正文之前）。它**必须带上凭据**
@@ -1224,8 +1255,16 @@ def to_responses_object(
     reasoning = message.get('reasoning_content')
     if isinstance(reasoning, str) and reasoning:
         output.append(_reasoning_item(reasoning, 'rs_' + uuid.uuid4().hex[:20]))
-    calls = [call for call in message.get('tool_calls') or [] if isinstance(call, dict)]
+    calls = message.get('tool_calls')
+    if calls is None:
+        calls = []
+    if not isinstance(calls, list) or not all(
+            isinstance(call, dict) and isinstance(call.get('function'), dict) for call in calls):
+        raise _InvalidOutput('invalid_tool_arguments', '上游工具调用格式不完整。')
     text = message.get('content')
+    _check_turn(finish, isinstance(text, str) and bool(text.strip()),
+                [(c['function'].get('name'), c['function'].get('arguments')) for c in calls],
+                custom_tool_names, bridge)
     if isinstance(text, str) and text:
         output.append(_message_item(text, 'msg_' + uuid.uuid4().hex[:20],
                                     _message_phase(finish, bool(calls))))
@@ -1237,14 +1276,14 @@ def to_responses_object(
     if custom_calls and finish not in ('stop', 'tool_calls', 'length'):
         raise CustomToolArgumentsError(
             'Custom tool response ended without a complete tool turn.')
-    # A length-truncated custom call must never be exposed as executable output.
+    # Truncated arguments must never be exposed as executable output.
     search_calls = [c for c in calls if isinstance(c.get('function'), dict) and c['function'].get('name') in bridge.search_names]
     if search_calls and finish not in ('stop', 'tool_calls', 'length'):
         raise ToolSearchArgumentsError('Tool search response ended without a complete tool turn.')
     for call in search_calls:
         if finish != 'length':
             _search_arguments(call['function'].get('arguments'))
-    suppress_tools = bool(custom_calls or search_calls) and finish == 'length'
+    suppress_tools = finish in ('length', 'content_filter')
     for call in custom_calls:
         _custom_input((call.get('function') or {}).get('arguments'))
     for call in ([] if suppress_tools else calls):
@@ -1341,8 +1380,10 @@ class _StreamTranslator:
         # 上游工具序号 → 输出项（上游可能并发给多个工具，各自编号）
         self.tools: dict[int, dict] = {}
         self.tool_order: list[int] = []
+        self.invalid_tool = False
 
         self.saw_content = False
+        self.saw_reasoning = False
         self.finish_reason: str | None = None
         self.defer_finish = defer_finish
         self.pending_finish: str | None = None
@@ -1351,7 +1392,9 @@ class _StreamTranslator:
         self.bridge = bridge or _ToolBridge([])
         self.failed = False
         self.failure: dict | None = None
-        self.buffer_tool_events = bool(self.custom_tool_names or self.bridge.search_names)
+        # HTTP 流还可能在最后一帧前被截断。普通函数和自定义工具一样，
+        # 要等收到完整的一轮，才能把这一批调用交给客户端。
+        self.buffer_tool_events = bool(defer_finish or self.custom_tool_names or self.bridge.search_names)
         self.tool_error: ToolSearchArgumentsError | None = None
 
     # ── 事件构造 ──
@@ -1478,7 +1521,6 @@ class _StreamTranslator:
 
     def _open_tool(self, seq: int, call_id: str, name: str) -> list[bytes]:
         index = self.next_index
-        self.next_index += 1
         state = {
             'index': index,
             'id': 'fc_' + uuid.uuid4().hex[:20],
@@ -1492,6 +1534,7 @@ class _StreamTranslator:
         # Buffer tool events until the final name/arguments can be validated.
         if self.buffer_tool_events:
             return []
+        self.next_index += 1
         return [_event('response.output_item.added', {
             'type': 'response.output_item.added',
             'output_index': index,
@@ -1505,6 +1548,15 @@ class _StreamTranslator:
                 'status': 'in_progress',
             },
         })]
+
+    def _after_tool(self, state: dict) -> list[bytes]:
+        """按原顺序交付工具之后的消息。未交付的工具不占 output_index。"""
+        out: list[bytes] = []
+        for reasoning, text in state.pop('following', []):
+            out += self._content_events(reasoning, text)
+        out += self._close_text()
+        out += self._close_reason()
+        return out
 
     def _close_tools(self) -> list[bytes]:
         out: list[bytes] = []
@@ -1523,6 +1575,9 @@ class _StreamTranslator:
             if not state or state.get('closed'):
                 continue
             state['closed'] = True
+            if self.buffer_tool_events:
+                state['index'] = self.next_index
+                self.next_index += 1
             # 「是不是 custom」与「取哪份入参」必须用**同一个判据**：若判据说
             # custom、而 `custom_inputs` 里没有这一项，下面取值就会 KeyError 并把
             # 整条流打断。`custom_inputs` 的键恰好就是 custom 的判据
@@ -1537,6 +1592,7 @@ class _StreamTranslator:
                     _event('response.output_item.done', {'type': 'response.output_item.done',
                         'output_index': state['index'], 'item': item}),
                 ])
+                out += self._after_tool(state)
                 continue
             custom = seq in custom_inputs
             value = custom_inputs[seq] if custom else state['args']
@@ -1574,36 +1630,12 @@ class _StreamTranslator:
                     'item': item,
                 }),
             ]
+            if self.buffer_tool_events:
+                out += self._after_tool(state)
         return out
 
-    # ── 主循环 ──
-    def feed(self, obj: dict) -> list[bytes]:
-        """喂一个上游 SSE 的 data 对象，返回要下发的事件。"""
+    def _content_events(self, reasoning: object, text: object) -> list[bytes]:
         out: list[bytes] = []
-        # 收尾后不再吐事件：上游若在 finish_reason 之后继续发内容帧（它自己有
-        # bug，或被打穿），客户端会收到终止事件之后的事件，协议被污染。
-        if self.finished:
-            return out
-        if not self.started:
-            out += self._created()
-
-        usage = obj.get('usage')
-        if isinstance(usage, dict):
-            self.usage.update(usage)
-        if self.pending_finish is not None:
-            # Chat stream_options.include_usage sends a separate final usage
-            # chunk after finish_reason. Keep it, but ignore any later content.
-            return out
-
-        choices = obj.get('choices')
-        if not isinstance(choices, list) or not choices:
-            return out
-        choice = choices[0] if isinstance(choices[0], dict) else {}
-        delta = choice.get('delta') or choice.get('message') or {}
-        if not isinstance(delta, dict):
-            delta = {}
-
-        reasoning = delta.get('reasoning_content')
         if isinstance(reasoning, str) and reasoning:
             if self.reason_index is None:
                 out += self._close_text()
@@ -1620,9 +1652,7 @@ class _StreamTranslator:
                 'delta': reasoning,
             }))
 
-        text = delta.get('content')
         if isinstance(text, str) and text:
-            self.saw_content = True
             if self.reason_index is not None:
                 out += self._close_reason()
             if self.text_index is None:
@@ -1635,17 +1665,84 @@ class _StreamTranslator:
                 'item_id': self.text_id,
                 'delta': text,
             }))
+        return out
 
-        for call in delta.get('tool_calls') or []:
-            if not isinstance(call, dict):
+    # ── 主循环 ──
+    def feed(self, obj: dict) -> list[bytes]:
+        """喂一个上游 SSE 的 data 对象，返回要下发的事件。"""
+        out: list[bytes] = []
+        # 收尾后不再吐事件：上游若在 finish_reason 之后继续发内容帧（它自己有
+        # bug，或被打穿），客户端会收到终止事件之后的事件，协议被污染。
+        if self.finished:
+            return out
+        if not self.started:
+            out += self._created()
+
+        usage = obj.get('usage')
+        if isinstance(usage, dict):
+            self.usage.update(usage)
+        choices = obj.get('choices')
+        if not isinstance(choices, list) or not choices:
+            return out
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        delta = choice.get('delta') if isinstance(choice.get('delta'), dict) else {}
+        # 有些兼容上游在增量后再发送整个 message。按字段补齐缺失的
+        # 内容，避免重放正文或调用，同时保留只在最终快照中的工具。
+        snapshot = choice.get('message') if isinstance(choice.get('message'), dict) else {}
+        finish = choice.get('finish_reason')
+        if delta.get('refusal') or snapshot.get('refusal'):
+            if finish != 'content_filter':
+                finish = 'refusal'
+            delta = snapshot = {}
+        if self.pending_finish is not None:
+            # 只接受尾部用量和更严格的终态，后续正常结束帧不得抹去失败。
+            if finish and finish not in ('stop', 'tool_calls') and self.pending_finish in (
+                    'stop', 'tool_calls', 'length'):
+                self.pending_finish = str(finish)
+            return out
+        reasoning = delta.get('reasoning_content')
+        if not reasoning and not self.saw_reasoning:
+            reasoning = snapshot.get('reasoning_content')
+        text = delta.get('content')
+        if not self.saw_content and (not isinstance(text, str) or not text.strip()):
+            text = snapshot.get('content') or text
+        reasoning = reasoning if isinstance(reasoning, str) else ''
+        text = text if isinstance(text, str) else ''
+        self.saw_content = self.saw_content or bool(text.strip())
+        self.saw_reasoning = self.saw_reasoning or bool(reasoning)
+        if self.buffer_tool_events and self.tools:
+            if reasoning or text:
+                self.tools[self.tool_order[-1]].setdefault('following', []).append((reasoning, text))
+        else:
+            out += self._content_events(reasoning, text)
+
+        calls = delta.get('tool_calls')
+        if not self.tools and (calls is None or calls == []):
+            calls = snapshot.get('tool_calls')
+        if calls is None:
+            calls = []
+        if not isinstance(calls, list):
+            self.invalid_tool = True
+            calls = []
+        for pos, call in enumerate(calls):
+            if not isinstance(call, dict) or not isinstance(call.get('function', {}), dict):
+                self.invalid_tool = True
                 continue
-            seq = _as_int(call.get('index'))
+            # 完整 Chat message 的 tool_calls 通常没有分片用的 index。
+            seq = call.get('index', pos)
+            if type(seq) is not int or seq < 0:
+                self.invalid_tool = True
+                continue
             fn = call.get('function') or {}
             name = fn.get('name')
+            if (name is not None and not isinstance(name, str)
+                    or fn.get('arguments') is not None and not isinstance(fn['arguments'], str)):
+                self.invalid_tool = True
+                continue
             if seq not in self.tools:
                 if len(self.tools) >= MAX_OUTPUT_ITEMS:
-                    logger.warning('工具调用数量超过 %d，忽略后续项', MAX_OUTPUT_ITEMS)
-                    continue
+                    self.invalid_tool = True
+                    break
                 if self.text_index is not None:
                     out += self._close_text()
                 if self.reason_index is not None:
@@ -1682,13 +1779,27 @@ class _StreamTranslator:
                         'delta': args,
                     }))
 
-        finish = choice.get('finish_reason')
         if finish:
             if self.defer_finish:
                 self.pending_finish = str(finish)
             else:
                 out += self.finish(str(finish))
         return out
+
+    def stream_error(self, *, done: bool, read_failed: bool) -> dict | None:
+        """只在上游字节流结束后检查。工具参数恰好拼完不代表整轮回复已经结束。"""
+        finish = self.pending_finish
+        if read_failed or (not done and not finish):
+            return _truncated_error()
+        if self.invalid_tool and finish not in ('length', 'content_filter'):
+            return {'code': 'invalid_tool_arguments', 'message': '上游工具调用格式不完整。'}
+        try:
+            _check_turn(finish, self.saw_content,
+                        [(s['name'], s['args']) for s in self.tools.values()],
+                        self.custom_tool_names, self.bridge)
+        except _InvalidOutput as exc:
+            return {'code': exc.code, 'message': str(exc)}
+        return None
 
     def finish(self, finish_reason: str | None = None, *, force: bool = False) -> list[bytes]:
         """收尾：关掉打开的输出项并下发终止事件（幂等）。"""
@@ -1734,8 +1845,11 @@ class _StreamTranslator:
                 for state in self.tools.values():
                     if state['name'] in self.custom_tool_names:
                         _custom_input(state['args'])
-            else:
+            elif finish_reason not in ('length', 'content_filter'):
                 out += self._close_tools()
+            if self.buffer_tool_events and finish_reason in ('length', 'content_filter'):
+                for state in self.tools.values():
+                    out += self._after_tool(state)
         except (CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
             self.failed = True
             self.failure = {
@@ -1791,6 +1905,10 @@ class _StreamTranslator:
 # SSE 解析缓冲上限（与 Anthropic 层同口径）：上游若持续吐不含换行的数据，
 # 缓冲会一直长下去直至吃光内存。
 MAX_SSE_BUFFER = 1 << 20
+
+
+def _truncated_error() -> dict:
+    return {'code': 'upstream_truncated', 'message': '上游响应在完成前中断。'}
 
 
 async def _handle(request: Request) -> JSONResponse | StreamingResponse:
@@ -1879,7 +1997,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             usage: dict = {}
             try:
                 data = resp.json()
-                usage = data.get('usage') or {}
+                if isinstance(data, dict) and isinstance(data.get('usage'), dict):
+                    usage = data['usage']
             except Exception:  # noqa: BLE001
                 data = None
             failure = gateway._http_failure(resp, data)
@@ -1887,6 +2006,28 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
             error = failure.text[:500] if failure else None
+            # 在落日志之前只翻译一次。否则上游的 HTTP 200 会掩盖翻译失败，
+            # 还可能因再次翻译抛错为同一请求写入两条日志。
+            client_doc = None
+            if failure:
+                result = _http_error_response(failure)
+            else:
+                try:
+                    if not isinstance(data, dict):
+                        raise _InvalidOutput('upstream_invalid_body', '上游返回了无法解析的响应。')
+                    client_doc = to_responses_object(data, model, resp_id, custom_tool_names, bridge,
+                                                     body.get('parallel_tool_calls'), request=body)
+                    result = JSONResponse(client_doc)
+                except (_InvalidOutput, CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
+                    if isinstance(exc, _InvalidOutput):
+                        code = exc.code
+                    elif isinstance(exc, ToolSearchArgumentsError):
+                        code = 'invalid_tool_search_arguments'
+                    else:
+                        code = 'invalid_custom_tool_arguments'
+                    status_code = 502
+                    result = _failed(str(exc), status_code, 'api_error', code)
+                    error = result.body.decode()
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
             gateway._record(
@@ -1896,15 +2037,6 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 usage=usage, effort=effort, protocol='responses',
                 **gateway._account_fields(resp, failure, backfill=backfill),
             )
-            # 客户端视角：Responses 客户端实际收到的报文（翻译后的形态）。
-            client_doc = None
-            if status_code < 400 and isinstance(data, dict):
-                try:
-                    client_doc = to_responses_object(
-                        data, model, resp_id, custom_tool_names, bridge,
-                        body.get('parallel_tool_calls'), request=body)
-                except Exception:  # noqa: BLE001 - 翻译失败不该影响抓包
-                    client_doc = None
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/responses', protocol='responses',
@@ -1914,32 +2046,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 upstream_body=payload, upstream_headers=up_headers,
                 trace_id=trace_id, client_response=client_doc,
             )
-            if failure:
-                return _http_error_response(failure)
-            if not isinstance(data, dict):
-                # 200 但响应体不是 JSON：不能当作「成功但空回答」返回——那正是
-                # 最难排查的一种表现（客户端不重试、不报错）。原样把上游的响应
-                # 内容作为错误暴露出来，让问题可见。
-                return _failed('上游返回了无法解析的响应：' + resp.text[:300],
-                               502, 'api_error', 'upstream_invalid_body')
-            # bridge 必须一起传：它负责把展开后的 Chat 名还原成客户端原名
-            # （命名空间子工具 / 重名改名）。漏传时非流式路径会把 `read_file_2`
-            # 这类内部名原样发给客户端，而**同一个请求只要带上 stream 就会还原**
-            # ——同一个请求换个标志就得到两套工具名，客户端按名字回传下一轮时
-            # 会匹配不上。
-            #
-            # 复用上面为抓包算好的那份：翻译一次就够（同一份数据翻译两次，除了
-            # 多花时间，还可能因两次取值不同而让界面与实际响应对不上）。
-            return JSONResponse(
-                client_doc if client_doc is not None else
-                to_responses_object(data, model, resp_id, custom_tool_names, bridge,
-                                    body.get('parallel_tool_calls'), request=body)
-            )
-        except (CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
-            return _failed(
-                str(exc), 502, 'api_error',
-                'invalid_tool_search_arguments' if isinstance(exc, ToolSearchArgumentsError)
-                else 'invalid_custom_tool_arguments')
+            return result
         except Exception as exc:  # noqa: BLE001
             diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
@@ -2006,12 +2113,52 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         # 断开时走下面既有的 response.failed 收尾。
         idle_limit = config.STREAM_IDLE_TIMEOUT
         last_activity_at = time.monotonic()
+        read_failed = False
+        single_message = False
+
+        async def read_body():
+            """保留真实 SSE。兼容请求流式但返回一次性 Chat JSON 的上游。"""
+            nonlocal read_failed, single_message
+            headers = getattr(resp, 'headers', {}) or {}
+            mime = str(headers.get('content-type', '')).partition(';')[0].strip().lower()
+            check_json = mime == 'application/json' or mime.endswith('+json')
+            raw = bytearray()
+            try:
+                async for part in chunks:
+                    if check_json and not raw:
+                        head = part.lstrip()
+                        if not head:
+                            continue
+                        check_json = head.startswith(b'{')
+                    if not check_json:
+                        yield part
+                    elif len(raw) + len(part) <= MAX_SSE_BUFFER:
+                        raw.extend(part)
+                    else:
+                        read_failed = True
+                        return
+            except (httpx.HTTPError, OSError):
+                # 保留流中已经收到的错误帧。取消任务和客户端断开仍由外层处理。
+                read_failed = True
+                return
+            if raw:
+                try:
+                    doc = json.loads(raw)
+                    frame = json.dumps(doc, ensure_ascii=False, separators=(',', ':')).encode()
+                except (ValueError, RecursionError):
+                    read_failed = True
+                    return
+                choices = doc.get('choices')
+                single_message = (isinstance(choices, list) and bool(choices)
+                                  and isinstance(choices[0], dict)
+                                  and isinstance(choices[0].get('message'), dict))
+                yield b'data: ' + frame + b'\n\n'
 
         try:
-            async for piece in streamdecode.translated_chunks(chunks):
+            async for piece in streamdecode.translated_chunks(read_body()):
                 if await request.is_disconnected():
                     error_text = gateway.CLIENT_DISCONNECTED
-                    break
+                    return
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 不存在互相覆盖（一个记首次到达，一个记最近活跃）。
@@ -2036,17 +2183,35 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
 
                 while '\n' in pending:
                     line, pending = pending.split('\n', 1)
+                    if line.strip().startswith('event:') and line.partition(':')[2].strip() == 'error':
+                        # 即使后续 data 只带有非结构化文本，也不能以成功收尾。
+                        # 若能解析出具体错误，优先采用下方的脱敏分类。
+                        read_failed = True
+                    partial = bool(events.parts)
                     parsed = events.line(line)
                     if events.overflow:
                         error_text = '上游响应异常：数据流事件超限'
                         break
                     if not parsed:
+                        # 半条 JSON 可能是 finish_reason 后的失败帧。保留这个事实，
+                        # 但仍优先处理后面能明确分类的错误。合法的多行事件继续等。
+                        if not events.parts and (partial or line.strip().startswith('data:')
+                                                 and line.partition(':')[2].lstrip().startswith('{')):
+                            read_failed = True
+                        if events.done:
+                            break
                         continue
                     obj, _ = parsed
 
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
                     err_obj = gateway._stream_event_error(obj, getattr(resp, 'headers', None))
+                    if not err_obj and obj.get('type') == 'error':
+                        err_obj = {'code': 'upstream_error', 'message': '上游流式请求失败。'}
                     if err_obj:
+                        err = obj.get('error')
+                        if (err_obj['code'] == 'upstream_error' and isinstance(err, dict)
+                                and err.get('code') == 'upstream_truncated'):
+                            err_obj = _truncated_error()
                         stream_error = err_obj
                         msg = err_obj.get('message')
                         error_text = str(msg if msg else err_obj)[:500]
@@ -2068,9 +2233,18 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 if error_text or events.done:
                     break
 
+            if not error_text:
+                stream_error = translator.stream_error(
+                    done=events.done or single_message, read_failed=read_failed or bool(events.parts))
+                if stream_error:
+                    error_text = stream_error['message']
             if error_text:
                 # 收尾事件已发出就不能再报错了（客户端已按成功处理），所以
                 # 先发终止事件之外的失败事件、**不**走 finish()
+                if not translator.started:
+                    for event in translator._created():
+                        client_stream.feed(event.decode('utf-8', 'ignore'))
+                        yield event
                 failed_event = _event('response.failed', {
                     'type': 'response.failed',
                     'response': {
@@ -2104,7 +2278,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 await resp.aclose()
                 await client.aclose()
                 latency = int((time.time() - started) * 1000)
-                if error_text == gateway.CLIENT_DISCONNECTED:
+                if error_text == gateway.CLIENT_DISCONNECTED and stream_error is None:
                     logger.warning(
                         '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
                         model, latency)

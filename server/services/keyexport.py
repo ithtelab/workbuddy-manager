@@ -216,6 +216,9 @@ def to_ccswitch(*, token: str, base_url: str, app: str, name: str,
         # 上游是 OpenAI 兼容的 Responses 形态（config.api.type 一致）
         'wire_api = "responses"',
         'requires_openai_auth = true',
+        # Codex 默认会重连已开流的失败请求（包括服务端明确拒绝的请求）。
+        # 仅关闭流式重放，保留开流前的 HTTP 重试策略。
+        'stream_max_retries = 0',
         f'base_url = {_q(base_url)}',
         '',
     ]

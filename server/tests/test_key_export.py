@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -129,6 +130,20 @@ class CCSwitchTests(unittest.TestCase):
         self.assertIn('wire_api = "responses"', toml)
         # 上游是 OpenAI 兼容形态，需要 OpenAI 风格鉴权
         self.assertIn('requires_openai_auth = true', toml)
+
+    def test_codex_does_not_replay_rejected_streams(self):
+        for realm in ('cn', 'global'):
+            with self.subTest(realm=realm):
+                settings = keyexport.to_ccswitch(
+                    token=TOKEN, base_url='https://example.com/wb/v1', app='codex',
+                    name='WB', models=['deepseek-v4.1-flash'], realm=realm)
+                config = tomllib.loads(settings['config'])
+                provider = config['model_providers'][config['model_provider']]
+                self.assertEqual(provider['base_url'], 'https://example.com/wb/v1')
+                self.assertEqual(provider['wire_api'], 'responses')
+                self.assertEqual(provider['stream_max_retries'], 0)
+                self.assertNotIn('request_max_retries', provider)
+                self.assertNotIn(TOKEN, settings['config'])
 
     def test_toml_quotes_are_escaped(self):
         """模型名里出现引号时不能破坏 TOML（否则 cc-switch 整段配置解析失败）。"""

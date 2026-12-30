@@ -216,6 +216,13 @@ for event in resp:
 工具调用同样支持：客户端发扁平形状的 `tools`（`{type:"function", name, parameters}`），
 返回的是 `function_call` 输出项与 `response.function_call_arguments.delta` 事件。
 
+**Codex 接入与排查**
+
+- 在面板的密钥页导出 cc-switch 的 Codex 配置。供应商地址应指向面板的 `/v1`，有路径前缀时也要保留。客户端会在其后追加 `/responses`。单独运行的网关端口只提供 Chat 等接口。
+- 新导出的配置在 `[model_providers.workbuddy]` 下设置 `stream_max_retries = 0`，防止 Codex 重新发送已经开流的失败请求。旧配置需要重新导入，或在对应供应商段中更新这一项。断网也会结束该轮，需要手动决定是否重新发送。普通 HTTP 重试设置保持不变。
+- 切换供应商后用新对话确认能收到完整正文。在面板请求日志中核对协议、模型、终态和时间。仅看到 HTTP 200 或模型清单无法确认本轮成功。出现 `upstream_truncated` 时，检查网关和反代是否在流结束前断开连接。
+- `channel_check_rejected` 表示服务端拒绝当前调用渠道。请确认服务方是否支持该客户端与账号权益。不要将 WorkBuddy 登录凭据填入其他产品的 API 密钥栏。
+
 > 只发 `openai-responses` 协议的客户端（如 DeepSeek Harness 的自定义提供方）
 > 把「API 协议」选成 `openai-responses` 即可；它谈的协议与
 > `openai-completions` 不是同一个，需要单独建一个提供方。
