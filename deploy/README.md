@@ -1,7 +1,7 @@
 # 部署指南
 
 本项目管理端**依赖上游 workbuddy2api**（提供账号池调度与 OpenAI 兼容接口）。
-单独 clone 本仓库是跑不起来的 —— 为此我们提供了一键脚本，会在干净机器上安装好两者。
+首次部署请使用[正式发布包和包内安装脚本](#一最简单的方式release-包--一键脚本)，同时安装面板和配套上游。
 
 > **重要**：请勿把本项目管理端的数据目录与上游账号目录提交或公开分享，
 > 其中含账号授权凭据。
@@ -22,21 +22,15 @@
 
 ### 包内自带，开箱即用
 
-最新版本的 Release 包内含 `upstream/`（上游源码），装的时候直接用，
-**不需要联网取任何外部源码**：
-
-```bash
-wget https://github.com/ithtelab/workbuddy-manager/releases/latest/download/workbuddy-manager-<版本>.tar.gz
-tar xzf workbuddy-manager-*.tar.gz && cd workbuddy-manager-*
-sudo bash deploy/install.sh          # 自动使用包内的 upstream/
-```
+若看到“发布包里没有 upstream/”，请按[下方安装步骤](#一最简单的方式release-包--一键脚本)重新下载通用包。
+GitHub 自动生成的 `Source code` 压缩包和单独的安装脚本都不含配套上游。
 
 要改用你自己那份源码（或机器上已有的 `/opt/workbuddy2api`），按下面的优先级覆盖：
 
 ```bash
 # 1) 显式指定本地源码（目录 / .tar.gz / .zip 都行）
 sudo UPSTREAM_SRC=/opt/workbuddy2api bash deploy/install.sh
-sudo UPSTREAM_SRC=/path/to/workbuddy2api-<版本>.tar.gz bash deploy/install.sh
+sudo UPSTREAM_SRC=/path/to/workbuddy2api-src.tar.gz bash deploy/install.sh
 
 # 2) 上游已手工装好，只想装面板
 sudo bash deploy/install.sh --skip-upstream
@@ -227,20 +221,53 @@ WB_DESKTOP_AUTH_HOST=/Users/you/Library/Application Support/CodeBuddyExtension/D
 
 ## 一、最简单的方式：Release 包 + 一键脚本
 
-```bash
-# 1) 下载 Release 包（内含已构建的前端，无需 Node.js）
-wget https://github.com/ithtelab/workbuddy-manager/releases/latest/download/workbuddy-manager-<版本>.tar.gz
-tar xzf workbuddy-manager-*.tar.gz
-cd workbuddy-manager-*
+新装需要 systemd、Bash、Python 3.11+（含 venv 和 pip）、Docker（含 Compose v2）、curl、tar 和 sha256sum。
+请在服务器的 Bash 中整段运行。命令会下载[最新正式版](https://github.com/ithtelab/workbuddy-manager/releases/latest)的通用包，
+核对 GitHub 提供的 SHA-256，再解压并执行包内脚本。单独下载 `install.sh` 会缺少 `upstream/` 和前端文件。
 
-# 2) 一键部署（自动检测上游；上游源码用 UPSTREAM_SRC 指定，见上一节）
-sudo bash deploy/install.sh
+```bash
+(
+  set -euo pipefail
+  docker compose version
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  cd "$tmp"
+  repo=ithtelab/workbuddy-manager
+  curl -qfsSL --proto '=https' "https://api.github.com/repos/$repo/releases/latest" -o release.json
+  IFS=$' \r' read -r tag sha < <(python3 -I -c '
+import json, re, sys
+with open("release.json", encoding="utf-8") as f:
+    release = json.load(f)
+tag = release["tag_name"]
+if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+    sys.exit("Invalid release tag")
+assets = [a for a in release["assets"] if a["name"] == f"workbuddy-manager-{tag}.tar.gz"]
+if len(assets) != 1:
+    sys.exit("Expected one release archive")
+digest = assets[0].get("digest") or ""
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    sys.exit("Missing or invalid SHA-256")
+print(tag, digest[7:])
+')
+  name="workbuddy-manager-$tag"
+  curl -qfsSL --proto '=https' "https://github.com/$repo/releases/download/$tag/$name.tar.gz" -o package.tar.gz
+  printf '%s  package.tar.gz\n' "$sha" | sha256sum -c -
+  tar -xzf package.tar.gz
+  cd "$name"
+  if [[ ! -f upstream/docker-compose.yml || ! -f web/out/index.html || ! -f deploy/install.sh ]]; then
+    echo "Incomplete release" >&2
+    exit 1
+  fi
+  if (( EUID == 0 )); then bash deploy/install.sh; else sudo bash deploy/install.sh; fi
+)
 ```
+
+如果 GitHub API 暂时不可用，可在[发布页](https://github.com/ithtelab/workbuddy-manager/releases/latest)手动下载同版本的 `workbuddy-manager-vX.Y.Z.tar.gz`，用 `sha256sum` 核对该附件的 SHA-256。确认一致后解压，进入解压目录执行 `sudo bash deploy/install.sh`。
 
 脚本会自动完成：
 
-1. 环境预检（Python ≥3.9、Docker、端口占用检查）
-2. **安装上游 workbuddy2api** —— 取源码（本地目录或 git 地址）、生成随机 `api_key`、
+1. 环境预检（Python、Docker 和端口占用情况）。旧脚本最低只检查 Python 3.9，当前项目依赖请使用 3.11 或更高版本。
+2. **安装上游 workbuddy2api** —— 使用包内或本地指定的源码、生成随机 `api_key`、
    设置目录属主、构建并启动容器、等待就绪
 3. 安装管理端 —— 部署代码、装依赖、注册 systemd 服务
 4. 验证两条链路并打印访问地址与初始密码
@@ -251,6 +278,8 @@ sudo bash deploy/install.sh
 
 ## 二、通过 git clone 部署
 
+仓库不含配套上游。首次安装请先从对应版本的通用包解压 `upstream/`，并将下方路径换成它的绝对路径。已有上游的用户见第三节。
+
 ```bash
 git clone https://github.com/ithtelab/workbuddy-manager.git
 cd workbuddy-manager
@@ -258,7 +287,7 @@ cd workbuddy-manager
 # 需先在 web/ 构建前端（git 仓库不含构建产物）
 cd web && npm ci && npm run build:export && cd ..
 
-sudo bash deploy/install.sh
+sudo UPSTREAM_SRC=/path/to/upstream bash deploy/install.sh
 ```
 
 > 源码构建建议使用 Node.js 22.x 最新补丁版或 24.x。没有 Node.js 时可直接使用 Release 包。

@@ -179,17 +179,55 @@ You need a server that can run Docker (1 vCPU / 1 GB is enough to run; **source-
 **① Docker (run the container yourself)**
 
 ```bash
-docker run -d --name workbuddy-manager -p 7864:7864 -v /opt/workbuddy-manager/data:/app/data ghcr.io/ithtelab/workbuddy-manager:latest
+docker run -d --name workbuddy-manager -p 127.0.0.1:7864:7864 -v /opt/workbuddy-manager/data:/app/data ghcr.io/ithtelab/workbuddy-manager:latest
 ```
 
-**② One-shot installer (dependencies, package, systemd)**
+**② Linux server (systemd + Docker Compose)**
+
+Install Bash, Python 3.11+ with venv and pip, Docker with Compose v2, curl, tar and sha256sum on a systemd host.
+Run the entire block in Bash. It downloads the [latest stable release](https://github.com/ithtelab/workbuddy-manager/releases/latest),
+checks its SHA-256 against GitHub’s asset digest, then extracts the package and runs its installer.
+Downloading `install.sh` alone leaves out `upstream/` and the prebuilt web UI.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/main/deploy/install.sh)
+(
+  set -euo pipefail
+  docker compose version
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  cd "$tmp"
+  repo=ithtelab/workbuddy-manager
+  curl -qfsSL --proto '=https' "https://api.github.com/repos/$repo/releases/latest" -o release.json
+  IFS=$' \r' read -r tag sha < <(python3 -I -c '
+import json, re, sys
+with open("release.json", encoding="utf-8") as f:
+    release = json.load(f)
+tag = release["tag_name"]
+if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+    sys.exit("Invalid release tag")
+assets = [a for a in release["assets"] if a["name"] == f"workbuddy-manager-{tag}.tar.gz"]
+if len(assets) != 1:
+    sys.exit("Expected one release archive")
+digest = assets[0].get("digest") or ""
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    sys.exit("Missing or invalid SHA-256")
+print(tag, digest[7:])
+')
+  name="workbuddy-manager-$tag"
+  curl -qfsSL --proto '=https' "https://github.com/$repo/releases/download/$tag/$name.tar.gz" -o package.tar.gz
+  printf '%s  package.tar.gz\n' "$sha" | sha256sum -c -
+  tar -xzf package.tar.gz
+  cd "$name"
+  if [[ ! -f upstream/docker-compose.yml || ! -f web/out/index.html || ! -f deploy/install.sh ]]; then
+    echo "Incomplete release" >&2
+    exit 1
+  fi
+  if (( EUID == 0 )); then bash deploy/install.sh; else sudo bash deploy/install.sh; fi
+)
 ```
 
-Then open `http://<your-server>:7864`; the initial admin password is printed in the first
-startup log.
+The panel listens on `http://127.0.0.1:7864` on the server by default. Use an SSH tunnel or
+an HTTPS reverse proxy for remote access. The installer displays the initial admin password.
 
 **Desktop account switching is off by default.** The Accounts page hides the controls
 and warnings until you opt in. Existing desktop paths and container mounts still work.
