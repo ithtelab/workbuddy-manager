@@ -50,29 +50,41 @@ class ScheduledAccountSpacingTest(unittest.IsolatedAsyncioTestCase):
         self.events.append(('wait', delay))
 
     async def test_daily_scheduler_spaces_real_checkin_path_across_groups(self):
-        self.patch(dailyplan, '_task_groups', return_value=[{'id': 1, 'name': 'one'}, {'id': 2, 'name': 'two'}])
-        def listing(path):
-            names = ['one', 'done', 'unsupported'] if path.name == '1' else ['two', 'three']
-            return [self.fixture(n) for n in names]
-        self.patch(accounts.wb2api, 'list_auth_accounts', side_effect=listing)
+        groups = {}
+        for gid, names in [(1, ('one', 'done', 'unsupported')), (2, ('two', 'three'))]:
+            path = self.root / str(gid)
+            path.mkdir()
+            groups[gid] = {'id': gid, 'name': str(gid), 'auth_dir': str(path), 'enabled': True}
+            for index, name in enumerate(names):
+                raw = self.raw(name)
+                if name == 'unsupported':
+                    raw['account']['enterpriseId'] = 'example'
+                (path / f'workbuddy-{index}.json').write_text(json.dumps(raw))
+        self.patch(dailyplan, '_task_groups', return_value=list(groups.values()))
+        self.patch(dailyplan.upstreamsvc, 'get_upstream', side_effect=groups.get)
+        self.patch(accounts.wb2api, 'read_account_file', new=self.read_account_file)
+        self.patch(accounts, '_merge_checkin_status', new=mock.AsyncMock())
         async def checkin(payload, realm):
             self.events.append(('request', payload['uid']))
             return 0, 'ok'
         self.patch(accounts, '_checkin_with_retry', side_effect=checkin)
-        self.patch(dailyplan, 'get_plan', return_value={'checkin': {'hour': 9, 'enabled': True}})
-        self.patch(dailyplan.upstreamsvc, 'get_upstream', return_value={'enabled': True})
-        self.patch(dailyplan, 'is_due', side_effect=lambda task, plan: task == 'checkin')
-        mark = self.patch(dailyplan, 'mark_ran')
+        start = time.mktime((2026, 11, 1, 9, 0, 0, 6, 305, -1))
+        clock = self.patch(dailyplan, 'time', new=mock.Mock(wraps=time))
+        clock.time.return_value = start
+        settings = {dailyplan._KEY: {'checkin': {'hour': 9, 'enabled': True}}}
+        self.patch(db, 'get_setting', side_effect=settings.get)
+        self.patch(db, 'set_setting', side_effect=settings.__setitem__)
         async def sleep(delay):
             if delay == 20: return
-            if delay == dailyplan._TICK_SECONDS: raise asyncio.CancelledError
+            if clock.time.return_value >= start + 120: raise asyncio.CancelledError
+            clock.time.return_value += delay
             await self.sleep(delay)
         self.patch(taskpacing.asyncio, 'sleep', side_effect=sleep)
         self.patch(taskpacing.random, 'randint', side_effect=[31, 89])
         with self.assertRaises(asyncio.CancelledError): await dailyplan._loop()
         self.assertEqual(self.events, [('request', 'one'), ('wait', 31),
-                                      ('request', 'two'), ('wait', 89), ('request', 'three')])
-        mark.assert_called_once_with('checkin')
+                                      ('request', 'two'), ('wait', 60), ('wait', 29), ('request', 'three')])
+        self.assertEqual(dailyplan.get_plan()['checkin']['last_run'], '2026-11-01-09')
         self.assertFalse(taskpacing.is_scheduled())
 
     async def test_compensation_spaces_status_queries_even_when_already_claimed(self):

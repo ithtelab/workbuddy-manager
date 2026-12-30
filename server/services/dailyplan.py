@@ -32,15 +32,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
-from .. import db, upstreamsvc
-from . import taskrun, taskpacing
+from .. import config, db, upstreamsvc
+from . import dailyqueue, taskrun, taskpacing
 
 logger = logging.getLogger(__name__)
 
 _KEY = 'daily_tasks_plan'
+# 同步路由的保存可能与后台派发交错。计划、原执行档和未派发账号共用一行，
+# 每次读改写均在同一把锁内完成，检查文件与等待网络都不持有这把锁。
+_lock = threading.Lock()
+_manual: set[str] = set()
 # 顺序即界面顺序
 _TASKS = ('checkin', 'compensation', 'claim', 'full')
 _DEFAULTS: dict[str, dict] = {
@@ -88,6 +94,30 @@ def get_plan() -> dict:
     return _normalise(db.get_setting(_KEY))
 
 
+def _state() -> tuple[dict, dict]:
+    raw = db.get_setting(_KEY)
+    queues = raw.get('_queues') if isinstance(raw, dict) else None
+    if not isinstance(queues, dict):
+        queues = {}
+    return _normalise(raw), {task: batch for task, batch in queues.items()
+                             if task in _TASKS and isinstance(batch, dict)}
+
+
+def _save(plan: dict, queues: dict) -> None:
+    db.set_setting(_KEY, {**plan, '_queues': queues} if queues else plan)
+
+
+def _update(changes: dict) -> dict:
+    with _lock:
+        plan, queues = _state()
+        for task, fields in changes.items():
+            plan[task].update(fields)
+            if not plan[task]['enabled'] and task in queues:
+                queues[task].pop('items', None)
+        _save(plan, queues)
+        return plan
+
+
 def set_plan(body: object) -> dict:
     """保存计划；校验失败抛 ValueError / TypeError（路由转 400）。
 
@@ -96,7 +126,7 @@ def set_plan(body: object) -> dict:
     """
     if not isinstance(body, dict):
         raise TypeError('body 必须是对象')
-    plan = get_plan()
+    changes = {}
     for t in _TASKS:
         v = body.get(t)
         if not isinstance(v, dict):
@@ -106,10 +136,8 @@ def set_plan(body: object) -> dict:
             raise TypeError(f'{t}.enabled 必须是布尔值')
         if isinstance(hour, bool) or not isinstance(hour, int) or not 0 <= hour <= 23:
             raise ValueError(f'{t}.hour 必须是 0-23 的整点')
-        plan[t]['enabled'] = enabled
-        plan[t]['hour'] = hour
-    db.set_setting(_KEY, plan)
-    return plan
+        changes[t] = {'enabled': enabled, 'hour': hour}
+    return _update(changes)
 
 
 # 与上游调度器**重叠**的任务：签到（上游 checkin）与领取补偿（上游 activity
@@ -125,11 +153,7 @@ def set_overlap_enabled(enabled: bool) -> dict:
     """
     if not isinstance(enabled, bool):
         raise TypeError('enabled 必须是布尔值')
-    plan = get_plan()
-    for task in OVERLAP_TASKS:
-        plan[task]['enabled'] = enabled
-    db.set_setting(_KEY, plan)
-    return plan
+    return _update({task: {'enabled': enabled} for task in OVERLAP_TASKS})
 
 
 def _stamp(now: int) -> str:
@@ -141,7 +165,7 @@ def _stamp(now: int) -> str:
 def is_due(task: str, plan: dict | None = None, now: int | None = None) -> bool:
     """该任务现在是否到点该跑。
 
-    两条同时成立：①已启用；②当前整点 == 配置的整点，且**这一小时还没跑过**。
+    两条同时成立：①已启用；②当前整点 == 配置的整点，且这一小时还没跑过。
     按整点对齐而非精确到秒——巡检本就是一分钟一跳，秒级对齐永远命中不了。
     """
     plan = get_plan() if plan is None else _normalise(plan)
@@ -158,10 +182,7 @@ def is_due(task: str, plan: dict | None = None, now: int | None = None) -> bool:
 
 def mark_ran(task: str, now: int | None = None) -> dict:
     """记下该任务这一小时已经跑过（无论成功失败，避免同一小时反复重试）。"""
-    plan = get_plan()
-    plan[task]['last_run'] = _stamp(int(time.time()) if now is None else now)
-    db.set_setting(_KEY, plan)
-    return plan
+    return _update({task: {'last_run': _stamp(int(time.time()) if now is None else now)}})
 
 
 def _task_groups() -> list[dict]:
@@ -191,7 +212,7 @@ def _task_groups() -> list[dict]:
 
 def _task_current(task: str, group: dict, schedule: dict | None) -> bool:
     """排队、准备脚本时可能关闭计划、停用分组、删除或更换账号目录。"""
-    if schedule is not None and (schedule.get('enabled') is not True or get_plan()[task] != schedule):
+    if schedule is not None and (schedule.get('enabled') is not True or not get_plan()[task]['enabled']):
         return False
     if group.get('enabled', True) is not True:
         return False
@@ -220,7 +241,7 @@ async def run_task(task: str) -> tuple[bool, str]:
         # import accounts 会成环。同理这里的 `user` 只是路由的函数签名要求，
         # 函数体不用它（依赖注入由框架负责，后台任务直接给个管理员身份）。
         from ..routers import accounts as accounts_router  # noqa: PLC0415
-        total = ok_n = already = failed = 0
+        total = ok_n = already = failed = unconfirmed = 0
         per_group: list[str] = []
         for g in groups:
             if not _task_current(task, g, schedule):
@@ -233,13 +254,16 @@ async def run_task(task: str) -> tuple[bool, str]:
             total += t
             ok_n += s
             already += out.get('already', 0)
+            unconfirmed += out.get('unconfirmed', 0)
             failed += max(0, t - s)
             if len(groups) > 1:
                 per_group.append(f"{g['name']} {s}/{t}")
         message = f'签到 {ok_n}/{total} 成功' + (f'（{already} 个今日已签）' if already else '')
         if per_group:
             message += '（' + '；'.join(per_group) + '）'
-        return failed == 0, message
+        if unconfirmed:
+            message += f'（{unconfirmed} 个未确认，未提交签到）'
+        return not (failed or unconfirmed), message
     if task == 'compensation':
         from ..routers import accounts as accounts_router  # noqa: PLC0415
         claimed = credit = already = nothing = failed = 0
@@ -300,30 +324,216 @@ async def run_task(task: str) -> tuple[bool, str]:
     return ok_all, '；'.join(results) or '没有可执行的账号'
 
 
+def _scheduled_today(queues: dict, task: str, now: int) -> bool:
+    # 「立即执行」只占用当前小时。自动计划即使修改时间或全部执行完，当天也不重排。
+    stamp = queues.get(task, {}).get('stamp')
+    return isinstance(stamp, str) and stamp[:10] == _stamp(now)[:10]
+
+
+def queued(task: str) -> bool:
+    plan, queues = _state()
+    return (plan[task]['enabled'] and _scheduled_today(queues, task, int(time.time()))
+            and 'items' in queues[task])
+
+
+@contextmanager
+def manual_slot(task: str):
+    """手动先启动也需要互斥。等待期间仅占用同一种任务，不持有配置锁。"""
+    with _lock:
+        reserved = task not in _manual and not queued(task)
+        if reserved:
+            _manual.add(task)
+    try:
+        yield reserved
+    finally:
+        if reserved:
+            with _lock:
+                _manual.discard(task)
+
+
+def note_refresh(filename: str, directory: Path, before: dict, after: dict) -> None:
+    """仅衔接面板已核对并成功写回的续期；保持原分组、目录、文件及排期。"""
+    old = dailyqueue.session(filename, directory, before)
+    new = dailyqueue.session(filename, directory, after)
+    with _lock:
+        plan, queues = _state()
+        changed = False
+        for batch in queues.values():
+            for item in batch.get('items', ()):
+                scope, _, session = item['target'].partition(':')
+                if session == old:
+                    item['target'] = scope + ':' + new
+                    changed = True
+        if changed:
+            _save(plan, queues)
+
+
+def _enqueue(task: str, items: list[dict], now: int) -> bool:
+    with _lock:
+        plan, queues = _state()
+        if task in _manual or not is_due(task, plan, now) or _scheduled_today(queues, task, now):
+            return False
+        # 原执行档与名单一次落盘。即使在第一号发出后重启，也不会从头排一遍。
+        stamp = _stamp(now)
+        plan[task]['last_run'] = stamp
+        queues[task] = {'stamp': stamp, 'items': items}
+        _save(plan, queues)
+        return True
+
+
+def _space_remaining(items: list[dict], now: int) -> None:
+    # 停机期间多号到期或目录恢复挂载时，也必须在相邻的实际请求之间留出间隔。
+    for item in items:
+        item['at'] = max(item['at'], now + item['gap'])
+
+
+def _next(now: int, unavailable: set[str]) -> tuple[int, str, str, dict]:
+    """取最早的到期项，发请求前先从库中移除。中断后不重放可能已送达的写请求。"""
+    with _lock:
+        plan, queues = _state()
+        chosen, index = '', 0
+        delay = _TICK_SECONDS
+        dirty = False
+        for task in _TASKS:
+            if task not in queues:
+                continue
+            batch = queues[task]
+            if not _scheduled_today(queues, task, now):
+                queues.pop(task)
+                dirty = True
+                continue
+            if 'items' not in batch:
+                continue
+            items = batch['items']
+            if (not plan[task]['enabled'] or not isinstance(items, list) or not items
+                    or any(not isinstance(i, dict) or not isinstance(i.get('target'), str)
+                           or type(i.get('at')) is not int
+                           or type(i.get('gap')) is not int or not 0 <= i['gap'] <= 600 for i in items)):
+                batch.pop('items')
+                dirty = True
+                continue
+            if task in ('claim', 'full') and taskrun.is_running():
+                delay = min(delay, 5)
+                continue
+            for pos, item in enumerate(items):
+                if item['target'].partition(':')[0] in unavailable:
+                    continue
+                wait = item['at'] - now
+                if wait < delay:
+                    delay, chosen, index = wait, task, pos
+                break
+        if delay > 0:
+            if dirty:
+                _save(plan, queues)
+            return delay, '', '', {}
+        batch = queues[chosen]
+        items = batch['items']
+        item = items.pop(index)
+        if index and not items[0]['gap']:
+            items[0]['gap'] = item['gap']
+        _space_remaining(items, now)
+        _save(plan, queues)
+        return 0, chosen, batch['stamp'], item
+
+
+def _finish(task: str, stamp: str, stopped: bool, busy: dict | None) -> None:
+    with _lock:
+        plan, queues = _state()
+        batch = queues.get(task)
+        if not batch or batch.get('stamp') != stamp or 'items' not in batch:
+            return
+        if busy is not None:
+            # 仅脚本确认尚未启动时允许恢复；超时、失败或未知结果都不重试。
+            batch['items'].insert(0, {**busy, 'at': int(time.time()) + 5})
+        elif stopped or not batch['items']:
+            batch.pop('items')
+        else:
+            # 慢请求结束后仍保留原抽到的账号间隔。
+            now = int(time.time())
+            if all(i['at'] >= now + i['gap'] for i in batch['items']):
+                return
+            _space_remaining(batch['items'], now)
+        _save(plan, queues)
+
+
+async def _tick(cache: dict[str, dailyqueue.Targets]) -> int:
+    now = int(time.time())
+    plan, queues = _state()
+    due = [task for task in _TASKS if is_due(task, plan, now) and not _scheduled_today(queues, task, now)]
+    groups, missing = [], set()
+    if due or any(b.get('items') for b in queues.values()):
+        groups, missing = dailyqueue.readable(_task_groups())
+    for task in list(cache):
+        if not queues.get(task, {}).get('items'):
+            cache.pop(task, None)
+    for task in due:
+        try:
+            with taskpacing.scheduled_execution():
+                bounds = taskpacing.account_bounds(config.checkin_delay_bounds() if task == 'checkin' else (0, 0))
+                if bounds[1] > 0:
+                    if missing and not groups:
+                        continue
+                    rows = dailyqueue.targets(task, groups)
+                    if _enqueue(task, dailyqueue.arrange(rows, bounds, now), now):
+                        cache[task] = rows
+                        logger.info('每日任务 %s 已排期 %d 个账号', task, len(rows))
+                elif _enqueue(task, [], now):
+                    # 没有错峰时保留原批量和脚本执行方式。
+                    ok, msg = await run_task(task)
+                    logger.info('每日任务 %s：ok=%s %s', task, ok, msg)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('每日任务 %s 执行异常：%s', task, type(exc).__name__)
+
+    delay, task, stamp, item = _next(int(time.time()), missing)
+    if delay:
+        return delay
+    key = item['target']
+    stopped, busy = False, None
+    try:
+        if key not in cache.get(task, {}):  # 重启、恢复挂载或已核实的面板续期。
+            cache[task] = dailyqueue.targets(task, groups)
+        target = cache[task].pop(key, None)
+        if not target:
+            logger.info('每日任务 %s 目标已变更，已跳过', task)
+            return 0
+        group, account = target
+
+        def current() -> bool:
+            plan, queues = _state()
+            batch = queues.get(task, {})
+            return (plan[task]['enabled'] and batch.get('stamp') == stamp and 'items' in batch
+                    and _stamp(int(time.time()))[:10] == stamp[:10]
+                    and dailyqueue.current(key, group, account))
+
+        if current():
+            with taskpacing.scheduled_execution():
+                ok = await dailyqueue.dispatch(task, group, account, current)
+            logger.info('每日任务 %s 分账号执行：ok=%s', task, ok)
+        else:
+            logger.info('每日任务 %s 目标已变更，已跳过', task)
+    except taskrun.TaskBusy:
+        busy = item
+    except taskrun.TaskStopped:
+        stopped = True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('每日任务 %s 分账号执行异常：%s', task, type(exc).__name__)
+    finally:
+        _finish(task, stamp, stopped, busy)
+    return 0
+
+
 async def _loop() -> None:
-    """定时巡检（首轮稍延迟，避开启动期的其他初始化）。"""
+    """到点先确定账号排期。等待最近到期项时，仍至少每分钟检查一次其他计划。"""
     await asyncio.sleep(20)
+    cache: dict[str, dailyqueue.Targets] = {}
     while True:
         try:
-            for task in _TASKS:
-                plan = get_plan()
-                if not is_due(task, plan):
-                    continue
-                logger.info('每日任务触发：%s（%s 点档）', task, plan[task]['hour'])
-                try:
-                    with taskpacing.scheduled_execution():
-                        ok, msg = await run_task(task)
-                    logger.info('每日任务 %s：ok=%s %s', task, ok, msg)
-                except Exception as exc:  # noqa: BLE001
-                    # 单个任务出错不该拖垮整轮巡检（下一个任务照常判）
-                    logger.warning('每日任务 %s 执行异常：%s', task, exc)
-                # 无论成败都记「这一小时跑过」：否则失败会每分钟重试一次，刷屏
-                mark_ran(task)
-        except asyncio.CancelledError:
-            raise
+            delay = await _tick(cache)
         except Exception as exc:  # noqa: BLE001
             logger.warning('每日任务巡检异常：%s', exc)
-        await asyncio.sleep(_TICK_SECONDS)
+            delay = _TICK_SECONDS
+        if delay:
+            await asyncio.sleep(delay)
 
 
 def start_scheduler() -> bool:

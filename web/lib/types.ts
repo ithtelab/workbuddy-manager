@@ -72,11 +72,8 @@ export interface Account {
    */
   note?: string;
   /**
-   * 今天成功签到的时刻（epoch 秒）；null / 缺省 = 今天还没签。
-   *
-   * 判定依据是本端签到记录（腾讯对「今天已签过」回 10001，我们照记成功），
-   * 所以它同时代表「本面板签过」与「今天已签到」。界面据此把签到按钮变成
-   * 已签到态，避免重复点击（详见 server/routers/accounts.py 的 `_today_start`）。
+   * 服务端按本地自然日合并面板和上游确认的签到时间（epoch 秒）。
+   * null / 缺省表示尚无今日签到凭据。前端不从跨账号的任务汇总推断。
    */
   checkin_today?: number | null;
   rate_limited_models?: {
@@ -1323,6 +1320,11 @@ export interface CheckinLog {
   source: string;
   /** 类型：checkin 签到 / keepalive 保活 */
   kind: string;
+  /** 自动签到及手动预查未确认的记录携带等级，旧接口仍使用 success。 */
+  level?: string;
+  unconfirmed?: boolean;
+  /** 旧版全池汇总没有版本归属。 */
+  realm?: 'cn' | 'global' | '';
   success: boolean;
   code: number | null;
   message: string;
@@ -1335,6 +1337,7 @@ export interface TaskLog {
   id: number;
   ts: number;
   uid: string;
+  realm?: 'cn' | 'global' | '';
   /** travel / activity / checkin / keepalive / user-resource / credit */
   kind: string;
   /** credit 有积分收益 / ok 成功 / info 跳过 / warn 警告 / error 失败 */

@@ -5,11 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"workbuddy2api/internal/auth"
+	"workbuddy2api/internal/pool"
 )
 
 func TestManagerCreditContract(t *testing.T) {
@@ -58,4 +64,56 @@ func TestManagerCreditContract(t *testing.T) {
 			}
 		})
 	}
+	t.Run("shared_balance", testSharedBalance)
+}
+
+func testSharedBalance(t *testing.T) {
+	dir := t.TempDir()
+	writeAccount := func(uid, token string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"account":{"uid":%q},"auth":{"realm":"cn","accessToken":%q,"refreshToken":"synthetic-rt"}}`, uid, token)
+		if err := os.WriteFile(filepath.Join(dir, "workbuddy-"+uid+".json"), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, uid := range []string{"early", "later", "changed"} {
+		writeAccount(uid, "synthetic-"+uid)
+	}
+	p := pool.New("")
+	defer p.Close()
+	p.SetExpiryPolicy(7*24*time.Hour, true)
+	p.SetCreditFloor(100)
+	p.StartAuthDirWatch(dir)() // 同步执行一次轮询并停止后台定时器。
+	p.SetCredits("early", 89)
+	p.SetCredits("later", 969)
+	p.SetCredits("changed", 88)
+	pick := func() string { return p.WeightedPickAmong([]string{"early", "later"}, "m") }
+	if pick() != "later" {
+		t.Fatal("initial floor not enforced")
+	}
+	cmd := exec.Command(os.Getenv("WB_CREDIT_PYTHON"), "-I", "-B", os.Getenv("WB_CREDIT_DRIVER"), "--publish-samples", dir)
+	cmd.Env = append(os.Environ(), "WB_AUTH_DIR="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Python balance producer: %v\n%s", err, out)
+	}
+	writeAccount("changed", "synthetic-new-login")
+	p.StartAuthDirWatch(dir)()
+	if a := p.AuthByUID("changed"); a == nil || a.AccessTokenValue() != "synthetic-new-login" {
+		t.Fatal("replacement login was not loaded")
+	}
+	check := func(early int64) {
+		t.Helper()
+		want := map[string]int64{"early": early, "later": 3284, "changed": 88}
+		got := map[string]int64{}
+		for _, row := range p.List() {
+			got[row.UID] = row.Credits
+		}
+		if !maps.Equal(got, want) || pick() != "early" {
+			t.Fatalf("expected earliest expiry and credits %v, got %v", want, got)
+		}
+	}
+	check(4061)
+	p.NoteMediaCost("early", "image", 2, 0)
+	p.StartAuthDirWatch(dir)()
+	check(4059)
 }

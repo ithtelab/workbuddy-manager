@@ -389,11 +389,114 @@ class WindowsPythonIsolationTest(unittest.TestCase):
 
     def test_runtime_scripts_source_the_common_env(self) -> None:
         """启动/准备/更新/服务脚本都必须 dot-source 这个公共设置。"""
+        build = (_ROOT / 'windows/launcher/build.ps1').read_text(encoding='utf-8-sig')
+        manifest = build.split('$winScripts = @(', 1)[1].split(')', 1)[0]
+        self.assertIn("'python-env.ps1'", manifest)
         for name in ('prepare.ps1', 'start.ps1', 'update.ps1', 'service-tools.ps1'):
             with self.subTest(script=name):
+                self.assertIn(f"'{name}'", manifest)
                 src = (_ROOT / 'windows' / name).read_text(encoding='utf-8-sig')
                 self.assertIn('python-env.ps1', src,
                               f'{name} 没加载 python-env.ps1，无法继承 PYTHONNOUSERSITE')
+
+    def test_installer_checks_task_imports_in_the_staged_payload(self) -> None:
+        shell = shutil.which('powershell.exe') or shutil.which('pwsh')
+        if not shell:
+            self.skipTest('需要 PowerShell 执行安装包自检')
+        # 只执行压缩前的自检，借用当前测试解释器，既不下载依赖也不创建安装器。
+        build = (_ROOT / 'windows/launcher/build.ps1').read_text(encoding='utf-8-sig')
+        body = build[build.index('# 在最终暂存目录检查定时任务'):build.index('# ── 5. 压缩 payload')]
+        body = body.replace(r"Join-Path $stageDir '.runtime\python\python.exe'", '$env:WB_TEST_PYTHON')
+        with tempfile.TemporaryDirectory(prefix='wb payload ') as tmp:
+            root = Path(tmp)
+            scripts = root / 'upstream/scripts'
+            scripts.mkdir(parents=True)
+            (scripts / 'task_common.py').touch()
+            for name in ('school_open_day_2026.py', 'task_runner.py'):
+                (scripts / name).write_text(
+                    'import os, sys\n'
+                    'assert sys.flags.isolated and sys.dont_write_bytecode\n'
+                    'assert __name__ != "__main__"\n'
+                    'sys.path.insert(0, os.path.dirname(__file__))\n'
+                    'import task_common\n')
+            check = root / 'check.ps1'
+            check.write_text("$ErrorActionPreference = 'Stop'\n$stageDir = $PSScriptRoot\n"
+                             "$runtimeOk = $true\n$SkipUpstream = $false\n" + body, encoding='utf-8-sig')
+
+            def validate() -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                     '-File', str(check)], cwd=root, timeout=20, capture_output=True,
+                    env={**os.environ, 'WB_TEST_PYTHON': sys.executable})
+
+            result = validate()
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            (scripts / 'task_common.py').write_text('import missing_wb_task_dependency\n')
+            self.assertNotEqual(validate().returncode, 0)
+            (scripts / 'task_common.py').unlink()
+            self.assertNotEqual(validate().returncode, 0)
+
+    def test_gateway_inherits_project_python_before_manager_start(self) -> None:
+        """#633 前台和桌面启动都在网关启动时取环境，不能等到启动管理端再设置。"""
+        shell = shutil.which('powershell.exe') or shutil.which('pwsh')
+        if not shell:
+            self.skipTest('需要 PowerShell 执行临时启动脚本')
+        with tempfile.TemporaryDirectory(prefix='wb 启动 ') as tmp:
+            root = Path(tmp)
+            (root / 'windows').mkdir()
+            (root / 'upstream').mkdir()
+            for name in ('start.ps1', 'service-tools.ps1', 'python-env.ps1'):
+                shutil.copyfile(_ROOT / 'windows' / name, root / 'windows' / name)
+            (root / 'windows/prepare.ps1').touch()
+            (root / 'upstream/start-workbuddy2api.cmd').touch()
+            runtime = root / '.runtime/python/python.exe'
+            venv = root / '.venv/Scripts/python.exe'
+            override = root / 'custom python.exe'
+            for file in (runtime, venv, override):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            # 接管网关命令后立即退出，不访问服务、端口或浏览器。
+            check = root / 'check.ps1'
+            check.write_text(r"""
+param($entry)
+$ErrorActionPreference = 'Stop'
+$initialPath = $env:PATH
+function Get-NetTCPConnection { return @() }
+function Start-Process { throw 'unexpected process' }
+function cmd.exe {
+    if ($args[-1] -notlike '*start-workbuddy2api.cmd') { throw 'unexpected command' }
+    if ($env:PATH -cne $initialPath) { throw 'PATH changed' }
+    [IO.File]::WriteAllLines((Join-Path $root 'seen.txt'), [string[]]@(
+        $env:WB2A_PYTHON, $env:PYTHONNOUSERSITE, $env:PYTHONUTF8, $env:PYTHONIOENCODING))
+    exit 0
+}
+& (Join-Path $PSScriptRoot "windows\$entry") start
+""", encoding='utf-8-sig')
+
+            def launch(entry: str, configured: str, expected: Path | None) -> None:
+                seen = root / 'seen.txt'
+                seen.unlink(missing_ok=True)
+                result = subprocess.run(
+                    [shell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                     '-File', str(check), entry], cwd=root, timeout=20, capture_output=True,
+                    env={**os.environ, 'WB2A_PYTHON': configured, 'PYTHONUTF8': '0',
+                         'PYTHONNOUSERSITE': '0', 'PYTHONIOENCODING': 'ascii'})
+                if expected is None:
+                    self.assertFalse(seen.exists())
+                    self.assertNotEqual(result.returncode, 0)
+                    return
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                self.assertEqual(seen.read_text(encoding='utf-8-sig').splitlines(),
+                                 [str(expected), '1', '1', 'utf-8'])
+
+            launch('start.ps1', '', runtime)
+            launch('service-tools.ps1', 'python3', runtime)
+            if os.name == 'nt':
+                launch('service-tools.ps1', f' {override} ', override)
+            runtime.unlink()
+            launch('service-tools.ps1', str(runtime), venv)
+            venv.unlink()
+            launch('service-tools.ps1', '', None)
 
 
 class WindowsHostSettingsTest(unittest.TestCase):

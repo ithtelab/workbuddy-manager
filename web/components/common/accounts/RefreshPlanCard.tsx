@@ -3,6 +3,7 @@
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
 import {CalendarClock, Loader2, Play, Plus, RotateCcw, Save, TriangleAlert, X} from 'lucide-react';
 import {accountApi, errText, settingsApi} from '@/lib/api';
+import {checkinNotice, dailyCheckinCounts} from '@/lib/checkin-notice';
 import {BASE_PATH} from '@/lib/base-path';
 import type {
   DailyPlan,
@@ -700,7 +701,11 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
     setRunning(args[0]);
     try {
       const r = await accountApi.runDailyTask(...args);
-      if (r.ok) {
+      const checkin = args[0] === 'checkin' ? dailyCheckinCounts(r.message) : null;
+      if (checkin) {
+        const notice = checkinNotice(checkin, t);
+        notify[notice.level](notice.title, notice.detail);
+      } else if (r.ok) {
         notify.ok(t('tasks.dailyRunDone'), r.message);
       } else {
         notify.warn(t('tasks.dailyRunFailed'), r.message);

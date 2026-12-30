@@ -16,6 +16,8 @@ on:
       - 'server/services/filelock.py'
       - 'server/services/refreshwait.py'
       - 'server/services/renew.py'
+      - 'server/services/credits.py'
+      - 'server/services/poolbalance.py'
       - 'server/services/spendbalance.py'
       - 'server/services/tencent.py'
       - 'server/services/wb2api.py'

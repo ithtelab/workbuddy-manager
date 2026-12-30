@@ -73,6 +73,13 @@ class AccountPacer:
         self.started = True
 
 
+def account_bounds(min_bounds: tuple[int, int] = (0, 0)) -> tuple[int, int]:
+    """预排和直接批量使用相同的签到保护下限。"""
+    bounds = delay_bounds() if is_scheduled() else (0, 0)
+    lo, hi = min_bounds
+    return max(bounds[0], lo), max(bounds[1], hi)
+
+
 async def run_accounts(task: str, accounts: list, action, needs_request=None, *,
                        min_bounds: tuple[int, int] = (0, 0)) -> list:
     """按账号执行动作；min_bounds 是某些敏感任务（如签到）的最低安全间隔。
@@ -82,11 +89,7 @@ async def run_accounts(task: str, accounts: list, action, needs_request=None, *,
       下限随机错峰并串行执行；定时配置更大时以配置为准。
     """
     scheduled = is_scheduled()
-    bounds = delay_bounds() if scheduled else (0, 0)
-    lo, hi = min_bounds
-    if hi > 0:
-        # 安全下限是最低要求，不能被「手动」或「没配置」绕过。
-        bounds = (max(bounds[0], lo), max(bounds[1], hi)) if bounds[1] > 0 else (lo, hi)
+    bounds = account_bounds(min_bounds)
     if bounds[1] <= 0:
         return list(await asyncio.gather(*(action(a) for a in accounts)))
     # One task can span several account groups; keep the gap at group boundaries.

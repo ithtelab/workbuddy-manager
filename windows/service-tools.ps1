@@ -71,6 +71,12 @@ function Stop-Manager {
 }
 
 function Start-Manager {
+    if (-not $python) {
+        # 未准备好运行时就启动网关，会让定时任务回退到系统 PATH。
+        Write-Error "未找到可用的 Python 环境（.runtime\python 或 .venv），请先运行 windows\prepare.ps1 完成准备"
+        return
+    }
+    Set-WbPythonEnvironment -Python $python
     $upstreamStart = Join-Path $root 'upstream\start-workbuddy2api.cmd'
     if (Test-Path $upstreamStart) {
         Write-Host "正在启动上游 workbuddy2api 服务..."
@@ -78,17 +84,7 @@ function Start-Manager {
     }
 
     if (Get-ManagerProcess) { Write-Host "端口 $port 已被占用，服务似乎已在运行（用 status 确认）"; return }
-    if (-not $python) {
-        # 只报一次就返回：原来 Write-Error 之后会继续往下跑，紧接着再抛一条
-        # 「Start-Process: 系统找不到指定的文件」，用户看到的是两条错、猜不出哪条是真因。
-        Write-Error "未找到可用的 Python 环境（.runtime\python 或 .venv），请先运行 windows\prepare.ps1 完成准备"
-        return
-    }
     New-Item -ItemType Directory -Force (Join-Path $root 'data') | Out-Null
-    # 中文 Windows 默认 GBK：不切 UTF-8 模式时，读 docker logs（UTF-8）的线程会抛
-    # UnicodeDecodeError，任务记录页拿不到上游日志。子进程继承这里的变量。
-    $env:PYTHONUTF8 = '1'
-    $env:PYTHONIOENCODING = 'utf-8'
     # 走 server.serve 而不是 `-m uvicorn`：绑 :: 时它会把 v6only 关掉（双栈），
     # 否则 IPv4（本机虚拟网卡 / 回环）都访问不到。
     $uvicornArgs = @(

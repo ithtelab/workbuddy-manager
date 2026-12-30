@@ -571,6 +571,8 @@ export const accountApi = {
       code: number;
       skipped?: boolean;
       inactive?: boolean;
+      /** 签到活动未确认，未提交签到。 */
+      unconfirmed?: boolean;
       message: string;
       /** 今天已经签过：后端没打上游请求，直接就地返回。提示语要与「刚签上」分开 */
       already?: boolean;
@@ -603,9 +605,7 @@ export const accountApi = {
   checkinAll: (upstreamId?: number | null) =>
     post<{
       /**
-       * 只统计**本次真正发起签到**的账号：国际版（不适用）与今天已签到的都不进
-       * 分母，分别见 skipped / already。原先 total 里混着「今天已签过」的账号，
-       * 界面会把「无需重复」说成「刚签成功」。
+       * 只统计本次真正发起签到的账号。未确认活动、已经签到和其他跳过项单列。
        */
       total: number;
       succeeded: number;
@@ -617,9 +617,11 @@ export const accountApi = {
       skip_tasks: number;
       /** 已禁用、登录态失效或令牌过期而跳过（不发请求）的账号数 */
       inactive: number;
+      /** 预查未确认的账号数，未提交签到，不计入 total。 */
+      unconfirmed?: number;
       results: {
         nickname: string; ok: boolean; message: string;
-        code?: number; skipped?: boolean; inactive?: boolean; already?: boolean;
+        code?: number; skipped?: boolean; inactive?: boolean; already?: boolean; unconfirmed?: boolean;
       }[];
     }>('/api/accounts/checkin-all' + groupQs(upstreamId), undefined,
        // 批量已改为逐号随机错峰（默认 5–15 秒/号），几十上百个号会超过全局 60 秒。

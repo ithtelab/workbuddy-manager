@@ -18,8 +18,7 @@ if (-not $python) {
 }
 
 # 3. 编码设置与参数解析
-$env:PYTHONUTF8 = '1'
-$env:PYTHONIOENCODING = 'utf-8'
+Set-WbPythonEnvironment -Python $python
 
 $bindHost = '127.0.0.1'
 $bindPort = '7864'

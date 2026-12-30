@@ -121,6 +121,42 @@ class CheckinStatusTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(code, (0, 10001))
                 self.assertEqual(self.calls, [('www.codebuddy.cn', CN)])
 
+    async def test_unconfirmed_preflight_is_not_a_rejection_or_a_submitted_failure(self):
+        for i, (reply, skipped) in enumerate((
+            (httpx.Response(200, content=b'not-json'), True),
+            (httpx.Response(200, json={'code': None, 'data': OPEN['data']}), True),
+            (httpx.Response(200, json={'code': False, 'data': OPEN['data']}), True),
+            (httpx.Response(200, json={'code': 0, 'data': {}}), True),
+            (httpx.Response(200, json={'code': 0, 'data': {'today_checked_in': 'false'}}), True),
+            (httpx.Response(200, json={'code': 10001, 'message': 'already checked in'}), False),
+            (httpx.Response(200, json={'code': 0, 'success': False, 'data': OPEN['data']}), False),
+            (httpx.Response(200, json={'code': 0, 'data': {'error': 'private-fixture'}}), False),
+            (httpx.Response(401, json=OPEN), False),
+            (httpx.Response(429, json=OPEN), False),
+            (httpx.Response(503, json=OPEN), False),
+        )):
+            with self.subTest(i=i):
+                self.calls.clear()
+                self.reply = reply
+                auth = {**self.auth, '_checkin_group': 200 + i}
+                # 预查与后续点击使用同一个回执，不为显示原因再请求。
+                self.assertFalse((await tencent.checkin_status(auth))['ok'])
+                code, message = await tencent.checkin(auth)
+                self.assertEqual(code == -4, skipped)
+                self.assertNotIn(code, (0, 10001))
+                self.assertNotIn('private-fixture', message)
+                self.assertEqual([path for _, path in self.calls], [CN])
+
+        self.reply = httpx.Response(200, json=OPEN)
+        for i, body in enumerate((b'not-json', b'{"code":-4}', b'{"code":-2}',
+                                  b'{"code":0,"ok":false}', b'{"code":10001,"error":"denied"}')):
+            self.calls.clear()
+            self.daily_reply = httpx.Response(200, content=body)
+            auth = {**self.auth, '_checkin_group': 300 + i}
+            for _ in range(2):
+                self.assertEqual((await tencent.checkin(auth))[0], -1)
+            self.assertEqual([path for _, path in self.calls], [CN, DAILY])
+
     async def test_global_requires_explicit_open_and_cn_respects_closed(self):
         for i, (realm, data) in enumerate((
             ('global', {'today_checked_in': False}),
@@ -188,6 +224,19 @@ class CheckinStatusRouteTest(unittest.TestCase):
         self.query.assert_awaited_once()
         self.submit.assert_not_awaited()
         self.log.assert_not_called()
+        self.credits.assert_not_awaited()
+
+    def test_unconfirmed_preflight_does_not_submit_or_log_a_success(self):
+        self.app.dependency_overrides[security.require_admin] = lambda: {}
+        self.query.return_value = checkinstatus.UNKNOWN
+        with mock.patch.object(accounts.db, 'checkin_done_since', return_value={}):
+            response = self.client.post(self.url.replace('/checkin-status', '/checkin'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'ok': False, 'code': -4, 'unconfirmed': True, 'skipped': True,
+                                            'message': '未能确认签到活动，已跳过签到'})
+        self.assertEqual(self.log.call_args.args[2:5], ('manual', False, -4))
+        self.query.assert_awaited_once()
+        self.submit.assert_not_awaited()
         self.credits.assert_not_awaited()
 
     def test_viewer_is_forbidden(self):

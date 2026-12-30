@@ -16,7 +16,8 @@ import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
 import {RichText} from '@/lib/i18n/rich-text';
 import {useI18n, useT} from '@/lib/i18n/provider';
-import {checkinResultText, taskLogResultText} from '@/lib/tasklog-text';
+import {checkinSummary} from '@/lib/i18n/tasklog';
+import {checkinLevel, checkinResultText, taskLogResultText} from '@/lib/tasklog-text';
 import {accountApi, errText} from '@/lib/api';
 import type {CheckinLog, TaskLog, TaskLogResponse} from '@/lib/types';
 import {fmtDateTimeMarked, fmtNumber} from '@/lib/format';
@@ -102,11 +103,11 @@ const RANGES = [
 
 /** 任务日志的结果等级配色 */
 const LEVEL_TONE: Record<string, string> = {
-  credit: 'text-emerald-600 dark:text-emerald-400',
+  credit: 'text-emerald-700 dark:text-emerald-300',
   ok: 'text-muted-foreground',
   info: 'text-muted-foreground',
-  warn: 'text-amber-600 dark:text-amber-400',
-  error: 'text-red-600 dark:text-red-400',
+  warn: 'text-amber-800 dark:text-amber-300',
+  error: 'text-red-700 dark:text-red-300',
 };
 
 /**
@@ -278,11 +279,34 @@ export default function TasksPage() {
     }
   }, [reload, t]);
 
-  function accountLabel(l: TaskLog) {
-    const uid = l.uid || '';
-    if (!uid) return '—';
-    // 昵称由后端解析：上游 2026-09-12 起只打 uid 前 8 位，前端拿不到完整 uid
-    return l.nickname || uid;
+  /** 两份记录共用同一套结果判据，每行只解析一次，供桌面表格和手机卡片复用。 */
+  function displayRow<T extends TaskLog | CheckinLog>(log: T) {
+    const checkin = 'success' in log;
+    const level = checkin ? checkinLevel(log) : log.level;
+    const tone = checkin && level === 'ok' ? LEVEL_TONE.credit : LEVEL_TONE[level] || LEVEL_TONE.info;
+    const message = checkin ? log.message : log.message_cn || log.message;
+    const summary = !log.uid && log.kind === 'checkin' ? checkinSummary(message) : null;
+    // 只有汇总用版本替代账号。无账号的跳过记录和脚本异常不能算作全池汇总。
+    let account = log.nickname || log.uid || '—';
+    if (summary) {
+      account = log.realm ? t(log.realm === 'global' ? 'realm.global' : 'realm.cn') : t('tasks.legacyCheckinPool');
+    }
+    const result = (
+      <span title={log.message} className={summary ? 'block text-balance' : undefined}>
+        <span className={tone}>
+          {/* 按各语言的逗号分组换行，避免把签到状态与对应数量拆到两行。 */}
+          {summary ? summary.text.split(/(?<=[，、,])/).map((part, index) => (
+            <span key={index} className="inline-block whitespace-pre-wrap">{part}</span>
+          )) : checkin ? checkinResultText(log) : taskLogResultText(log)}
+        </span>
+        {summary?.balance && (
+          <span className={`block md:inline-block ${summary.balanceFailed ? LEVEL_TONE.warn : LEVEL_TONE.info}`}>
+            <span className="hidden md:inline" aria-hidden="true"> · </span>{summary.balance}
+          </span>
+        )}
+      </span>
+    );
+    return {...log, account, result};
   }
 
   /** 签到来源显示名（后端给的是固定枚举 manual / auto / add…） */
@@ -298,7 +322,8 @@ export default function TasksPage() {
   }
 
   // 筛选与分页都在服务端完成，这里直接用返回的当前页
-  const filteredTasks = taskLogs;
+  const checkinRows = checkinLogs.map(displayRow);
+  const taskRows = taskLogs.map(displayRow);
   // 命中上限说明还有更早的记录，界面上要讲清楚（避免以为是全部）
   const checkinTruncated = checkinTotal > checkinLogs.length;
   const taskTruncated = taskTotal > taskLogs.length;
@@ -473,20 +498,12 @@ export default function TasksPage() {
             <>
               {/* 手机端：卡片 */}
               <div className="space-y-1 px-3.5 pb-4 md:hidden">
-                {checkinLogs.map((l) => (
+                {checkinRows.map((l) => (
                   <div key={l.id} className="rounded-xl bg-background/60 px-3 py-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-xs font-medium">{l.nickname || l.uid || '—'}</span>
-                      <span
-                        className={
-                          'shrink-0 text-[11px] font-medium ' +
-                          (l.success
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-red-600 dark:text-red-400')
-                        }
-                        title={l.message}
-                      >
-                        {checkinResultText(l)}
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                      <span className="truncate text-xs font-medium">{l.account}</span>
+                      <span className="min-w-0 break-words text-xs font-medium leading-5">
+                        {l.result}
                       </span>
                     </div>
                     <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
@@ -508,27 +525,19 @@ export default function TasksPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {checkinLogs.map((l) => (
+                    {checkinRows.map((l) => (
                       <TableRow key={l.id} className="border-b border-border/40">
                         <TableCell className="pl-4 text-xs tabular-nums text-muted-foreground">
                           {fmtDateTimeMarked(l.ts)}
                         </TableCell>
-                        <TableCell className="max-w-[120px] truncate text-xs">{l.nickname || l.uid || '—'}</TableCell>
+                        <TableCell className={`max-w-[120px] text-xs ${l.uid ? 'truncate' : 'min-w-24 whitespace-normal text-balance'}`} title={l.account}>
+                          {l.account}
+                        </TableCell>
                         <TableCell className="text-xs text-muted-foreground">
                           {sourceLabel(l.source)}
                         </TableCell>
-                        <TableCell className="pr-4">
-                          <span
-                            className={
-                              'text-[11px] font-medium ' +
-                              (l.success
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : 'text-red-600 dark:text-red-400')
-                            }
-                            title={l.message}
-                          >
-                            {checkinResultText(l)}
-                          </span>
+                        <TableCell className="min-w-40 pr-4 text-[11px] font-medium break-words whitespace-normal">
+                          {l.result}
                         </TableCell>
                       </TableRow>
                     ))}
@@ -568,10 +577,7 @@ export default function TasksPage() {
             </div>
             <span className="text-[11px] text-muted-foreground">{t('tasks.rawLogFrom')}</span>
           </div>
-          {/* 首屏加载中先给骨架：这块面板的「空」文案是一段解释（「上游只在失败与
-              旅行/活跃时打日志，所以这里没有记录不代表没执行」），数据还没到时说出来
-              同样是没依据的。**失败不在这里提示**——上游取不到是常态，见上方
-              `upstream` 那个 hook 的说明。 */}
+          {/* 原始日志跨版本共享。首屏未加载完时先给骨架，避免误报缺少记录。 */}
           {upstream.isInitialLoading ? (
             <div className="min-h-0 flex-1 space-y-2 px-4 py-3">
               {Array.from({length: 10}, (_, i) => (
@@ -610,7 +616,9 @@ export default function TasksPage() {
             <Cat className="h-4 w-4" />
             {t('tasks.taskLogTitle')}
             <span className="hidden text-[11px] font-normal text-muted-foreground sm:inline">
-              {t('tasks.taskLogSubtitle')}
+              {realm === 'global'
+                ? [t('tasks.kindActivity'), t('tasks.kindCheckin'), t('tasks.kindKeepalive')].join(' / ')
+                : t('tasks.taskLogSubtitle')}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -731,7 +739,7 @@ export default function TasksPage() {
           <div className="scroll-slim min-h-0 flex-1 overflow-auto pb-4">
             {/* 手机端：卡片式；桌面：表格 */}
             <div className="space-y-1.5 px-3.5 md:hidden">
-              {filteredTasks.map((l) => (
+              {taskRows.map((l) => (
                 <div key={l.id} className="rounded-xl bg-background/60 px-3 py-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-medium">{kindLabel(l.kind, kindLabels[l.kind])}</span>
@@ -743,15 +751,12 @@ export default function TasksPage() {
                       )}
                     </span>
                   </div>
-                  <div
-                    className={'mt-1 break-words text-[11px] leading-4 ' + (LEVEL_TONE[l.level] || 'text-muted-foreground')}
-                    title={l.message}
-                  >
-                    {taskLogResultText(l)}
+                  <div className="mt-1 break-words text-xs leading-5">
+                    {l.result}
                   </div>
                   <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                     <span className="truncate" title={l.uid}>
-                      {accountLabel(l)}
+                      {l.account}
                     </span>
                     <span className="shrink-0 tabular-nums">{fmtDateTimeMarked(l.ts)}</span>
                   </div>
@@ -771,20 +776,17 @@ export default function TasksPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {filteredTasks.map((l) => (
+                  {taskRows.map((l) => (
                     <TableRow key={l.id} className="border-b border-border/40">
                       <TableCell className="pl-4 text-xs tabular-nums text-muted-foreground">
                         {fmtDateTimeMarked(l.ts)}
                       </TableCell>
                       <TableCell className="text-xs">{kindLabel(l.kind, kindLabels[l.kind])}</TableCell>
                       <TableCell className="max-w-[180px] truncate text-xs" title={l.uid}>
-                        {accountLabel(l)}
+                        {l.account}
                       </TableCell>
-                      <TableCell
-                        className={`max-w-[520px] truncate text-xs ${LEVEL_TONE[l.level] || ''}`}
-                        title={l.message}
-                      >
-                        {taskLogResultText(l)}
+                      <TableCell className={`max-w-[520px] text-xs ${l.kind === 'checkin' ? 'break-words whitespace-normal' : 'truncate'}`}>
+                        {l.result}
                       </TableCell>
                       <TableCell className="pr-4 text-right text-xs font-medium tabular-nums">
                         {l.credits > 0 ? (

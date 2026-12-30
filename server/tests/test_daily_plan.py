@@ -244,10 +244,10 @@ class RunTaskTest(unittest.TestCase):
         self.assertIn('默认上游：执行超时', message)
         self.assertIn('分组B：已完成', message)
 
-    def test_changed_schedule_stops_later_group_during_queue(self):
+    def test_hour_change_keeps_later_group_but_disabling_cancels_it(self):
         patch, store = _patch_db({'daily_tasks_plan': _body(claim=(True, 10))})
         async def finished():
-            store.set_setting('daily_tasks_plan', _body(claim=(True, 11)))
+            dailyplan.set_plan(_body(claim=(enabled, 11)))
             return True, '已完成'
 
         with patch, dailyplan.taskpacing.scheduled_execution(), \
@@ -255,10 +255,14 @@ class RunTaskTest(unittest.TestCase):
              mock.patch.object(dailyplan.taskpacing.AccountPacer, 'wait'), \
              mock.patch.object(dailyplan.taskrun, 'start_async', return_value=(True, 'started')) as start, \
              mock.patch.object(dailyplan.taskrun, 'wait_result', finished):
-            ok, message = asyncio.run(dailyplan.run_task('claim'))
-        self.assertFalse(ok)
-        self.assertIn('分组B：已跳过', message)
-        start.assert_awaited_once()
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    store.set_setting('daily_tasks_plan', _body(claim=(True, 10)))
+                    start.reset_mock()
+                    ok, message = asyncio.run(dailyplan.run_task('claim'))
+                    self.assertEqual(ok, enabled)
+                    self.assertEqual('分组B：已跳过' in message, not enabled)
+                    self.assertEqual(start.await_count, 2 if enabled else 1)
 
     def test_manual_stop_does_not_launch_later_groups(self):
         with mock.patch.object(dailyplan, '_task_groups', self._groups), \

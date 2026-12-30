@@ -376,7 +376,8 @@ CREATE TABLE IF NOT EXISTS checkin_logs (
   success  INTEGER NOT NULL DEFAULT 0,
   code     INTEGER,
   message  TEXT,
-  scope    TEXT NOT NULL DEFAULT ''
+  scope    TEXT NOT NULL DEFAULT '',
+  realm    TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_checkin_ts ON checkin_logs(ts);
 
@@ -393,7 +394,8 @@ CREATE TABLE IF NOT EXISTS task_logs (
   credits   INTEGER NOT NULL DEFAULT 0,
   message   TEXT,
   dedup_key TEXT NOT NULL UNIQUE,
-  scope     TEXT NOT NULL DEFAULT ''
+  scope     TEXT NOT NULL DEFAULT '',
+  realm     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_task_logs_ts ON task_logs(ts);
 
@@ -1048,7 +1050,10 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('usage_hourly', 'cost', 'REAL'),
     # 旧日志没有可核验的账号目录，不根据 uid 猜测其来源。
     ('task_logs', 'scope', "TEXT NOT NULL DEFAULT ''"),
+    # 新版网关按版本输出签到汇总。旧版整池汇总不能推断成任一版本。
+    ('task_logs', 'realm', "TEXT NOT NULL DEFAULT ''"),
     ('checkin_logs', 'scope', "TEXT NOT NULL DEFAULT ''"),
+    ('checkin_logs', 'realm', "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -1486,15 +1491,22 @@ def add_checkin_log(
     kind: str = 'checkin',
     *,
     scope: str = '',
+    realm: str = '',
 ) -> None:
     fields = (int(time.time()), uid or '', nickname or '', source, kind, int(bool(success)), code, message)
     try:
         execute(
-            'INSERT INTO checkin_logs(ts, uid, nickname, source, kind, success, code, message, scope) '
-            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)', (*fields, scope),
+            'INSERT INTO checkin_logs(ts, uid, nickname, source, kind, success, code, message, scope, realm) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', (*fields, scope, realm if realm in ('cn', 'global') else ''),
         )
     except sqlite3.OperationalError as exc:
         # 升级尚未完成时仍保留审计记录，归属未知的记录不用于阻止签到。
+        if 'checkin_logs has no column named realm' in str(exc):
+            execute(
+                'INSERT INTO checkin_logs(ts, uid, nickname, source, kind, success, code, message, scope) '
+                'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)', (*fields, scope),
+            )
+            return
         if 'checkin_logs has no column named scope' not in str(exc):
             raise
         execute(
@@ -1572,7 +1584,7 @@ def list_checkin_logs(
 ) -> list[dict]:
     clause, args = _checkin_where(uid, days)
     rows = query(
-        f'SELECT * FROM checkin_logs{clause} ORDER BY id DESC LIMIT ? OFFSET ?',
+        f'SELECT * FROM checkin_logs{clause} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?',
         (*args, min(2000, max(1, limit)), max(0, int(offset))),
     )
     return [
@@ -1583,6 +1595,7 @@ def list_checkin_logs(
             'nickname': r['nickname'],
             'source': r['source'],
             'kind': r['kind'],
+            'realm': r['realm'] if 'realm' in r.keys() else '',
             'success': bool(r['success']),
             'code': r['code'],
             'message': r['message'],
@@ -1621,6 +1634,7 @@ def add_task_logs(entries: list[dict]) -> int:
             redact_log_text(e.get('message')),
             str(e.get('dedup_key') or ''),
             str(e.get('scope') or ''),
+            e.get('realm') if e.get('realm') in ('cn', 'global') else '',
         )
         for e in entries
     ]
@@ -1628,8 +1642,8 @@ def add_task_logs(entries: list[dict]) -> int:
         conn = connect()
         before = conn.total_changes
         conn.executemany(
-            'INSERT OR IGNORE INTO task_logs(ts, uid, kind, level, credits, message, dedup_key, scope) '
-            'VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
+            'INSERT OR IGNORE INTO task_logs(ts, uid, kind, level, credits, message, dedup_key, scope, realm) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
             rows,
         )
         conn.commit()
@@ -2809,6 +2823,7 @@ def list_task_logs(
             'uid': r['uid'],
             'kind': r['kind'],
             'level': r['level'],
+            'realm': r['realm'],
             'credits': r['credits'],
             'message': redact_log_text(r['message']),
         }

@@ -15,6 +15,7 @@
  */
 import {t as tStatic, tp as tpStatic} from '@/lib/i18n';
 import {translateRunSummary, translateTaskLogText} from '@/lib/i18n/tasklog';
+import type {CheckinLog} from '@/lib/types';
 
 /**
  * 一键执行的历史记录文案本地化。
@@ -71,6 +72,11 @@ export function taskLogResultText(log: {message_cn?: string; message?: string}):
   return translateTaskLogText(staged) ?? tpStatic(staged);
 }
 
+/** 自动行的 success 是兼容字段，跳过和未确认的回执也可能带 true。 */
+export function checkinLevel(log: Partial<CheckinLog>): string {
+  return log.level || (log.unconfirmed ? 'info' : log.success ? 'ok' : 'error');
+}
+
 /**
  * 签到记录「结果」列的文案。
  *
@@ -79,8 +85,10 @@ export function taskLogResultText(log: {message_cn?: string; message?: string}):
  * 这类模板句）。两者都是中文原文，因此先在展示层反解模板，再走短语表兜底，
  * 都认不出来时保留中文原文（宁可显示原文，也不显示键名或空白）。
  */
-export function checkinResultText(log: {message?: string; success?: boolean}): string {
-  const raw = log.message || '';
-  return translateTaskLogText(raw)
-    ?? (tpStatic(raw) || (log.success ? tStatic('common.success') : tStatic('common.failure')));
+export function checkinResultText(log: Partial<CheckinLog>): string {
+  const raw = log.message?.trim() || '';
+  if (raw) return translateTaskLogText(raw) ?? tpStatic(raw);
+  const level = checkinLevel(log);
+  if (level === 'ok' || level === 'credit') return tStatic('common.success');
+  return level === 'error' ? tStatic('common.failure') : tStatic('metric.unknown');
 }

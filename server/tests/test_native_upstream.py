@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,48 @@ class _Process:
 
 
 class NativeUpstreamRuntimeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_windows_native_starts_pass_the_running_python(self) -> None:
+        """#633 旧更新脚本保留启动器，面板的两条启动路径都要能独立传入解释器。"""
+        with tempfile.TemporaryDirectory(prefix='wb test ') as td:
+            start, stop = Path(td) / 'start.cmd', Path(td) / 'stop.cmd'
+            start.touch()
+            stop.touch()
+            python = str(Path(td) / '.runtime/python/python.exe')
+            with mock.patch.object(config, 'WB2API_MODE', 'native'), \
+                    mock.patch.object(config, 'WB2API_START_SCRIPT', start), \
+                    mock.patch.object(config, 'WB2API_STOP_SCRIPT', stop), \
+                    mock.patch.object(wb2api, 'os', wraps=os) as windows, \
+                    mock.patch.object(sys, 'executable', python), \
+                    mock.patch.object(asyncio, 'create_subprocess_exec', return_value=_Process()) as run:
+                windows.name = 'nt'
+                windows.environ = {'PATH': 'unchanged', 'WB2A_PYTHON': 'python3'}
+                for ok, message in (await wb2api.restart_container(),
+                                    await wb2api._set_upstream_running(True)):
+                    self.assertTrue(ok, message)
+                self.assertEqual(run.await_count, 3)
+                self.assertIsNone(run.await_args_list[0].kwargs['env'])
+                for call in run.await_args_list[1:]:
+                    self.assertEqual(call.args, ('cmd.exe', '/d', '/c', str(start)))
+                    child = call.kwargs['env']
+                    self.assertEqual(child['WB2A_PYTHON'], python)
+                    self.assertEqual(child['PYTHONNOUSERSITE'], '1')
+                    self.assertEqual(child['PYTHONUTF8'], '1')
+                    self.assertEqual(child['PYTHONIOENCODING'], 'utf-8')
+                    self.assertEqual(child['PATH'], 'unchanged')
+                self.assertEqual(windows.environ['WB2A_PYTHON'], 'python3')
+
+    def test_native_task_python_override_requires_an_existing_local_exe(self) -> None:
+        with mock.patch.object(wb2api, 'os', wraps=os) as windows:
+            windows.name = 'nt'
+            override = r'C:\My Python\python.exe'
+            windows.environ = {'WB2A_PYTHON': f'  {override}  '}
+            windows.path.isfile.return_value = True
+            self.assertEqual(wb2api._native_start_env()['WB2A_PYTHON'], override)
+            windows.path.isfile.return_value = False
+            self.assertEqual(wb2api._native_start_env()['WB2A_PYTHON'], sys.executable)
+            windows.name = 'posix'
+            self.assertIsNone(wb2api._native_start_env())
+
     async def test_restart_uses_native_stop_and_start_scripts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

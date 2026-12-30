@@ -43,6 +43,7 @@ import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {notify} from '@/lib/toast';
 import {accountApi, upstreamApi, upstreamsApi, errText} from '@/lib/api';
+import {checkinNotice} from '@/lib/checkin-notice';
 import {desktopSwitchState} from '@/lib/desktop-switch';
 import type {
   Account,
@@ -624,40 +625,8 @@ export default function AccountsPage() {
     setCheckinAllBusy(true);
     try {
       const r = await accountApi.checkinAll(groupId);
-      const failed = r.total - r.succeeded;
-      // 两类账号都不计入分母，各自补一句说明，否则用户会以为漏签了：
-      //   skipped — 账号不支持签到（如企业账号），点多少次都是「已跳过」
-      //   already — 今天已经签过，本次没再打上游（这正是「不重复签到」的效果）
-      const notes = [
-        r.skipped > 0 ? t('accounts.checkinSkippedNote', {skipped: r.skipped}) : '',
-        r.inactive > 0 ? t('accounts.checkinInactiveNote', {inactive: r.inactive}) : '',
-        r.skip_tasks > 0 ? t('accounts.checkinSkipTasksNote', {n: r.skip_tasks}) : '',
-        r.already > 0 ? t('accounts.checkinAlreadyNote', {n: r.already}) : '',
-      ].filter(Boolean).join(' ');
-      const note = notes ? ' ' + notes : '';
-      if (r.total === 0) {
-        // 「今天都已签到」和「没有可签到的账号」是两回事：前者是正常且理想的状态
-        // （说明当天不用再操作），后者说明池子里没有可签到的个人账号。混成一句
-        // 「没有可签到的账号」会让前者看起来像出了问题。
-        if (r.already > 0) {
-          notify.ok(
-            t('accounts.checkinNothingPending'),
-            t('accounts.checkinNothingPendingDetail', {n: r.already}) + note,
-          );
-        } else {
-          notify.info(t('accounts.noCheckinTargets'), notes.trim() || undefined);
-        }
-      } else if (failed === 0) {
-        notify.ok(
-          t('accounts.checkinAllDone'),
-          t('accounts.checkinAllDoneDetail', {ok: r.succeeded, total: r.total}) + note,
-        );
-      } else {
-        notify.warn(
-          t('accounts.checkinPartial', {failed}),
-          t('accounts.checkinPartialDetail', {ok: r.succeeded, total: r.total}) + note,
-        );
-      }
+      const notice = checkinNotice(r, t);
+      notify[notice.level](notice.title, notice.detail);
       await reloadAll();
     } catch (e) {
       notify.err(errText(e));
@@ -1043,6 +1012,7 @@ export default function AccountsPage() {
         message?: string;
         status?: string;
         ok?: boolean;
+        unconfirmed?: boolean;
         credits?: number | null;
         expiries?: CreditExpiry[];
         credit_breakdown?: CreditsMeta['credit_breakdown'];
@@ -1071,7 +1041,8 @@ export default function AccountsPage() {
         }
       }
       const message = res.message && !(ok && options.preferOkMsg) ? tp(res.message) : okMsg;
-      (ok ? notify.ok : notify.err)(message);
+      if (res.unconfirmed === true) notify.info(tp('未能确认签到活动，已跳过签到'));
+      else (ok ? notify.ok : notify.err)(message);
       await reloadAll();
       window.dispatchEvent(new Event('workbuddy-manager:accounts-changed'));
     } catch (e) {

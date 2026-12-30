@@ -32,7 +32,7 @@ from ..services.creditreserve import (
 )
 from ..services.filelock import RefreshLockBusy, upstream_config_lock
 from ..services.realm import realm_of, resolve_realm, routable_realm, stored_realm, supports_compensation
-from ..services import spendguard, taskpacing
+from ..services import poolbalance, spendguard, taskpacing
 
 logger = logging.getLogger('workbuddy.accounts')
 
@@ -635,13 +635,22 @@ def _checkin_scope(group: dict, realm: str) -> str:
 
 
 def _checkin_done(group: dict, accounts: list[dict]) -> dict[tuple[str, str], int]:
-    """每个版本一次查询，避免每个账号各查一次。"""
+    """合并本地记录和本组网关确认的签到。汇总、积分变动和 uid 前缀都不能证明已签。"""
     since = _today_start()
-    return {
+    done = {
         (realm, uid): ts
         for realm in {stored_realm(a) for a in accounts}
         for uid, ts in db.checkin_done_since(since, scope=_checkin_scope(group, realm)).items()
     }
+    now = int(time.time())
+    for account in accounts:
+        ts = account.get('checkin_at')
+        uid = str(account.get('uid') or '')
+        # 企业回执只能展示在当前匹配的那一行。批量签到中 (realm, uid) 专指个人账号。
+        if type(ts) is int and since <= ts <= now and uid and not account.get('enterprise_id'):
+            key = (stored_realm(account), uid)
+            done[key] = max(done.get(key, 0), ts)
+    return done
 
 
 def _group(upstream_id: int | None) -> dict:
@@ -681,7 +690,8 @@ def _account_cache_key(read: accountcache.Read, base_dir: Path | None) -> tuple:
             stamp = base_dir.stat().st_mtime_ns
         except OSError:
             stamp = 0
-    return (*read.source, stamp)
+    # 午夜即使还在短缓存内，也不能复用昨日的签到状态。
+    return (*read.source, stamp, _today_start())
 
 
 def _invalidate_account_cache(group: dict) -> None:
@@ -721,6 +731,7 @@ def _pool_signature(status: dict) -> tuple | None:
         members[identity] = (
             item.get('enterprise_id'), item._source if isinstance(item, wb2api.LocalPoolAccount) else None,
             item.get('refresh_succeeded_at'), item.get('realm_unavailable'), item.get('credits'),
+            item.get('checkin_at'), item.get('checkin_scope'),
             item.get('credit_reserve'), item.get('disabled'), item.get('disabled_reason'),
             item.get('manual_disabled'), item.get('manual_reason'), item.get('cooling'),
             item.get('cool_reason', item.get('reason')), risk.get('paused'), risk.get('needs_review'),
@@ -1237,13 +1248,17 @@ async def list_accounts(upstream_id: int | None = Query(None),
     notes = db.account_notes()
     added_times = db.account_added_times(base_dir) if base_dir else {}
     # 今日签到状态随列表一次带回（和备注同一个理由：两处视图都直接读它）。
-    # 列表只反映本端有明确归属的签到记录。管理员可按需查询服务端当天的活动状态。
+    # 合并明确归属的本端与网关回执，不主动发签到或查余额请求。
     done_today = _checkin_done(group, accounts)
     for a in accounts:
         uid = str(a.get('uid') or '')
         a['note'] = notes.get(uid, '')
         a['added_at'] = added_times.get(uid)
-        a['checkin_today'] = done_today.get((stored_realm(a), uid))
+        stamp = a.pop('checkin_at', None)
+        if a.get('enterprise_id'):
+            a['checkin_today'] = stamp if type(stamp) is int and _today_start() <= stamp <= time.time() else None
+        else:
+            a['checkin_today'] = done_today.get((stored_realm(a), uid))
     synced = sum(1 for a in accounts if a.get('in_pool') is True)
     payload = {
         'total': len(accounts),
@@ -1728,7 +1743,7 @@ async def _poll_login_once(state: str, binding: _LoginBinding) -> dict:
         db.add_checkin_log(
             str(result.get('uid', '')), str(result.get('nickname', '')),
             'add', code in (0, 10001), code, _login_note(message, state, result),
-            scope=_checkin_scope(group, realm_of_result),
+            scope=_checkin_scope(group, realm_of_result), realm=realm_of_result,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning('登录后签到日志写入失败（%s），继续保存凭证', type(exc).__name__)
@@ -2250,9 +2265,13 @@ async def _prepare_checkin(group: dict, upstream_id: int | None, directory: Path
     if 0 < payload['expires_at'] <= time.time():
         return {}, _checkin_inactive('账号登录令牌已过期，已跳过签到')
     payload['uid'] = uid
+    if ('checkin_at' in meta and meta.get('realm') == native
+            and meta.get('refresh_succeeded_at') == wb2api.account_expiry(raw.get('refresh_succeeded_at'))):
+        payload['checkin_at'] = meta['checkin_at']
     payload['_checkin_group'] = group.get('id')
     payload['_risk_cached'] = upstreamsvc.uses_local_group_pool(group)
     expected = dict(payload)
+    session = creditsvc.session_fingerprint(account['file'], renew._account_payload(raw, directory))
 
     def still_current() -> bool:
         if not _checkin_group_current(group, upstream_id, directory):
@@ -2262,6 +2281,8 @@ async def _prepare_checkin(group: dict, upstream_id: int | None, directory: Path
                 return False
             latest = read(account['file'], directory)
             if stored_realm(latest) != native or (not single and latest.get('skip_tasks') is True):
+                return False
+            if creditsvc.session_fingerprint(account['file'], renew._account_payload(latest, directory)) != session:
                 return False
             now = _auth_dict(latest, directory)
         except (OSError, ValueError, TypeError, AttributeError):
@@ -2276,6 +2297,8 @@ async def _prepare_checkin(group: dict, upstream_id: int | None, directory: Path
 
 def _checkin_balance_auth(filename: str, directory: Path, sent: dict) -> dict | None:
     """签到回执可能晚于重新登录或令牌过期，此时不再补查旧会话的余额。"""
+    if (check := sent.get('_checkin_current')) and not check():
+        return None
     try:
         revision = wb2api.account_revision(directory / filename)
         current = _auth_dict(wb2api.read_account_file_any(filename, directory), directory)
@@ -2381,7 +2404,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     # 把真正的失败记录挤出视线（线上实测：同一个账号一天被记了 11 条）。
     # 这里就地返回、不写日志，让「签到记录」保持「每次实际动作一条」。
     scope = _checkin_scope(group, stored_realm(payload))
-    done_at = db.checkin_done_since(_today_start(), scope=scope).get(uid)
+    done_at = _checkin_done(group, [payload]).get((stored_realm(payload), uid))
     if done_at is not None:
         return {
             'ok': True,
@@ -2400,10 +2423,11 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     # 0 = 签到成功；10001 = 今日已签到，同样视为成功；
     # -2 = 该版本不支持签到（保留给未来未知 realm），不是失败
     ok = code in (0, 10001)
-    db.add_checkin_log(uid, nickname, 'manual', ok, code, message, scope=scope)
+    db.add_checkin_log(uid, nickname, 'manual', ok, code, message, scope=scope, realm=stored_realm(payload))
+    if code == checkinstatus.UNCONFIRMED.code:
+        return {'ok': False, 'code': code, 'message': message, 'skipped': True, 'unconfirmed': True}
 
-    # 签到后顺带查实时积分：上游只在它自己的定时任务里刷新 credits，
-    # 手动签到不会带动它更新，所以这里主动查一次返回给前端。
+    # 签到成功后查一次实时积分，既供页面展示，也供配套网关校验后更新调度余额。
     credits: int | float | None = None
     expiries: list[dict] = []
     credit_meta: dict = {}
@@ -2915,6 +2939,40 @@ async def _routable_batch(group: dict, accounts: list[dict]) -> tuple[list[dict]
     return available, len(accounts) - len(available)
 
 
+def _checkin_needs_request(group: dict, account: dict, done_today: dict) -> bool:
+    """已签但缺少本次登录的余额时，补查也要纳入账号间隔。"""
+    if account.get('skip_tasks') or account.get('checkin_supported') is False or _checkin_block_reason(account):
+        return False
+    done = done_today.get((stored_realm(account), account.get('uid')))
+    if done is None:
+        return True
+    return (_checkin_sync_enabled(group)
+            and not creditsvc.recent_for_checkin(account, _require_dir(group), done))
+
+
+def _checkin_sync_enabled(group: dict) -> bool:
+    if group.get('is_default'):
+        return poolbalance.needed(wb2api.load_upstream_config().get('pool', {}))
+    return bool(group.get('local_expiring_first') and not group.get('local_single_account')
+                and upstreamsvc.uses_local_group_pool(group))
+
+
+async def _batch_balance(group: dict, directory: Path, account: dict, sent: dict,
+                         current: Callable[[], bool] | None, done: int = 0) -> None:
+    """查账失败不能改变已经确认的签到结果，也不能触发重新签到。"""
+    try:
+        if not _checkin_sync_enabled(group) or (current is not None and not current()):
+            return
+        auth = _checkin_balance_auth(account['file'], directory, sent)
+        if auth is None:
+            return
+        # 包括“今日已签”在内的后台补查遵守自动查询退避和服务端等待。
+        auth.update(_auto_credits=True, _credit_after=done, _risk_cached=sent.get('_risk_cached', False))
+        await creditsvc.get_credits(auth, nickname=account.get('nickname', ''))
+    except Exception as exc:  # 不把响应、账号名或凭证写入日志
+        logger.warning('签到后未能核对积分（%s）', type(exc).__name__)
+
+
 @router.post('/accounts/checkin-all')
 async def checkin_all(upstream_id: int | None = Query(None),
                       user: dict = Depends(security.require_admin)) -> dict:
@@ -2929,12 +2987,20 @@ async def checkin_all(upstream_id: int | None = Query(None),
     多号在 1~2 秒内集中签到，是显著的多账号行为聚类。前端批量请求已同步延长
     超时，不再用「并发换 60 秒内返回」。
     """
+    return await _checkin_batch(upstream_id)
+
+
+async def _checkin_batch(upstream_id: int | None, *, scheduled: dict | None = None,
+                         current: Callable[[], bool] | None = None) -> dict:
+    """已由每日计划错峰的单个账号复用批量校验，不能再拉取整组或等待第二遍。"""
     group = _group(upstream_id)
     base_dir = _require_dir(group)
     if not group.get('enabled', True):
         raise HTTPException(status_code=409, detail='分组已停用，已跳过签到')
-    accounts = wb2api.list_auth_accounts(base_dir)
+    accounts = [scheduled] if scheduled is not None else wb2api.list_auth_accounts(base_dir)
     await _merge_checkin_status(group, accounts)
+    if current is not None and not current():
+        return _checkin_inactive('计划或账号已变更，已跳过签到')
     done_today = _checkin_done(group, accounts)
     sem = _checkin_semaphore()
 
@@ -2958,14 +3024,13 @@ async def checkin_all(upstream_id: int | None = Query(None),
         if acc.get('checkin_supported') is False:
             msg = '该账号不支持签到，已跳过'
             db.add_checkin_log(uid, nickname, 'manual-batch', False, -2, msg,
-                               scope=_checkin_scope(group, stored_realm(acc)))
+                               scope=_checkin_scope(group, stored_realm(acc)), realm=stored_realm(acc))
             return {'nickname': nickname, 'ok': False, 'skipped': True,
                     'code': -2, 'message': msg}
 
-        # 今日已签到：跳过（理由同单账号签到 —— 重复点是白打的 RPC，
-        # 还会在签到记录里堆出一串「今日已签到」把失败记录挤下去）。
-        # 结果里照报，界面才能显示「N 个今日已签到」而不是让它们凭空消失。
-        if uid and (stored_realm(acc), uid) in done_today:
+        # 已签账号不再提交签到或记录成功。缺少调度所需的账单时仍按节奏补查余额。
+        done = done_today.get((stored_realm(acc), uid))
+        if done is not None and not _checkin_needs_request(group, acc, done_today):
             return {'nickname': nickname, 'ok': True, 'already': True,
                     'code': 10001, 'message': '今日已签到，已跳过'}
 
@@ -2974,33 +3039,43 @@ async def checkin_all(upstream_id: int | None = Query(None),
             payload, skipped = await _prepare_checkin(group, upstream_id, base_dir, acc)
             if skipped:
                 return {'nickname': nickname, **skipped}
+            if current is not None and not current():
+                return _checkin_inactive('计划或账号已变更，已跳过签到')
             scope = _checkin_scope(group, stored_realm(payload))
-            if uid in db.checkin_done_since(_today_start(), scope=scope):
+            if done is not None and done < _today_start():
+                done = None
+            done = _checkin_done(group, [payload]).get((stored_realm(payload), uid), done)
+            if done is not None:
+                await _batch_balance(group, base_dir, acc, payload, current, done)
                 return {'nickname': nickname, 'ok': True, 'already': True,
                         'code': 10001, 'message': '今日已签到，已跳过'}
             code, message = await _checkin_with_retry(payload, stored_realm(payload))
             if code == -2:
                 return {'nickname': nickname, **_checkin_inactive(message)}
             ok = code in (0, 10001)
-            db.add_checkin_log(uid, nickname, 'manual-batch', ok, code, message, scope=scope)
+            db.add_checkin_log(uid, nickname, 'manual-batch', ok, code, message,
+                               scope=scope, realm=stored_realm(payload))
+            if code == checkinstatus.UNCONFIRMED.code:
+                return {'nickname': nickname, 'ok': False, 'code': code, 'message': message,
+                        'skipped': True, 'unconfirmed': True}
             if ok:
                 creditsvc.invalidate(uid, auth_dir=base_dir)
                 _invalidate_account_cache(group)
+                await _batch_balance(group, base_dir, acc, payload, current)
             return {'nickname': nickname, 'ok': ok, 'code': code, 'message': message,
                     'already': code == 10001}
 
+    if scheduled is not None:
+        return await one(scheduled)
     results = await taskpacing.run_accounts(
         'checkin', accounts, one,
-        needs_request=lambda a: ((stored_realm(a), a.get('uid')) not in done_today
-                                 and a.get('checkin_supported') is not False
-                                 and not a.get('skip_tasks')
-                                 and not _checkin_block_reason(a)),
+        needs_request=lambda a: _checkin_needs_request(group, a, done_today),
         min_bounds=config.checkin_delay_bounds(),
     )
     # 两类账号都不进 `total` 分母，各自单独报数：
     #   · skipped：账号不支持签到（如企业账号），或当前已禁用/失效。既不会成功
     #     也不是本次失败；算进 total 会显示成「5/6 成功」，诱导用户反复去点。
-    #   · already：今日已签到，本次压根没打上游。算进 total 会把「无需重复」说成
+    #   · already：今日已签到，不重复提交签到。算进 total 会把「无需重复」说成
     #     「刚签成功」，用户会以为这次点击真的又签了一次。
     # 于是 total 的含义收敛成「本次真正发起并需要结果的账号数」，
     # succeeded 自然就是「这次真签上了几个」。
@@ -3014,11 +3089,13 @@ async def checkin_all(upstream_id: int | None = Query(None),
     # 否则界面那句「另有 N 个账号不支持签到」会把它们算进去。
     skip_tasks_n = sum(1 for r in results if r.get('skip_tasks'))
     inactive_n = sum(1 for r in results if r.get('inactive'))
+    unconfirmed_n = sum(1 for r in results if r.get('unconfirmed'))
     return {
         'total': len(attempted),
         'succeeded': succeeded,
         'already': len(already),
-        'skipped': len(results) - len(applicable) - skip_tasks_n - inactive_n,
+        'skipped': len(results) - len(applicable) - skip_tasks_n - inactive_n - unconfirmed_n,
+        'unconfirmed': unconfirmed_n,
         'inactive': inactive_n,
         'skip_tasks': skip_tasks_n,
         'results': list(results),
@@ -3040,9 +3117,8 @@ def checkin_logs(
     定时签到的结果由日志采集器写进 task_logs。于是「自动签到」在签到记录里
     永远看不到——用户反馈的「自动签到不显示」就是这个。
 
-    上游对签到成功是静默的（只打一行 `checkin done: total=.. ok=..` 汇总 + 失败明细），
-    所以自动签到侧提供的是**每轮汇总/异常行**，不是逐账号成功明细；这一点在
-    界面上如实标注，不假装有更细的数据。
+    新网关按版本输出汇总和异常明细。旧网关没有版本标记的整池汇总仍保留，
+    两者都不能替代网关 /status 中逐账号的签到回执。
 
     两张表各自条数都不大，按 ts 归并后在 Python 侧分页，避免为跨表分页写
     UNION + 双重 LIMIT 的复杂 SQL。
@@ -3057,23 +3133,33 @@ def checkin_logs(
     # 各表都取到 start+size，保证合并后第 start..start+size 条一定在候选里
     want = start + size
 
-    # 版本筛选是**按行**做的（日志表没有 realm 列），被筛掉的往往是窗口里的大多数
-    # 行——另一个版本的记录。候选量因此要放大到单表上限，与 /task-logs 重算 stats
-    # 时同一做法。不放大会有两个后果：本版的记录被另一版挤出窗口（页面上「本版
-    # 一条都没有」），以及下面按窗口统计的 total 偏小（issue #51 的次要问题）。
     realm_map = _realm_uid_filter(realm)
-    if realm_map is not None:
-        want = max(want, 2000)
+    # 两个版本共用日志库，先过滤再合并分页。2000 是单次读库上限，不是可见范围。
+    def candidates(read, count, **kwargs):
+        rows, matched = [], 0
+        for row in _visible_log_rows(read, realm_map, realm, end=want, uid=uid, days=days, **kwargs):
+            matched += 1
+            if matched <= want:
+                rows.append(row)
+        return rows, matched if realm_map is not None else count
 
-    local = db.list_checkin_logs(limit=want, uid=uid, offset=0, days=days)
     local_total = db.count_checkin_logs(uid=uid, days=days)
+    local, local_count = candidates(db.list_checkin_logs, local_total)
     local_items = [{**r, 'auto': False} for r in local]
+    for item in local_items:
+        if (item.get('kind') == 'checkin' and item.get('code') == checkinstatus.UNCONFIRMED.code
+                and item.get('message') == checkinstatus.UNCONFIRMED.message):
+            item['level'] = 'info'
+            item['unconfirmed'] = True
 
     # 上游自动签到（采集器落库的 kind='checkin'）
-    auto_rows = db.list_task_logs(limit=want, uid=uid, kind='checkin', offset=0, days=days)
     auto_total = db.count_task_logs(uid=uid, kind='checkin', days=days)
-    auto_items = [
-        {
+    auto_rows, auto_count = candidates(db.list_task_logs, auto_total, kind='checkin')
+    auto_items = []
+    for r in auto_rows:
+        message = r.get('message_cn') or r.get('message') or ''
+        level = tasklog.checkin_level(message, r.get('level', 'error'))
+        auto_items.append({
             # 与 checkin_logs 的 id 空间不同，加偏移前缀避免前端 key 冲突
             'id': 10**9 + int(r['id']),
             'ts': r['ts'],
@@ -3081,37 +3167,29 @@ def checkin_logs(
             'nickname': r.get('nickname') or '',
             'source': 'auto',
             'kind': 'checkin',
+            'realm': r.get('realm') or '',
+            'level': level,
             # 汇总行不代表单个账号成功，success 仅用于界面着色，不参与判定
-            'success': r.get('level') != 'error',
+            'success': level in ('ok', 'credit'),
             'code': None,
-            'message': r.get('message_cn') or r.get('message') or '',
+            'message': message,
             'auto': True,
-        }
-        for r in auto_rows
-    ]
+        })
 
     merged = sorted(local_items + auto_items, key=lambda x: x['ts'], reverse=True)
 
-    # 按版本过滤（realm 为空则不过滤，保持既有调用行为）
-    if realm_map is not None:
-        merged = [it for it in merged if _uid_matches_realm(str(it.get('uid') or ''), realm_map, realm)]
-
-    # total 必须与**列表同一口径**（issue #51 次要问题）：此前它统计在版本过滤之前，
-    # 界面上「共 6 条 · 仅显示最近 2 条」而列表只有 2 条，用户以为记录丢了。
-    # 过滤生效时用过滤后的条数（窗口已放大到单表上限，见上），未过滤时保持原值。
-    total = len(merged) if realm_map is not None else local_total + auto_total
+    total = local_count + auto_count
     unfiltered_total = local_total + auto_total
 
     # 自动侧的行也要解析昵称（上游只带 uid 前 8 位）；本端的已有昵称
     resolve_nick = _nickname_resolver()
-    for it in merged:
+    items = merged[start:start + size]
+    for it in items:
         if not it.get('nickname'):
             it['nickname'] = resolve_nick(str(it.get('uid') or ''))
 
-    start = max(0, int(offset))
-    end = start + min(500, max(1, int(limit)))
     return {
-        'items': merged[start:end],
+        'items': items,
         'total': total,
         # 分别给出，便于界面说明「本端 N 条 / 自动 M 条」。
         #
@@ -3131,102 +3209,46 @@ def clear_checkin_logs(user: dict = Depends(security.require_session_admin)) -> 
     return {'ok': True}
 
 
-def _nickname_resolver() -> object:
-    """构造 uid → 昵称的解析函数。
-
-    上游 2026-09-12 起把日志里的 uid 截成前 8 位，而账号表里是完整 uuid，
-    无法直接相等匹配，因此按前缀解析；前缀命中多个账号（理论可能）时不猜，
-    保留 uid 原文。签到记录与任务记录都用它，避免两处口径不一致。
-    """
-    nick_by_uid: dict[str, str] = {}
-    nick_by_prefix: dict[str, str] = {}
-    # 旧版续期失败行把 uid 落成了**账号文件名**（`_record` 取 uid or file，
-    # 而当时 uid 为空）。读端必须兼容，否则历史行在版本视图下被过滤掉、
-    # 或显示成一串文件名（PR #477）。这里按文件名（含去掉 .json 的形态）建反向表。
-    nick_by_file: dict[str, str] = {}
-    ambiguous: set[str] = set()
+def _log_aliases(field: str) -> dict[str, str]:
+    """旧日志可能只写了 uid 前 8 位或文件名（#477）。跨分组有歧义时保留原标识。"""
+    out: dict[str, str] = {}
     try:
-        # 默认目录 + 各分组登记的账号目录：日志里的 uid 可能来自任何一个池，
-        # 只扫默认目录会让分组账号在日志里显示成裸 uid。
         dirs: list[Path | None] = [None]
-        for up in upstreamsvc.list_upstreams(include_default=False):
-            raw_dir = str(up.get('auth_dir') or '').strip()
-            if raw_dir:
-                dirs.append(Path(raw_dir))
-        for base_dir in dirs:
-            for acc in wb2api.list_auth_accounts(base_dir):
-                auid = str(acc.get('uid') or '')
-                nick = str(acc.get('nickname') or '')
-                fname = str(acc.get('file') or '')
-                if nick and fname:
-                    nick_by_file.setdefault(fname, nick)
-                    base_name = fname[:-5] if fname.endswith('.json') else fname
-                    if base_name:
-                        nick_by_file.setdefault(base_name, nick)
-                if not auid or not nick:
+        for group in upstreamsvc.list_upstreams(include_default=False):
+            directory = _group_dir(group)
+            if directory:
+                dirs.append(directory)
+        for directory in dirs:
+            for account in wb2api.list_auth_accounts(directory):
+                uid = str(account.get('uid') or '')
+                if not uid:
                     continue
-                nick_by_uid[auid] = nick
-                prefix = auid[:8]
-                if prefix in nick_by_prefix and nick_by_prefix[prefix] != nick:
-                    ambiguous.add(prefix)
-                else:
-                    nick_by_prefix[prefix] = nick
-    except Exception:  # noqa: BLE001
-        pass
+                value = str(account.get(field) or ('cn' if field == 'realm' else ''))
+                fname = str(account.get('file') or '')
+                for alias in (uid, uid[:8], fname, fname.removesuffix('.json')):
+                    if alias and out.setdefault(alias, value) != value:
+                        out[alias] = ''
+    except Exception:  # 账号目录不可读时仍可显示带版本标记的新日志。
+        return {}
+    return out
 
-    def resolve(uid: str) -> str:
-        if not uid:
-            return ''
-        if uid in nick_by_uid:
-            return nick_by_uid[uid]
-        if uid in nick_by_file:
-            return nick_by_file[uid]
-        prefix = uid[:8]
-        return '' if prefix in ambiguous else nick_by_prefix.get(prefix, '')
 
-    return resolve
+def _nickname_resolver() -> Callable[[str], str]:
+    """完整 uid 只精确匹配，不能因前 8 位一样就显示另一账号的昵称。"""
+    names = _log_aliases('nickname')
+    return lambda uid: names.get(uid, '')
 
 
 def _realm_uid_filter(realm: str | None) -> dict[str, str] | None:
-    """构造「哪些 uid 属于该版本」的映射；realm 为空返回 None（不过滤）。
-
-    日志表里只有 uid，没有 realm 列（本方案选择不改数据库），所以按
-    账号表把 uid 映射到版本再筛。上游日志里的 uid 是前 8 位，这里同时
-    支持完整 uid 与前缀两种匹配。
-
-    注意：账号已被删除时其历史日志无从判断版本，一律按「不属于任何版本」
-    处理——宁可少显示，也不要把国际版账号的日志挂到国内版视图下。
-    """
-    if not realm:
-        return None
-    r = 'global' if str(realm).strip().lower() == 'global' else 'cn'
-    try:
-        accounts = wb2api.list_auth_accounts()
-    except Exception:  # noqa: BLE001
-        return {}
-    out: dict[str, str] = {}
-    for a in accounts:
-        uid = str(a.get('uid') or '')
-        if not uid:
-            continue
-        realm_of_account = str(a.get('realm') or 'cn')
-        out[uid] = realm_of_account
-        # 旧版续期失败行把 uid 落成了文件名（见 `_nickname_resolver` 的注释）。
-        # 把文件名也映射到版本，``_uid_matches_realm`` 的精确匹配就能覆盖它们。
-        fname = str(a.get('file') or '')
-        if fname:
-            out.setdefault(fname, realm_of_account)
-            base_name = fname[:-5] if fname.endswith('.json') else fname
-            if base_name:
-                out.setdefault(base_name, realm_of_account)
-    return out
+    """无版本标记的旧日志按仍可确定归属的账号过滤，删号及跨版本歧义不推断。"""
+    return _log_aliases('realm') if realm else None
 
 
 def _uid_matches_realm(uid: str, realm_map: dict[str, str] | None, realm: str) -> bool:
     """该日志行的 uid 是否属于指定版本（realm_map 为 None 时恒 True）。
 
-    **uid 为空的行属于所有版本**（issue #51）：轮次汇总行（`checkin done:
-    total=.. ok=..`）与脚本行不属于任何账号，是「这一轮跑没跑」的唯一凭据。
+    **未标版本且 uid 为空的通用行属于所有版本**（issue #51）：旧轮次汇总行
+    （`checkin done: total=.. ok=..`）不属于任何账号，是「这一轮跑没跑」的唯一凭据。
     按「空 uid 不属于任何版本」处理会让它们在**每个**版本视图下都被筛掉——
     用户看到的现象是「自动签到没跑」，而实际是记录被藏了。
 
@@ -3243,8 +3265,33 @@ def _uid_matches_realm(uid: str, realm_map: dict[str, str] | None, realm: str) -
     if full is not None:
         return full == want
     # 上游只给前 8 位：前缀唯一命中才算，命中多个视为不确定、不展示
-    hits = {v for k, v in realm_map.items() if k[:8] == u[:8]}
+    if len(u) != 8:
+        return False
+    hits = {v for k, v in realm_map.items() if k[:8] == u}
     return len(hits) == 1 and hits.pop() == want
+
+
+def _log_matches_realm(row: dict, realm_map: dict[str, str], realm: str) -> bool:
+    """已知归属优先。旧脚本日志没有 uid，开学季与夜猫只运行国内版。"""
+    version = 'cn' if row.get('kind') in tasklog.SCRIPT_KIND_LABELS else row.get('realm')
+    if version:
+        return version == ('global' if str(realm).strip().lower() == 'global' else 'cn')
+    return _uid_matches_realm(str(row.get('uid') or ''), realm_map, realm)
+
+
+def _visible_log_rows(read: Callable, realm_map: dict[str, str] | None, realm: str | None,
+                      *, end: int = 0, **filters):
+    """按页遍历，带版本筛选时同时用于计算总数，未筛选时只读合并所需的部分。"""
+    offset = 0
+    while realm_map is not None or offset < end:
+        size = 2000 if realm_map is not None else min(end - offset, 2000)
+        rows = read(limit=size, offset=offset, **filters)
+        for row in rows:
+            if realm_map is None or _log_matches_realm(row, realm_map, realm):
+                yield row
+        if len(rows) < size:
+            break
+        offset += size
 
 
 @router.get('/task-logs')
@@ -3267,20 +3314,7 @@ def task_logs(
     """
     limit = max(1, min(int(limit), 500))
     offset = max(0, min(int(offset), 10_000_000))
-    logs = db.list_task_logs(limit=limit, uid=uid, kind=kind, offset=offset, days=days)
-
-    # 按版本过滤（realm 为空则不过滤）。日志表无 realm 列，按账号表映射 uid
     realm_map = _realm_uid_filter(realm)
-    if realm_map is not None:
-        logs = [r for r in logs
-                if _uid_matches_realm(str(r.get('uid') or ''), realm_map, realm)]
-
-    resolve_nick = _nickname_resolver()
-    for row in logs:
-        # 结果文案中文化：数据库留英文原文（排查要看上游原话），
-        # 接口额外给出 message_cn 供界面展示
-        row['message_cn'] = tasklog.translate_message(row.get('message', ''))
-        row['nickname'] = resolve_nick(str(row.get('uid') or ''))
 
     # `total` 是**当前筛选下**的条数（列表分页要用），而 `stats` 是**各类型**的
     # 汇总（筛选栏要用它显示每个类型的条数与总条数）。
@@ -3291,29 +3325,37 @@ def task_logs(
     # 筛选栏是否渲染，点进一个没有记录的类型时它就变成 0 → **整条筛选栏消失**，
     # 用户再也切不回「全部」，只能刷新页面。
     # 也就是说：筛选栏的可见性绝不能依赖筛选结果本身。
-    stats = db.task_log_stats(days=days)
-    total = db.count_task_logs(uid=uid, kind=kind, days=days)
-    if realm_map is not None:
-        # 版本过滤只能按行做（日志表没有 realm 列）。注意这里**不带 kind**：
-        # 要的就是「该版本下所有类型」的分布。
-        all_rows = db.list_task_logs(limit=2000, uid=uid, kind=None, offset=0, days=days)
-        kept = [r for r in all_rows
-                if _uid_matches_realm(str(r.get('uid') or ''), realm_map, realm)]
+    if realm_map is None:
+        logs = db.list_task_logs(limit=limit, uid=uid, kind=kind, offset=offset, days=days)
+        stats = db.task_log_stats(days=days)
+        total = db.count_task_logs(uid=uid, kind=kind, days=days)
+    else:
+        # 先按版本过滤再分页，避免另一版本的汇总占掉本版的整页位置。
+        logs, total = [], 0
         by_kind: dict[str, dict] = {}
-        for r in kept:
+        for r in _visible_log_rows(db.list_task_logs, realm_map, realm, uid=uid, days=days):
             k = str(r.get('kind') or '')
             slot = by_kind.setdefault(k, {'count': 0, 'credits': 0})
             slot['count'] += 1
             slot['credits'] += int(r.get('credits') or 0)
+            if not kind or kind == k:
+                if offset <= total < offset + limit:
+                    logs.append(r)
+                total += 1
         stats = {
             'by_kind': by_kind,
-            'total': len(kept),
+            'total': sum(v['count'] for v in by_kind.values()),
             'total_credits': sum(v['credits'] for v in by_kind.values()),
         }
-        # total 同样要按版本口径重算（带 kind），与列表一致
-        scoped = ([r for r in kept if str(r.get('kind') or '') == kind]
-                  if kind else kept)
-        total = len(scoped)
+
+    resolve_nick = _nickname_resolver()
+    for row in logs:
+        if row.get('kind') == 'checkin':
+            row['level'] = tasklog.checkin_level(row.get('message') or '', row.get('level', 'error'))
+        if row.get('kind') in tasklog.SCRIPT_KIND_LABELS:
+            row['realm'] = 'cn'
+        row['message_cn'] = tasklog.translate_message(row.get('message', ''))
+        row['nickname'] = resolve_nick(str(row.get('uid') or ''))
 
     return {
         'logs': logs,
@@ -3899,8 +3941,13 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
 
     每号先查一次状态。确认已领取直接跳过，状态异常或查询被拒绝时停止，避免重复写入。
     """
+    return await _compensation_batch(upstream_id)
+
+
+async def _compensation_batch(upstream_id: int | None, *, scheduled: dict | None = None,
+                              current: Callable[[], bool] | None = None) -> dict:
     base_dir = _require_dir(_group(upstream_id))
-    accounts = wb2api.list_auth_accounts(base_dir)
+    accounts = [scheduled] if scheduled is not None else wb2api.list_auth_accounts(base_dir)
     sem = _checkin_semaphore()
 
     async def one(acc: dict) -> dict:
@@ -3930,6 +3977,8 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
             return {'nickname': nickname, 'status': 'skipped', 'credit': 0,
                     'message': '国际版无此活动，已跳过'}
         async with sem:
+            if current is not None and not current():
+                return {'nickname': nickname, 'status': 'skipped', 'credit': 0, 'message': '计划或账号已变更，已跳过'}
             ok, data, _msg = await tencent.compensation_status(self_auth, realm)
             if not ok:
                 return {'nickname': nickname, 'status': 'failed', 'credit': 0,
@@ -3941,14 +3990,16 @@ async def claim_compensation_all(upstream_id: int | None = Query(None),
                 return {'nickname': nickname, 'status': 'skipped', 'credit': 0,
                         'message': '无法确认补偿状态，已跳过'}
             try:
-                current = wb2api.read_account_file(filename, base_dir)
+                latest = wb2api.read_account_file(filename, base_dir)
             except (OSError, ValueError):
-                current = None
-            if current != raw or routable_realm(raw) != realm:
+                latest = None
+            if latest != raw or routable_realm(raw) != realm or (current is not None and not current()):
                 return {'nickname': nickname, 'status': 'skipped', 'credit': 0, 'message': '账号状态已变更，已跳过'}
             status, credit, message = await tencent.claim_compensation(self_auth, realm)
         return {'nickname': nickname, 'status': status, 'credit': credit, 'message': message}
 
+    if scheduled is not None:
+        return await one(scheduled)
     results = await taskpacing.run_accounts(
         'compensation', accounts, one,
         needs_request=lambda a: (supports_compensation(stored_realm(a))
@@ -4158,8 +4209,11 @@ async def run_daily_task_now(body: dict = Body(...),
     # 与 /task-run 相同。保存过计划也不能代替本次手动执行的确认。
     if task == 'full' and body.get('confirm') is not True:
         raise HTTPException(status_code=400, detail='请先确认执行完整任务，这可能影响账号状态')
-    ok, message = await dailyplan.run_task(task)
-    plan = dailyplan.mark_ran(task)
+    with dailyplan.manual_slot(task) as reserved:
+        if not reserved:
+            raise HTTPException(status_code=409, detail='该任务已在排队或执行中，请等待本轮完成')
+        ok, message = await dailyplan.run_task(task)
+        plan = dailyplan.mark_ran(task)
     # 任务可能覆盖多个分组（签到 / 领取 / 点亮），整体清缓存最稳（issue #444）。
     accountcache.clear()
     return {'ok': ok, 'message': message, 'task': task, 'plan': plan}
