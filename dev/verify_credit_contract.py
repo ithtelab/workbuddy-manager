@@ -1,4 +1,4 @@
-"""离线复核面板和打包网关对同一份个人账单的解析与保底决策。
+"""离线复核面板与打包网关的个人账单解析、余额交接和保底决策。
 
 安装 server/requirements.txt 并缓存上游 Go 依赖后运行
 python -I -B dev/verify_credit_contract.py /path/to/workbuddy2api
@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 import httpx
 
@@ -90,6 +91,19 @@ def _check_panel(name: str, body: str, expected: dict | str) -> None:
             raise AssertionError(f'{name} {parse.__name__}: {got!r} != {want!r}')
 
 
+def _publish_samples(directory: Path) -> None:
+    """由 Go 在装载旧余额后调用，经过真实的 Python 发布流程，不读写用户目录。"""
+    from server.services import poolbalance
+
+    for uid, total, days in [('early', '4061.12345678', 1), ('later', '3284', 4), ('changed', '500', 1)]:
+        observation = poolbalance.Observation(time.time_ns())
+        observation.amounts(Decimal(total), [(int(time.time()) + days * 86400, Decimal('50.12345678'))])
+        poolbalance.publish(observation, directory, f'workbuddy-{uid}.json',
+                            lambda a: a['uid'] == uid and a['access_token'] == f'synthetic-{uid}')
+    if len(list(directory.glob('.wb-balance-*.snapshot'))) != 3:
+        raise AssertionError('未生成三个临时查账回执')
+
+
 def verify(source: Path) -> None:
     cases = []
     for name, domain, data, expected in _cases():
@@ -113,21 +127,29 @@ def verify(source: Path) -> None:
         overlay.write_text(json.dumps({'Replace': {str(virtual): str(DEV / 'credit_contract_test.go')}}),
                            encoding='utf-8')
         env = dict(os.environ, GOWORK='off', GOFLAGS='-mod=readonly', GOPROXY='off', GOTOOLCHAIN='local',
-                   WB_CREDIT_CONTRACT_CASES=str(fixtures))
+                   WB_CREDIT_CONTRACT_CASES=str(fixtures), WB_CREDIT_PYTHON=sys.executable,
+                   WB_CREDIT_DRIVER=str(Path(__file__).resolve()), WB_DATA_DIR=directory,
+                   WB_DB=str(Path(directory) / 'test.db'), WB_UPSTREAM_CONFIG=str(Path(directory) / 'config.json'))
         result = subprocess.run(['go', 'test', '-json', '-count=1', f'-overlay={overlay}',
                                  '-run', '^TestManagerCreditContract$', './internal/upstream'],
                                 cwd=source, env=env, stdout=subprocess.PIPE, encoding='utf-8', timeout=90)
         # go test 没有匹配到任何测试也能返回成功，逐个确认子测试实际执行。
         events = [json.loads(line) for line in result.stdout.splitlines()]
         passed = {e.get('Test') for e in events if e['Action'] == 'pass'}
-        missing = [c['name'] for c in cases if 'TestManagerCreditContract/' + c['name'] not in passed]
+        expected = [c['name'] for c in cases] + ['shared_balance']
+        missing = [name for name in expected if 'TestManagerCreditContract/' + name not in passed]
         if result.returncode or missing or not cases:
             details = ''.join(e.get('Output', '') for e in events)
             raise RuntimeError(f'网关积分核验回归未全部通过 {missing}\n{details}')
-    print(f'面板与网关的 {len(cases)} 组个人积分账单核验一致', flush=True)
+    print(f'面板与网关的 {len(cases)} 组个人积分账单核验一致，余额交接通过', flush=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
-    verify(parser.parse_args().source)
+    parser.add_argument('--publish-samples', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.publish_samples:
+        _publish_samples(args.source)
+    else:
+        verify(args.source)

@@ -25,6 +25,9 @@ class Status:
 
 UNKNOWN = Status(-1, '暂时无法确认签到状态，请稍后再试')
 UNAVAILABLE = Status(-2, '该账号当前不可查询签到状态')
+UNCONFIRMED = Status(-4, '未能确认签到活动，已跳过签到')
+REJECTED = Status(-1, '上游拒绝查询签到活动，请检查账号状态')
+SUBMITTED_UNKNOWN = Status(-1, '签到异常，未收到有效的业务回执')
 ALREADY = Status(0, '今日已签到', True, True, 60)
 
 
@@ -36,12 +39,24 @@ def parse(body: object, *, international: bool) -> Status:
     if code in ('429', '6020', '14018'):
         return Status(429, '签到请求过于频繁，请稍后再试', ttl=300)
     data = body.get('data')
-    if code not in ('0', '200') or not isinstance(data, dict):
-        return UNKNOWN
     for node in (body, data):
-        if (node.get('error') or node.get('success', True) is not True
-                or any(str(node[k]) not in ('0', '200') for k in ('code', 'errcode', 'error_code') if k in node)):
+        if not isinstance(node, dict):
             return UNKNOWN
+        # 明确拒绝与未收到可用回执分开记录。预查业务码 10001 也不能当成已签到。
+        if node.get('error') or node.get('success') is False or node.get('ok') is False:
+            return REJECTED
+        for key in ('code', 'errcode', 'error_code'):
+            if key not in node:
+                continue
+            value = node[key]
+            if type(value) not in (int, str) or not str(value).strip():
+                return UNKNOWN
+            if str(value) not in ('0', '200'):
+                return REJECTED
+        if node.get('success', True) is not True or node.get('ok', True) is not True:
+            return UNKNOWN
+    if code not in ('0', '200'):
+        return UNKNOWN
     active = data.get('active', None if international else True)
     if not isinstance(active, bool):
         return UNKNOWN

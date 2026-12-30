@@ -19,7 +19,7 @@ function compile(path, modules) {
 }
 
 // 保留实际的任务行、确认弹窗、Radix 键盘交互及 API 请求体，只替换传输层和无关控件。
-async function mountTasks(t, {upstream, checkin, realm = 'cn', scheduler = null} = {}) {
+async function mountTasks(t, {upstream, checkin, realm = 'cn', scheduler = null, toast} = {}) {
   const dom = new JSDOM('<div id="root"></div>', {pretendToBeVisual: true, url: 'http://localhost/tasks'});
   const globals = {window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true};
   for (const key of ['HTMLElement', 'HTMLInputElement', 'MutationObserver', 'Node', 'NodeFilter',
@@ -76,7 +76,8 @@ async function mountTasks(t, {upstream, checkin, realm = 'cn', scheduler = null}
   api.settingsApi.upstream = async () => ({available: !!upstream, schedule: structuredClone(upstream)});
   const modules = {
     react: React, 'react/jsx-runtime': runtime, 'lucide-react': blank,
-    '@/lib/api': api, '@/lib/upstream-schedule': schedule, '@/lib/toast': {notify: blank},
+    '@/lib/api': api, '@/lib/upstream-schedule': schedule, '@/lib/toast': {notify: toast ?? blank},
+    '@/lib/checkin-notice': compile('../../../lib/checkin-notice.ts', {}),
     '@/lib/base-path': {BASE_PATH: ''}, '@/lib/schedule-validation': validation, '@/lib/i18n/rich-text': blank,
     '@/lib/format': {fmtDateTime: v => 'marker-' + v},
     '@/lib/i18n/provider': {useT: () => tr, useI18n: () => ({t: tr, tp: tr})},
@@ -153,6 +154,24 @@ test('the full daily run requires explicit confirmation every time and never sav
     assert.deepEqual(calls.at(-1), [endpoint, {task: task.toLowerCase()}]);
   }
   assert.equal(calls.length, 4);
+});
+
+test('run now shows unconfirmed check-ins separately and preserves real failures and group details', async t => {
+  const notices = [];
+  const toast = Object.fromEntries(['ok', 'info', 'err', 'warn']
+    .map(level => [level, (...args) => notices.push([level, ...args])]));
+  const {api, run} = await mountTasks(t, {toast});
+  let message = '签到 0/0 成功（2 个未确认，未提交签到）';
+  api.accountApi.runDailyTask = async () => ({ok: false, message, plan: await api.accountApi.dailyPlan()});
+  await run('Checkin');
+  assert.deepEqual(notices.pop(), ['info', 'accounts.checkinUnconfirmed', undefined]);
+  message = '签到 1/2 成功（3 个今日已签）（Main 1/1；Group B 0/1）（1 个未确认，未提交签到）';
+  await run('Checkin');
+  assert.deepEqual(notices.pop(), ['warn', 'accounts.checkinPartial',
+    'accounts.checkinPartialDetail accounts.checkinUnconfirmed accounts.checkinAlreadyNote Main 1/1；Group B 0/1']);
+  message = 'unknown failure';
+  await run('Checkin');
+  assert.deepEqual(notices.pop(), ['warn', 'tasks.dailyRunFailed', message]);
 });
 
 test('run now refreshes only the run marker and keeps unsaved panel and upstream edits', async t => {

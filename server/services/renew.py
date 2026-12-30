@@ -252,12 +252,24 @@ async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -
                     _invalidate_old_session(str(current['uid']), base_dir)
                     return True, '已读取同一账号最新的有效凭证', fields
                 return False, '账号凭证已变更，请重新读取后再试', {'refresh_skipped': True}
-            return await _refresh_locked(filename, base_dir, {**current, **auth, 'expires_at': expiry,
-                                                              'refresh_succeeded_at': stamp})
+            result = await _refresh_locked(filename, base_dir, {**current, **auth, 'expires_at': expiry,
+                                                                'refresh_succeeded_at': stamp})
     except RefreshLockBusy:
         return False, '该账号正在由其他进程续期，请稍后再试', {'refresh_busy': True}
     except (OSError, ValueError) as exc:
         return False, f'无法安全读取或锁定账号文件（{type(exc).__name__}），未发起续期', {}
+    if result[0] and not filename.endswith('.disabled'):
+        # 只衔接本端持锁换发、已核实写回的会话。锁外通知失败不能让调用者重试续期。
+        try:
+            from . import dailyplan
+            saved = wb2api.read_account_file(filename, base_dir)
+            after = _account_payload(saved, base_dir)
+            if (saved.get('skip_tasks') is not True and tencent.same_refresh_owner(current, after)
+                    and tencent.same_refresh_snapshot(saved, {**current, **result[2]})):
+                dailyplan.note_refresh(filename, base_dir or config.AUTH_DIR, current, after)
+        except Exception as exc:
+            logger.warning('续期已保存，未能更新待执行计划（%s）', type(exc).__name__)
+    return result
 
 
 def _expiry(raw: dict) -> int:

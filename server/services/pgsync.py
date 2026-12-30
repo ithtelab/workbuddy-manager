@@ -353,6 +353,23 @@ _SETTING_ALLOWLIST = frozenset({
 })
 
 
+def _portable_daily_plan(value) -> str:
+    """镜像只带计划和已触发时刻。还原旧镜像不能重新派发镜像生成后已执行的账号。"""
+    try:
+        plan = json.loads(value)
+    except (ValueError, TypeError, RecursionError):
+        return '{}'
+    if not isinstance(plan, dict):
+        return '{}'
+    queues = plan.pop('_queues', None)
+    if isinstance(queues, dict):
+        plan['_queues'] = {
+            task: {'stamp': batch['stamp']} for task, batch in queues.items()
+            if isinstance(batch, dict) and isinstance(batch.get('stamp'), str)
+        }
+    return json.dumps(plan, ensure_ascii=False)
+
+
 def _filter_rows(table: str, columns: list[str], rows: list) -> list:
     """按表做**值级**过滤：settings 白名单 + 密钥明文抹掉；其它表原样返回。
 
@@ -379,8 +396,13 @@ def _filter_rows(table: str, columns: list[str], rows: list) -> list:
         index = columns.index('key')
     except ValueError:
         return []
-    return [row for row in rows
-            if str(row[index]) in _SETTING_ALLOWLIST]
+    allowed = [row for row in rows if str(row[index]) in _SETTING_ALLOWLIST]
+    if 'value' not in columns:
+        return allowed
+    # 两种 Source 共用此处，导出及从旧版镜像恢复时都过滤，绝不改本机在线队列。
+    value = columns.index('value')
+    return [tuple(_portable_daily_plan(v) if i == value else v for i, v in enumerate(row))
+            if row[index] == 'daily_tasks_plan' else row for row in allowed]
 
 
 def _row_size(row) -> int:

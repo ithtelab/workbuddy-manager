@@ -1222,8 +1222,8 @@ async def _query_checkin_status(account: str | dict, realm: Realm, base: str) ->
             return _checkin_throttle(resp)
         if resp.status_code in (404, 405):
             return checkinstatus.Status(resp.status_code, '当前版本暂不支持查询签到活动，已跳过签到')
-        if resp.status_code in (401, 403):
-            return checkinstatus.Status(resp.status_code, '上游拒绝查询签到活动，请检查账号状态')
+        if resp.status_code >= 400:
+            return checkinstatus.Status(resp.status_code, checkinstatus.REJECTED.message)
         if resp.status_code != 200:
             return checkinstatus.UNKNOWN
         status = checkinstatus.parse(_checkin_body(resp), international=realm == GLOBAL)
@@ -1274,6 +1274,8 @@ async def _checkin_gate(
                 return checkinstatus.UNAVAILABLE
             if managed:
                 checkinstatus.remember(key, status)
+        if submit and status is checkinstatus.UNKNOWN:
+            return checkinstatus.UNCONFIRMED
         if not submit or status.code:
             return status
         if status.today_checked_in is True:
@@ -1285,7 +1287,7 @@ async def _checkin_gate(
             return checkinstatus.UNAVAILABLE
         if managed:
             # 即使此请求在等待上游时被取消，也不能再次消费旧的「未签到」回执。
-            checkinstatus.remember(key, checkinstatus.UNKNOWN)
+            checkinstatus.remember(key, checkinstatus.SUBMITTED_UNKNOWN)
         reply = await _submit_checkin(account, realm, base)
         if isinstance(reply, checkinstatus.Status):
             if managed:
@@ -1294,7 +1296,7 @@ async def _checkin_gate(
         code, message = reply
         if managed:
             # 不复用「尚未签到」回执重放一次结果不明的写操作。
-            result = checkinstatus.ALREADY if code in (0, 10001) else checkinstatus.UNKNOWN
+            result = checkinstatus.ALREADY if code in (0, 10001) else checkinstatus.SUBMITTED_UNKNOWN
             if code in (401, 403, 12153):
                 result = checkinstatus.Status(code, '签到请求受限，请稍后检查账号状态')
             checkinstatus.remember(key, result)
@@ -1359,9 +1361,11 @@ async def _submit_checkin(
         code = int(raw_code)
         if code in (429, 6020, 14018):
             return _checkin_throttle(resp)
-        if (raw_code in ('0', '200') and resp.status_code == 200 and not env.get('error')
-                and env.get('success', True) is True
-                and all(str(env[k]) in ('0', '200') for k in ('errcode', 'error_code') if k in env)):
+        if code in (0, 200, 10001) and (
+                env.get('error') or env.get('success', True) is not True or env.get('ok', True) is not True
+                or any(str(env[k]) not in ('0', '200') for k in ('errcode', 'error_code') if k in env)):
+            return -1, checkinstatus.SUBMITTED_UNKNOWN.message
+        if raw_code in ('0', '200') and resp.status_code == 200:
             return 0, '签到成功'
         if code in (0, 200) or resp.status_code not in (200, 400):
             return -1, '签到异常，未收到有效的业务回执'
@@ -1372,7 +1376,8 @@ async def _submit_checkin(
             # 同一个 10001 的瞬时拒绝语义（issue #256 实测批量签到偶发）：
             # 用 -3 与「已签到」区分，调用方才不会把失败记成成功。
             return -3, '签到失败，请稍后重试'
-        return code, f'签到返回 code={code}'
+        # 负数保留给面板的本地判定。服务端返回 -2 / -4 时仍是一次已提交的失败。
+        return (code if code > 0 else -1), f'签到返回 code={code}'
     except Exception:  # noqa: BLE001
         return -1, '签到异常，未收到有效的业务回执'
 
@@ -1598,16 +1603,14 @@ def _strict_personal_result(resp: httpx.Response, auth: dict) -> tuple[bool, flo
 async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list[dict]]:
     """查询账号**实时**积分余额与各套餐到期时间。
 
-    为什么必须由管理端自己查：workbuddy2api 只在它的定时任务
-    （签到 / 保活时刻）刷新 credits，之后 /status 里一直是旧值；
-    手动签到也不会触发它刷新。因此要拿到当前余额只能直接调腾讯接口。
+    网关的调度余额可能来自上次查账或本地扣减，无法代替本轮账单。
+    普通查询同时提供已核实的分桶给配套网关，消费准入始终独立实时核验。
 
     个人余额直接查资源汇总，按需补查到期批次。企业账号仍走专用接口。
     返回 (ok, credits, message, expiries)。
 
     expiries 是 [{'at': epoch 秒, 'amount': 额度}]，按到期时间升序，**只含仍有
-    余额的套餐**（余额为 0 的套餐到期与否不影响任何决策）。上游只用它算一个
-    「快过期总额」的数字、不下发到期时刻，所以倒计时只能我们自己在这里取。
+    余额的套餐**（余额为 0 的套餐到期与否不影响任何决策）。
     """
     credit_verification(auth)
     access_token = str(auth.get('access_token') or '')
@@ -1675,9 +1678,11 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                     details.extend(p for p in resourcesummary.packages(items, detail=True)
                                    if p.code in body['PackageCodes'])
 
-                def dated(*, previous: bool = False) -> list[dict]:
+                batches = resourcesummary.expiring(summary, details)
+
+                def dated(rows: list[resourcesummary.Package]) -> list[dict]:
                     return [{'at': p.expiry, 'amount': float(p.remain), 'created': p.created}
-                            for p in resourcesummary.expiring(summary, details, previous=previous)]
+                            for p in rows]
 
                 projection = auth.get('_credit_projection')
                 # 复用本次汇总。新字段、分组对不上等只意味着无法提供分类，
@@ -1688,8 +1693,15 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                         breakdown.update(spendbalance.summary_breakdown(resp, uid=uid))
                     except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
                         pass
-                return _personal_credit_result(float(sum(p.remain for p in summary)), dated(),
-                                               projection, dated(previous=True) if isinstance(projection, dict) else None)
+                if observation := auth.get('_pool_balance'):
+                    try:
+                        observation.personal(resp, uid, summary, batches, breakdown)
+                    except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                        pass
+                previous = (dated(resourcesummary.expiring(summary, details, previous=True))
+                            if isinstance(projection, dict) else None)
+                return _personal_credit_result(float(sum(p.remain for p in summary)), dated(batches),
+                                               projection, previous)
 
         # 部分上游仍在新版 URL 直接返回 Accounts。严格核验须在展示解析丢弃分组、
         # 冻结和原始精度之前完成，不能拿钳位或反推的余额去启停账号。
@@ -1699,6 +1711,17 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         if not _has_legacy_balances(accounts):
             credit_verification(auth, 'amount')
             return False, None, '无法确认积分包余额', []
+        if observation := auth.get('_pool_balance'):
+            # 旧版展示允许对负数钳位，调度只接受核实过的原始金额。到期日仍与账号页一致。
+            precise = []
+            try:
+                verified, *_ = _verified_legacy_accounts(resp, items, auth, precise=precise)
+                if verified:
+                    observation.amounts(sum(precise), (
+                        (row['_resolved_expiry'], amount) for row, amount in zip(accounts, precise, strict=True)
+                        if amount and row['_resolved_expiry']))
+            except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                pass
         total = 0.0
         expiries: list[dict] = []
         previous_expiries: list[dict] = []
@@ -1760,6 +1783,13 @@ async def _fetch_enterprise_credits(
         if remain is None:
             return True, None, '企业额度不限量', []
 
+        if observation := auth.get('_pool_balance'):
+            try:
+                spendbalance.read_balance(resp, enterprise=True, uid=str(auth.get('uid') or ''),
+                                          enterprise_id=str(auth.get('enterprise_id') or ''))
+                observation.amounts(remain, [(at, remain)] if at and remain else [])
+            except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                pass
         credits = _credit_amount(float(remain))
 
         expiries: list[dict] = []
@@ -2376,7 +2406,7 @@ def _has_legacy_balances(accounts: list) -> bool:
 
 
 def _verified_legacy_accounts(
-    response: httpx.Response, items: list, auth: dict,
+    response: httpx.Response, items: list, auth: dict, *, precise: list | None = None,
 ) -> tuple[bool, int | float | None, str, list[dict]]:
     """旧 Accounts 没有新版套餐与来源的对应关系，只接受能独立核实的通用余额。"""
     from decimal import Decimal
@@ -2475,6 +2505,8 @@ def _verified_legacy_accounts(
                 return failed('amount')
             found = True
             total += remain
+            if precise is not None:
+                precise.append(remain)
             if ends:
                 end = min(ends)
                 deadlines.append(end)

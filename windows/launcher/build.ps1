@@ -579,7 +579,7 @@ $stageWindows = Join-Path $stageDir 'windows'
 New-Item -ItemType Directory $stageWindows -Force | Out-Null
 foreach ($name in $winScripts) {
     $source = Join-Path (Join-Path $repoRoot 'windows') $name
-    if (Test-Path $source) { Copy-Item $source $stageWindows -Force }
+    Copy-Item -LiteralPath $source -Destination $stageWindows -Force
 }
 
 # 用户文档白名单（与 release.yml 的 docs-pack 名单保持一致）
@@ -629,6 +629,24 @@ if ($runtimeOk) {
     $uvDir = Join-Path $stageDir '.tools\uv'
     New-Item -ItemType Directory $uvDir -Force | Out-Null
     Copy-Item $uvExeStaged (Join-Path $uvDir 'uv.exe') -Force
+}
+
+# 在最终暂存目录检查定时任务，覆盖缓存命中、运行时瘦身和文件复制后的实际产物。
+# -I 不借用构建机 PYTHONPATH，-B 不污染安装包。run_path 不进入脚本的 __main__。
+if (-not $SkipUpstream) {
+    $taskDir = Join-Path $stageDir 'upstream\scripts'
+    foreach ($name in @('task_common.py', 'school_open_day_2026.py', 'task_runner.py')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $taskDir $name) -PathType Leaf)) {
+            throw ('缺少网关定时任务脚本：' + $name)
+        }
+    }
+    if ($runtimeOk) {
+        $taskPython = Join-Path $stageDir '.runtime\python\python.exe'
+        foreach ($name in @('school_open_day_2026.py', 'task_runner.py')) {
+            & $taskPython -I -B -c 'import runpy, sys; runpy.run_path(sys.argv[1])' (Join-Path $taskDir $name)
+            if ($LASTEXITCODE -ne 0) { throw ('预置 Python 无法加载网关定时任务：' + $name) }
+        }
+    }
 }
 
 # ── 5. 压缩 payload ─────────────────────────────────────────

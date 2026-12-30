@@ -434,7 +434,7 @@ def build_command(mode: str, target: str,
 
     `accounts` 非空时用它作为脚本的账号列表（替代单个 `target`）：上游
     `task_runner.py` 的 `accounts` 是 `nargs="+"`，可以一次收多个 uid 前缀或
-    文件名。只有「ALL 且需要剔除 skip_tasks 账号」的路径会走到这里（issue #437）。
+    文件名。全量排除 skip_tasks 和每日计划精确派发一个文件时都会走这里。
     """
     if mode not in _MODE_ARGS:
         raise ValueError(f'不支持的模式：{mode}')
@@ -457,8 +457,9 @@ def build_command(mode: str, target: str,
     script = _script_path()
     if script is None:
         raise ValueError(_UPGRADE_REQUIRED)
+    pace = mode in ('claim', 'full') and not _AUTH_FILE_RE.fullmatch(target)
     return [_python(), '-u', str(script), *targets, *_MODE_ARGS[mode],
-            *(taskpacing.script_args() if mode in ('claim', 'full') else [])]
+            *(taskpacing.script_args() if pace else [])]
 
 
 def _prepare(mode: str, target: str, auth_dir: Path | str | None = None,
@@ -482,9 +483,15 @@ def _prepare(mode: str, target: str, auth_dir: Path | str | None = None,
     if not ok:
         return False, why
     if _state['running']:
+        if taskpacing.is_scheduled() and _AUTH_FILE_RE.fullmatch(target):
+            raise TaskBusy
         return False, f'已有任务正在执行（{_state["mode"]} / {_state["target"]}），请等它结束'
     accounts: list[str] | None = None
-    if target.upper() == 'ALL' and exclude_skip_tasks:
+    if taskpacing.is_scheduled() and _AUTH_FILE_RE.fullmatch(target):
+        # 错峰计划已把一个具体文件排到本次。不能传 uid 前缀或 ALL，
+        # 否则同名前缀和排期后新加入的账号也可能被脚本选中。
+        accounts = [target]
+    elif target.upper() == 'ALL' and exclude_skip_tasks:
         # 账号级「不参与定时任务」（issue #437）：上游脚本只会按名单逐个加载，
         # 明确传入已过滤的文件名，脚本在请求前也会重读账号设置。
         #
@@ -531,6 +538,7 @@ def _launch(payload: dict, mode: str, target: str, loop) -> tuple[bool, str]:
     _task = loop.create_task(_run(
         list(payload['argv']), mode, target,
         str(payload.get('auth_dir') or ''), group, current=payload.get('current'),
+        realm=payload.get('realm', ''),
     ))
     where = f'{group} / ' if group else ''
     return True, f'已开始执行（{where}{mode}）'
@@ -556,7 +564,8 @@ async def start_async(mode: str, target: str = 'ALL',
                       auth_dir: Path | str | None = None,
                       group_name: str = '',
                       exclude_skip_tasks: bool = True, *,
-                      current: Callable[[], bool] | None = None) -> tuple[bool, str]:
+                      current: Callable[[], bool] | None = None,
+                      scheduled_account: dict | None = None) -> tuple[bool, str]:
     """启动一次执行（**不阻塞事件循环**的版本）。
 
     定时领奖循环与启动任务的 async 接口都走这里：把阻塞的准备丢进线程池，
@@ -564,9 +573,17 @@ async def start_async(mode: str, target: str = 'ALL',
 
     `auth_dir` / `group_name` 用于多分组（issue #274）：不传 = 默认分组。
     """
+    selector = target
+    if scheduled_account is not None:
+        # 子进程只收确切文件名；暂停保护、运行状态和历史仍按账号 uid 归属。
+        selector = str(scheduled_account.get('file') or '')
+        target = str(scheduled_account.get('uid') or '')
+        if (not taskpacing.is_scheduled() or current is None or not target
+                or not _AUTH_FILE_RE.fullmatch(selector)):
+            return False, '排期账号已变更，未执行任务'
     if await _target_paused(auth_dir, target):
         return False, '账号存在保护性暂停；请改选正常账号单独执行，或检查预警后手动恢复'
-    ok, payload = await asyncio.to_thread(_prepare, mode, target, auth_dir, group_name,
+    ok, payload = await asyncio.to_thread(_prepare, mode, selector, auth_dir, group_name,
                                           exclude_skip_tasks)
     if not ok:
         return False, payload  # type: ignore[return-value]
@@ -575,7 +592,13 @@ async def start_async(mode: str, target: str = 'ALL',
             return False, '计划或分组已变更，未执行任务'
         assert isinstance(payload, dict)
         payload['current'] = current
-    return _launch(payload, mode, target, asyncio.get_running_loop())  # type: ignore[arg-type]
+        if scheduled_account is not None:
+            payload['realm'] = scheduled_account.get('realm')
+    result = _launch(payload, mode, target, asyncio.get_running_loop())  # type: ignore[arg-type]
+    if scheduled_account is not None and not result[0]:
+        # _launch 的唯一拒绝原因是准备期间有另一脚本抢先启动。
+        raise TaskBusy
+    return result
 
 
 def start(mode: str, target: str = 'ALL',
@@ -641,7 +664,7 @@ def _script_env(auth_dir: str) -> dict:
 
 async def _run(argv: list[str], mode: str, target: str,
                auth_dir: str = '', group: str = '', *,
-               current: Callable[[], bool] | None = None) -> tuple[bool, str]:
+               current: Callable[[], bool] | None = None, realm: str = '') -> tuple[bool, str]:
     """跑子进程并把输出累积到状态里（尾部保留）。"""
     proc = None
     try:
@@ -721,7 +744,7 @@ async def _run(argv: list[str], mode: str, target: str,
                 logger.warning('终止任务脚本失败（%s）', type(exc).__name__)
         _state['finished_at'] = int(time.time())
         # 在下一组重置共享状态之前，先记录本组历史并返回本次任务自己的结果。
-        _record_history(mode, target, group)
+        _record_history(mode, target, group, realm)
         _state['running'] = False
     return _execution_result()
 
@@ -736,6 +759,10 @@ def _execution_result() -> tuple[bool, str]:
     if type(code) is not int:
         return False, '未能确认任务结果'
     return (True, '已完成') if code == 0 else (False, f'执行失败，退出码 {code}')
+
+
+class TaskBusy(Exception):
+    """另一个脚本正在运行，排期账号还没有启动。"""
 
 
 class TaskStopped(Exception):
@@ -768,7 +795,7 @@ def _append(line: str) -> None:
         del lines[:len(lines) - _MAX_LOG_LINES]
 
 
-def _record_history(mode: str, target: str, group: str = '') -> None:
+def _record_history(mode: str, target: str, group: str = '', realm: str = '') -> None:
     """把这次执行的结果写进「任务记录」，让它在历史里能查到。
 
     只在**真正可能产生写入**的模式下记录（claim / full），且只记一行结果 ——
@@ -785,6 +812,7 @@ def _record_history(mode: str, target: str, group: str = '') -> None:
         db.add_task_logs([{
             'ts': _state['finished_at'] or int(time.time()),
             'uid': '' if target.upper() == 'ALL' else target,
+            'realm': realm,
             'kind': 'taskrun',
             'level': level,
             'credits': 0,

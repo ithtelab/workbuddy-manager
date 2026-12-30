@@ -89,6 +89,11 @@ _SUMMARY_LINE = re.compile(
     r'(?:(WARN|ERR):\s+)?\b(' + _KINDS + r')\s+done:\s*(.*)$'
 )
 
+# 网关的签到和余额异常不再打印昵称或 uid。完整摘要仅在采集时与来源目录做精确关联。
+_SCOPED_FAILURE = re.compile(
+    r'(?:(?:WARN|ERR):\s+)?(checkin|user-resource) realm=(cn|global) uid_sha256=([0-9a-f]{64}): (.+)'
+)
+
 # 跳过形态：`scheduled checkin skipped: <err>`
 _SCHED_SKIP_LINE = re.compile(
     r'(?:(WARN|ERR):\s+)?scheduled\s+(' + _KINDS + r')\s+skipped:\s*(.*)$'
@@ -178,7 +183,11 @@ def _safe_travel_skip(message: str) -> str:
 _POLL_SECONDS = 45
 
 
-def _event(ts: int, kind: str, uid: str, level: str, credits: int, message: str) -> dict:
+def _event(ts: int, kind: str, uid: str, level: str, credits: int, message: str, *, realm: str = '') -> dict:
+    # 两个版本的汇总可能同秒、同文案。未标版本的历史行仍使用原键，避免升级后重复采集。
+    key = f'{ts}|{kind}|{uid}|{message}'
+    if realm:
+        key += f'|realm={realm}'
     return {
         'ts': ts,
         'uid': uid,
@@ -187,7 +196,8 @@ def _event(ts: int, kind: str, uid: str, level: str, credits: int, message: str)
         'credits': credits,
         'message': message,
         # 保留旧版键用于升级去重，采集器入库前再加来源维度。
-        'dedup_key': hashlib.sha1(f'{ts}|{kind}|{uid}|{message}'.encode('utf-8')).hexdigest(),
+        'dedup_key': hashlib.sha1(key.encode('utf-8')).hexdigest(),
+        **({'realm': realm} if realm else {}),
     }
 
 
@@ -298,12 +308,28 @@ def _classify(rest: str, sev: str | None) -> tuple[int, str]:
     return 0, 'error'
 
 
-def _parse_checkin_summary(ts: int, rest: str) -> dict:
+def checkin_level(message: str, level: str) -> str:
+    """兼容已入库的旧网关日志。状态查询未获放行时没有提交签到。"""
+    if message in ('未能确认签到活动，已跳过签到', '签到活动未开放',
+                   '未能确认签到活动，已跳过签到: 签到响应无效',
+                   '未能确认签到活动，已跳过签到: 签到线路不可用',
+                   '未能确认签到活动，已跳过签到: 签到服务暂时不可用'):
+        return 'info'
+    if message == '签到成功':
+        return 'ok'
+    return level
+
+
+def _parse_checkin_summary(ts: int, rest: str) -> dict | None:
     """解析 `checkin done: total=3 ok=1 already=1 fail=1 skipped=0`。
 
     这是上游新增的每轮汇总行，不属于任何账号；单独作为一条统计记录保留，
     便于在界面上对账「这轮签到到底成了几个」。
     """
+    versions = re.findall(r'(?:^|\s)realm=(\S*)', rest)
+    if versions and versions not in (['cn'], ['global']):
+        return None  # 未知或冲突的版本不能退回到整池汇总。
+    realm = versions[0] if versions else ''
     kv = dict(re.findall(r'(\w+)=(\d+)', rest))
     total = kv.get('total', '?')
     ok = kv.get('ok', '0')
@@ -321,7 +347,9 @@ def _parse_checkin_summary(ts: int, rest: str) -> dict:
     if split:
         msg += f"（{'，'.join(split)}）"
     level = 'warn' if fail not in ('0', '') else 'ok'
-    return _event(ts, 'checkin', '', level, 0, msg)
+    if realm and level == 'ok' and total == skipped and skipped != '0':
+        level = 'info'
+    return _event(ts, 'checkin', '', level, 0, msg, realm=realm)
 
 
 def parse_line(line: str) -> dict | None:
@@ -351,6 +379,15 @@ def parse_line(line: str) -> dict | None:
                 ts = int(datetime.strptime(local_ts.group(1), '%Y/%m/%d %H:%M:%S').timestamp())
             except (ValueError, OverflowError, OSError):
                 pass  # 不使用采集时间替代，避免把旧记录当作新故障。
+
+    failure = _SCOPED_FAILURE.fullmatch(_GO_TS.sub('', body))
+    if failure:
+        kind, realm, digest, message = failure.groups()
+        level = checkin_level(message, 'error') if kind == 'checkin' else 'error'
+        # 用摘要去重。同秒同原因的多个账号不能合到一条，也不能把摘要当成 uid。
+        event = _event(ts, kind, digest, level, 0, message, realm=realm)
+        event.update(uid='', _uid_hash=digest)
+        return event
 
     # 先收窄旅行诊断，避免尾部意外附带的脚本日志或 reward 字段被当成另一项任务。
     if 'travel' in body and _TRAVEL_SKIP_PREFIX.search(body):
@@ -385,7 +422,9 @@ def parse_line(line: str) -> dict | None:
             return _event(ts, 'keepalive', '', 'warn' if int(counts.get('failed', 0)) else 'ok', 0,
                           '本轮保活：尝试 {checked}，成功 {ok}，失败 {failed}，跳过 {skipped}'.format(
                               **{key: counts.get(key, '0') for key in ('checked', 'ok', 'failed', 'skipped')}))
-        return _parse_checkin_summary(ts, m.group(3).strip())
+        if m.group(2) == 'checkin':
+            return _parse_checkin_summary(ts, m.group(3).strip())
+        return None
 
     # 形态 4：计划阶段跳过
     m = _SCHED_SKIP_LINE.search(body)
@@ -404,6 +443,8 @@ def parse_line(line: str) -> dict | None:
             sev, kind = m.group(1), m.group(2)
             rest = m.group(4).strip()
             credits, level = _classify(rest, sev)
+            if kind == 'checkin':
+                level = checkin_level(rest, level)
             return _event(ts, kind, uid, level, credits, rest)
 
     # 形态 2：阶段失败（标签后跟阶段名，如 `checkin <标签> refresh: ...`）
@@ -651,6 +692,24 @@ async def _read_logs(name: str | None, limit: int) -> list[str]:
         wb2api.read_container_logs, limit, True, container=name)
 
 
+def _account_hashes(directory: Path) -> dict[tuple[str, str], str]:
+    """只在当前来源、当前版本下还原账号。删号、未绑定目录时保留匿名结果。"""
+    found = {}
+    try:
+        accounts = wb2api.list_auth_accounts(directory)
+    except OSError:
+        return found
+    for row in accounts:
+        uid = row.get('uid')
+        if not isinstance(uid, str) or not uid or row.get('realm') not in ('cn', 'global'):
+            continue
+        try:
+            found[row['realm'], hashlib.sha256(uid.encode()).hexdigest()] = uid
+        except UnicodeEncodeError:
+            continue
+    return found
+
+
 async def _collect_once(limit: int = TAIL_LINES) -> tuple[int, int]:
     """读一次所有上游容器的日志并入库，返回 (解析到的任务行数, 新增条数)。"""
     from . import accountrisk
@@ -684,11 +743,17 @@ async def _collect_once(limit: int = TAIL_LINES) -> tuple[int, int]:
     # 用户确认或删除记录后，下一轮又会原样重建。
     known = await asyncio.to_thread(db.existing_task_log_keys, list(keys))
     inserts, grouped = [], {}
+    identities = {}
     for scope, key, event in events:
         # 旧版行无法确认来源，但不能在升级后重复计入收益或重放暂停。
         if event['dedup_key'] in known or key in known:
             continue
         known.add(key)
+        digest = event.pop('_uid_hash', '')
+        if digest and scope:
+            if scope not in identities:
+                identities[scope] = await asyncio.to_thread(_account_hashes, Path(scope))
+            event['uid'] = identities[scope].get((event['realm'], digest), '')
         inserts.append({**event, 'scope': scope, 'dedup_key': key})
         if scope:
             grouped.setdefault(scope, []).append(event)

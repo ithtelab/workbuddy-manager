@@ -15,6 +15,7 @@ import re
 import shutil
 import socket
 import ssl
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -561,6 +562,17 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     return out
 
 
+def gateway_billing_scope(uid: str, realm: str, enterprise_id: str) -> str:
+    """对齐网关 json.Marshal 的计费归属摘要，包括 HTML 与 Unicode 分隔符转义。"""
+    identity = json.dumps([uid, realm, enterprise_id], ensure_ascii=False, separators=(',', ':'))
+    identity = (identity.replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
+                .replace('\u2028', r'\u2028').replace('\u2029', r'\u2029'))
+    try:
+        return hashlib.sha256(identity.encode()).hexdigest()
+    except UnicodeEncodeError:
+        return ''
+
+
 class LocalPoolAccount(dict):
     """本地固定接单只向选中的文件合并状态。来源留在进程内，不写入 /status 响应。"""
     __slots__ = ('_source',)
@@ -648,6 +660,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
     inactive_auth = (status or {}).get('inactive_auth')
     for a, identity, p, conflict in candidates:
         uid = a['uid']
+        a.pop('checkin_at', None)
         if conflict or (p and matches.get(identity, 0) > 1):
             a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
                      invalid_reason_code='ambiguous_identity',
@@ -736,6 +749,20 @@ def merge_pool_status(accounts: list[dict], status: dict,
                 # 靠匹配上面的文案放行，也不能忽略已有的真实错误。
                 a['invalid_reason_code'] = 'panel_disabled'
             continue
+        # 仅接收完整网关快照中与本地计费归属一致的签到回执。旧版只发 uid 的状态、
+        # 同 uid 的其他企业和热加载中的旧登录均不能让本轮跳过签到。
+        checked = p.get('checkin_at')
+        refreshed = p.get('refresh_succeeded_at', 0)
+        receipt_scope = p.get('checkin_scope')
+        if (type(checked) is int and checked > 0 and status.get('connected') is True
+                and not status.get('status_error') and not unavailable
+                and p.get('realm') == identity[1] and identity[1] in ('cn', 'global')
+                and receipt_scope
+                and receipt_scope == gateway_billing_scope(uid, identity[1], str(a.get('enterprise_id') or ''))
+                and type(refreshed) is int and refreshed == a.get('refresh_succeeded_at', refreshed)):
+            a['checkin_at'] = checked
+            # 单号请求先合并状态、再重读文件，保留代次供实际发送前核对。
+            a.setdefault('refresh_succeeded_at', refreshed)
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。
         if a.get('auth_status') or unavailable:
@@ -1563,6 +1590,22 @@ def set_account_cooling_state(
     }
 
 
+def _native_start_env() -> dict[str, str] | None:
+    """老版 Windows 更新脚本会保留旧启动器，面板重启网关时也要传入解释器。"""
+    if os.name != 'nt':
+        return None
+    env = os.environ.copy()
+    # 与 windows/python-env.ps1 一致。安装版的 sys.executable 就是启动面板的
+    # .runtime 或 .venv 解释器，不能让网关按 PATH 查找 python3 或商店占位程序。
+    configured = env.get('WB2A_PYTHON', '').strip()
+    if not (re.fullmatch(r'[a-zA-Z]:[\\/].+\.exe', configured, re.IGNORECASE)
+            and os.path.isfile(configured)):
+        configured = sys.executable
+    env.update(WB2A_PYTHON=configured, PYTHONNOUSERSITE='1', PYTHONUTF8='1',
+               PYTHONIOENCODING='utf-8')
+    return env
+
+
 async def _set_upstream_running(running: bool) -> tuple[bool, str]:
     """停止或启动上游，供需要离线修改 state.json 的运维动作使用。"""
     if config.WB2API_MODE == 'native':
@@ -1574,6 +1617,7 @@ async def _set_upstream_running(running: bool) -> tuple[bool, str]:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(script.parent),
+                env=_native_start_env() if running else None,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -2190,6 +2234,7 @@ async def restart_container(container: str | None = None) -> tuple[bool, str]:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(script.parent),
+                    env=_native_start_env() if script == config.WB2API_START_SCRIPT else None,
                     # 后台服务可能继承 PIPE，导致 communicate() 永远等不到 EOF。
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,

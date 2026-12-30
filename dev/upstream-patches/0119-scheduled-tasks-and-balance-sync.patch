@@ -1,0 +1,3437 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index c508f604d1313d81c6454716dcc611d4063a59bf..702e9a63b57427902464464d93209b1a0d35dbca 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -212,6 +212,8 @@ func main() {
+ 		scheduleSeed = cfg.AuthDir
+ 	}
+ 	sch := scheduler.New(scheduler.Config{
++		AuthDir:                cfg.AuthDir,
++		StateFile:              cfg.StateFile,
+ 		AccountDelayMinSeconds: cfg.Schedule.AccountDelayMinSeconds,
+ 		AccountDelayMaxSeconds: cfg.Schedule.AccountDelayMaxSeconds,
+ 		RandomDelayMinutes:     cfg.Schedule.RandomDelayMinutes,
+diff --git a/internal/pool/checkin_state_test.go b/internal/pool/checkin_state_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7e922555f3a21784b699f4def4333497255f182
+--- /dev/null
++++ b/internal/pool/checkin_state_test.go
+@@ -0,0 +1,127 @@
++package pool
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func checkinFixture633() *auth.Auth {
++	return &auth.Auth{UID: "one", EnterpriseID: "private-team", AccessToken: "private-at", RefreshToken: "private-rt", ExpiresAt: 9999999999}
++}
++
++func TestCheckinConfirmationSession633(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	a := checkinFixture633()
++	p.Add(a)
++	p.SetCredits(a.UID, 31)
++	p.Cooldown(a.UID, CoolHard, time.Hour, "balance hold")
++	p.NoteSessionDead(a.UID)
++	if !p.NoteCheckinFor(a, a.AccessUnchanged(), ScopeOf(a)) {
++		t.Fatal("confirmation rejected")
++	}
++	st, _ := p.Status(a.UID)
++	if st.CheckinAt <= 0 || st.CheckinScope != ScopeOf(a).billingID() || st.Credits != 31 || !st.Cooling || st.AuthFailures != 1 {
++		t.Fatal("confirmation changed balance, hold, or session policy")
++	}
++	a.Lock()
++	a.RefreshToken = "new-rt"
++	a.Unlock()
++	if st, _ = p.Status(a.UID); st.CheckinAt != 0 || st.CheckinScope != "" {
++		t.Fatal("in-place rotation inherited another session's confirmation")
++	}
++}
++
++func TestCheckinConfirmationRestart633(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	p := New(path)
++	a := checkinFixture633()
++	p.Add(a)
++	if !p.NoteCheckinFor(a, a.AccessUnchanged(), ScopeOf(a)) {
++		p.Close()
++		t.Fatal("confirmation rejected")
++	}
++	st, _ := p.Status(a.UID)
++	p.Close()
++	raw, err := os.ReadFile(path)
++	if err != nil || strings.Contains(string(raw), "private-") {
++		t.Fatal("missing snapshot or exposed credential or enterprise")
++	}
++	for _, tc := range []struct {
++		name   string
++		change func(*auth.Auth)
++		keep   bool
++	}{
++		{"same session", func(a *auth.Auth) { a.Nickname = "edited" }, true},
++		{"realm", func(a *auth.Auth) { a.Domain = "www.workbuddy.ai" }, false},
++		{"enterprise", func(a *auth.Auth) { a.EnterpriseID = "other" }, false},
++		{"access", func(a *auth.Auth) { a.AccessToken = "new-at" }, false},
++		{"refresh", func(a *auth.Auth) { a.RefreshToken = "new-rt" }, false},
++		{"expiry", func(a *auth.Auth) { a.ExpiresAt++ }, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			copyPath := filepath.Join(t.TempDir(), "state.json")
++			if err := os.WriteFile(copyPath, raw, 0600); err != nil {
++				t.Fatal(err)
++			}
++			restarted := New(copyPath)
++			defer restarted.Close()
++			next := checkinFixture633()
++			tc.change(next)
++			restarted.Add(next)
++			row, ok := restarted.Status(next.UID)
++			if !ok || (row.CheckinAt > 0) != tc.keep || (row.CheckinScope != "") != tc.keep ||
++				(tc.keep && (row.CheckinAt != st.CheckinAt || row.CheckinScope != st.CheckinScope)) {
++				t.Fatal("wrong confirmation after restart")
++			}
++		})
++	}
++	var sf stateFile
++	if err := json.Unmarshal(raw, &sf); err != nil {
++		t.Fatal(err)
++	}
++	row := sf.Accounts[a.UID]
++	row.CheckinAt--
++	sf.Accounts[a.UID] = row
++	modified := New("")
++	defer modified.Close()
++	modified.applyAccountsLocked(sf.Accounts)
++	modified.Add(checkinFixture633())
++	if row, _ := modified.Status(a.UID); row.CheckinAt != 0 || row.CheckinScope != "" {
++		t.Fatal("accepted modified timestamp")
++	}
++}
++
++func TestCheckinConfirmationGuard633(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		change func(*Pool, *auth.Auth)
++	}{
++		{"replacement", func(p *Pool, a *auth.Auth) { p.Add(checkinFixture633()) }},
++		{"expired", func(p *Pool, a *auth.Auth) { a.ExpiresAt = 1 }},
++		{"disabled", func(p *Pool, a *auth.Auth) { p.Disable(a.UID, "disabled") }},
++		{"pending refresh", func(p *Pool, a *auth.Auth) { p.NoteAccessExpiry(a, a.AccessUnchanged(), 0) }},
++		{"paused", func(p *Pool, a *auth.Auth) { p.PauseRefreshRateLimitedFor(a, time.Hour) }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p := New("")
++			defer p.Close()
++			a := checkinFixture633()
++			p.Add(a)
++			scope := ScopeOf(a)
++			tc.change(p, a)
++			if p.NoteCheckinFor(a, a.AccessUnchanged(), scope) {
++				t.Fatal("accepted late or invalid confirmation")
++			}
++			if st, _ := p.Status(a.UID); st.CheckinAt != 0 || st.CheckinScope != "" {
++				t.Fatal("invalid confirmation reached status")
++			}
++		})
++	}
++}
+diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
+index 4605da86304767e8b02009156a96291acf5ad7ed..4936c706e898a89261865fbb5335b2ee7adc64fa 100644
+--- a/internal/pool/cooldown.go
++++ b/internal/pool/cooldown.go
+@@ -20,7 +20,8 @@ func (p *Pool) SetCredits(uid string, credits int64) {
+ 	defer p.mu.Unlock()
+ 	if e, ok := p.byUID[uid]; ok {
+ 		e.credits = credits
+-		e.balanceVersion++
++		e.zeroBalance = nil
++		e.balanceChangedLocked()
+ 		p.dirty.Store(true)
+ 	}
+ }
+@@ -40,7 +41,8 @@ func (p *Pool) SetCreditsDetailed(uid string, credits, expiring int64) {
+ 		e.credits = credits
+ 		e.creditsExpiring = expiring
+ 		e.creditExpiry = nil
+-		e.balanceVersion++
++		e.zeroBalance = nil
++		e.balanceChangedLocked()
+ 		p.dirty.Store(true)
+ 	}
+ }
+@@ -68,7 +70,8 @@ func (p *Pool) setCooldown(uid string, kind CoolKind, d time.Duration, reason st
+ 	until := now.Add(d)
+ 	if credit {
+ 		// 即使较短的新余额耗尽回执不延长原窗口，它也让此前发出的查询失效。
+-		e.balanceVersion++
++		e.balanceChangedLocked()
++		p.dirty.Store(true)
+ 	}
+ 	if e.creditCooling(now) {
+ 		if !credit || (e.coolKind == CoolHard && kind != CoolHard) || !until.After(e.until) {
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index 1860d44a3795fd188f5491eb4bc6413f479b634a..ca2adc74d5d766991b9652697a5b9369cffc6eda 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -66,6 +66,9 @@ type Status struct {
+ 	// 当前已加载会话的成功续期时间（Unix 秒）。0 表示本次登录还没有记录，
+ 	// 显式返回以区别于不支持此字段的版本。
+ 	RefreshSucceededAt int64 `json:"refresh_succeeded_at"`
++	// 仅上游明确确认成功或今日已签时记录 Unix 秒，0 表示尚无确认记录。
++	CheckinAt    int64  `json:"checkin_at"`
++	CheckinScope string `json:"checkin_scope,omitempty"` // 计费归属摘要，供面板核对当前目录
+ 	// ManualDisabled 运维手动停用（issue #138/#118）——与 disabled **并列独立**，
+ 	// 叠加态分别透出不合并（面板据此区分「系统判定坏了」与「我主动摘的」，
+ 	// 两种可用操作不同：前者可 revive，后者该 enable）。
+@@ -121,13 +124,16 @@ type entry struct {
+ 	fileID         string // 只保留文件名摘要，供启动时区分损坏与删除
+ 	billingID      string // 仅用于核对余额和模型成本的原归属
+ 	balanceVersion uint64 // 仅在本进程内区分相同账号的在途余额查询，持有 p.mu 时访问。
++	balanceChanged int64  // 最近一次余额变更的 Unix 纳秒，防止面板迟到的查询覆盖本地扣减。
+ 
+ 	refreshRisk *RefreshRiskState
+ 	a           *auth.Auth
+ 	credits     int64
+-	// 旧数据只有临期总量，仅可作为权重。新查询的到期日和会话校验只在内存保留。
++	// 旧数据只有临期总量，仅可作为权重。新快照需等账号目录加载后才能核对。
+ 	creditsExpiring int64
+ 	creditExpiry    *expiryEstimate
++	pendingExpiry   *stateExpiry
++	zeroBalance     *knownZero
+ 	successCount    int64 // 累计成功
+ 	// errTotal 累计错误（终身累计，仅状态展示用；选号权重不消费——原「成功率」
+ 	// 因子已删，见 pick.weightOf 注释与 success-ema-review）。
+@@ -185,7 +191,9 @@ type entry struct {
+ 	expiredAccess    *accessExpiry // 当前会话收到的明确过期信号；不写入池快照。
+ 	// 只记当前计费归属的成功续期时间，绝不把令牌或令牌摘要带入快照。
+ 	// nil 表示旧快照缺少基线，0 表示已确认当时尚未记过成功续期。
+-	refreshAt *int64
++	refreshAt    *int64
++	checkinAt    int64
++	checkinProof string // 仅核对该次确认，不在 /status 返回会话证明。
+ 	// 仅用于核对同一秒内的换发。凭证摘要仅驻留内存，不进入状态快照。
+ 	failedSession *auth.SessionObservation
+ 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
+@@ -399,6 +407,8 @@ type stateAccount struct {
+ 	// 零值也显式写出（运维口径，见 err_total 注释）。
+ 	SessionDeadFails int    `json:"session_dead_fails"`
+ 	RefreshAt        *int64 `json:"refresh_succeeded_at,omitempty"`
++	CheckinAt        int64  `json:"checkin_at,omitempty"`
++	CheckinProof     string `json:"checkin_proof,omitempty"`
+ 	// ConsecutiveFails 连续失败计数（连败降权进度，见 entry.consecutiveFails）。
+ 	// 零值也显式写出（运维口径，同上）。
+ 	ConsecutiveFails int `json:"consecutive_fails"`
+@@ -416,8 +426,10 @@ type stateAccount struct {
+ 	// 重启归零会让反复熔断只从最小退避开始。仅在 BreakerUntil 未过期时才有意义，
+ 	// 恢复时若 BreakerUntil 已过期则 retryCount 归零（不保留无用退避指数）。
+ 	RetryCount int `json:"retry_count,omitempty"`
+-	// CreditsExpiring 兼容不带截止时间的旧版权重。带有会话和到期日的分桶不落盘。
+-	CreditsExpiring int64 `json:"credits_expiring"`
++	// 新分桶单独保存，旧网关也不会把它当成无截止时间的权重。
++	CreditsExpiring int64        `json:"credits_expiring"`
++	CreditExpiry    *stateExpiry `json:"credit_expiry,omitempty"`
++	ZeroBalance     *knownZero   `json:"zero_balance,omitempty"`
+ 	// ModelCooldowns 6004 模型级独立冷却表（model → 冷却记录）。持久化：
+ 	// PR #96 把 6004 改成精确对齐上游重置墙钟后，单模型冷却可长达数小时，
+ 	// 跨重启是常态；不持久化导致每次重启 healthyForModel 失忆、重新踩一遍
+diff --git a/internal/pool/expiry_priority.go b/internal/pool/expiry_priority.go
+index 1aa3bc68bdd83c826e3f3975cfc9408954ef00b4..c429eff32fed62c83234034228dbbb77bb195f61 100644
+--- a/internal/pool/expiry_priority.go
++++ b/internal/pool/expiry_priority.go
+@@ -3,6 +3,8 @@ package pool
+ import (
+ 	"math"
+ 	"time"
++
++	"workbuddy2api/internal/auth"
+ )
+ 
+ // SetExpiryPolicy 与 scheduler 使用相同的临期窗口。窗口为零时也忽略旧状态中的权重。
+@@ -19,13 +21,16 @@ func (q BalanceQuery) WithExpiry(firstAt, firstDayAmount int64) BalanceQuery {
+ 	return q
+ }
+ 
+-const expiryPriorityTTL = 5 * time.Minute
++// 覆盖完整的每日查账周期。只作排序估计，不能替代请求前的保留积分检查。
++const expiryPriorityTTL = 24 * time.Hour
+ 
+-// expiryEstimate 只驻留在当前进程，余额查询过期后不主动补查。
++// expiryEstimate 绑定原始查询时间和会话。本地消费不延长有效期。
+ type expiryEstimate struct {
+ 	firstAt, firstDayAmount int64
+ 	spent                   float64
+ 	started                 time.Time
++	window                  time.Duration
++	account                 *auth.Auth
+ 	session                 func() bool
+ 	scope                   ReplyScope
+ 	version                 uint64
+@@ -52,7 +57,7 @@ func (p *Pool) updateExpiryLocked(e *entry, expiring int64, q BalanceQuery) {
+ 		return
+ 	}
+ 	e.creditExpiry = &expiryEstimate{firstAt: q.firstAt, firstDayAmount: q.firstDayAmount, started: q.started,
+-		session: q.session, scope: q.scope, version: e.balanceVersion}
++		window: p.expiryWindow, account: q.account, session: q.session, scope: q.scope, version: e.balanceVersion}
+ }
+ 
+ // 正常扣费随余额一起推进版本。其他余额变化（例如余额用尽或企业改为不限额）
+@@ -64,13 +69,25 @@ func (e *entry) debitExpiry(credit float64) {
+ 	}
+ }
+ 
++func (x *expiryEstimate) current(e *entry, now time.Time) bool {
++	if x.started.IsZero() || now.Before(x.started) || now.Sub(x.started) >= expiryPriorityTTL ||
++		x.version != e.balanceVersion || x.firstAt <= now.Unix() || x.firstAt > now.Add(x.window).Unix() ||
++		x.account != e.a || !x.scope.Matches(e.a) || !x.session() {
++		return false
++	}
++	expires := e.a.ExpiresAtValue()
++	if expires != 0 && expires <= now.Unix() {
++		return false
++	}
++	return e.expiredAccess == nil || e.expiredAccess.renewed || e.expiredAccess.session != generationOf(e.a.RefreshSnapshot())
++}
++
+ func (p *Pool) expiringCredits(e *entry, now time.Time) int64 {
+ 	if p.expiryWindow <= 0 || e.credits <= 0 || e.creditsExpiring <= 0 {
+ 		return 0
+ 	}
+ 	x := e.creditExpiry
+-	if x != nil && (x.version != e.balanceVersion || x.firstAt <= now.Unix() || x.firstAt > now.Add(p.expiryWindow).Unix() ||
+-		!x.scope.Matches(e.a) || !x.session()) {
++	if x != nil && (x.window != p.expiryWindow || !x.current(e, now)) {
+ 		return 0
+ 	}
+ 	return min(e.creditsExpiring, e.credits)
+@@ -78,16 +95,20 @@ func (p *Pool) expiringCredits(e *entry, now time.Time) int64 {
+ 
+ func (p *Pool) expiryRank(e *entry, now time.Time) (day, amount int64) {
+ 	x := e.creditExpiry
+-	if x == nil || x.started.IsZero() || now.Before(x.started) || now.Sub(x.started) >= expiryPriorityTTL ||
+-		e.a.CreditReserve < 0 || e.credits <= e.a.CreditReserve || x.firstDayAmount <= 0 ||
++	if x == nil || e.a.CreditReserve < 0 || e.credits <= e.a.CreditReserve || x.firstDayAmount <= 0 ||
+ 		math.IsNaN(x.spent) || x.spent >= float64(x.firstDayAmount) {
+ 		return 0, 0
+ 	}
+ 	amount = min(x.firstDayAmount-int64(math.Ceil(x.spent)), p.expiringCredits(e, now), e.credits-e.a.CreditReserve)
++	if amount <= 0 {
++		return 0, 0
++	}
+ 	// 上游的到期批次按 UTC+8 自然日合计。当天早几分钟过期不应压过金额更大的账号。
+-	return (x.firstAt + 8*60*60) / (24 * 60 * 60), amount
++	return expiryDay(x.firstAt), amount
+ }
+ 
++func expiryDay(at int64) int64 { return (at + 8*60*60) / (24 * 60 * 60) }
++
+ // firstExpiringLocked 只在原有候选中比较同成本的首轮账号，不触发查询或重试。
+ // 槽位已有主号或正准备建立固定主号时都完全保留原来的选择。
+ func (p *Pool) firstExpiringLocked(cands []weighted, now time.Time) *entry {
+diff --git a/internal/pool/expiry_priority_test.go b/internal/pool/expiry_priority_test.go
+index 373149502cdea6c15dcf46099f8e8c290874676c..8814b6a9deb20dccfea1d9e8f7899b8896dab821 100644
+--- a/internal/pool/expiry_priority_test.go
++++ b/internal/pool/expiry_priority_test.go
+@@ -213,7 +213,9 @@ func TestExpiringFirstDebitsAndStaleResponses(t *testing.T) {
+ }
+ 
+ func TestExpiryWeightStopsAtFirstDeadline(t *testing.T) {
+-	p, _, b, at := expiryPair(t)
++	p, _, b, _ := expiryPair(t)
++	at := time.Now().Add(time.Hour)
++	testExpiryBalance(t, p, b, at, 100, 20, 20)
+ 	e := p.byUID[b.UID]
+ 	p.SetExpiryPolicy(7*24*time.Hour, false)
+ 	if p.weightOf(e, 100, at.Add(-time.Second)) <= p.weightOf(e, 100, at) || p.expiringCredits(e, at) != 0 {
+diff --git a/internal/pool/expiry_state.go b/internal/pool/expiry_state.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..af4c758efa8daaf29ebf712b1938d9d094dc021a
+--- /dev/null
++++ b/internal/pool/expiry_state.go
+@@ -0,0 +1,80 @@
++package pool
++
++import (
++	"crypto/hmac"
++	"math"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// 初始状态和旧快照的 0 代表未知。只有明确查到零余额或已知正额被扣完时，
++// 才和其他低余额一起参与保底过滤。换号、换证或状态不完整时不继承此标记。
++type knownZero struct {
++	At    int64  `json:"at_ns"`
++	Proof string `json:"proof"`
++}
++
++func (e *entry) confirmZero() {
++	e.zeroBalance = nil
++	if e.credits == 0 {
++		at := e.balanceChanged
++		if proof := sessionProof(e.a, "wb-zero-v1", at); proof != "" {
++			e.zeroBalance = &knownZero{At: at, Proof: proof}
++		}
++	}
++}
++
++func (e *entry) currentZero() *knownZero {
++	z := e.zeroBalance
++	if e.credits != 0 || z == nil || z.At <= 0 || z.At > time.Now().UnixNano() || z.Proof == "" ||
++		!hmac.Equal([]byte(z.Proof), []byte(sessionProof(e.a, "wb-zero-v1", z.At))) {
++		return nil
++	}
++	return z
++}
++
++// 仅保存网关已应用且计入后续扣费的到期估计，不把面板文件当作重启时的余额。
++// 证明与面板回执分离，并核对同一快照的总余额，防止跨账号或混合快照。
++type stateExpiry struct {
++	StartedAtNS int64         `json:"started_at_ns"`
++	Window      time.Duration `json:"window_ns"`
++	Expiring    int64         `json:"expiring"`
++	FirstAt     int64         `json:"first_at"`
++	FirstDay    int64         `json:"first_day"`
++	Spent       float64       `json:"spent"`
++	Proof       string        `json:"proof"`
++}
++
++func (s *stateExpiry) proof(a *auth.Auth, credits int64) string {
++	return sessionProof(a, "wb-expiry-v1", credits, s.StartedAtNS, int64(s.Window),
++		s.Expiring, s.FirstAt, s.FirstDay, int64(math.Float64bits(s.Spent)))
++}
++
++func (e *entry) saveExpiry(now time.Time) *stateExpiry {
++	x := e.creditExpiry
++	if x == nil || e.fileID == "" || e.creditsExpiring <= 0 || !x.current(e, now) ||
++		math.IsNaN(x.spent) || math.IsInf(x.spent, 0) {
++		return nil
++	}
++	s := &stateExpiry{StartedAtNS: x.started.UnixNano(), Window: x.window, Expiring: e.creditsExpiring,
++		FirstAt: x.firstAt, FirstDay: x.firstDayAmount, Spent: x.spent}
++	s.Proof = s.proof(e.a, e.credits)
++	if s.Proof == "" || !x.session() {
++		return nil
++	}
++	return s
++}
++
++func (e *entry) restoreExpiry(s *stateExpiry, now time.Time) {
++	if s.Window <= 0 || s.Expiring <= 0 || s.Expiring > e.credits || s.FirstDay < 0 ||
++		s.Spent < 0 || s.Proof == "" || !e.a.RealmAllowed() {
++		return
++	}
++	x := &expiryEstimate{started: time.Unix(0, s.StartedAtNS), window: s.Window, firstAt: s.FirstAt,
++		firstDayAmount: s.FirstDay, spent: s.Spent, account: e.a, session: e.a.AccessUnchanged(),
++		scope: ScopeOf(e.a), version: e.balanceVersion}
++	if hmac.Equal([]byte(s.Proof), []byte(s.proof(e.a, e.credits))) && x.current(e, now) {
++		e.creditExpiry, e.creditsExpiring = x, s.Expiring
++	}
++}
+diff --git a/internal/pool/expiry_state_test.go b/internal/pool/expiry_state_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3a2a62d07f6182cef5e5ed24eb625daac9afcf4
+--- /dev/null
++++ b/internal/pool/expiry_state_test.go
+@@ -0,0 +1,185 @@
++package pool
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestCreditFloorKnownZeroAndUnknownAcrossReload(t *testing.T) {
++	for _, source := range []string{"panel", "checkin", "debit"} {
++		t.Run(source, func(t *testing.T) {
++			dir := t.TempDir()
++			path := filepath.Join(dir, "state.json")
++			a, b := testExpiryAccount("zero"), testExpiryAccount("rich")
++			a.FilePath = filepath.Join(dir, "workbuddy-zero.json")
++			p := New(path)
++			t.Cleanup(p.Close)
++			p.SetCreditFloor(100)
++			p.SetExpiryPolicy(168*time.Hour, true)
++			p.Add(a)
++			p.Add(b)
++			p.SetCredits(b.UID, 200)
++			p.NoteMediaCost(a.UID, "image", 20, 0)
++			if !p.creditFloorOKLocked(p.byUID[a.UID]) {
++				t.Fatal("debits cannot establish a zero balance without a prior total")
++			}
++			switch source {
++			case "panel":
++				if !p.applyPanelBalance(a, panelFixture(p, a, 0)) {
++					t.Fatal("explicit zero rejected")
++				}
++			case "checkin":
++				testExpiryBalance(t, p, a, time.Time{}, 0, 0, 0)
++			case "debit":
++				testExpiryBalance(t, p, a, time.Now().Add(time.Hour), 101, 20, 20)
++				p.NoteModelCost(a.UID, "m", 101, 2)
++			}
++			if p.PickByUIDForModel(a.UID, "m") != nil || p.WeightedPickAmong([]string{a.UID, b.UID}, "m") != b.UID || p.Pick("m") != b {
++				t.Fatal("known zero passed a positive floor")
++			}
++			edit := a.RefreshSnapshot()
++			edit.FilePath, edit.Weight = a.FilePath, 2
++			p.Add(edit)
++			if p.creditFloorOKLocked(p.byUID[a.UID]) {
++				t.Fatal("editing a weight lost confirmation")
++			}
++			p.SetCredits(b.UID, 80)
++			if p.Pick("m") == nil {
++				t.Fatal("disabled all-low fallback")
++			}
++			p.Close()
++			r := New(path)
++			defer r.Close()
++			r.SetCreditFloor(100)
++			r.Add(edit)
++			if r.creditFloorOKLocked(r.byUID[a.UID]) {
++				t.Fatal("restart lost confirmation")
++			}
++			other := edit.RefreshSnapshot()
++			other.FilePath, other.RefreshToken = edit.FilePath, "different"
++			r.Add(other)
++			if !r.creditFloorOKLocked(r.byUID[a.UID]) {
++				t.Fatal("inherited another session's zero")
++			}
++			if !r.applyPanelBalance(other, panelFixture(r, other, 150*panelBalanceScale)) || r.byUID[a.UID].zeroBalance != nil || r.PickByUIDForModel(a.UID, "m") != other {
++				t.Fatal("fresh balance could not replace zero")
++			}
++		})
++	}
++}
++
++func TestPanelBalanceNewFileAndWeightOnlyReload(t *testing.T) {
++	dir := t.TempDir()
++	p, stop, err := newWatched("", dir, nil, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	stop()
++	defer p.Close()
++	p.SetExpiryPolicy(24*time.Hour, true)
++	accountPath := filepath.Join(dir, "workbuddy-u1.json")
++	rewriteWatchWeight(t, accountPath, 1)
++	a := &auth.Auth{UID: "u1", AccessToken: "private-fixture-token"}
++	now := time.Now()
++	total := int64(150 * panelBalanceScale)
++	b := panelBalance{StartedAtNS: now.UnixNano(), Credits: &total, Expiries: [][]int64{
++		{now.Add(20 * time.Hour).Unix(), 40 * panelBalanceScale},
++		{now.Add(30 * time.Hour).Unix(), 50 * panelBalanceScale},
++	}}
++	signPanelFixture(a, &b)
++	raw, _ := json.Marshal(b)
++	if err := os.WriteFile(filepath.Join(dir, panelBalanceName(a.UID)), raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++	// 新账号和对应查询在同一轮读取，仍采用服务配置的 24h 窗口。
++	var w authWatch
++	w.poll(p, dir)
++	e := p.byUID[a.UID]
++	if e == nil || e.credits != 150 || e.creditsExpiring != 40 {
++		t.Fatal("missed the first query or used the default window")
++	}
++	original := e.a
++	p.NoteMediaCost(a.UID, "image", 0.5, 0)
++	rewriteWatchWeight(t, accountPath, 2)
++	w.poll(p, dir)
++	e = p.byUID[a.UID]
++	if _, n := p.expiryRank(e, now.Add(13*time.Hour)); e.a == original || e.a.Weight != 2 || n != 39 || e.credits != 149 {
++		t.Fatal("metadata-only reload lost the account's batch, debit, or window")
++	}
++	if err := os.WriteFile(accountPath, []byte(`{"uid":"u1","accessToken":"other","realm":"cn","weight":2}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	w.poll(p, dir)
++	if e.creditExpiry != nil || e.creditsExpiring != 0 || p.applyPanelBalance(e.a, b) {
++		t.Fatal("reload carried evidence across a replacement login")
++	}
++}
++
++func TestExpiryStateRequiresSignedCurrentSnapshot(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	a := testExpiryAccount("fixture")
++	a.FilePath = filepath.Join(t.TempDir(), "workbuddy-fixture.json")
++	p.Add(a)
++	now := time.Now()
++	testExpiryBalance(t, p, a, now.Add(72*time.Hour), 100, 75, 50)
++	e := p.byUID[a.UID]
++	if _, n := p.expiryRank(e, now.Add(13*time.Hour)); n != 50 {
++		t.Fatal("check-in expired between daily runs")
++	}
++	p.NoteModelCost(a.UID, "m", 0.3, 5)
++	s := p.stateOverviewLocked().Accounts[a.UID]
++	if s.CreditExpiry == nil || s.CreditsExpiring != 0 {
++		t.Fatal("did not isolate new evidence from legacy aggregate")
++	}
++	for _, tc := range []struct {
++		name   string
++		change func(*stateAccount, *auth.Auth)
++	}{
++		{"missing scope", func(s *stateAccount, a *auth.Auth) { s.BillingID = "" }},
++		{"renamed file", func(s *stateAccount, a *auth.Auth) { a.FilePath += ".other" }},
++		{"other enterprise", func(s *stateAccount, a *auth.Auth) { a.EnterpriseID = "other" }},
++		{"rotated access", func(s *stateAccount, a *auth.Auth) { a.AccessToken += "next" }},
++		{"rotated refresh", func(s *stateAccount, a *auth.Auth) { a.RefreshToken += "next" }},
++		{"other expiry", func(s *stateAccount, a *auth.Auth) { a.ExpiresAt = now.Add(time.Hour).Unix() }},
++		{"mixed balance", func(s *stateAccount, a *auth.Auth) { s.Credits++ }},
++		{"mixed timestamp", func(s *stateAccount, a *auth.Auth) { s.CreditExpiry.StartedAtNS-- }},
++		{"edited spend", func(s *stateAccount, a *auth.Auth) { s.CreditExpiry.Spent = 0 }},
++		{"edited day", func(s *stateAccount, a *auth.Auth) { s.CreditExpiry.FirstAt-- }},
++		{"missing proof", func(s *stateAccount, a *auth.Auth) { s.CreditExpiry.Proof = "" }},
++		{"old query", func(s *stateAccount, a *auth.Auth) {
++			s.CreditExpiry.StartedAtNS = now.Add(-expiryPriorityTTL).UnixNano()
++			s.CreditExpiry.Proof = s.CreditExpiry.proof(a, s.Credits)
++		}},
++		{"future query", func(s *stateAccount, a *auth.Auth) {
++			s.CreditExpiry.StartedAtNS = now.Add(time.Hour).UnixNano()
++			s.CreditExpiry.Proof = s.CreditExpiry.proof(a, s.Credits)
++		}},
++		{"ended batch", func(s *stateAccount, a *auth.Auth) {
++			s.CreditExpiry.FirstAt = now.Unix()
++			s.CreditExpiry.Proof = s.CreditExpiry.proof(a, s.Credits)
++		}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			restored := New("")
++			defer restored.Close()
++			other := a.RefreshSnapshot()
++			other.FilePath = a.FilePath
++			changed := s
++			x := *s.CreditExpiry
++			changed.CreditExpiry = &x
++			tc.change(&changed, other)
++			restored.applyAccountsLocked(map[string]stateAccount{a.UID: changed})
++			restored.Add(other)
++			e := restored.byUID[a.UID]
++			if e == nil || e.creditExpiry != nil || e.creditsExpiring != 0 {
++				t.Fatal("restored stale or unverifiable evidence")
++			}
++		})
++	}
++}
+diff --git a/internal/pool/panel_balance.go b/internal/pool/panel_balance.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a33771b4ffc19353f6ddc5cc1d909cf021b00d42
+--- /dev/null
++++ b/internal/pool/panel_balance.go
+@@ -0,0 +1,163 @@
++package pool
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// 面板在共享账号目录原子发布已完成的查账结果。只读现有目录，不额外查账、
++// 签到或依赖管理接口。文件丢失、无法读取或校验不通过均沿用原有池状态。
++const (
++	panelBalanceScale = 100_000_000
++	panelBalanceTTL   = 2 * time.Minute
++	panelBalanceMax   = 32 << 10
++)
++
++type panelBalance struct {
++	StartedAtNS int64     `json:"started_at_ns"`
++	Credits     *int64    `json:"credits_e8"`
++	Expiries    [][]int64 `json:"expiries"`
++	Proof       string    `json:"proof"`
++}
++
++func panelBalanceName(uid string) string {
++	id := sha256.Sum256([]byte(uid))
++	return ".wb-balance-" + hex.EncodeToString(id[:]) + ".snapshot"
++}
++
++// 只查找池内账号的固定路径。凭证与查账结果分开监听，不能因查账而替换账号对象。
++// 文件必须为普通文件，核对打开前后身份及实际长度。保留文件信息以跳过已处理的结果。
++func (s *authWatch) pollBalances(p *Pool, dir string) {
++	files, err := os.ReadDir(dir)
++	if err != nil {
++		return
++	}
++	found := make(map[string]os.DirEntry)
++	for _, f := range files {
++		if strings.HasPrefix(f.Name(), ".wb-balance-") && strings.HasSuffix(f.Name(), ".snapshot") && f.Type().IsRegular() {
++			found[f.Name()] = f
++		}
++	}
++	if len(found) == 0 {
++		s.balances = nil
++		return
++	}
++	p.mu.RLock()
++	accounts := make([]*auth.Auth, 0, len(p.byUID))
++	for _, e := range p.byUID {
++		accounts = append(accounts, e.a)
++	}
++	p.mu.RUnlock()
++	seen := make(map[string]os.FileInfo)
++	for _, a := range accounts {
++		name := panelBalanceName(a.UID)
++		f := found[name]
++		if f == nil || a.FilePath == "" {
++			continue
++		}
++		info, err := f.Info()
++		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > panelBalanceMax {
++			continue
++		}
++		seen[name] = info
++		if prev := s.balances[name]; prev != nil && prev.Size() == info.Size() &&
++			prev.ModTime().Equal(info.ModTime()) && os.SameFile(prev, info) {
++			continue
++		}
++		raw, err := auth.ReadAuthFile(filepath.Join(dir, name))
++		if err != nil {
++			delete(seen, name)
++			continue
++		}
++		var b panelBalance
++		if len(raw) > panelBalanceMax || json.Unmarshal(raw, &b) != nil ||
++			b.StartedAtNS <= time.Now().Add(-panelBalanceTTL).UnixNano() {
++			continue
++		}
++		// 目录指纹核对与读取回执之间也可能发生轮换、改名停用或删除。
++		// 只在回执变化时复核这一个文件，绝不在持有池锁时做磁盘 I/O。
++		disk, err := a.ReadStoredSession()
++		if err != nil || !a.SameLoadedFile(disk) {
++			delete(seen, name)
++			continue
++		}
++		p.applyPanelBalance(a, b)
++	}
++	s.balances = seen
++}
++
++func (b panelBalance) verified(a *auth.Auth, now time.Time) bool {
++	if b.StartedAtNS <= 0 || b.StartedAtNS > now.UnixNano() || now.UnixNano()-b.StartedAtNS >= int64(panelBalanceTTL) ||
++		b.Credits == nil || *b.Credits < 0 || b.Expiries == nil || len(b.Expiries) > 512 || len(b.Proof) != sha256.Size*2 {
++		return false
++	}
++	fields := []int64{b.StartedAtNS, *b.Credits}
++	last, remaining := now.Unix(), *b.Credits
++	for _, row := range b.Expiries {
++		// 逐笔从总量扣除，避免整数溢出。任一批次已过期时，余额本身也不再可信。
++		if len(row) != 2 || row[0] <= last || row[1] <= 0 || row[1] > remaining {
++			return false
++		}
++		last, remaining = row[0], remaining-row[1]
++		fields = append(fields, row...)
++	}
++	expected := sessionProof(a, "wb-balance-v1", fields...)
++	return hmac.Equal([]byte(b.Proof), []byte(expected))
++}
++
++func (e *entry) balanceChangedLocked() {
++	e.balanceVersion++
++	e.balanceChanged = max(e.balanceChanged, time.Now().UnixNano())
++}
++
++func (p *Pool) applyPanelBalance(a *auth.Auth, b panelBalance) bool {
++	q, ok := p.BeginBalanceFor(a)
++	if !ok || !b.verified(a, q.started) {
++		return false
++	}
++	q.started = time.Unix(0, b.StartedAtNS)
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	e := p.balanceTargetLocked(a, q.session, q)
++	now := time.Now()
++	if e == nil || e.manualDisabled || b.StartedAtNS <= e.balanceChanged || now.Before(q.started) ||
++		now.Sub(q.started) >= panelBalanceTTL || (len(b.Expiries) > 0 && b.Expiries[0][0] <= now.Unix()) {
++		return false
++	}
++	before := a.RefreshSnapshot()
++	if (before.ExpiresAt != 0 && before.ExpiresAt <= now.Unix()) || before.RefreshSucceededAt > q.started.Unix() ||
++		e.billingID != q.scope.billingID() || p.pendingAccessLocked(a, before) != nil || !q.session() {
++		return false
++	}
++	// 采用网关当前窗口，与 UserResourceDetailed 一样先按 UTC+8 汇总，再取整。
++	var soon, firstAt, firstDay int64
++	end := now.Add(p.expiryWindow).Unix()
++	for _, row := range b.Expiries {
++		at, amount := row[0], row[1]
++		if at > end {
++			break
++		}
++		soon += amount
++		if firstAt == 0 {
++			firstAt = at
++		}
++		if expiryDay(at) == expiryDay(firstAt) {
++			firstDay += amount
++		}
++	}
++	// 不走签到的解冻路径。任何账号、模型、余额等待以及熔断/禁用状态均保留。
++	e.credits = *b.Credits / panelBalanceScale
++	e.balanceChangedLocked()
++	e.confirmZero()
++	p.updateExpiryLocked(e, soon/panelBalanceScale, q.WithExpiry(firstAt, firstDay/panelBalanceScale))
++	p.dirty.Store(true)
++	return true
++}
+diff --git a/internal/pool/panel_balance_test.go b/internal/pool/panel_balance_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6d5cd1b778ace0b48431085f6a812857a709861
+--- /dev/null
++++ b/internal/pool/panel_balance_test.go
+@@ -0,0 +1,335 @@
++package pool
++
++import (
++	"bytes"
++	"encoding/json"
++	"math"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func signPanelFixture(a *auth.Auth, b *panelBalance) {
++	values := []int64{b.StartedAtNS, *b.Credits}
++	for _, row := range b.Expiries {
++		values = append(values, row...)
++	}
++	b.Proof = sessionProof(a, "wb-balance-v1", values...)
++}
++
++func panelFixture(p *Pool, a *auth.Auth, total int64, rows ...[]int64) panelBalance {
++	if rows == nil {
++		rows = [][]int64{}
++	}
++	// Windows 的时钟精度可能导致同一时刻的两次读取相等。
++	if time.Now().UnixNano() <= p.byUID[a.UID].balanceChanged {
++		time.Sleep(time.Millisecond)
++	}
++	b := panelBalance{StartedAtNS: time.Now().UnixNano(), Credits: &total, Expiries: rows}
++	signPanelFixture(a, &b)
++	return b
++}
++
++func TestPanelBalancePythonFixture(t *testing.T) {
++	// 固定 Python 端的编码结果，防止两端同时自测通过但互不兼容。
++	a := &auth.Auth{UID: "sample-635", AccessToken: "fake-at", RefreshToken: "fake-rt",
++		ExpiresAt: 2100000000, RefreshSucceededAt: 1800000000}
++	const name = ".wb-balance-2f3512b5d2a3e9ce0a5a2aede7f97eab59d009c0dcca1aac7cd13a4bdd9454cd.snapshot"
++	raw := []byte(`{"started_at_ns":1900000000123456700,"credits_e8":406112345678,"expiries":[[1900003600,5012345678],[1900086400,10000000000]],"proof":"fc208666d88da8dd1686268467eb2c95916431a9612da054f4b8a4a7afef892b"}`)
++	var b panelBalance
++	now := time.Unix(1900000001, 0)
++	if panelBalanceName(a.UID) != name || json.Unmarshal(raw, &b) != nil || !b.verified(a, now) {
++		t.Fatal("did not recognize Python balance")
++	}
++	for _, change := range []func(*auth.Auth){
++		func(a *auth.Auth) { a.UID += "1" },
++		func(a *auth.Auth) { a.EnterpriseID = "team" },
++		func(a *auth.Auth) { a.Domain = "www.workbuddy.ai" },
++		func(a *auth.Auth) { a.AccessToken = "other" },
++		func(a *auth.Auth) { a.RefreshToken = "other" },
++		func(a *auth.Auth) { a.RefreshSucceededAt++ },
++		func(a *auth.Auth) { a.ExpiresAt++ },
++	} {
++		other := a.RefreshSnapshot()
++		change(other)
++		if b.verified(other, now) {
++			t.Fatal("accepted another account or credential generation")
++		}
++	}
++	b.Expiries[0][1]++
++	if b.verified(a, now) {
++		t.Fatal("accepted tampered amount")
++	}
++}
++
++func TestPanelBalanceRestoresFloorAndExpiringPriority(t *testing.T) {
++	p, a, b, at := expiryPair(t)
++	p.SetCreditFloor(100)
++	p.SetCreditsDetailed(b.UID, 89, 0)
++	testExpiryBalance(t, p, a, at.Add(2*time.Hour), 969, 500, 500)
++	if got := p.WeightedPickAmong([]string{a.UID, b.UID}, "m"); got != a.UID {
++		t.Fatal("low balance did not initially yield to account above pool floor")
++	}
++	const unit = panelBalanceScale
++	obs := panelFixture(p, b, 4061*unit+7,
++		[]int64{at.Unix(), 20*unit + 60_000_000},
++		[]int64{at.Add(time.Minute).Unix(), 50_000_000},
++		[]int64{at.Add(time.Hour).Unix(), 35 * unit},
++		[]int64{at.Add(8 * 24 * time.Hour).Unix(), 100 * unit})
++	if !p.applyPanelBalance(b, obs) {
++		t.Fatal("fresh balance rejected")
++	}
++	e := p.byUID[b.UID]
++	if e.credits != 4061 || e.creditsExpiring != 56 {
++		t.Fatalf("credits=%d expiring=%d", e.credits, e.creditsExpiring)
++	}
++	if day, n := p.expiryRank(e, time.Now().Add(13*time.Hour)); day != expiryDay(at.Unix()) || n != 21 {
++		t.Fatalf("after check-in interval day=%d amount=%d", day, n)
++	}
++	assertExpiryPicks(t, p, b)
++	b.CreditReserve = 4059
++	if _, n := p.expiryRank(e, time.Now()); n != 2 {
++		t.Fatalf("reserved credits were included in rank: %d", n)
++	}
++	b.CreditReserve = 0
++	p.NoteMediaCost(b.UID, "image", 0.4, 0)
++	if p.applyPanelBalance(b, obs) {
++		t.Fatal("replayed a previously accepted balance")
++	}
++	if _, n := p.expiryRank(e, time.Now()); n != 20 {
++		t.Fatalf("fractional debit not accounted for: %d", n)
++	}
++	for _, now := range []time.Time{at, e.creditExpiry.started.Add(expiryPriorityTTL)} {
++		if _, n := p.expiryRank(e, now); n != 0 || p.expiringCredits(e, now) != 0 {
++			t.Fatal("expired batch still counted")
++		}
++	}
++	p.SetExpiryPolicy(0, true)
++	if !p.applyPanelBalance(b, panelFixture(p, b, 120*unit, []int64{at.Unix(), 20 * unit})) || e.credits != 120 || e.creditExpiry != nil || e.creditsExpiring != 0 {
++		t.Fatal("window=0 did not keep total-only synchronization")
++	}
++}
++
++func TestPanelBalanceRejectsUnsafeAndStaleObservations(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		change func(*Pool, *auth.Auth, *panelBalance)
++	}{
++		{"expired", func(p *Pool, a *auth.Auth, b *panelBalance) {
++			b.StartedAtNS -= int64(panelBalanceTTL)
++			signPanelFixture(a, b)
++		}},
++		{"future", func(p *Pool, a *auth.Auth, b *panelBalance) {
++			b.StartedAtNS += int64(time.Minute)
++			signPanelFixture(a, b)
++		}},
++		{"bad proof", func(p *Pool, a *auth.Auth, b *panelBalance) { b.Proof = "" }},
++		{"no total", func(p *Pool, a *auth.Auth, b *panelBalance) { b.Credits = nil }},
++		{"negative", func(p *Pool, a *auth.Auth, b *panelBalance) { *b.Credits = -1; signPanelFixture(a, b) }},
++		{"no rows", func(p *Pool, a *auth.Auth, b *panelBalance) { b.Expiries = nil; signPanelFixture(a, b) }},
++		{"expired batch", func(p *Pool, a *auth.Auth, b *panelBalance) {
++			b.Expiries[0][0] = time.Now().Unix()
++			signPanelFixture(a, b)
++		}},
++		{"duplicate", func(p *Pool, a *auth.Auth, b *panelBalance) {
++			b.Expiries = append(b.Expiries, b.Expiries[0])
++			signPanelFixture(a, b)
++		}},
++		{"sum overflow", func(p *Pool, a *auth.Auth, b *panelBalance) {
++			*b.Credits = math.MaxInt64
++			b.Expiries = append(b.Expiries, []int64{b.Expiries[0][0] + 1, math.MaxInt64})
++			signPanelFixture(a, b)
++		}},
++		{"extra amount", func(p *Pool, a *auth.Auth, b *panelBalance) {
++			b.Expiries[0] = append(b.Expiries[0], 1)
++			signPanelFixture(a, b)
++		}},
++		{"missing access", func(p *Pool, a *auth.Auth, b *panelBalance) { a.AccessToken = ""; signPanelFixture(a, b) }},
++		{"expired access", func(p *Pool, a *auth.Auth, b *panelBalance) { a.ExpiresAt = time.Now().Unix(); signPanelFixture(a, b) }},
++		{"new refresh", func(p *Pool, a *auth.Auth, b *panelBalance) { a.RefreshToken += "2" }},
++		{"paused", func(p *Pool, a *auth.Auth, b *panelBalance) { p.PauseRefreshRateLimited(a.UID, time.Hour) }},
++		{"access refused", func(p *Pool, a *auth.Auth, b *panelBalance) { p.NoteAccessExpiry(a, a.AccessUnchanged(), time.Hour) }},
++		{"disabled", func(p *Pool, a *auth.Auth, b *panelBalance) { p.Disable(a.UID, "auth rejected") }},
++		{"manual", func(p *Pool, a *auth.Auth, b *panelBalance) { p.SetManualDisabled(a.UID, true, "manual") }},
++		{"new total", func(p *Pool, a *auth.Auth, b *panelBalance) { p.SetCredits(a.UID, 77) }},
++		{"scheduler", func(p *Pool, a *auth.Auth, b *panelBalance) {
++			testExpiryBalance(t, p, a, time.Now().Add(time.Hour), 77, 22, 22)
++		}},
++		{"chat", func(p *Pool, a *auth.Auth, b *panelBalance) { p.NoteModelCost(a.UID, "m", 5, 1) }},
++		{"fraction", func(p *Pool, a *auth.Auth, b *panelBalance) { p.NoteMediaCost(a.UID, "image", 0.001, 0) }},
++		{"credit hold", func(p *Pool, a *auth.Auth, b *panelBalance) { p.Cooldown(a.UID, CoolHard, time.Hour, "credit") }},
++		{"delete re-add", func(p *Pool, a *auth.Auth, b *panelBalance) { p.SyncToDir(nil); p.Add(a) }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p, _, a, at := expiryPair(t)
++			b := panelFixture(p, a, 500*panelBalanceScale, []int64{at.Unix(), 30 * panelBalanceScale})
++			tc.change(p, a, &b)
++			e := p.byUID[a.UID]
++			credits, expiry, version := e.credits, e.creditExpiry, e.balanceVersion
++			if p.applyPanelBalance(a, b) || e.credits != credits || e.creditExpiry != expiry || e.balanceVersion != version {
++				t.Fatal("rejected observation changed current state")
++			}
++		})
++	}
++}
++
++func TestPanelBalancePreservesWaitsAndInvalidatesOlderCheckin(t *testing.T) {
++	p, _, a, at := expiryPair(t)
++	p.Cooldown(a.UID, CoolHard, time.Hour, "credit")
++	p.CooldownSoftRate(a.UID, time.Hour, time.Now().Add(2*time.Hour), "429")
++	p.CooldownSoftForModel(a.UID, time.Hour, time.Now().Add(time.Hour), "m", "6004")
++	p.SetBreaker(1, time.Hour, time.Hour)
++	p.NoteError(a.UID)
++	q := beginTestBalance(t, p, a)
++	b := panelFixture(p, a, 500*panelBalanceScale, []int64{at.Unix(), 30 * panelBalanceScale})
++	e := p.byUID[a.UID]
++	until, reason, breaker := e.until, e.reason, e.breakerUntil
++	if !p.applyPanelBalance(a, b) || p.ApplyBalanceFor(a, 123, 0, a.AccessUnchanged(), q) ||
++		e.credits != 500 || e.until != until || e.reason != reason || e.breakerUntil != breaker ||
++		!e.creditCooling(time.Now()) || e.rateLimit.active(time.Now()) == nil || len(e.modelCooldowns) == 0 {
++		t.Fatal("panel synchronization cleared a wait or accepted an older check-in")
++	}
++}
++
++func TestPanelBalanceConcurrentDebit(t *testing.T) {
++	p, _, a, at := expiryPair(t)
++	for i := 0; i < 50; i++ {
++		p.SetCredits(a.UID, 100)
++		b := panelFixture(p, a, 500*panelBalanceScale, []int64{at.Unix(), 30 * panelBalanceScale})
++		var wg sync.WaitGroup
++		wg.Add(2)
++		go func() { defer wg.Done(); p.applyPanelBalance(a, b) }()
++		go func() { defer wg.Done(); p.NoteMediaCost(a.UID, "video", 3, 0) }()
++		wg.Wait()
++		if n := p.byUID[a.UID].credits; n != 97 && n != 497 {
++			t.Fatalf("lost concurrent debit: %d", n)
++		}
++	}
++}
++
++func TestPanelBalanceWatchedAndRestoredWithoutReplay(t *testing.T) {
++	dir := t.TempDir()
++	state := filepath.Join(t.TempDir(), "state.json")
++	writeAuthFile(t, dir, "fixture", "sample")
++	p := New(state)
++	t.Cleanup(p.Close)
++	p.SetExpiryPolicy(7*24*time.Hour, true)
++	var watch authWatch
++	watch.poll(p, dir)
++	a := p.AuthByUID("fixture")
++	p.SetCredits(a.UID, 89)
++	at := time.Now().Add(48 * time.Hour)
++	obs := panelFixture(p, a, 4061*panelBalanceScale, []int64{at.Unix(), 50 * panelBalanceScale})
++	path := filepath.Join(dir, panelBalanceName(a.UID))
++	write := func(raw []byte) {
++		t.Helper()
++		if err := os.WriteFile(path, raw, 0600); err != nil {
++			t.Fatal(err)
++		}
++		watch.poll(p, dir)
++	}
++	raw, err := json.Marshal(obs)
++	if err != nil {
++		t.Fatal(err)
++	}
++	write(append(raw, []byte(strings.Repeat(" ", panelBalanceMax))...))
++	write([]byte("{"))
++	write(append(raw, '{'))
++	if p.byUID[a.UID].credits != 89 {
++		t.Fatal("oversized or malformed file changed balance")
++	}
++	write(raw)
++	if p.AuthByUID(a.UID) != a || p.byUID[a.UID].credits != 4061 {
++		t.Fatal("watch failed to update existing account")
++	}
++	p.NoteMediaCost(a.UID, "image", 1.2, 0)
++	p.NoteModelCost(a.UID, "m", 0.4, 1)
++	watch.poll(p, dir)
++	p.Close()
++	saved, err := os.ReadFile(state)
++	if err != nil || !bytes.Contains(saved, []byte("credit_expiry")) ||
++		bytes.Contains(saved, []byte("tok-fixture")) || bytes.Contains(saved, []byte("ref-fixture")) ||
++		bytes.Contains(saved, []byte(obs.Proof)) {
++		t.Fatal("unsafe or missing expiry state")
++	}
++	r, stop, err := newWatched(state, dir, nil, time.Hour)
++	if err != nil {
++		t.Fatal(err)
++	}
++	stop()
++	defer r.Close()
++	r.SetExpiryPolicy(7*24*time.Hour, true)
++	e := r.byUID[a.UID]
++	if _, n := r.expiryRank(e, time.Now()); n != 48 || e.credits != 4060 ||
++		e.creditExpiry.started.UnixNano() != obs.StartedAtNS || r.applyPanelBalance(e.a, obs) {
++		t.Fatalf("restored estimate lost debit, timestamp, or replay guard: amount=%d credits=%d", n, e.credits)
++	}
++	if _, n := r.expiryRank(e, e.creditExpiry.started.Add(expiryPriorityTTL)); n != 0 {
++		t.Fatal("restoring evidence prolonged its lifetime")
++	}
++}
++
++func TestPanelBalanceSymlinkIgnored(t *testing.T) {
++	dir := t.TempDir()
++	writeAuthFile(t, dir, "fixture", "sample")
++	p := New("")
++	defer p.Close()
++	var w authWatch
++	w.poll(p, dir)
++	a := p.AuthByUID("fixture")
++	b := panelFixture(p, a, 4061*panelBalanceScale)
++	raw, _ := json.Marshal(b)
++	target := filepath.Join(t.TempDir(), "outside")
++	if err := os.WriteFile(target, raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(target, filepath.Join(dir, panelBalanceName(a.UID))); err != nil {
++		t.Skip(err)
++	}
++	w.poll(p, dir)
++	if p.byUID[a.UID].credits != 0 {
++		t.Fatal("followed a symbolic link")
++	}
++}
++
++func TestPanelBalanceRechecksDiskBetweenDirectoryPolls(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	rewriteWatchWeight(t, path, 1)
++	p := New("")
++	defer p.Close()
++	var w authWatch
++	w.poll(p, dir)
++	a := p.AuthByUID("u1")
++	p.SetCredits(a.UID, 89)
++	raw, _ := json.Marshal(panelFixture(p, a, 4061*panelBalanceScale))
++	if err := os.WriteFile(filepath.Join(dir, panelBalanceName(a.UID)), raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(path, path+".disabled"); err != nil {
++		t.Fatal(err)
++	}
++	w.pollBalances(p, dir)
++	if p.byUID[a.UID].credits != 89 {
++		t.Fatal("accepted a receipt after the file was disabled")
++	}
++	if err := os.Rename(path+".disabled", path); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte(`{"uid":"u1","accessToken":"rotated","realm":"cn","weight":1}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	w.pollBalances(p, dir)
++	if p.byUID[a.UID].credits != 89 {
++		t.Fatal("accepted a receipt for superseded credentials")
++	}
++	w.poll(p, dir)
++	if p.byUID[a.UID].credits != 89 {
++		t.Fatal("old receipt replaced a new session's balance")
++	}
++}
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index ff0cffafb778d162a6826fe251f43b884e9c51a4..3298e7155752ad6d3f02c944a825a7fdc1cd055e 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -161,6 +161,12 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
+ 		// 对称）：state.json 手工脏数据/旧版本 bug 数据不得让 expiring/credits > 1
+ 		// 放大 ×8 权重项。
+ 		expiring := s.CreditsExpiring
++		if s.CreditExpiry != nil {
++			expiring = 0
++		}
++		if s.BillingID == "" || s.FileID == "" {
++			s.CreditExpiry, s.ZeroBalance = nil, nil
++		}
+ 		if expiring < 0 {
+ 			expiring = 0
+ 		}
+@@ -172,6 +178,9 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
+ 		if s.RefreshAt != nil && (s.BillingID == "" || *s.RefreshAt < 0 || *s.RefreshAt > now.Unix()) {
+ 			s.RefreshAt = nil // 旧快照没有可核实的归属，异常墙钟也不能作为回滚依据。
+ 		}
++		if s.BillingID == "" || s.CheckinAt <= 0 || s.CheckinAt > now.Unix() || len(s.CheckinProof) != 64 {
++			s.CheckinAt, s.CheckinProof = 0, ""
++		}
+ 		e := &entry{
+ 			a:                &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
+ 			fileID:           s.FileID,
+@@ -193,8 +202,12 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
+ 			softStreak:       s.SoftStreak,
+ 			sessionDeadFails: s.SessionDeadFails,
+ 			refreshAt:        s.RefreshAt,
++			checkinAt:        s.CheckinAt,
++			checkinProof:     s.CheckinProof,
+ 			consecutiveFails: s.ConsecutiveFails,
+ 			creditsExpiring:  expiring,
++			pendingExpiry:    s.CreditExpiry,
++			zeroBalance:      s.ZeroBalance,
+ 		}
+ 		// 恢复熔断器：breakerUntil 在未来才恢复（惰性过滤过期/零值，与落盘同口径）。
+ 		// retryCount 仅在 breakerUntil 未过期时恢复——已过期则归零（不保留无用退避指数）。
+@@ -536,11 +549,15 @@ func (p *Pool) stateOverviewLocked() stateFile {
+ 			SoftStreak:       e.softStreak,
+ 			SessionDeadFails: e.sessionDeadFails,
+ 			RefreshAt:        e.refreshAt,
++			CheckinAt:        e.checkinAt,
++			CheckinProof:     e.checkinProof,
+ 			ConsecutiveFails: e.consecutiveFails,
+ 			DegradeUntil:     degradeUntil,
+ 			BreakerUntil:     breakerUntil,
+ 			RetryCount:       retryCount,
+ 			CreditsExpiring:  e.savedExpiring(),
++			CreditExpiry:     e.saveExpiry(now),
++			ZeroBalance:      e.currentZero(),
+ 			ModelCooldowns:   mcs,
+ 			ModelCosts:       mcosts,
+ 		}
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+index 98242616834abe228cfe9aaf5d8b9889179b7d94..adb0e4f3f04718b2aa9ee159794e26d6f866322a 100644
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -77,11 +77,11 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	}
+ 	// 保底积分（issue #364）：优先从「积分不低于 floor」的账号里选。全部低于保底
+ 	// 时保留原候选，不让阈值把池子清空（宁可继续用，也不要 503）。
+-	// credits == 0 视为「未知」，不参与判断（启动时余额还没同步）。
++	// 启动时尚未同步的零余额保留原有语义，已确认的零余额与其他低额账号一致。
+ 	if p.creditFloor > 0 {
+ 		above := make([]*entry, 0, len(cands))
+ 		for _, e := range cands {
+-			if e.credits <= 0 || e.credits >= p.creditFloor {
++			if p.creditFloorOKLocked(e) {
+ 				above = append(above, e)
+ 			}
+ 		}
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 5b63a82239a647a97c47fb8b517da26ade52f6f9..ace6ca30db6ad6233ab96ccb031e92ea11bc4cc9 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -14,6 +14,8 @@ import (
+ )
+ 
+ type Pool struct {
++	// 仅 NewWatched 设置，由创建时的监听器在首次同步账号目录后关闭。
++	authReady <-chan struct{}
+ 	// snapshotMu 仅串行化监听扫描和重登时的凭据复核，不阻塞普通选号。
+ 	snapshotMu sync.Mutex
+ 	// quarantined 保存损坏和改名停用文件的状态，不提供给请求或任务。
+@@ -43,9 +45,11 @@ type Pool struct {
+ 	// —— 用户可能在期间充值、上游也可能刷新额度，挂一整天是浪费。
+ 	creditExhausted time.Duration
+ 	// creditFloor 保底积分（issue #364）：账号可用积分低于该值时不再被选中，
+-	// 除非没有别的候选（否则阈值设高会直接 503）。`credits > 0` 才判断 —— 0 同时
+-	// 表示「还没同步到余额」，启动时不能因此把整池排除。0 = 关闭（默认）。
++	// 除非没有别的候选（否则阈值设高会直接 503）。未同步余额的账号不受影响。
+ 	creditFloor int64
++	// 允许网关运行期间刚导入的账号在第一次目录轮询前完成查账。删除过账号时
++	// 前移基线，避免同一凭据被重新导入后收到删除前的回执。
++	balanceSince int64
+ 	// 临期窗口为零时连历史分桶的权重也关闭。强优先仅在显式开启时生效。
+ 	expiryWindow  time.Duration
+ 	expiringFirst bool
+@@ -100,6 +104,7 @@ type Pool struct {
+ func New(stateFp string) *Pool {
+ 	p := &Pool{
+ 		byUID:              map[string]*entry{},
++		balanceSince:       time.Now().UnixNano(),
+ 		expiryWindow:       168 * time.Hour,
+ 		stateFp:            stateFp,
+ 		breakerThreshold:   defaultBreakerThreshold,
+@@ -156,7 +161,7 @@ func (p *Pool) SetCreditExhausted(d time.Duration) {
+ }
+ 
+ // SetCreditFloor 设置保底积分（issue #364）：低于该值的账号只作为最后候选。
+-// 0 或负数 = 关闭。credits==0（未知）不受影响，避免启动时误排除整池。
++// 0 或负数 = 关闭。初始未知余额不受影响，已查明或已扣完的零余额按低额处理。
+ func (p *Pool) SetCreditFloor(floor int64) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+@@ -168,7 +173,7 @@ func (p *Pool) SetCreditFloor(floor int64) {
+ 
+ // creditFloorOKLocked 该账号是否满足保底积分；调用方必须已持有 p.mu。
+ func (p *Pool) creditFloorOKLocked(e *entry) bool {
+-	if p.creditFloor <= 0 || e.credits <= 0 {
++	if p.creditFloor <= 0 || e.credits < 0 || (e.credits == 0 && e.currentZero() == nil) {
+ 		return true
+ 	}
+ 	return e.credits >= p.creditFloor
+@@ -484,6 +489,7 @@ func (p *Pool) syncToDir(auths []*auth.Auth, rejected, disabled map[string]bool)
+ 			p.dropActiveLocked(uid)
+ 			delete(p.byUID, uid)
+ 			delete(p.quarantined, uid)
++			p.balanceSince = time.Now().UnixNano()
+ 			for realm, primary := range p.primary {
+ 				if primary == uid {
+ 					delete(p.primary, realm)
+@@ -510,9 +516,13 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 		e = p.quarantined[a.UID]
+ 	}
+ 	if e == nil {
+-		e = &entry{}
++		e = &entry{balanceChanged: p.balanceSince}
+ 	}
+ 	now := time.Now()
++	// 未处理的旧回执不能跨重启、删除或重新启用来覆盖已扣费的余额。
++	if e.balanceChanged == 0 || p.quarantined[a.UID] != nil {
++		e.balanceChanged = now.UnixNano()
++	}
+ 	if e.a != nil {
+ 		// 另一个进程已换发，同进程可能先在原对象上采纳了新令牌。
+ 		p.observeRefreshLocked(e, e.observeSession(e.a), now)
+@@ -545,7 +555,8 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 		}
+ 	}
+ 	if e.creditExpiry != nil && e.a != a {
+-		// 更换账号对象时不沿用绑定原会话的临期信息。
++		// 只改权重等配置时可沿用同一会话的估计。和重启一样，复核文件和会话证明。
++		e.pendingExpiry = e.saveExpiry(now)
+ 		e.creditExpiry, e.creditsExpiring = nil, 0
+ 		p.dirty.Store(true)
+ 	}
+@@ -553,7 +564,8 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 		// 计费归属已经改变，不能继续展示之前的余额或使用旧的免费模型证据。
+ 		// 人工停用、明确限流、登录禁用和保护暂停均保持原状。
+ 		e.credits, e.creditsExpiring = 0, 0
+-		e.balanceVersion++
++		e.pendingExpiry, e.zeroBalance = nil, nil
++		e.balanceChangedLocked()
+ 		e.modelCost = nil
+ 		if !e.disabled {
+ 			e.resetSessionFailures() // 另一版本或企业不会继承尚未达阈值的凭据失败。
+@@ -561,6 +573,10 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 		e.refreshAt = nil
+ 		p.dirty.Store(true)
+ 	}
++	if e.checkinAt != 0 && (e.billingID != billingID || !e.checkinCurrent(a, now)) {
++		e.checkinAt, e.checkinProof = 0, ""
++		p.dirty.Store(true)
++	}
+ 	e.billingID = billingID
+ 	if e.refreshAt == nil && !e.disabled && e.sessionDeadFails > 0 {
+ 		// 旧快照没有记录失败对应的续期时间。首次只补齐基线，留下原有
+@@ -573,6 +589,16 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+ 	}
+ 	e.a = a
+ 	fileID := authFileID(a.FilePath)
++	if x := e.pendingExpiry; x != nil {
++		e.pendingExpiry = nil
++		if fileID != "" && fileID == e.fileID {
++			e.restoreExpiry(x, now)
++		}
++	}
++	if e.zeroBalance != nil && (fileID != e.fileID || e.currentZero() == nil) {
++		e.zeroBalance = nil
++		p.dirty.Store(true)
++	}
+ 	if e.fileID != "" && e.fileID != fileID {
+ 		p.dirty.Store(true)
+ 	}
+diff --git a/internal/pool/session_proof.go b/internal/pool/session_proof.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0573a5b9e56b73d50cdd487150d9d6b56cc11147
+--- /dev/null
++++ b/internal/pool/session_proof.go
+@@ -0,0 +1,29 @@
++package pool
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"strconv"
++	"strings"
++
++	"workbuddy2api/internal/auth"
++)
++
++// 只用当前会话生成特定用途、绑定内容的 HMAC。凭据本身和可复用的会话指纹
++// 都不写入快照。面板和网关使用 UTF-8、十进制整数、NUL 分隔，无尾分隔符。
++func sessionProof(a *auth.Auth, purpose string, values ...int64) string {
++	s := a.RefreshSnapshot()
++	if s.UID == "" || strings.ContainsRune(s.UID, 0) || strings.ContainsRune(s.EnterpriseID, 0) ||
++		!auth.ValidRefreshCredential(s.AccessToken) || (s.RefreshToken != "" && !auth.ValidRefreshCredential(s.RefreshToken)) {
++		return ""
++	}
++	mac := hmac.New(sha256.New, []byte(s.AccessToken+"\x00"+s.RefreshToken))
++	mac.Write([]byte(strings.Join([]string{purpose, s.UID, s.NativeRealm(), s.EnterpriseID,
++		strconv.FormatInt(s.ExpiresAt, 10), strconv.FormatInt(s.RefreshSucceededAt, 10)}, "\x00")))
++	var buf [21]byte
++	for _, n := range values {
++		mac.Write(strconv.AppendInt(buf[:1], n, 10))
++	}
++	return hex.EncodeToString(mac.Sum(nil))
++}
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index dc925d10d60d2766a0c0a3062ee64c6cd09565ff..05065c0212b0a29ae5d9e84c00dbd775ca24e80d 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -3,6 +3,7 @@
+ package pool
+ 
+ import (
++	"crypto/hmac"
+ 	"log"
+ 	"sort"
+ 	"time"
+@@ -199,6 +200,37 @@ func (p *Pool) TaskCurrent(a *auth.Auth) bool {
+ 	return e != nil && a.RealmAllowed() && !e.disabled && !e.refreshRiskActive(time.Now())
+ }
+ 
++// NoteCheckinFor 只记录明确的签到确认，不修改余额、冷却或认证失败计数。
++// 在同一把池锁内复核请求使用的账号、计费归属和凭据，丢弃旧会话的回执。
++func (p *Pool) NoteCheckinFor(a *auth.Auth, current func() bool, scope ReplyScope) bool {
++	if a == nil || current == nil {
++		return false
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	now := time.Now()
++	e := p.selectedLocked(a.UID, a, current)
++	if e == nil || e.disabled || e.refreshRiskActive(now) || a.SkipTasks || !a.RealmAllowed() ||
++		!scope.Matches(a) || e.billingID != scope.billingID() {
++		return false
++	}
++	before := a.RefreshSnapshot()
++	proof := sessionProof(before, "wb-checkin-v1", now.Unix())
++	if proof == "" || (before.ExpiresAt > 0 && before.ExpiresAt <= now.Unix()) ||
++		p.pendingAccessLocked(a, before) != nil || !current() {
++		return false
++	}
++	e.checkinAt, e.checkinProof = now.Unix(), proof
++	p.dirty.Store(true)
++	return true
++}
++
++// 重启、重登或原地换发后，不能把上一代凭据的签到回执展示给新会话。
++func (e *entry) checkinCurrent(a *auth.Auth, now time.Time) bool {
++	return e.checkinAt > 0 && e.checkinAt <= now.Unix() && e.checkinProof != "" &&
++		hmac.Equal([]byte(e.checkinProof), []byte(sessionProof(a, "wb-checkin-v1", e.checkinAt)))
++}
++
+ // BalanceQuery 绑定查询发出时的账号对象、登录、计费归属和余额版本。
+ // 重启后不会有旧进程的在途请求，重建的 entry 也不会与旧查询匹配。
+ type BalanceQuery struct {
+@@ -248,7 +280,9 @@ func (p *Pool) NoteUnlimitedFor(a *auth.Auth, current func() bool, query Balance
+ 	if e == nil || query.scope.enterprise == "" {
+ 		return false
+ 	}
+-	e.balanceVersion++
++	e.zeroBalance = nil
++	e.balanceChangedLocked()
++	p.dirty.Store(true)
+ 	return true
+ }
+ 
+@@ -266,12 +300,13 @@ func (p *Pool) ApplyBalanceFor(a *auth.Auth, remain, expiring int64, current fun
+ }
+ 
+ func (p *Pool) applyCreditBalanceLocked(e *entry, remain int64) {
+-	e.balanceVersion++
++	e.balanceChangedLocked()
+ 	if remain > 0 && !e.disabled {
+ 		p.reviveCoolingLocked(e, remain)
+ 	} else {
+ 		e.credits = remain
+ 	}
++	e.confirmZero()
+ 	p.dirty.Store(true)
+ }
+ 
+@@ -364,12 +399,15 @@ func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chat
+ 	// 余额扣减与成本观测门槛无关：短请求也是真实消费，必须扣余额；只是不记账。
+ 	if credit > 0 {
+ 		e.debitExpiry(credit)
+-		e.balanceVersion++
++		e.balanceChangedLocked()
+ 		d := int64(credit + 0.5) // 四舍五入，与测试口径一致（2.5 → 3）
+ 		if d > e.credits {
+ 			d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
+ 		}
+ 		e.credits -= d
++		if d > 0 && e.credits == 0 {
++			e.confirmZero()
++		}
+ 		if e.creditsExpiring > 0 {
+ 			if d > e.creditsExpiring {
+ 				d = e.creditsExpiring
+@@ -773,6 +811,9 @@ func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
+ 		BreakerFails:     e.fails,
+ 		BreakerUntil:     e.breakerUntil,
+ 	}
++	if e.checkinCurrent(e.a, now) {
++		st.CheckinAt, st.CheckinScope = e.checkinAt, e.billingID
++	}
+ 	if st.Disabled {
+ 		// 禁用账号透出禁用原因（运维看不到为什么死）。
+ 		st.DisabledReason = e.reason
+diff --git a/internal/pool/watch.go b/internal/pool/watch.go
+index 3b8f6c3c2f62cdc162b7eb5073c850223b301d1e..b9286829ddb9d0510bc89a119a45f35e22344893 100644
+--- a/internal/pool/watch.go
++++ b/internal/pool/watch.go
+@@ -37,10 +37,18 @@ func newWatched(stateFp, dir string, store StoreSnapshotter, interval time.Durat
+ 	if stateFp != "" {
+ 		p.startFlusher()
+ 	}
+-	state := authWatch{restore: stateFp != ""}
++	state := authWatch{restore: stateFp != "", deferBalances: true}
++	if dir != "" {
++		state.initial = make(chan struct{})
++		p.authReady = state.initial
++	}
+ 	return p, state.start(p, dir, interval), nil
+ }
+ 
++// AuthDirReady 在首次完整读取账号目录（包括确实为空的目录）并恢复状态后关闭。
++// 手动构造、无需等待监听器的池返回 nil。
++func (p *Pool) AuthDirReady() <-chan struct{} { return p.authReady }
++
+ // StartAuthDirWatch 在接收请求前再同步一次，覆盖首次加载与开始监听之间的写入。
+ // 目录暂时不可读时保留已有池并重试。停止函数可重复调用，返回后不再更新池。
+ func (p *Pool) StartAuthDirWatch(dir string) func() {
+@@ -57,6 +65,7 @@ func (state *authWatch) start(p *Pool, dir string, watchInterval time.Duration)
+ 		return func() {}
+ 	}
+ 	state.poll(p, dir)
++	state.deferBalances = false // 服务启动时先等调用方设置临期窗口，后续轮询再接收面板结果。
+ 	log.Printf("[watch] auths 目录监听已启用（每 %s 检查一次）", watchInterval)
+ 
+ 	done, stopped := make(chan struct{}), make(chan struct{})
+@@ -80,9 +89,12 @@ func (state *authWatch) start(p *Pool, dir string, watchInterval time.Duration)
+ }
+ 
+ type authWatch struct {
++	initial       chan struct{}
+ 	last          string
+ 	ready, failed bool
+ 	restore       bool
++	deferBalances bool
++	balances      map[string]os.FileInfo
+ }
+ 
+ func (s *authWatch) poll(p *Pool, dir string) {
+@@ -109,7 +121,13 @@ func (s *authWatch) poll(p *Pool, dir string) {
+ 	if s.failed || (s.ready && fp != s.last) {
+ 		log.Printf("[watch] 已同步账号目录")
+ 	}
++	if !s.ready && s.initial != nil {
++		close(s.initial)
++	}
+ 	s.last, s.ready, s.failed = fp, true, false
++	if !s.deferBalances {
++		s.pollBalances(p, dir)
++	}
+ }
+ 
+ // 在独立的临时池中恢复状态，避免把只有 UID 的占位条目交给选号或定时任务。
+diff --git a/internal/scheduler/checkin_result_test.go b/internal/scheduler/checkin_result_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..278f28117ea1f6ee5e4c83405a32ec3876e34068
+--- /dev/null
++++ b/internal/scheduler/checkin_result_test.go
+@@ -0,0 +1,156 @@
++package scheduler
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"fmt"
++	"log"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/upstream"
++)
++
++// 两个版本同轮调度。国际版没有明确的活动许可，不能发起签到或补查余额。
++func TestCheckinResultsByRealm633(t *testing.T) {
++	var cnStatus, globalStatus, submitted, balances atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/v2/billing/meter/checkin-activity-status":
++			cnStatus.Add(1)
++			fmt.Fprint(w, openCheckinActivity)
++		case "/billing/meter/checkin-activity-status":
++			globalStatus.Add(1)
++			fmt.Fprint(w, `{"code":0,"data":{"today_checked_in":false},"msg":"private-upstream"}`)
++		case "/v2/billing/meter/daily-checkin":
++			submitted.Add(1)
++			fmt.Fprint(w, `{"code":0,"data":{}}`)
++		case "/billing/meter/get-user-resource-summary":
++			balances.Add(1)
++			fmt.Fprint(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":100,"CycleCapacityRemain":100}]}}}}`)
++		default:
++			t.Errorf("unexpected request %s", r.URL.Path)
++			http.NotFound(w, r)
++		}
++	}))
++	defer srv.Close()
++	p := pool.New("")
++	defer p.Close()
++	cn := &auth.Auth{UID: "private-cn", Nickname: "private-name", AccessToken: "private-at", RefreshToken: "private-rt", ExpiresAt: 9999999999}
++	global := &auth.Auth{UID: "private-global", Domain: "www.workbuddy.ai", Nickname: "private-name", AccessToken: "private-at", RefreshToken: "private-rt", ExpiresAt: 9999999999}
++	p.Add(cn)
++	p.Add(global)
++	u := &upstream.Client{HTTP: srv.Client(), BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
++	var logs bytes.Buffer
++	defer log.SetOutput(log.Writer())
++	log.SetOutput(&logs)
++	before := time.Now().Unix()
++	out, err := New(Config{Pool: p, Upstream: u}).CheckinAll()
++	if err != nil || len(out) != 2 || out[0].Realm != "cn" || out[0].CheckinStatus != CheckinOK ||
++		out[1].Realm != "global" || out[1].CheckinStatus != CheckinSkipped ||
++		cnStatus.Load() != 1 || globalStatus.Load() != 1 || submitted.Load() != 1 || balances.Load() != 1 {
++		t.Fatalf("unexpected outcome or request count: %+v err=%v", out, err)
++	}
++	c, _ := p.Status(cn.UID)
++	g, _ := p.Status(global.UID)
++	if c.CheckinAt < before || c.CheckinAt > time.Now().Unix() || c.CheckinScope == "" || c.Credits != 100 ||
++		g.CheckinAt != 0 || g.CheckinScope != "" {
++		t.Fatal("confirmation or credits attributed to the wrong account")
++	}
++	raw := logs.String()
++	if strings.Contains(raw, "private-") || strings.Count(raw, "checkin done:") != 2 ||
++		!strings.Contains(raw, fmt.Sprintf("checkin realm=global uid_sha256=%x: ", sha256.Sum256([]byte(global.UID)))) ||
++		!strings.Contains(raw, "checkin done: realm=cn total=1 ok=1 already=0 fail=0 skipped=0 fail_checkin=0 fail_resource=0") ||
++		!strings.Contains(raw, "checkin done: realm=global total=1 ok=0 already=0 fail=0 skipped=1 fail_checkin=0 fail_resource=0") {
++		t.Fatalf("incorrect or unsafe realm log: %s", raw)
++	}
++}
++
++// 余额失败只改变旧的整轮状态。签到成功、活动明确已签和明确拒绝分别保留。
++func TestCheckinIndependentOfBalance633(t *testing.T) {
++	for _, tc := range []struct {
++		name, activity, summary string
++		want                    CheckinStatus
++		writes, reads           int32
++	}{
++		{"success", openCheckinActivity, "ok=1 already=0 fail=0 skipped=0 fail_checkin=0 fail_resource=1", CheckinOK, 1, 1},
++		{"already", `{"code":0,"data":{"active":true,"today_checked_in":true}}`, "ok=0 already=1 fail=0 skipped=0 fail_checkin=0 fail_resource=1", CheckinAlready, 0, 1},
++		{"refused", `{"code":429,"msg":"private-upstream"}`, "ok=0 already=0 fail=1 skipped=0 fail_checkin=1 fail_resource=0", CheckinFail, 0, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var statuses, writes, reads atomic.Int32
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				switch r.URL.Path {
++				case "/v2/billing/meter/checkin-activity-status":
++					statuses.Add(1)
++					if tc.name == "refused" {
++						w.Header().Set("Retry-After", "90")
++						w.WriteHeader(http.StatusTooManyRequests)
++					}
++					fmt.Fprint(w, tc.activity)
++				case "/v2/billing/meter/daily-checkin":
++					writes.Add(1)
++					fmt.Fprint(w, `{"code":0,"data":{}}`)
++				case "/billing/meter/get-user-resource-summary":
++					reads.Add(1)
++					w.WriteHeader(http.StatusServiceUnavailable)
++					fmt.Fprint(w, `{"code":503,"msg":"private-upstream"}`)
++				default:
++					t.Errorf("unexpected request %s", r.URL.Path)
++					http.NotFound(w, r)
++				}
++			}))
++			defer srv.Close()
++			a := &auth.Auth{UID: "private-uid", AccessToken: "private-at", RefreshToken: "private-rt", ExpiresAt: 9999999999}
++			s := newKeepaliveScheduler(t, srv, a)
++			s.cfg.Pool.SetCredits(a.UID, 23)
++			var logs bytes.Buffer
++			defer log.SetOutput(log.Writer())
++			log.SetOutput(&logs)
++			out, err := s.CheckinAll()
++			st, _ := s.cfg.Pool.Status(a.UID)
++			if err != nil || len(out) != 1 || out[0].Status != CheckinFail || out[0].CheckinStatus != tc.want ||
++				out[0].ResourceFailed != (tc.reads > 0) || out[0].Credits != nil || st.Credits != 23 ||
++				(st.CheckinAt != 0) != (tc.want != CheckinFail) || statuses.Load() != 1 || writes.Load() != tc.writes || reads.Load() != tc.reads {
++				t.Fatalf("unexpected outcome or request count: %+v err=%v", out, err)
++			}
++			raw := logs.String()
++			if strings.Contains(raw, "private-") || !strings.Contains(raw, "checkin done: realm=cn total=1 "+tc.summary) ||
++				(tc.reads > 0 && !strings.Contains(raw, fmt.Sprintf("user-resource realm=cn uid_sha256=%x: ", sha256.Sum256([]byte(a.UID))))) {
++				t.Fatalf("wrong status or leaked identity: %s", raw)
++			}
++		})
++	}
++}
++
++func TestCheckinDiscardsLateConfirmation633(t *testing.T) {
++	a := &auth.Auth{UID: "one", AccessToken: "old", RefreshToken: "old-rt", ExpiresAt: 9999999999}
++	var calls atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		if strings.HasSuffix(r.URL.Path, "/checkin-activity-status") {
++			fmt.Fprint(w, openCheckinActivity)
++			return
++		}
++		if !strings.HasSuffix(r.URL.Path, "/daily-checkin") {
++			t.Errorf("unexpected request %s", r.URL.Path)
++		}
++		a.Lock()
++		a.RefreshToken = "new-rt"
++		a.Unlock()
++		fmt.Fprint(w, `{"code":0,"data":{}}`)
++	}))
++	defer srv.Close()
++	s := newKeepaliveScheduler(t, srv, a)
++	out, err := s.CheckinAll()
++	st, _ := s.cfg.Pool.Status(a.UID)
++	if err != nil || len(out) != 1 || out[0].CheckinStatus != CheckinSkipped || st.CheckinAt != 0 || calls.Load() != 2 {
++		t.Fatalf("late confirmation after rotation: %+v err=%v", out, err)
++	}
++}
+diff --git a/internal/scheduler/progress.go b/internal/scheduler/progress.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f031bcd0ac8ef8c19a1d99ffd9948d457a32661a
+--- /dev/null
++++ b/internal/scheduler/progress.go
+@@ -0,0 +1,364 @@
++package scheduler
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"log"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++)
++
++// 一个 Run 只派发一个时点，同刻的任务可并发。每类只保留最后一个
++// 时点，处理完也保留日期和小时，防止修改随机窗口后又抽到本小时稍晚的时刻。
++type scheduleProgress struct {
++	Version int                        `json:"version"`
++	Tasks   [taskCat + 1]scheduledTask `json:"tasks"`
++	path    string
++	mu      sync.Mutex
++	failed  bool
++}
++
++type scheduledTask struct {
++	Planned   time.Time       `json:"planned"`
++	Pending   map[string]bool `json:"pending,omitempty"`
++	Started   bool            `json:"started,omitempty"`
++	NotBefore time.Time       `json:"not_before"`
++	MinDelay  int             `json:"min_delay,omitempty"`
++	MaxDelay  int             `json:"max_delay,omitempty"`
++	resuming  bool
++}
++
++// 恢复时点与真实发出之间还可能跨零点。只限制重启续跑，保留原有休眠补跑语义。
++func (t *scheduledTask) activeToday() bool {
++	return !t.resuming || travelDay(t.Planned) == travelDay(nowFunc())
++}
++
++type progressKey struct{}
++type batchKey struct{}
++type accountBatch struct {
++	progress *scheduleProgress
++	task     *scheduledTask
++}
++
++func activeBatch(ctx context.Context) *accountBatch {
++	b, _ := ctx.Value(batchKey{}).(*accountBatch)
++	return b
++}
++
++func (b *accountBatch) contains(a *auth.Auth) bool {
++	b.progress.mu.Lock()
++	defer b.progress.mu.Unlock()
++	return b.task.Pending[pendingID(a)]
++}
++
++// 签到可能先替同刻排队的旅行账号续期。只有本进程实际完成续期且账号
++// 仍归原对象时才迁移其余待办，磁盘重登和失败的请求都不提供迁移依据。
++func (s *Scheduler) refreshTaskAccount(ctx context.Context, a, before *auth.Auth) error {
++	b := activeBatch(ctx)
++	if b == nil {
++		return s.cfg.Upstream.RefreshTokenIfCurrent(a, before, s.cfg.Pool.NoteRefreshSuccessFor)
++	}
++	return s.cfg.Upstream.RefreshTokenObserved(a, before, s.cfg.Pool.NoteRefreshSuccessFor, func(updated *auth.Auth) {
++		if updated != a || !s.cfg.Pool.TaskCurrent(a) {
++			return
++		}
++		after := a.RefreshSnapshot()
++		if !pool.ScopeOf(before).Matches(after) || before.Domain != after.Domain ||
++			after.RefreshSucceededAt <= before.RefreshSucceededAt || !before.CanAdoptLocked(after) {
++			return
++		}
++		old, next := pendingID(before), pendingID(after)
++		if old == next {
++			return
++		}
++		b.progress.mu.Lock()
++		defer b.progress.mu.Unlock()
++		changed := false
++		for i := range b.progress.Tasks {
++			t := &b.progress.Tasks[i]
++			if t.Planned.Equal(b.task.Planned) && t.Pending[old] {
++				delete(t.Pending, old)
++				t.Pending[next] = true
++				changed = true
++			}
++		}
++		if changed {
++			b.progress.persist()
++		}
++	})
++}
++
++// 账号、企业、版本和登录会话共同确定一项。进度文件不得保存凭据、文件名或账号明文。
++func pendingID(a *auth.Auth) string {
++	if a == nil {
++		return ""
++	}
++	v := a.RefreshSnapshot()
++	raw, _ := json.Marshal([5]string{v.UID, v.NativeRealm(), v.EnterpriseID, v.AccessToken, v.RefreshToken})
++	id := sha256.Sum256(raw)
++	return hex.EncodeToString(id[:])
++}
++
++// 原有账号级「只转发」开关不影响令牌保活。手动摘除仅控制接单，
++// TaskCurrent 另行检查任务开关之外的停用、安全暂停和账号域。
++func (s *Scheduler) accountIDs(kind taskKind) map[string]bool {
++	ids := make(map[string]bool)
++	for _, st := range s.cfg.Pool.List() {
++		a := s.cfg.Pool.AuthByUID(st.UID)
++		if s.cfg.Pool.TaskCurrent(a) && (!a.SkipTasks || kind == taskKeepalive) {
++			ids[pendingID(a)] = true
++		}
++	}
++	return ids
++}
++
++// 先写同目录临时文件，完整落盘才替换。账号开始前写失败不能继续发请求，
++// 否则旧文件仍把该账号列为未执行，重启可能造成重复写入。
++func (p *scheduleProgress) persist() bool {
++	if p.failed {
++		return false
++	}
++	if err := p.write(); err != nil {
++		log.Printf("WARN: schedule progress unavailable, pausing scheduled dispatch until restart: %v", err)
++		p.failed = true
++		return false
++	}
++	return true
++}
++
++func (p *scheduleProgress) write() error {
++	dir := filepath.Dir(p.path)
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		return err
++	}
++	f, err := os.CreateTemp(dir, ".schedule-*.tmp")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	err = json.NewEncoder(f).Encode(p)
++	if err == nil {
++		err = f.Sync()
++	}
++	if closeErr := f.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return err
++	}
++	return os.Rename(f.Name(), p.path)
++}
++
++// 只接续已经派发的批次。改小时或间隔不取消本批，明确关闭、过期和
++// 更换会话则不再派发。启动游标仍从启动时刻起算，离线期间的新时点不回放。
++func (s *Scheduler) resumeScheduled(ctx context.Context, now time.Time) *scheduleProgress {
++	if s.cfg.StateFile == "" || s.cfg.Pool == nil {
++		return nil
++	}
++	// 目录尚未挂载时，NewWatched 暂时返回空池。等到首次核对完成后
++	// 再读取进度，避免把“未就绪”误判为“账号已删除”。
++	if ready := s.cfg.Pool.AuthDirReady(); ready != nil {
++		select {
++		case <-ctx.Done():
++			return nil
++		case <-ready:
++			now = nowFunc()
++		}
++	}
++	if ctx.Err() != nil {
++		return nil
++	}
++	p := &scheduleProgress{path: s.cfg.StateFile + ".schedule.json"}
++	raw, err := os.ReadFile(p.path)
++	if os.IsNotExist(err) {
++		p.Version = 1
++		// 首次使用且目录不可写，没有旧的待执行记录。保留原有的内存调度。
++		if err := p.write(); err != nil {
++			log.Printf("WARN: schedule progress unavailable, running without restart recovery: %v", err)
++			return nil
++		}
++		return p
++	}
++	if err != nil || json.Unmarshal(raw, p) != nil || p.Version != 1 {
++		// 无法判断哪些账号已经发起请求，不能用一份空进度覆盖现有文件。
++		log.Print("WARN: schedule progress unreadable or incompatible, check the .schedule.json file before restarting scheduled tasks")
++		return &scheduleProgress{failed: true}
++	}
++	var kinds []taskKind
++	changed := false
++	for _, sch := range s.schedules() {
++		t := &p.Tasks[sch.kind]
++		if t.Planned.After(now) {
++			// 不接受来自未来的进度，也不能让其压住未来数日的正常排程。
++			*t = scheduledTask{Planned: now}
++			changed = true
++			continue
++		}
++		if len(t.Pending) == 0 {
++			continue
++		}
++		if sch.disabled || now.Sub(t.Planned) > catchupWindow ||
++			travelDay(t.Planned) != travelDay(now) || t.MinDelay < 0 || t.MaxDelay < t.MinDelay ||
++			t.MaxDelay > 600 || t.NotBefore.After(now.Add(11*time.Minute)) {
++			t.Pending = nil
++			changed = true
++			continue
++		}
++		// 先取消已失效的剩余账号，再等第一项。否则等待中再次重启时，
++		// 恰好被重新启用的账号可能接到已经取消的旧任务。
++		current := s.accountIDs(sch.kind)
++		for id := range t.Pending {
++			if !current[id] {
++				delete(t.Pending, id)
++				changed = true
++			}
++		}
++		if len(t.Pending) > 0 {
++			t.resuming = true
++			kinds = append(kinds, sch.kind)
++		}
++	}
++	if changed && !p.persist() {
++		return p
++	}
++	for _, k := range kinds {
++		if ctx.Err() != nil || p.failed {
++			break
++		}
++		log.Printf("resuming scheduled task %d: %d account(s) pending", k, len(p.Tasks[k].Pending))
++		s.dispatch(context.WithValue(ctx, progressKey{}, p), k)
++	}
++	return p
++}
++
++func (s *Scheduler) runSlot(ctx context.Context, p *scheduleProgress, planned time.Time, kinds []taskKind) {
++	if p == nil {
++		s.runBatch(ctx, kinds)
++		return
++	}
++	if ctx.Err() != nil || p.failed {
++		return
++	}
++	var ready []taskKind
++	for _, kind := range kinds {
++		t := &p.Tasks[kind]
++		if !t.Planned.IsZero() && t.Planned.In(planned.Location()).Format("2006-01-02-15") >= planned.Format("2006-01-02-15") {
++			continue
++		}
++		*t = scheduledTask{Planned: planned, Pending: s.accountIDs(kind),
++			MinDelay: s.cfg.AccountDelayMinSeconds, MaxDelay: s.cfg.AccountDelayMaxSeconds}
++		ready = append(ready, kind)
++	}
++	if len(ready) == 0 || !p.persist() {
++		return
++	}
++	// 同刻的全部排程在首个账号开始前一起落盘，包括错峰串行时还在排队的任务。
++	s.runBatch(context.WithValue(ctx, progressKey{}, p), ready)
++}
++
++// 每类任务独立收尾，避免后面的同刻任务被取消时，重放本类跳过的账号。
++func (b *accountBatch) finish(ctx context.Context) {
++	b.progress.mu.Lock()
++	defer b.progress.mu.Unlock()
++	if ctx.Err() == nil && !b.progress.failed && len(b.task.Pending) > 0 {
++		b.task.Pending = nil
++		b.progress.persist()
++	}
++}
++
++func (s *Scheduler) batchAccounts(ctx context.Context) []pool.Status {
++	all := s.cfg.Pool.List()
++	b := activeBatch(ctx)
++	if b == nil {
++		return all
++	}
++	out := all[:0]
++	for _, st := range all {
++		if b.contains(s.cfg.Pool.AuthByUID(st.UID)) {
++			out = append(out, st)
++		}
++	}
++	return out
++}
++
++// 保存的是绝对截止时间，重启只等剩余时长。若前一账号开始后尚未来得及
++// 生成下一次间隔就停机，保守地从恢复时刻再等一个原配置的间隔。
++func (s *Scheduler) waitAccount(ctx context.Context, first *bool, base time.Duration) bool {
++	initial := *first
++	*first = false
++	b := activeBatch(ctx)
++	if b == nil {
++		return initial || sleepCtx(ctx, s.accountGap(ctx, base))
++	}
++	if !b.task.activeToday() {
++		return false
++	}
++	if !b.task.Started {
++		return ctx.Err() == nil
++	}
++	if b.task.NotBefore.IsZero() {
++		b.progress.mu.Lock()
++		b.task.NotBefore = nowFunc().Add(s.accountGap(ctx, base))
++		ok := b.progress.persist()
++		b.progress.mu.Unlock()
++		if !ok {
++			return false
++		}
++	}
++	if b.task.resuming && travelDay(b.task.Planned) != travelDay(b.task.NotBefore) {
++		return false
++	}
++	return waitForSlot(ctx, b.task.NotBefore)
++}
++
++// 目录监听每隔几秒才更新一次。面板可能刚把文件改名停用或更换登录，
++// 等待结束时不能仅凭内存中的旧对象继续，更不能把同名的新文件传给脚本。
++func (s *Scheduler) taskFileCurrent(a *auth.Auth) bool {
++	if s.cfg.AuthDir == "" {
++		return true
++	}
++	path, err := filepath.Abs(filepath.Join(s.cfg.AuthDir, filepath.Base(a.FilePath)))
++	stored, pathErr := filepath.Abs(a.FilePath)
++	if err != nil || pathErr != nil || stored != path {
++		return false
++	}
++	disk, err := a.ReadStoredSession()
++	return err == nil && a.SameLoadedFile(disk)
++}
++
++// 只恢复明确未开始的账号。在第一个外部请求前移出队列，无法确定结果的
++// 在途操作不重发。派发时再次验证账号和会话，不能把旧批次交给新登录。
++func (s *Scheduler) startAccount(ctx context.Context, a *auth.Auth) bool {
++	b := activeBatch(ctx)
++	if b == nil {
++		return true
++	}
++	b.progress.mu.Lock()
++	defer b.progress.mu.Unlock()
++	id := pendingID(a)
++	if ctx.Err() != nil || !b.task.Pending[id] || !s.cfg.Pool.TaskCurrent(a) || !s.taskFileCurrent(a) {
++		return false
++	}
++	started, deadline := b.task.Started, b.task.NotBefore
++	delete(b.task.Pending, id)
++	b.task.Started = true
++	b.task.NotBefore = time.Time{}
++	if !b.progress.persist() {
++		return false
++	}
++	if ctx.Err() != nil {
++		// 写文件期间收到停机信号，此时可以确认尚未发起外部操作。
++		b.task.Pending[id] = true
++		b.task.Started, b.task.NotBefore = started, deadline
++		b.progress.persist()
++		return false
++	}
++	return b.task.activeToday()
++}
+diff --git a/internal/scheduler/progress_test.go b/internal/scheduler/progress_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f68b7f6f81270bdc3fde729997b3a75ad40528d9
+--- /dev/null
++++ b/internal/scheduler/progress_test.go
+@@ -0,0 +1,413 @@
++package scheduler
++
++import (
++	"context"
++	"encoding/json"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/upstream"
++)
++
++func progressAccount(uid string) *auth.Auth {
++	return &auth.Auth{UID: uid, AccessToken: "access-fixture-" + uid, RefreshToken: "refresh-fixture-" + uid,
++		ExpiresAt: 9999999999, FilePath: "workbuddy-" + uid + ".json"}
++}
++
++// 模拟独立进程。复用 Client 会保留签到缓存，掩盖重复派发。
++func freshClient(up *upstream.Client) *upstream.Client {
++	return &upstream.Client{HTTP: up.HTTP, ChatBaseCN: up.ChatBaseCN, BillingBaseCN: up.BillingBaseCN}
++}
++
++func progressScheduler(t *testing.T) (*Scheduler, *fakeUpstream, time.Time) {
++	t.Helper()
++	f := &fakeUpstream{resourceRemain: 321}
++	srv := f.server()
++	t.Cleanup(srv.Close)
++	cfg := jitterScheduler(60).cfg
++	cfg.Pool = pool.New("")
++	for _, uid := range []string{"first-account", "second-account"} {
++		cfg.Pool.Add(progressAccount(uid))
++	}
++	cfg.Upstream = &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
++	cfg.StateFile = filepath.Join(t.TempDir(), "data", "custom-state.json")
++	cfg.AccountDelayMinSeconds, cfg.AccountDelayMaxSeconds = 30, 30
++	s := New(cfg)
++	planned, _ := s.nextWake(time.Date(2026, 10, 14, 0, 0, 0, 0, cstZone))
++	oldNow, oldGrace := nowFunc, wakeupGraceDelay
++	t.Cleanup(func() { nowFunc, wakeupGraceDelay = oldNow, oldGrace })
++	nowFunc = func() time.Time { return planned }
++	wakeupGraceDelay = 0
++	return s, f, planned
++}
++
++func readProgress(t *testing.T, path string) *scheduleProgress {
++	t.Helper()
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, plain := range []string{"access-fixture", "refresh-fixture", "first-account", "second-account", "workbuddy-", "synthetic-deployment"} {
++		if strings.Contains(string(raw), plain) {
++			t.Fatalf("progress disclosed %s", plain)
++		}
++	}
++	p := &scheduleProgress{path: path}
++	if err = json.Unmarshal(raw, p); err != nil {
++		t.Fatal(err)
++	}
++	return p
++}
++
++// 用墙钟驱动真实 Run；只有第二个账号已进入等待且截止时刻已经落盘才模拟关机。
++func stopDuringAccountGap(t *testing.T, s *Scheduler, planned time.Time, k taskKind) time.Time {
++	t.Helper()
++	path := s.cfg.StateFile + ".schedule.json"
++	ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
++	defer stop()
++	initial := true
++	nowFunc = func() time.Time {
++		if initial {
++			initial = false
++			return planned.Add(-time.Second)
++		}
++		if raw, err := os.ReadFile(path); err == nil {
++			var state scheduleProgress
++			if json.Unmarshal(raw, &state) == nil && !state.Tasks[k].NotBefore.IsZero() {
++				stop()
++			}
++		}
++		return planned
++	}
++	s.Run(ctx)
++	if ctx.Err() != context.Canceled {
++		t.Fatal("did not reach the second account's wait")
++	}
++	entry := readProgress(t, path).Tasks[k]
++	delay := 30 * time.Second
++	if k == taskKeepalive {
++		delay += 2 * time.Second
++	}
++	if len(entry.Pending) != 1 || !entry.NotBefore.Equal(planned.Add(delay)) {
++		t.Fatalf("wrong pending count or deadline: %d, %s", len(entry.Pending), entry.NotBefore)
++	}
++	return entry.NotBefore
++}
++
++func TestScheduleProgressSurvivesEditsAndRepeatedRestart(t *testing.T) {
++	s, f, planned := progressScheduler(t)
++	deadline := stopDuringAccountGap(t, s, planned, taskCheckin)
++	if n := f.checkinCalls.Load(); n != 1 {
++		t.Fatalf("calls before restart=%d", n)
++	}
++	cfg := s.cfg
++	cfg.Upstream = freshClient(cfg.Upstream)
++	cfg.CheckinHours = []int{12}
++	cfg.RandomDelayMinutes = 0
++	cfg.AccountDelayMinSeconds, cfg.AccountDelayMaxSeconds = 0, 0
++	cfg.Pool = pool.New("")
++	for _, uid := range []string{"first-account", "second-account", "third-account"} {
++		cfg.Pool.Add(progressAccount(uid))
++	}
++	nowFunc = func() time.Time { return deadline.Add(-time.Second) }
++	ctx, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
++	New(cfg).Run(ctx)
++	stop()
++	saved := readProgress(t, cfg.StateFile+".schedule.json").Tasks[taskCheckin]
++	if f.checkinCalls.Load() != 1 || !saved.NotBefore.Equal(deadline) {
++		t.Fatal("restart discarded or redrew the old delay")
++	}
++	nowFunc = func() time.Time { return deadline }
++	cfg.Upstream = freshClient(cfg.Upstream)
++	ctx, stop = context.WithTimeout(context.Background(), 150*time.Millisecond)
++	New(cfg).Run(ctx)
++	stop()
++	if n := f.checkinCalls.Load(); n != 2 {
++		t.Fatalf("calls after restart=%d", n)
++	}
++	for uid, want := range map[string]int64{"first-account": 0, "second-account": 321, "third-account": 0} {
++		if st, _ := cfg.Pool.Status(uid); st.Credits != want {
++			t.Fatalf("wrong resumed account: %s credits=%d", uid, st.Credits)
++		}
++	}
++	cfg.Upstream = freshClient(cfg.Upstream)
++	again := New(cfg)
++	p := again.resumeScheduled(context.Background(), deadline)
++	// 同小时重新抽到更晚时间，或多次重启，不能重发。另一个配置小时不受影响。
++	again.runSlot(context.Background(), p, planned.Add(time.Minute), []taskKind{taskCheckin})
++	if f.checkinCalls.Load() != 2 {
++		t.Fatal("same slot replayed")
++	}
++	again.runSlot(context.Background(), p, planned.Add(3*time.Hour), []taskKind{taskCheckin})
++	if f.checkinCalls.Load() != 5 {
++		t.Fatal("independent later slot was lost")
++	}
++}
++
++func TestScheduleProgressDoesNotReviveDisabledChangedOrExpiredWork(t *testing.T) {
++	for _, reason := range []string{"task", "account", "session", "owner", "skip", "removed", "expired"} {
++		t.Run(reason, func(t *testing.T) {
++			s, f, planned := progressScheduler(t)
++			now := stopDuringAccountGap(t, s, planned, taskCheckin)
++			cfg := s.cfg
++			cfg.Upstream = freshClient(cfg.Upstream)
++			a := progressAccount("second-account")
++			switch reason {
++			case "task":
++				cfg.CheckinDisabled = true
++			case "account":
++				cfg.Pool.Disable(a.UID, "stopped")
++			case "session":
++				a.AccessToken = "replacement"
++				cfg.Pool.Add(a)
++			case "owner":
++				a.EnterpriseID = "other"
++				cfg.Pool.Add(a)
++			case "skip":
++				a.SkipTasks = true
++				cfg.Pool.Add(a)
++			case "removed":
++				cfg.Pool = pool.New("")
++			case "expired":
++				now = now.AddDate(0, 0, 1)
++			}
++			nowFunc = func() time.Time { return now }
++			p := New(cfg).resumeScheduled(context.Background(), now)
++			if f.checkinCalls.Load() != 1 || len(p.Tasks[taskCheckin].Pending) != 0 {
++				t.Fatal("invalid pending task was not discarded")
++			}
++			// 恢复原计划、账号和登录信息后亦不能再触发被取消的旧批次。
++			s.resumeScheduled(context.Background(), now)
++			if f.checkinCalls.Load() != 1 {
++				t.Fatal("discarded account revived")
++			}
++		})
++	}
++}
++
++func TestScheduleProgressScriptResumeAndBulk(t *testing.T) {
++	for _, k := range []taskKind{taskSchool, taskCat} {
++		s, _, _ := progressScheduler(t)
++		f := installFakeExec(t)
++		s.cfg.CheckinDisabled = true
++		s.cfg.SchoolDisabled = k != taskSchool
++		s.cfg.CatDisabled = k != taskCat
++		planned, _ := s.nextWake(time.Date(2026, 10, 14, 0, 0, 0, 0, cstZone))
++		deadline := stopDuringAccountGap(t, s, planned, k)
++		if f.runN != 1 || f.lastArgs[1] != "workbuddy-first-account.json" || strings.Contains(strings.Join(f.lastArgs, " "), "--account-delay") {
++			t.Fatalf("unexpected initial script: %d %v", f.runN, f.lastArgs)
++		}
++		s.cfg.AccountDelayMinSeconds, s.cfg.AccountDelayMaxSeconds = 0, 0
++		nowFunc = func() time.Time { return deadline }
++		resumed := New(s.cfg)
++		p := resumed.resumeScheduled(context.Background(), deadline)
++		if f.runN != 2 || f.lastArgs[1] != "workbuddy-second-account.json" {
++			t.Fatalf("wrong resumed script: %d %v", f.runN, f.lastArgs)
++		}
++		resumed.runSlot(context.Background(), p, planned.Add(time.Hour), []taskKind{k})
++		if f.runN != 3 || f.lastArgs[1] != "workbuddy-first-account.json" || f.lastArgs[2] != "workbuddy-second-account.json" {
++			t.Fatalf("no spacing should retain one bulk invocation: %d %v", f.runN, f.lastArgs)
++		}
++	}
++}
++
++func TestScheduleProgressRemainingGoTasks(t *testing.T) {
++	for _, k := range []taskKind{taskActivity, taskTravel, taskKeepalive} {
++		s, server, _ := progressScheduler(t)
++		s.cfg.CheckinDisabled = true
++		var calls *atomic.Int32
++		switch k {
++		case taskActivity:
++			fastActivity(t)
++			s.cfg.ActivityDisabled = false
++			stub := &reportStub{}
++			srv := httptest.NewServer(stub.handler())
++			t.Cleanup(srv.Close)
++			s.cfg.Upstream = &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
++			calls = &stub.calls
++		case taskTravel:
++			fastTravel(t)
++			s.cfg.TravelDisabled = false
++			stub := &travelStub{buddy: "null"}
++			srv := stub.server()
++			t.Cleanup(srv.Close)
++			s.cfg.Upstream = &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
++			calls = &stub.infoCalls
++		case taskKeepalive:
++			s.cfg.KeepaliveDisabled = false
++			for _, uid := range []string{"first-account", "second-account"} {
++				a := progressAccount(uid)
++				a.ExpiresAt, a.FilePath, a.SkipTasks = 1, "", true
++				s.cfg.Pool.Add(a)
++			}
++			calls = &server.refreshCalls
++		}
++		planned, _ := s.nextWake(time.Date(2026, 10, 14, 0, 0, 0, 0, cstZone))
++		deadline := stopDuringAccountGap(t, s, planned, k)
++		if calls.Load() != 1 {
++			t.Fatalf("task %d started %d accounts before restart", k, calls.Load())
++		}
++		nowFunc = func() time.Time { return deadline }
++		s.cfg.Upstream = freshClient(s.cfg.Upstream)
++		New(s.cfg).resumeScheduled(context.Background(), deadline)
++		New(s.cfg).resumeScheduled(context.Background(), deadline)
++		if calls.Load() != 2 {
++			t.Fatalf("task %d started %d accounts after restart", k, calls.Load())
++		}
++	}
++}
++
++func TestScheduleProgressCoincidentTasksAndCancelledQueue(t *testing.T) {
++	s, f, planned := progressScheduler(t)
++	fake := installFakeExec(t)
++	s.cfg.SchoolDisabled = false
++	s.cfg.RandomDelayMinutes = 0
++	s.cfg.SchoolHours = s.cfg.CheckinHours
++	planned = time.Date(planned.Year(), planned.Month(), planned.Day(), 9, 0, 0, 0, cstZone)
++	deadline := stopDuringAccountGap(t, s, planned, taskCheckin)
++	if fake.runN != 0 {
++		t.Fatal("later staggered task ran before restart")
++	}
++	state := readProgress(t, s.cfg.StateFile+".schedule.json")
++	if len(state.Tasks[taskSchool].Pending) != 2 {
++		t.Fatal("not-yet-started task missing from same slot")
++	}
++	s.cfg.SchoolDisabled = true
++	nowFunc = func() time.Time { return deadline }
++	New(s.cfg).resumeScheduled(context.Background(), deadline)
++	if f.checkinCalls.Load() != 2 || fake.runN != 0 {
++		t.Fatal("disabled waiting task ran or active task dropped")
++	}
++	// 无间隔时，同槽位不同任务仍可并行写同一个进度文件。
++	s.cfg.AccountDelayMinSeconds, s.cfg.AccountDelayMaxSeconds = 0, 0
++	s.cfg.SchoolDisabled = false
++	p := s.resumeScheduled(context.Background(), deadline)
++	s.runSlot(context.Background(), p, planned.Add(time.Hour), []taskKind{taskCheckin, taskSchool})
++	saved := readProgress(t, p.path)
++	if fake.runN != 1 || len(saved.Tasks[taskSchool].Pending) != 0 || len(saved.Tasks[taskCheckin].Pending) != 0 {
++		t.Fatal("concurrent updates lost or repeated")
++	}
++}
++
++func TestScheduleProgressStorageErrorDoesNotReplay(t *testing.T) {
++	s, f, planned := progressScheduler(t)
++	p := s.resumeScheduled(context.Background(), planned)
++	original := p.path
++	p.Tasks[taskCheckin] = scheduledTask{Planned: planned, Pending: map[string]bool{pendingID(s.cfg.Pool.AuthByUID("first-account")): true}}
++	if !p.persist() {
++		t.Fatal("cannot prepare progress fixture")
++	}
++	// 已有待执行记录，写入失败不能发出请求，否则重启会把该账号再做一次。
++	p.path = filepath.Join(original, "not-a-directory")
++	s.dispatch(context.WithValue(context.Background(), progressKey{}, p), taskCheckin)
++	if !p.failed || f.checkinCalls.Load() != 0 {
++		t.Fatal("account was sent despite failed progress write")
++	}
++	restored := New(s.cfg)
++	restored.resumeScheduled(context.Background(), planned)
++	if f.checkinCalls.Load() != 1 {
++		t.Fatal("old intact progress lost")
++	}
++	if err := os.WriteFile(original, []byte("{broken"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	invalid := restored.resumeScheduled(context.Background(), planned)
++	restored.runSlot(context.Background(), invalid, planned.Add(time.Hour), []taskKind{taskCheckin})
++	if raw, err := os.ReadFile(original); err != nil || string(raw) != "{broken" || !invalid.failed {
++		t.Fatal("unreadable progress overwritten")
++	}
++	s.cfg.StateFile = ""
++	if s.resumeScheduled(context.Background(), planned) != nil {
++		t.Fatal("memory-only scheduler should not create files")
++	}
++}
++
++func TestScheduleProgressWaitsForFirstDirectorySnapshot(t *testing.T) {
++	s, f, planned := progressScheduler(t)
++	now := stopDuringAccountGap(t, s, planned, taskCheckin)
++	nowFunc = func() time.Time { return now }
++	root := t.TempDir()
++	dir := filepath.Join(root, "auths")
++	loaded, stop, err := pool.NewWatched(s.cfg.StateFile, dir, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer loaded.Close()
++	defer stop()
++	s.cfg.Pool = loaded
++	s.cfg.AuthDir = dir
++	s.cfg.Upstream = freshClient(s.cfg.Upstream)
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
++	New(s.cfg).Run(ctx)
++	cancel()
++	if n := len(readProgress(t, s.cfg.StateFile+".schedule.json").Tasks[taskCheckin].Pending); n != 1 || f.checkinCalls.Load() != 1 {
++		t.Fatalf("missing directory lost or executed %d pending accounts", n)
++	}
++	stage := filepath.Join(root, "staging")
++	if err := os.Mkdir(stage, 0700); err != nil {
++		t.Fatal(err)
++	}
++	for _, uid := range []string{"first-account", "second-account", "third-account"} {
++		a := progressAccount(uid)
++		a.FilePath = filepath.Join(stage, a.FilePath)
++		if err := a.SaveAtomic(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := os.Rename(stage, dir); err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	progress := New(s.cfg).resumeScheduled(ctx, now)
++	if progress == nil || f.checkinCalls.Load() != 2 || len(progress.Tasks[taskCheckin].Pending) != 0 {
++		t.Fatal("late mount did not resume exactly the remaining account")
++	}
++}
++
++func TestScheduleProgressSiblingAfterLocalRefresh(t *testing.T) {
++	stub := &travelStub{buddy: "null"}
++	srv := billingAndGrowthServer(stub)
++	defer srv.Close()
++	s, p := newTravelScheduler(t, srv, "synthetic")
++	a := p.AuthByUID("synthetic")
++	a.ExpiresAt = 1
++	s.cfg.Upstream.OnRefreshSuccess = p.NoteRefreshSuccessFor
++	s.cfg.AccountDelayMinSeconds, s.cfg.AccountDelayMaxSeconds = 1, 1
++	s.cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	now := time.Now()
++	progress := s.resumeScheduled(ctx, now)
++	s.runSlot(ctx, progress, now, []taskKind{taskCheckin, taskTravel})
++	if a.RefreshSnapshot().AccessToken != "new" || stub.infoCalls.Load() != 1 {
++		t.Fatalf("successful local refresh lost a sibling task: travel=%d", stub.infoCalls.Load())
++	}
++}
++
++func TestScheduleProgressNeverResumesAcrossMidnight(t *testing.T) {
++	s, f, _ := progressScheduler(t)
++	now := time.Date(2026, 10, 14, 23, 59, 59, 0, cstZone)
++	p := s.resumeScheduled(context.Background(), now)
++	id := pendingID(s.cfg.Pool.AuthByUID("second-account"))
++	p.Tasks[taskCheckin] = scheduledTask{Planned: now.Add(-time.Minute), Pending: map[string]bool{id: true},
++		Started: true, NotBefore: now.Add(10 * time.Second)}
++	s.cfg.CatDisabled = false
++	p.Tasks[taskCat] = scheduledTask{Planned: now.Add(-time.Minute), Pending: map[string]bool{id: true}}
++	if !p.persist() {
++		t.Fatal("cannot prepare progress")
++	}
++	scripts := installFakeExec(t)
++	nowFunc = func() time.Time { return now.Add(10 * time.Second) }
++	restored := New(s.cfg).resumeScheduled(context.Background(), now)
++	if f.checkinCalls.Load() != 0 || scripts.runN != 0 || len(restored.Tasks[taskCheckin].Pending) != 0 {
++		t.Fatal("previous-day work was replayed after the day changed")
++	}
++}
+diff --git a/internal/scheduler/random_schedule.go b/internal/scheduler/random_schedule.go
+index 75826aad7eab895c2aa1fa5eec3eda7de3a7950c..1fa1b2124ab2f9481fc8312ee12b8a53ab45ae6e 100644
+--- a/internal/scheduler/random_schedule.go
++++ b/internal/scheduler/random_schedule.go
+@@ -14,11 +14,14 @@ type scheduledAccountKey struct{}
+ // accountGap adds jitter to the original minimum pacing, only on scheduled
+ // traversals. Manual calls and a zero range keep their existing behavior.
+ func (s *Scheduler) accountGap(ctx context.Context, base time.Duration) time.Duration {
+-	if ctx.Value(scheduledAccountKey{}) != true || s.cfg.AccountDelayMaxSeconds <= 0 {
++	if ctx.Value(scheduledAccountKey{}) != true {
+ 		return base
+ 	}
+ 	lo, hi := s.cfg.AccountDelayMinSeconds, s.cfg.AccountDelayMaxSeconds
+-	if lo < 0 || hi < lo || hi > 600 {
++	if b := activeBatch(ctx); b != nil {
++		lo, hi = b.task.MinDelay, b.task.MaxDelay
++	}
++	if lo < 0 || hi <= 0 || hi < lo || hi > 600 {
+ 		return base
+ 	}
+ 	seconds := lo + rand.Intn(hi-lo+1)
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index 645efd9881df2180dd4869b6f07cc30b8a12362b..11cb29e77a4336d214431e8cbd287c8a2d39c160 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -4,6 +4,7 @@ package scheduler
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
+ 	"errors"
+ 	"fmt"
+ 	"log"
+@@ -23,7 +24,9 @@ import (
+ // 任务开关用「禁用」命名而非「启用」：零值 Config 即六类任务都启用（hours 回落默认），
+ // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
+ type Config struct {
+-	AccountDelayMinSeconds int // scheduled accounts only; zero range keeps existing pacing
++	AuthDir                string // 脚本子进程与网关使用同一账号目录。
++	StateFile              string // 账号池状态文件。排程进度使用独立的 .schedule.json 文件。
++	AccountDelayMinSeconds int    // scheduled accounts only; zero range keeps existing pacing
+ 	AccountDelayMaxSeconds int
+ 	RandomDelayMinutes     int    // 0 = exact hours; 1..60 = randomized slot offset
+ 	RandomDelaySeed        string // private stable deployment identity; never logged
+@@ -123,11 +126,14 @@ const (
+ 
+ // CheckinOutcome 单账号签到结果（供手动签到回执与日志汇总）。
+ type CheckinOutcome struct {
+-	UID      string        `json:"uid"`
+-	Nickname string        `json:"nickname,omitempty"`
+-	Status   CheckinStatus `json:"status"`
+-	Credits  *int64        `json:"credits,omitempty"` // 签到后余额（余额查询成功才有值）
+-	Detail   string        `json:"detail,omitempty"`  // 失败/跳过原因（"已签到"不填）
++	UID            string        `json:"uid"`
++	Nickname       string        `json:"nickname,omitempty"`
++	Realm          string        `json:"realm"`
++	Status         CheckinStatus `json:"status"` // 保留旧的整轮结果，含余额查询
++	CheckinStatus  CheckinStatus `json:"checkin_status"`
++	ResourceFailed bool          `json:"resource_failed,omitempty"`
++	Credits        *int64        `json:"credits,omitempty"` // 签到后余额（余额查询成功才有值）
++	Detail         string        `json:"detail,omitempty"`  // 失败/跳过原因
+ }
+ 
+ // ErrBusy 已有一次签到正在执行（手动入口与定时撞车）。
+@@ -327,6 +333,7 @@ func (s *Scheduler) dueSlots(cursor, now time.Time) []dueSlot {
+ func (s *Scheduler) Run(ctx context.Context) {
+ 	// cursor：已派发的最后一个槽位（不是 time.Now()）。见上方「唤醒与补跑」。
+ 	cursor := nowFunc()
++	progress := s.resumeScheduled(ctx, cursor)
+ 	for {
+ 		// ① 先补齐睡眠 / 休眠期间跨过的槽位（可能不止一个，按时间顺序）。
+ 		for _, d := range s.dueSlots(cursor, nowFunc()) {
+@@ -342,7 +349,7 @@ func (s *Scheduler) Run(ctx context.Context) {
+ 			if !awaitWakeupGrace(ctx, d.planned) {
+ 				return
+ 			}
+-			s.runBatch(ctx, d.kinds)
++			s.runSlot(ctx, progress, d.planned, d.kinds)
+ 			cursor = d.planned
+ 		}
+ 		// ② 再等下一个槽位：分段小睡、每段重新对墙钟（睡眠跨过槽位也能按时发现）。
+@@ -370,7 +377,7 @@ func (s *Scheduler) Run(ctx context.Context) {
+ 		if !awaitWakeupGrace(ctx, next) {
+ 			return // ctx 取消：放弃本批，优雅退出
+ 		}
+-		s.runBatch(ctx, kinds)
++		s.runSlot(ctx, progress, next, kinds)
+ 		cursor = next
+ 	}
+ }
+@@ -405,6 +412,11 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
+ // ctx 传导给带账号间限速的遍历（取消时立即放弃剩余账号），纯脚本类任务不感知。
+ func (s *Scheduler) dispatch(ctx context.Context, k taskKind) {
+ 	ctx = context.WithValue(ctx, scheduledAccountKey{}, true)
++	if progress, ok := ctx.Value(progressKey{}).(*scheduleProgress); ok {
++		batch := &accountBatch{progress, &progress.Tasks[k]}
++		ctx = context.WithValue(ctx, batchKey{}, batch)
++		defer batch.finish(ctx)
++	}
+ 	switch k {
+ 	case taskCheckin:
+ 		s.runCheckinNow(ctx)
+@@ -532,43 +544,39 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 	}
+ 	defer s.checkinMu.Unlock()
+ 
+-	statuses := s.cfg.Pool.List()
++	statuses := s.batchAccounts(ctx)
+ 	out := make([]CheckinOutcome, 0, len(statuses))
+-	var okN, alreadyN, failCheckinN, failResourceN, skipN int
++	record := func(oc CheckinOutcome) {
++		if oc.CheckinStatus == "" {
++			oc.CheckinStatus = oc.Status
++		}
++		out = append(out, oc)
++	}
+ 	skipChanged := func(oc CheckinOutcome) {
+ 		oc.Status, oc.Detail = CheckinSkipped, "account state changed"
+-		skipN++
+-		out = append(out, oc)
++		record(oc)
+ 	}
+ 	first := true
+-	// pace 相邻账号之间的间隔：签到与只读余额查询都会打上游，global 账号也要限速。
+-	// 返回 false 表示 ctx 已取消。
+-	pace := func() bool {
+-		if first {
+-			first = false
+-			return true
+-		}
+-		return sleepCtx(ctx, s.accountGap(ctx, checkinAccountDelay))
+-	}
+ 	for _, st := range statuses {
+-		oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname}
++		oc := CheckinOutcome{UID: st.UID, Nickname: st.Nickname, Realm: st.Realm}
+ 		if st.RealmUnavailable {
+ 			oc.Status, oc.Detail = CheckinSkipped, "account region unavailable"
+-			skipN++
+-			out = append(out, oc)
++			record(oc)
+ 			continue
+ 		}
+ 		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+ 			oc.Status, oc.Detail = CheckinSkipped, "disabled"
+-			skipN++
+-			out = append(out, oc)
++			record(oc)
+ 			continue
+ 		}
+ 		a := s.cfg.Pool.AuthByUID(st.UID)
+ 		if a == nil || a.RefreshTokenValue() == "" {
+ 			oc.Status, oc.Detail = CheckinSkipped, "no credentials"
+-			skipN++
+-			out = append(out, oc)
++			record(oc)
++			continue
++		}
++		if a.NativeRealm() != st.Realm {
++			skipChanged(oc)
+ 			continue
+ 		}
+ 		// 账号级「不参与任务」（issue #437）：企业账号没有个人成长体系，签到恒
+@@ -576,46 +584,44 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 		// ——不续期的话「只转发」的账号两个月后必然 401（2026-11-28 审查）。
+ 		if a.SkipTasks {
+ 			oc.Status, oc.Detail = CheckinSkipped, "skip_tasks"
+-			skipN++
+-			out = append(out, oc)
++			record(oc)
+ 			continue
+ 		}
+ 		// 签到对 CN 与 global 都执行：2026-12-16 官方 WorkBuddy AI 5.12.5 国际版抓包确认
+ 		// POST /v2/billing/meter/daily-checkin 返回 200 code=0（+25 积分）。旅行/开学季/夜猫
+ 		// 仍由各自循环按 realm 过滤，不在此处放行。
+-		if !pace() {
++		if !s.waitAccount(ctx, &first, checkinAccountDelay) {
+ 			return out, ctx.Err()
+ 		}
+ 		if ctx.Err() != nil {
+ 			return out, ctx.Err()
+ 		}
+ 		// 排队期间可能重登、删除或出现安全暂停。旧快照不能再发起请求。
+-		if !s.cfg.Pool.TaskCurrent(a) {
++		if !s.cfg.Pool.TaskCurrent(a) || !s.startAccount(ctx, a) {
+ 			skipChanged(oc)
+ 			continue
+ 		}
+ 		// 停机跨过 token 有效期（关机过夜/容器长期停跑）时先补一次刷新，否则签到必然 401 白跑。
++		label := fmt.Sprintf("realm=%s uid_sha256=%x", st.Realm, sha256.Sum256([]byte(st.UID)))
+ 		if before := a.RefreshSnapshot(); before.NeedsRefresh(checkinRefreshSkew) {
+ 			current := a.AccessUnchanged()
+ 			scope := pool.ScopeOf(a)
+-			if err := s.cfg.Upstream.RefreshTokenIfCurrent(a, before, s.cfg.Pool.NoteRefreshSuccessFor); err != nil {
++			if err := s.refreshTaskAccount(ctx, a, before); err != nil {
+ 				if _, waiting := upstream.RefreshBackoff(err); waiting {
+ 					oc.Status, oc.Detail = CheckinSkipped, "waiting before retrying token refresh"
+-					skipN++
+-					out = append(out, oc)
++					record(oc)
+ 					continue
+ 				}
+ 				if errors.Is(err, upstream.ErrRefreshSuperseded) {
+ 					skipChanged(oc)
+ 					continue
+ 				}
+-				log.Printf("checkin %s refresh: %v", logfmt.Label(st.UID, st.Nickname), err)
++				log.Printf("checkin %s: refresh: %v", label, err)
+ 				// 临时刷新失败且访问令牌仍有效时保留原签到行为。明确拒绝和暂停立即停止。
+ 				s.noteAuthFailure(a, err, true, current, scope)
+ 				if taskRefused(err) || a.NeedsRefresh(0) || !current() {
+ 					oc.Status, oc.Detail = CheckinFail, "refresh: "+err.Error()
+-					failCheckinN++
+-					out = append(out, oc)
++					record(oc)
+ 					continue
+ 				}
+ 			}
+@@ -626,8 +632,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 		}
+ 		if s.cfg.Pool.PendingAccessRefresh(a, a.RefreshSnapshot()) {
+ 			oc.Status, oc.Detail = CheckinSkipped, "access token expired, waiting for renewal"
+-			skipN++
+-			out = append(out, oc)
++			record(oc)
+ 			continue
+ 		}
+ 		// 状态查询、签到和余额读取绑定同一会话。重试不能跨越凭据轮换。
+@@ -642,15 +647,14 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			var ue *upstream.Error
+ 			return !active() && !(errors.As(err, &ue) && ue.Kind == upstream.ErrAccountRestricted)
+ 		}
+-		if err := s.dailyCheckinWithRetry(ctx, a, logfmt.Label(st.UID, st.Nickname), active); err != nil {
++		if err := s.dailyCheckinWithRetry(ctx, a, label, active); err != nil {
+ 			if staleReply(err) {
+ 				skipChanged(oc)
+ 				continue
+ 			}
+ 			if errors.Is(err, upstream.ErrCheckinInactive) {
+ 				oc.Status, oc.Detail = CheckinSkipped, upstream.ErrCheckinInactive.Error()
+-				skipN++
+-				out = append(out, oc)
++				record(oc)
+ 				continue
+ 			}
+ 			if upstream.IsAlreadyCheckin(err) {
+@@ -660,17 +664,30 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			} else {
+ 				oc.Status = CheckinFail
+ 				oc.Detail = err.Error()
+-				log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
++				log.Printf("checkin %s: %v", label, err)
+ 				if stopCheckin(err) {
+ 					s.noteAuthFailure(a, err, false, current, scope)
+-					failCheckinN++
+-					out = append(out, oc)
++					// 状态无法核实且没有明确拒绝时，未发出签到请求。
++					// 认证、限流等真实拒绝仍保留失败语义。
++					var rejection *upstream.Error
++					if errors.Is(err, upstream.ErrCheckinStatus) && !errors.As(err, &rejection) {
++						oc.CheckinStatus = CheckinSkipped
++					}
++					record(oc)
+ 					continue
+ 				}
+ 			}
+ 		} else {
+ 			oc.Status = CheckinOK
+ 		}
++		// 签到在余额核验之前独立确认。后续查询失败或被新查询取代，均不能抹掉已签事实。
++		if oc.Status == CheckinOK || oc.Status == CheckinAlready {
++			if ctx.Err() != nil || !s.cfg.Pool.NoteCheckinFor(a, current, scope) {
++				skipChanged(oc)
++				continue
++			}
++		}
++		oc.CheckinStatus = oc.Status
+ 		// 分桶查余额：快过期窗口内的积分单独标记，pool 优先消耗（issue:积分过期）。
+ 		// ExpiringSoonWindow<=0 时退化为纯总量（与引入前一致）。
+ 		balance, ok := s.cfg.Pool.BeginBalanceFor(a)
+@@ -692,11 +709,11 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 				continue
+ 			}
+ 			s.noteAuthFailure(a, err, false, current, scope)
+-			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
++			log.Printf("user-resource %s: %v", label, err)
+ 			oc.Status = CheckinFail
+ 			oc.Detail = joinDetail(oc.Detail, "resource: "+err.Error())
+-			failResourceN++
+-			out = append(out, oc)
++			oc.ResourceFailed = true
++			record(oc)
+ 			continue
+ 		case !s.cfg.Pool.ApplyBalanceFor(a, remain, buckets.Expiring, current,
+ 			balance.WithExpiry(buckets.FirstExpiryAt, buckets.FirstDayAmount)):
+@@ -705,23 +722,42 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 		default:
+ 			oc.Credits = &remain
+ 		}
+-		switch oc.Status {
+-		case CheckinOK:
+-			okN++
+-		case CheckinAlready:
+-			alreadyN++
+-		default:
+-			failCheckinN++
+-		}
+-		out = append(out, oc)
++		record(oc)
+ 	}
+-	// fail 保留原有语义（签到 + 余额查询失败合计）供既有解析器/面板统计口径不变；
+-	// 末尾追加拆分字段，排障时能直接区分「上游限流」与「账号/余额异常」。
+-	log.Printf("checkin done: total=%d ok=%d already=%d fail=%d skipped=%d fail_checkin=%d fail_resource=%d",
+-		len(statuses), okN, alreadyN, failCheckinN+failResourceN, skipN, failCheckinN, failResourceN)
++	logCheckinSummary(out)
+ 	return out, nil
+ }
+ 
++// 每个账号在自己的版本内只计一次签到结果。余额核验失败单独统计。
++func logCheckinSummary(out []CheckinOutcome) {
++	for _, realm := range []string{"cn", "global"} {
++		var total, ok, already, failed, skipped, resourceFailed int
++		for _, oc := range out {
++			if oc.Realm != realm {
++				continue
++			}
++			total++
++			switch oc.CheckinStatus {
++			case CheckinOK:
++				ok++
++			case CheckinAlready:
++				already++
++			case CheckinFail:
++				failed++
++			case CheckinSkipped:
++				skipped++
++			}
++			if oc.ResourceFailed {
++				resourceFailed++
++			}
++		}
++		if total > 0 {
++			log.Printf("checkin done: realm=%s total=%d ok=%d already=%d fail=%d skipped=%d fail_checkin=%d fail_resource=%d",
++				realm, total, ok, already, failed, skipped, failed, resourceFailed)
++		}
++	}
++}
++
+ // joinDetail 拼接多段原因，避免后一段覆盖前一段的失败信息。
+ func joinDetail(existing, add string) string {
+ 	if existing == "" {
+@@ -789,7 +825,7 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 	}
+ 	count := s.cfg.ActivityReportCount
+ 	first := true
+-	for _, st := range s.cfg.Pool.List() {
++	for _, st := range s.batchAccounts(ctx) {
+ 		if st.RealmUnavailable || st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+ 			continue
+ 		}
+@@ -804,12 +840,12 @@ func (s *Scheduler) runActivity(ctx context.Context) {
+ 		// global 账号同样上报（PR #45 实测国际版 /v2/report 在 workbuddy.ai 上 code=0 OK，
+ 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切。
+ 		// 单账号失败只记 WARN 不影响遍历（下方 report err → break 该号 → continue 下号）。
+-		if !first {
+-			if !sleepCtx(ctx, s.accountGap(ctx, activityAccountDelay)) {
+-				return // 优雅停机：不等限速睡满，剩余账号下轮再报
+-			}
++		if !s.waitAccount(ctx, &first, activityAccountDelay) {
++			return
++		}
++		if !active(nil) || !s.startAccount(ctx, a) {
++			continue
+ 		}
+-		first = false
+ 		// N 条共用同一 conversationId（同会话），requestId 各自独立（每条一个）。
+ 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
+ 		ok := 0
+@@ -1133,7 +1169,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
+ 		log.Printf("keepalive done: checked=%d ok=%d failed=%d skipped=%d", checked, okN, failed, skipped)
+ 	}()
+ 	first := true
+-	for _, st := range s.cfg.Pool.List() {
++	for _, st := range s.batchAccounts(ctx) {
+ 		if st.RealmUnavailable || st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
+ 			skipped++
+ 			continue
+@@ -1151,20 +1187,19 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
+ 			skipped++
+ 			continue
+ 		}
+-		if !first && !sleepCtx(ctx, s.accountGap(ctx, 2*time.Second)) {
++		if !s.waitAccount(ctx, &first, 2*time.Second) {
+ 			return
+ 		}
+ 		if ctx.Err() != nil {
+ 			return
+ 		}
+-		first = false
+-		if !current() || !s.cfg.Pool.TaskCurrent(a) {
++		if !current() || !s.cfg.Pool.TaskCurrent(a) || !s.startAccount(ctx, a) {
+ 			skipped++
+ 			continue
+ 		}
+ 		checked++
+ 		scope := pool.ScopeOf(a)
+-		if err := s.cfg.Upstream.RefreshTokenIfCurrent(a, before, s.cfg.Pool.NoteRefreshSuccessFor); err != nil {
++		if err := s.refreshTaskAccount(ctx, a, before); err != nil {
+ 			if _, waiting := upstream.RefreshBackoff(err); waiting {
+ 				skipped++
+ 				continue
+diff --git a/internal/scheduler/school.go b/internal/scheduler/school.go
+index 83c0d4beddde8d01f5ef6b7a5ae9c68fc825c8b1..5d114a4af499d7ec7d22567361b504f24b2a456b 100644
+--- a/internal/scheduler/school.go
++++ b/internal/scheduler/school.go
+@@ -15,15 +15,24 @@ import (
+ 	"strings"
+ )
+ 
+-// repoRoot 定位仓库根（容器内 /app、宿主 /root/workbuddy2api）。
+-// 策略：从当前工作目录逐级向上找 scripts/school_open_day_2026.py，
+-// 找不到回落 os.Getwd()（此时 Run 会因脚本缺失打 WARN，不 panic）。
+-// 注意：Go scheduler 在 cmd/server 内以工作目录启动（容器 WORKDIR /app），
+-// 若进程以别的工作目录拉起（如 systemd/裸 binary），上溯穷尽后仍以
+-// os.Getwd() 兜底，把缺失暴露成 WARN 而非静默。
++// 完整 Compose 的工作目录是 /conf，程序和脚本在 /app。发布包优先
++// 使用可执行文件旁的脚本；go run 和 go test 仍从工作目录向上查找。
+ func repoRoot() string {
+-	start, err := os.Getwd()
+-	if err != nil {
++	exe, _ := os.Executable()
++	start, _ := os.Getwd()
++	return scriptRoot(exe, start)
++}
++
++func scriptRoot(exe, start string) string {
++	if exe != "" {
++		root := filepath.Dir(exe)
++		for _, name := range []string{"school_open_day_2026.py", "task_runner.py"} {
++			if file, err := os.Stat(filepath.Join(root, "scripts", name)); err == nil && file.Mode().IsRegular() {
++				return root
++			}
++		}
++	}
++	if start == "" {
+ 		return "."
+ 	}
+ 	dir := start
+@@ -53,6 +62,9 @@ func (c *scriptCmd) SetDir(dir string) { c.cmd.Dir = dir }
+ func (c *scriptCmd) SetContext(ctx context.Context) {
+ 	c.cmd = exec.CommandContext(ctx, c.cmd.Path, c.cmd.Args[1:]...)
+ }
++func (c *scriptCmd) SetAuthDir(dir string) {
++	c.cmd.Env = append(c.cmd.Environ(), "WB2A_AUTHS="+dir, "WB2A_AUTH_DIR="+dir)
++}
+ func (c *scriptCmd) Run() error { return c.cmd.Run() }
+ 
+ // newScriptCmd 构建脚本子进程。包级变量便于测试注入 fake（installFakeExec 覆盖）。
+@@ -81,10 +93,19 @@ func pythonCmd() string {
+ // runScript 依次执行若干脚本命令：任一命令失败只记一行 WARN，不向上抛、
+ // 不影响调度主循环继续跑下一个时点。单命令失败不中断后续命令。
+ func runScript(name, root string, commands [][]string) {
+-	runScriptContext(context.Background(), name, root, commands)
++	runScriptContext(context.Background(), name, root, "", commands)
+ }
+ 
+-func runScriptContext(ctx context.Context, name, root string, commands [][]string) {
++func runScriptContext(ctx context.Context, name, root, authDir string, commands [][]string) {
++	// 相对路径来自服务工作目录，不能让 Python 相对于脚本目录重新解释。
++	if authDir != "" {
++		abs, err := filepath.Abs(authDir)
++		if err != nil {
++			log.Printf("WARN: %s skipped: cannot resolve account directory", name)
++			return
++		}
++		authDir = abs
++	}
+ 	for _, cmdArgs := range commands {
+ 		if ctx.Err() != nil {
+ 			return
+@@ -94,6 +115,9 @@ func runScriptContext(ctx context.Context, name, root string, commands [][]strin
+ 			setter.SetContext(ctx)
+ 		}
+ 		c.SetDir(root)
++		if setter, ok := c.(interface{ SetAuthDir(string) }); ok && authDir != "" {
++			setter.SetAuthDir(authDir)
++		}
+ 		if err := c.Run(); err != nil {
+ 			log.Printf("WARN: %s (%s): %v", name, cmdArgs[1], err)
+ 			continue
+@@ -133,6 +157,53 @@ func (s *Scheduler) taskAccountFiles() []string {
+ 	return out
+ }
+ 
++// 开启账号错峰时，由 Go 在每个脚本账号开始前保存进度，子进程只处理
++// 当前文件，不再重复增加间隔。无错峰时继续用一个脚本处理整批。
++func (s *Scheduler) scheduledScript(ctx context.Context, name, root, script string, flags ...string) bool {
++	b := activeBatch(ctx)
++	if b == nil {
++		return false
++	}
++	run := func(targets []string) {
++		if !b.task.activeToday() {
++			return
++		}
++		args := append([]string{pythonCmd(), script}, targets...)
++		runScriptContext(ctx, name, root, s.cfg.AuthDir, [][]string{append(args, flags...)})
++	}
++	var targets []string
++	first := true
++	for _, st := range s.batchAccounts(ctx) {
++		a := s.cfg.Pool.AuthByUID(st.UID)
++		if !s.taskAccessReady(a) || a.NativeRealm() != "cn" || strings.TrimSpace(a.FilePath) == "" || !b.contains(a) {
++			continue
++		}
++		file := filepath.Base(a.FilePath)
++		if b.task.MaxDelay == 0 {
++			if s.taskFileCurrent(a) {
++				targets = append(targets, file)
++			}
++			continue
++		}
++		if !s.waitAccount(ctx, &first, 0) {
++			return true
++		}
++		if s.taskAccessReady(a) && s.startAccount(ctx, a) {
++			run([]string{file})
++		}
++	}
++	if len(targets) > 0 && ctx.Err() == nil {
++		b.progress.mu.Lock()
++		b.task.Pending = nil
++		ok := b.progress.persist()
++		b.progress.mu.Unlock()
++		if ok {
++			run(targets)
++		}
++	}
++	return true
++}
++
+ // RunSchoolNow 立即执行开学季任务：school_open_day_2026.py <accounts> --run --yes。
+ // 全量跑任务点亮 + 领奖 + 自动抽空抽奖余额。活动下线（in_period=false）时脚本
+ // 各段全量跳过、正常退出，不视为失败。失败只记 WARN。
+@@ -148,6 +219,9 @@ func (s *Scheduler) runSchool(ctx context.Context) {
+ 		}
+ 	}
+ 	root := repoRoot()
++	if s.scheduledScript(ctx, "school", root, "scripts/school_open_day_2026.py", "--run", "--yes") {
++		return
++	}
+ 	targets := s.taskAccountFiles()
+ 	if s.cfg.Pool != nil && len(targets) == 0 {
+ 		log.Printf("scheduled school skipped: no account to run (all skip_tasks)")
+@@ -158,7 +232,7 @@ func (s *Scheduler) runSchool(ctx context.Context) {
+ 	}
+ 	args := append([]string{pythonCmd(), "scripts/school_open_day_2026.py"}, targets...)
+ 	args = append(args, "--run", "--yes")
+-	runScriptContext(ctx, "school", root, [][]string{s.accountScriptArgs(ctx, args)})
++	runScriptContext(ctx, "school", root, s.cfg.AuthDir, [][]string{s.accountScriptArgs(ctx, args)})
+ }
+ 
+ // RunCatNow 立即执行夜猫子任务：task_runner.py ALL --yes --only black_cat。
+@@ -176,6 +250,9 @@ func (s *Scheduler) runCat(ctx context.Context) {
+ 		}
+ 	}
+ 	root := repoRoot()
++	if s.scheduledScript(ctx, "cat", root, "scripts/task_runner.py", "--yes", "--only", "black_cat") {
++		return
++	}
+ 	targets := s.taskAccountFiles()
+ 	if s.cfg.Pool != nil && len(targets) == 0 {
+ 		log.Printf("scheduled cat skipped: no account to run (all skip_tasks)")
+@@ -186,5 +263,5 @@ func (s *Scheduler) runCat(ctx context.Context) {
+ 	}
+ 	args := append([]string{pythonCmd(), "scripts/task_runner.py"}, targets...)
+ 	args = append(args, "--yes", "--only", "black_cat")
+-	runScriptContext(ctx, "cat", root, [][]string{s.accountScriptArgs(ctx, args)})
++	runScriptContext(ctx, "cat", root, s.cfg.AuthDir, [][]string{s.accountScriptArgs(ctx, args)})
+ }
+diff --git a/internal/scheduler/school_test.go b/internal/scheduler/school_test.go
+index 96f8fe8713e0455ad74a132741e33b8758731f38..46ef892b4a3689be31a468cefc35324421d50536 100644
+--- a/internal/scheduler/school_test.go
++++ b/internal/scheduler/school_test.go
+@@ -201,3 +201,23 @@ func TestPythonCmd(t *testing.T) {
+ 		t.Errorf("trim pythonCmd()=%q want /usr/bin/python3.10", got)
+ 	}
+ }
++
++func TestBundledPythonCommands633(t *testing.T) {
++	const exe = `C:\应用 目录\WorkBuddy Manager\runtime\python.exe`
++	t.Setenv("WB2A_PYTHON", exe)
++	t.Setenv("PATH", "")
++	f := installFakeExec(t)
++	s := New(Config{})
++	for _, tc := range []struct {
++		run    func()
++		script string
++	}{
++		{s.RunSchoolNow, "scripts/school_open_day_2026.py"},
++		{s.RunCatNow, "scripts/task_runner.py"},
++	} {
++		tc.run()
++		if f.lastName != exe || len(f.lastArgs) == 0 || f.lastArgs[0] != tc.script || f.lastDir != repoRoot() {
++			t.Fatalf("bundled interpreter path or script changed: %q %v", f.lastName, f.lastArgs)
++		}
++	}
++}
+diff --git a/internal/scheduler/script_directory_test.go b/internal/scheduler/script_directory_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6a32b1a629aead8709365896568cc78cb350fac
+--- /dev/null
++++ b/internal/scheduler/script_directory_test.go
+@@ -0,0 +1,72 @@
++package scheduler
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++// 真实子进程只回显合成目录，不运行 Python 或访问服务。
++func TestBundledScriptRootAndChildAuthDirectory(t *testing.T) {
++	if os.Args[len(os.Args)-1] == "test-script-env-634" {
++		env := []string{os.Getenv("WB2A_AUTHS"), os.Getenv("WB2A_AUTH_DIR"), os.Getenv("WB_ACTIVITY_PROXY_REQUIRED")}
++		if err := os.WriteFile("child-env.txt", []byte(strings.Join(env, "\n")), 0600); err != nil {
++			t.Fatal(err)
++		}
++		return
++	}
++	base := t.TempDir()
++	app := filepath.Join(base, "应用 app")
++	conf := filepath.Join(base, "数据 conf")
++	for _, dir := range []string{app, conf} {
++		if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0700); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(filepath.Join(dir, "scripts", "school_open_day_2026.py"), nil, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if got := scriptRoot(filepath.Join(app, "wb2api"), conf); got != app {
++		t.Fatalf("wrong bundled root %q", got)
++	}
++	if got := scriptRoot(filepath.Join(base, "go-build", "temporary"), filepath.Join(conf, "cmd", "server")); got != conf {
++		t.Fatalf("wrong development root %q", got)
++	}
++	executable, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	old, err := os.Getwd()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chdir(conf); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		if err := os.Chdir(old); err != nil {
++			t.Error(err)
++		}
++	})
++	t.Setenv("WB2A_AUTHS", "old-auths")
++	t.Setenv("WB2A_AUTH_DIR", "old-dir")
++	t.Setenv("WB_ACTIVITY_PROXY_REQUIRED", "1")
++	const authDir = "账号 auths"
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++	defer cancel()
++	runScriptContext(ctx, "test", app, authDir, [][]string{{executable, "-test.run=^TestBundledScriptRootAndChildAuthDirectory$", "--", "test-script-env-634"}})
++	raw, err := os.ReadFile(filepath.Join(app, "child-env.txt"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	expected := filepath.Join(conf, authDir)
++	if string(raw) != expected+"\n"+expected+"\n1" {
++		t.Fatalf("wrong child environment %q", raw)
++	}
++	if os.Getenv("WB2A_AUTHS") != "old-auths" || os.Getenv("WB2A_AUTH_DIR") != "old-dir" {
++		t.Fatal("scheduler changed the parent environment")
++	}
++}
+diff --git a/internal/scheduler/travel.go b/internal/scheduler/travel.go
+index fd24f6db008e4055f59c6a8106ecb74912a8e9c2..85b3b1f9624682134d93d59bf4f9bc3940b37e8b 100644
+--- a/internal/scheduler/travel.go
++++ b/internal/scheduler/travel.go
+@@ -82,7 +82,7 @@ func (s *Scheduler) runTravel(ctx context.Context) {
+ 		}
+ 	}
+ 	first := true
+-	for _, st := range s.cfg.Pool.List() {
++	for _, st := range s.batchAccounts(ctx) {
+ 		if ctx.Err() != nil {
+ 			return
+ 		}
+@@ -93,10 +93,12 @@ func (s *Scheduler) runTravel(ctx context.Context) {
+ 		if a == nil || a.SkipTasks || a.RefreshTokenValue() == "" || a.NativeRealm() != "cn" || a.EnterpriseID != "" {
+ 			continue
+ 		}
+-		if !first && !sleepCtx(ctx, s.accountGap(ctx, travelAccountDelay)) {
++		if !s.waitAccount(ctx, &first, travelAccountDelay) {
+ 			return
+ 		}
+-		first = false
++		if !s.taskAccessReady(a) || !s.startAccount(ctx, a) {
++			continue
++		}
+ 		s.travelOne(ctx, a)
+ 	}
+ }
+diff --git a/internal/server/status_checkin_test.go b/internal/server/status_checkin_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..18f1876f9f24fbb6217c02a150e261e10606f549
+--- /dev/null
++++ b/internal/server/status_checkin_test.go
+@@ -0,0 +1,45 @@
++package server
++
++import (
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestStatusCheckinScope633(t *testing.T) {
++	a := &auth.Auth{UID: "cn", EnterpriseID: "private-team", AccessToken: "private-at", RefreshToken: "private-rt", ExpiresAt: 9999999999}
++	p := testPoolWith(a, &auth.Auth{UID: "global", Domain: "www.workbuddy.ai"})
++	defer p.Close()
++	before := time.Now().Unix()
++	if !p.NoteCheckinFor(a, a.AccessUnchanged(), pool.ScopeOf(a)) {
++		t.Fatal("fixture was not recorded")
++	}
++	h := NewHandler(Config{Pool: p, Upstream: upstream.New()})
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "/status", nil))
++	var status struct {
++		Accounts []struct {
++			Realm string `json:"realm"`
++			At    *int64 `json:"checkin_at"`
++			Scope string `json:"checkin_scope"`
++		} `json:"accounts"`
++	}
++	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &status) != nil || len(status.Accounts) != 2 {
++		t.Fatal("invalid status response")
++	}
++	c, g := status.Accounts[0], status.Accounts[1]
++	want := fmt.Sprintf("%x", sha256.Sum256([]byte(`["cn","cn","private-team"]`)))
++	if c.Realm != "cn" || c.At == nil || *c.At < before || *c.At > time.Now().Unix() || c.Scope != want ||
++		g.Realm != "global" || g.At == nil || *g.At != 0 || g.Scope != "" ||
++		strings.Contains(rec.Body.String(), "private-") || strings.Contains(rec.Body.String(), "checkin_proof") {
++		t.Fatal("wrong check-in scope or private session material in /status")
++	}
++}
+diff --git a/internal/upstream/checkin_status.go b/internal/upstream/checkin_status.go
+index a2bfe54cd3959cdc7d32f89b1ed692853ac2cce9..7e93cd37e7d383b97ade1b8e572d0265d0537955 100644
+--- a/internal/upstream/checkin_status.go
++++ b/internal/upstream/checkin_status.go
+@@ -27,6 +27,13 @@ type checkinMemo struct {
+ 	until   time.Time
+ 	day     int
+ 	outcome error
++	session [32]byte
++}
++
++// 互斥和等待仍按原账号及访问令牌生效。确认已签还需核对同一代登录，
++// 不能因为只轮换了刷新令牌，就继承旧确认或重新发送签到。
++type checkinIdentity struct {
++	scope, session [32]byte
+ }
+ 
+ // 各 Client 单独持有。相同账号的状态查询和写操作串行，内存只存摘要与去敏后的结论。
+@@ -36,22 +43,25 @@ type checkinCache struct {
+ 	items map[[32]byte]checkinMemo
+ }
+ 
+-func (m *checkinCache) load(key [32]byte) error {
++func (m *checkinCache) load(key checkinIdentity) error {
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+-	item, ok := m.items[key]
++	item, ok := m.items[key.scope]
+ 	if !ok {
+ 		return nil
+ 	}
+ 	now := time.Now()
+ 	if now.Before(item.until) && (item.day == 0 || item.day == now.YearDay()) {
++		if item.outcome == errCheckedIn && item.session != key.session {
++			return ErrCheckinStatus
++		}
+ 		return item.outcome
+ 	}
+-	delete(m.items, key)
++	delete(m.items, key.scope)
+ 	return nil
+ }
+ 
+-func (m *checkinCache) remember(key [32]byte, result error) {
++func (m *checkinCache) remember(key checkinIdentity, result error) {
+ 	m.mu.Lock()
+ 	defer m.mu.Unlock()
+ 	if m.items == nil {
+@@ -74,13 +84,15 @@ func (m *checkinCache) remember(key [32]byte, result error) {
+ 			ttl, day = max(ttl, ue.RetryAfter), 0
+ 		}
+ 	}
+-	m.items[key] = checkinMemo{now.Add(ttl), day, result}
++	m.items[key.scope] = checkinMemo{now.Add(ttl), day, result, key.session}
+ }
+ 
+-func (c *Client) checkinKey(a *auth.Auth) [32]byte {
+-	scope, _ := json.Marshal([]string{a.FilePath, a.UID, a.EnterpriseID, a.NativeRealm(),
+-		c.billingBase(a), a.DomainValue(), a.AccessTokenValue()})
+-	return sha256.Sum256(scope)
++func (c *Client) checkinKey(a *auth.Auth) checkinIdentity {
++	s := a.RefreshSnapshot()
++	scope, _ := json.Marshal([]string{a.FilePath, s.UID, s.EnterpriseID, s.NativeRealm(),
++		c.billingBase(s), s.Domain, s.AccessToken})
++	session, _ := json.Marshal([]any{s.RefreshToken, s.ExpiresAt, s.RefreshSucceededAt})
++	return checkinIdentity{sha256.Sum256(scope), sha256.Sum256(session)}
+ }
+ 
+ // DailyCheckinIfCurrent 复核令牌及调度权限。只缓存已签或不可提交的结论，不复用提交许可。
+@@ -90,7 +102,7 @@ func (c *Client) DailyCheckinIfCurrent(a *auth.Auth, current func() bool) error
+ 		return ErrCheckinStatus
+ 	}
+ 	key := c.checkinKey(a)
+-	lock := &c.checkins.locks[key[0]%64]
++	lock := &c.checkins.locks[key.scope[0]%64]
+ 	lock.Lock()
+ 	defer lock.Unlock()
+ 	active := func() bool {
+@@ -124,6 +136,10 @@ func (c *Client) DailyCheckinIfCurrent(a *auth.Auth, current func() bool) error
+ 	}
+ 	_, err = c.checkinRequest(a, dailyCheckinPathV2, active)
+ 	if err == nil || IsAlreadyCheckin(err) {
++		if day != time.Now().YearDay() || !active() {
++			c.checkins.remember(key, ErrCheckinStatus)
++			return ErrCheckinStatus
++		}
+ 		c.checkins.remember(key, errCheckedIn)
+ 	} else {
+ 		var ue *Error
+diff --git a/internal/upstream/checkin_status_test.go b/internal/upstream/checkin_status_test.go
+index 8c2270205100b328ca00efcfe20f0feab500e292..8296e21ce65c2c7b77f7fc326d87a82535f06e79 100644
+--- a/internal/upstream/checkin_status_test.go
++++ b/internal/upstream/checkin_status_test.go
+@@ -151,3 +151,60 @@ func TestCheckinDoesNotRepeatFailedWriteOrCountCachedRefusal(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// 保活或设置更新不能触发额外提交。只有原登录可以使用正向回执，
++// 同一访问令牌下的服务拒绝和等待，对整个原窗口仍然有效。
++func TestCheckinCacheGeneration633(t *testing.T) {
++	for _, result := range []string{"ok", "already", "refused", "rotated in flight"} {
++		t.Run(result, func(t *testing.T) {
++			a := &auth.Auth{UID: "one", AccessToken: "same-at", RefreshToken: "rt", ExpiresAt: 9999999999}
++			calls := 0
++			c := testClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if r.URL.Path != dailyCheckinPathV2 {
++					if result == "already" {
++						return jsonResp(200, `{"code":0,"data":{"today_checked_in":true}}`), nil
++					}
++					return jsonResp(200, openCheckinFixture), nil
++				}
++				switch result {
++				case "refused":
++					return jsonResp(429, `{"code":429}`), nil
++				case "rotated in flight":
++					a.Lock()
++					a.RefreshToken = "new-rt"
++					a.Unlock()
++				}
++				return jsonResp(200, `{"code":0}`), nil
++			})
++			err := c.DailyCheckin(a)
++			confirmed := result == "ok" || result == "already"
++			if (err == nil || IsAlreadyCheckin(err)) != confirmed {
++				t.Fatalf("unexpected initial result: %v", err)
++			}
++			next := a.RefreshSnapshot()
++			next.Nickname, next.Weight = "edited", 2
++			if err = c.DailyCheckin(next); IsAlreadyCheckin(err) != confirmed || err == nil {
++				t.Fatalf("settings edit changed the result: %v", err)
++			}
++			for _, change := range []func(*auth.Auth){
++				func(a *auth.Auth) { a.RefreshToken = "renewed-rt" },
++				func(a *auth.Auth) { a.ExpiresAt++ },
++				func(a *auth.Auth) { a.RefreshSucceededAt++ },
++			} {
++				changed := next.RefreshSnapshot()
++				change(changed)
++				if err = c.DailyCheckin(changed); !errors.Is(err, ErrCheckinStatus) || IsAlreadyCheckin(err) {
++					t.Fatalf("new login inherited a confirmation: %v", err)
++				}
++			}
++			want := 2
++			if result == "already" {
++				want = 1
++			}
++			if calls != want {
++				t.Fatalf("unexpected replay: calls=%d want=%d", calls, want)
++			}
++		})
++	}
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index f127f4c9783c75b11e2905f2371a793eadaa00ae..e50fb26f72a1b9717bb0be0403d222b3144c4373 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1248,6 +1248,12 @@ func (c *Client) RefreshTokenWithFallback(a *auth.Auth, onSuccess func(*auth.Aut
+ // 调度时前一轮可能已经结束，即使使用同一 *Auth 也不能再次提交刚换回的 RT。
+ // before 只能为 a.RefreshSnapshot() 的私有结果；nil 表示直接发起刷新。
+ func (c *Client) RefreshTokenIfCurrent(a, before *auth.Auth, onSuccess func(*auth.Auth)) error {
++	return c.RefreshTokenObserved(a, before, onSuccess, nil)
++}
++
++// RefreshTokenObserved 在原有成功回调之外通知本次真正提交新凭据的调用方。
++// 磁盘同步、单飞跟随者和写回失败均不会调用 committed。
++func (c *Client) RefreshTokenObserved(a, before *auth.Auth, onSuccess, committed func(*auth.Auth)) error {
+ 	key := a.UID
+ 	if key == "" {
+ 		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
+@@ -1275,6 +1281,15 @@ func (c *Client) RefreshTokenIfCurrent(a, before *auth.Auth, onSuccess func(*aut
+ 	if c.OnRefreshSuccess != nil {
+ 		onSuccess = c.OnRefreshSuccess
+ 	}
++	if committed != nil {
++		notify := onSuccess
++		onSuccess = func(account *auth.Auth) {
++			if notify != nil {
++				notify(account)
++			}
++			committed(account)
++		}
++	}
+ 	err := c.refreshTokenOnce(a, before, onSuccess)
+ 
+ 	c.refreshMu.Lock()

@@ -15,6 +15,7 @@ function compile(file) {
   return new Function('require', 'exports', code);
 }
 const sources = {
+  '@/lib/i18n/rich-text': compile('lib/i18n/rich-text.tsx'),
   '@/lib/async-state': compile('lib/async-state.ts'),
   '@/lib/use-async-data': compile('lib/use-async-data.ts'),
   '@/lib/settings-tabs': compile('lib/settings-tabs.ts'),
@@ -252,6 +253,16 @@ test('readback failure and concurrent account-limit changes preserve the draft u
 test('credit expiry priority is opt-in, preserves other settings and checks JSON edits', async t => {
   const {api, click, save, advanced, control} = await mount(t, {expiring_soon: '0'});
   const priority = document.querySelector('[aria-label="临期积分优先"]');
+  const description = priority.parentElement.querySelector('span').textContent;
+  assert.match(description, /最早到期.*到期日相同.*剩余最多.*24 小时.*过期或用完.*批量签到.*按需查账.*重启网关/);
+  assert.doesNotMatch(description, /5 分钟|不额外查询/);
+  for (const locale of ['zh-CN', 'zh-TW', 'en', 'ja', 'ko']) {
+    const file = new URL('../../../lib/i18n/locales/' + locale + '.json', import.meta.url);
+    const dict = JSON.parse(readFileSync(file, 'utf8'));
+    const translated = locale === 'zh-CN' ? description : dict.phrases[description];
+    assert.match(translated, /24/, locale);
+    assert.match(dict.creditPriority.groupScope, /60/, locale);
+  }
   assert.equal(priority.checked, false);
   await click(priority);
   const hint = () => document.getElementById(priority.getAttribute('aria-describedby'))?.textContent;

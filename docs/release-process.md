@@ -138,6 +138,13 @@ v2.19.3 追加 0117。核对个人与企业账单，区分可用、专属和冻�
 `5132bbf170c85abbfbd7657186fa4b228582a82656663a40cb55af47b0461ce2`，源码标识为
 `ca59f1b29e6c25c32dd60ba6fb5d5626182288adfb44e0c0f6941d740a5f7f2f`。
 
+基于 v2.19.3 的 0119 补丁覆盖签到回执、脚本路径、错峰进度和查账同步。重放不依赖其他分支的 0118。
+用 `dev/verify_credit_contract.py` 验证面板向临时共享目录写入查账结果，网关读取后更新余额、
+保底资格和到期排序，并拒绝在扣费或更换登录后复用旧结果。
+本次附件 SHA-256 为
+`54610e449e0e4bb1bfc348eeb6e029de03135e0df152afd7905a79d84a200d15`，源码标识为
+`d839a67009fc31a312de15bdcef20d042bc297b32b26829883bad1cd6595599a`。
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、

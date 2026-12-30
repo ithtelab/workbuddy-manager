@@ -11,7 +11,7 @@
  *     行内普通内容当模板吞掉的风险；
  *   · 未命中返回 null，由调用方退到短语表兜底 —— 新文案最坏是继续显示中文
  *     原文，不会出现空行、键名或丢内容；
- *   · 简体中文（源语言）下译文模板即服务端原文，输出与改造前逐字一致。
+ *   · 简体中文下保留原文。已拆分的签到和余额失败单独显示，原始合计保留在提示中。
  */
 import {t as tStatic, tp as tpStatic} from './index';
 
@@ -28,6 +28,26 @@ const STAGE_LABELS =
 // 保持上游状态码原样，便于按任务记录排查。读取失败和写入结果未确认的提示不同。
 const TRAVEL_CODES = /((?: · HTTP [1-5]\d{2})?(?: · code=\d{1,8}(?:-\d{1,4})?)?)/.source;
 const travelFields = (m: RegExpMatchArray) => ({stage: tpStatic(m[1]), reason: tpStatic(m[2]), codes: m[3]});
+
+// 旧网关的 fail 还包括余额查询失败。只要有明确的 fail_checkin，就用它显示签到失败数。
+// 余额查询是独立操作，既不能冲掉已确认的签到，也不能套用签到成功的颜色。
+const CHECKIN_SUMMARY =
+  /^本轮签到完成：共 (\d+|\?) 个，成功 (\d+)，已签到 (\d+)，失败 (\d+)，跳过 (\d+)(?:（(?:签到失败 (\d+)(?:，余额查询失败 (\d+))?|余额查询失败 (\d+))）)?$/;
+
+export function checkinSummary(message?: string) {
+  const match = CHECKIN_SUMMARY.exec(message?.trim() || '');
+  if (!match) return null;
+  const [, total, ok, already, fail, skipped, checkin, resourceWithCheckin, resourceOnly] = match;
+  const resource = resourceWithCheckin ?? resourceOnly;
+  const counts = {total, ok, already, fail: checkin ?? fail, skipped};
+  return {
+    text: checkin === undefined
+      ? tStatic('tasks.runCheckinSummary', counts)
+      : tStatic('tasks.runCheckinBreakdown', counts),
+    balance: resource === undefined ? '' : tStatic('tasks.balanceQueryFailures', {n: resource}),
+    balanceFailed: Number(resource) > 0,
+  };
+}
 
 const RULES: ResultRule[] = [
   // ── 脚本类任务（开学季 / 夜猫）：`执行成功（<脚本>）` / `执行失败（<详情>）` ──
@@ -52,20 +72,11 @@ const RULES: ResultRule[] = [
   // ── 计划阶段跳过：理由来自上游，是数据，原样保留 ──────────────────
   [/^计划任务未执行[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.runScheduledSkip', {reason: m[1]})],
 
-  // ── 每轮签到汇总（不属于任何账号，界面在签到记录里对账用）──────────
-  [
-    /^本轮签到完成：共 (.*?) 个，成功 (.*?)，已签到 (.*?)，失败 (.*?)，跳过 (.*?)$/,
-    (m) =>
-      tStatic('tasks.runCheckinSummary', {
-        total: m[1],
-        ok: m[2],
-        already: m[3],
-        fail: m[4],
-        skipped: m[5],
-      }),
-  ],
-
   // ── 签到失败明细（`accounts.py` / `tencent.py`）────────────────────
+  // 保留明确拒绝的上游错误类型与状态码，和暂时无法确认的回执分开展示。
+  [/^(未能确认签到活动，已跳过签到)[:：]\s*(upstream [\w-]+ \(http \d{3}\)[:：]\s*)?(.+)$/, (m) =>
+    tStatic('tasks.stageLine', {label: tpStatic(m[1]), detail: (m[2] || '') + tpStatic(m[3])})],
+  [/^(upstream [\w-]+ \(http \d{3}\)[:：]\s*)(上游拒绝了签到请求)$/, (m) => m[1] + tpStatic(m[2])],
   // 异常文本是英文技术信息，原样保留，只把固定前缀换掉。
   [/^签到返回 code=(\S+)$/, (m) => tStatic('tasks.checkinCodeReturn', {code: m[1]})],
   [/^签到异常[:：]\s*([\s\S]+)$/, (m) => tStatic('tasks.checkinException', {exc: m[1]})],
@@ -84,6 +95,8 @@ const RULES: ResultRule[] = [
 export function translateTaskLogText(message: string): string | null {
   const body = (message || '').trim();
   if (!body) return null;
+  const summary = checkinSummary(body);
+  if (summary) return [summary.text, summary.balance].filter(Boolean).join(' · ');
   for (const [pattern, build] of RULES) {
     const hit = pattern.exec(body);
     if (hit) return build(hit);
