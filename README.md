@@ -201,13 +201,50 @@ docker run -d --name workbuddy-manager -p 127.0.0.1:7864:7864 -v /opt/workbuddy-
 > `auth` 目录。5.13.1+ 国内版挂到 `/app/.workbuddy/auth`，国际版挂到
 > `/app/.workbuddy-ai/auth`，旧版挂到 `/host-workbuddy-auth`。
 
-**③ 服务器一键脚本（装依赖、拉包、配 systemd）**
+**③ Linux 服务器安装（systemd + Docker Compose）**
+
+新装需要 systemd、Bash、Python 3.11+（含 venv 和 pip）、Docker（含 Compose v2）、curl、tar 和 sha256sum。
+请在服务器的 Bash 中整段运行。命令会下载[最新正式版](https://github.com/ithtelab/workbuddy-manager/releases/latest)的通用包，
+核对 GitHub 提供的 SHA-256，再解压并执行包内脚本。单独下载 `install.sh` 会缺少 `upstream/` 和前端文件。
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/main/deploy/install.sh)
+(
+  set -euo pipefail
+  docker compose version
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  cd "$tmp"
+  repo=ithtelab/workbuddy-manager
+  curl -qfsSL --proto '=https' "https://api.github.com/repos/$repo/releases/latest" -o release.json
+  IFS=$' \r' read -r tag sha < <(python3 -I -c '
+import json, re, sys
+with open("release.json", encoding="utf-8") as f:
+    release = json.load(f)
+tag = release["tag_name"]
+if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+    sys.exit("Invalid release tag")
+assets = [a for a in release["assets"] if a["name"] == f"workbuddy-manager-{tag}.tar.gz"]
+if len(assets) != 1:
+    sys.exit("Expected one release archive")
+digest = assets[0].get("digest") or ""
+if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    sys.exit("Missing or invalid SHA-256")
+print(tag, digest[7:])
+')
+  name="workbuddy-manager-$tag"
+  curl -qfsSL --proto '=https' "https://github.com/$repo/releases/download/$tag/$name.tar.gz" -o package.tar.gz
+  printf '%s  package.tar.gz\n' "$sha" | sha256sum -c -
+  tar -xzf package.tar.gz
+  cd "$name"
+  if [[ ! -f upstream/docker-compose.yml || ! -f web/out/index.html || ! -f deploy/install.sh ]]; then
+    echo "Incomplete release" >&2
+    exit 1
+  fi
+  if (( EUID == 0 )); then bash deploy/install.sh; else sudo bash deploy/install.sh; fi
+)
 ```
 
-装完浏览器打开 `http://<服务器>:7864`，首次启动的日志里会打印初始管理员密码。
+面板默认只监听服务器的 `http://127.0.0.1:7864`。远程访问可用 SSH 隧道或 [HTTPS 反向代理](deploy/README.md#3-配置-https-反向代理)。首次安装结束时会显示管理员密码。
 
 > **从旧版升级**时，已填写的桌面路径和现有挂载继续生效。此前依靠自动探测的用户，
 > 请在桌面端所在主机的项目目录运行 `bash deploy/enable-desktop-switch.sh`，
