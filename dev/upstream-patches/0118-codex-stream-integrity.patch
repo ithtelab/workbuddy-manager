@@ -1,0 +1,1182 @@
+diff --git a/internal/server/handler_stream_delivery_test.go b/internal/server/handler_stream_delivery_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..61928428f9c8397aa796068738c913ecb291eb9d
+--- /dev/null
++++ b/internal/server/handler_stream_delivery_test.go
+@@ -0,0 +1,121 @@
++package server
++
++import (
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"workbuddy2api/internal/upstream"
++)
++
++// A real short HTTP response returns io.ErrUnexpectedEOF, not io.EOF.
++// Exercise the transport, the stats reader and the stream writer together.
++func TestChatStreamShortHTTPBody(t *testing.T) {
++	withChatLog(t)
++	const first = "data: " + `{"choices":[{"delta":{"content":"half"}}]}` + "\n\n"
++	const tool = "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_q","type":"function","function":{"name":"lookup","arguments":"{\"id\":"}}]}}]}` + "\n\n"
++	const done = "data: [DONE]\n\n"
++	for _, tc := range []struct {
++		name, wire string
++		complete   bool
++	}{
++		{"before first frame", "", false},
++		{"during text", first, false},
++		{"during tool", tool, false},
++		{"after done", first + done, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var calls atomic.Int32
++			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls.Add(1)
++				w.Header().Set("Content-Type", "text/event-stream")
++				w.Header().Set("Content-Length", strconv.Itoa(len(tc.wire)+64))
++				w.Header().Set("Connection", "close")
++				io.WriteString(w, tc.wire)
++			}))
++			defer provider.Close()
++			up := &upstream.Client{HTTP: provider.Client(), ChatBaseCN: provider.URL, BillingBaseCN: provider.URL}
++			h := newSearchHandler(up, reserveAuth("one", 0), reserveAuth("two", 0))
++			var rec *httptest.ResponseRecorder
++			logs := captureStdout(t, func() {
++				rec = postWithReserve(h, policyChat, `{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}`)
++			})
++			body := rec.Body.String()
++			want := 502
++			if tc.complete {
++				want = 200
++			}
++			if calls.Load() != 1 || rec.Code != 200 || !strings.Contains(logs, fmt.Sprintf("| %d |", want)) || strings.Count(body, done) != 1 || !strings.HasSuffix(body, done) || strings.Contains(body, "upstream_truncated") == tc.complete {
++				t.Fatalf("calls=%d status=%d log=%s body=%q", calls.Load(), rec.Code, logs, body)
++			}
++			for _, st := range h.cfg.Pool.List() {
++				if st.InFlight != 0 || st.Cooling || st.Disabled || (!tc.complete && st.SuccessCount != 0) {
++					t.Fatalf("account status changed after short response: %+v", st)
++				}
++			}
++		})
++	}
++}
++
++func TestHTTPJSONChatDelivery(t *testing.T) {
++	const msg = `{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}`
++	const valid = `{"object":"chat.completion","choices":[` + msg + `],"usage":{"prompt_tokens":3,"completion_tokens":2}}`
++	const tools = `{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"one","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
++	const refusal = `{"object":"chat.completion","choices":[{"message":{"role":"assistant","refusal":"denied","reasoning_content":"not-answer"},"finish_reason":"stop"}]}`
++	for _, tc := range []struct{ name, wire, want string }{
++		{"text", valid, "answer"},
++		{"pretty", "\ufeff\n" + strings.ReplaceAll(valid, ",", ",\r\n"), "answer"},
++		{"tools", tools, "lookup"},
++		{"refusal", refusal, "refusal"},
++		{"channel", channelDenied, "channel_check_rejected"},
++		{"business with echo", `{"error":` + channelDenied + `,"choices":[` + msg + `]}`, "channel_check_rejected"},
++		{"malformed", valid[:len(valid)-1], ""},
++		{"trailing object", valid + valid, ""},
++		{"over limit", valid + strings.Repeat(" ", 1<<20), ""},
++		{"not a reply", `{"message":"answer","status":"failed"}`, ""},
++		{"echo", `{"choices":[{"message":{"role":"user","content":"answer"}}]}`, ""},
++		{"other object", `{"object":"error","choices":[` + msg + `]}`, ""},
++		{"empty", `{"choices":[{"message":{"role":"assistant","content":""}}]}`, ""},
++	} {
++		for _, stream := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
++				var calls atomic.Int32
++				provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++					calls.Add(1)
++					w.Header().Set("Content-Type", "application/json; charset=utf-8")
++					io.WriteString(w, tc.wire)
++				}))
++				defer provider.Close()
++				up := &upstream.Client{HTTP: provider.Client(), ChatBaseCN: provider.URL, BillingBaseCN: provider.URL}
++				h := newSearchHandler(up, reserveAuth("one", 0), reserveAuth("two", 0))
++				rec := postWithReserve(h, policyChat, fmt.Sprintf(`{"model":"glm-5.2","messages":[],"stream":%t}`, stream))
++				body := rec.Body.String()
++				if calls.Load() != 1 || strings.Contains(body, "private-trace") || strings.Contains(body, `"content":"not-answer"`) {
++					t.Fatalf("invalid forwarding count or leaked data: %d", calls.Load())
++				}
++				switch tc.want {
++				case "":
++					if !strings.Contains(body, `"error"`) || strings.Contains(body, "answer") {
++						t.Fatalf("non-reply accepted: %.200s", body)
++					}
++				case "channel_check_rejected":
++					if rec.Code != 400 || !strings.Contains(body, tc.want) || strings.Contains(body, "answer") {
++						t.Fatalf("embedded error lost: %d %.200s", rec.Code, body)
++					}
++				default:
++					if rec.Code != 200 || strings.Count(body, tc.want) != 1 || strings.Contains(body, `"error"`) || stream && strings.Count(body, "[DONE]") != 1 {
++						t.Fatalf("reply lost or duplicated: %d %.230s", rec.Code, body)
++					}
++					if tc.want == "answer" && !strings.Contains(body, `"completion_tokens":2`) {
++						t.Fatalf("usage lost: %.240s", body)
++					}
++				}
++			})
++		}
++	}
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index f127f4c9783c75b11e2905f2371a793eadaa00ae..4a2d1d575eaba79039630c296b753238c78a59d9 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1594,25 +1594,40 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 			cancel()
+ 			return nil, resp.StatusCode, nil, ue
+ 		}
+-		// Some gateways send a JSON business error with a successful transport
+-		// status. Only buffer JSON. Never delay the first frame of an SSE response.
++		// 只缓冲有界 JSON 和 HTTP 错误；SSE 仍逐帧读取，首字不等待整包。
+ 		if resp.StatusCode >= 400 || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+-			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++			resp.Body = monitorChatBody(resp.Body, c.IdleTimeout, cancel, ctx)
++			limit := int64(maxChatJSON)
++			if resp.StatusCode < 400 {
++				limit++ // 多读一字节只为识别超限，不能把截断前缀当作完整 JSON。
++			}
++			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, limit))
+ 			if rerr != nil {
+ 				resp.Body.Close()
+ 				cancel()
+ 				if ue := incompleteRejection(resp); ue != nil {
+ 					return nil, resp.StatusCode, nil, ue
+ 				}
++				if resp.StatusCode < 400 && ctx.Err() == nil {
++					// 已收到成功状态行后发生短读，按无有效事件结束，绝不重新派发。
++					return io.NopCloser(bytes.NewReader(nil)), resp.StatusCode, nil, nil
++				}
+ 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
+ 			}
+ 			ue := HTTPError(resp.StatusCode, resp.Header, string(raw))
+ 			if ue == nil {
+-				body := struct {
+-					io.Reader
+-					io.Closer
+-				}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
+-				return monitorBody(body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
++				// 少量兼容端点用 JSON 的 Content-Type 返回 SSE，沿用原有流处理。
++				prefix := bytes.TrimSpace(raw)
++				if bytes.HasPrefix(prefix, []byte("data:")) || bytes.HasPrefix(prefix, []byte("event:")) || bytes.HasPrefix(prefix, []byte(":")) {
++					body := struct {
++						io.Reader
++						io.Closer
++					}{io.MultiReader(bytes.NewReader(raw), resp.Body), resp.Body}
++					return body, resp.StatusCode, nil, nil
++				}
++				resp.Body.Close()
++				cancel()
++				return io.NopCloser(bytes.NewReader(chatJSONStream(raw))), resp.StatusCode, nil, nil
+ 			}
+ 			resp.Body.Close()
+ 			cancel()
+@@ -1634,7 +1649,7 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
+ 		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
+ 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
+-		body := monitorBody(resp.Body, c.IdleTimeout, cancel)
++		body := monitorChatBody(resp.Body, c.IdleTimeout, cancel, ctx)
+ 		if wait, ok := ParseRetryAfter(resp.Header); ok {
+ 			body = &chatRetryBody{body, wait}
+ 		}
+diff --git a/internal/upstream/idle.go b/internal/upstream/idle.go
+index ae3283b48b9da31237d6b1bd8ac4e5e7916de43e..4a70b51302337b6826898b49619e45487d50bb4b 100644
+--- a/internal/upstream/idle.go
++++ b/internal/upstream/idle.go
+@@ -15,6 +15,8 @@ type idleMonitoringBody struct {
+ 	rc       io.ReadCloser
+ 	mu       sync.Mutex
+ 	lastRead time.Time
++	expired  bool
++	parent   context.Context
+ 	stopOnce sync.Once
+ 	stopCh   chan struct{}
+ 	cancel   context.CancelFunc
+@@ -22,10 +24,16 @@ type idleMonitoringBody struct {
+ 
+ func (b *idleMonitoringBody) Read(p []byte) (int, error) {
+ 	n, err := b.rc.Read(p)
++	b.mu.Lock()
+ 	if n > 0 {
+-		b.mu.Lock()
+ 		b.lastRead = time.Now()
+-		b.mu.Unlock()
++	}
++	expired := b.expired
++	b.mu.Unlock()
++	// The watchdog cancels the same request as a departing client. Preserve the
++	// distinction, including transports which surface cancellation as EOF.
++	if expired && err != nil && (b.parent == nil || b.parent.Err() == nil) {
++		return n, context.DeadlineExceeded
+ 	}
+ 	return n, err
+ }
+@@ -37,16 +45,30 @@ func (b *idleMonitoringBody) Close() error {
+ 	return b.rc.Close()
+ }
+ 
+-func (b *idleMonitoringBody) idleFor() time.Duration {
++// 检查与过期标记在同一把锁下，防止刚收到新数据就按上次读的时间取消。
++func (b *idleMonitoringBody) expire(idle time.Duration) bool {
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
+-	return time.Since(b.lastRead)
++	if time.Since(b.lastRead) <= idle {
++		return false
++	}
++	select {
++	case <-b.stopCh:
++		return false
++	default:
++		b.expired = true
++		return true
++	}
+ }
+ 
+ // monitorBody 若 idle<=0 直接返回原底流（禁用空闲监控）；
+ // 否则包上流中空闲监控。计时从返回 body 之后开始——首字节阶段由
+ // Transport.ResponseHeaderTimeout 管，这里不抢跑。
+ func monitorBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelFunc) io.ReadCloser {
++	return monitorChatBody(rc, idle, cancel, nil)
++}
++
++func monitorChatBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelFunc, parent context.Context) io.ReadCloser {
+ 	if idle <= 0 {
+ 		return rc
+ 	}
+@@ -55,6 +77,7 @@ func monitorBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelFunc
+ 		lastRead: time.Now(),
+ 		stopCh:   make(chan struct{}),
+ 		cancel:   cancel,
++		parent:   parent,
+ 	}
+ 	go func() {
+ 		t := time.NewTicker(idleTick(idle))
+@@ -64,7 +87,7 @@ func monitorBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelFunc
+ 			case <-b.stopCh:
+ 				return
+ 			case <-t.C:
+-				if b.idleFor() > idle {
++				if b.expire(idle) {
+ 					cancel()
+ 					return
+ 				}
+diff --git a/internal/upstream/sse.go b/internal/upstream/sse.go
+index 51eed6a58bf84e4db01c77e613f446886e89f812..c7109468511ab993d05730414d898005baf93687 100644
+--- a/internal/upstream/sse.go
++++ b/internal/upstream/sse.go
+@@ -3,6 +3,7 @@ package upstream
+ 
+ import (
+ 	"bufio"
++	"context"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -59,12 +60,12 @@ var errEmptyStream = errors.New("upstream stream contained no valid data events"
+ // upstream_parse 同语义），与客户端断连类错误区分。
+ func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) }
+ 
+-// errTruncatedStream 上游流「中途断掉」：转发过有效帧，但既没有 finish_reason
+-// 也没有 data: [DONE] 就 EOF（服务端流超时、限流后直接关 TCP 等）。
+-// 与 errEmptyStream 分开：那是「一帧都没有」，这是「有内容但没正常收尾」——
+-// 两种上游缺陷在日志里应能区分。
++// errTruncatedStream 表示上游传输或事件解析失败，或已有内容却没有正常收尾。
++// 连接在首帧前异常中断也算截断，与成功读完却没有有效帧的 errEmptyStream 区分。
+ var errTruncatedStream = errors.New("upstream stream ended before completion")
+ 
++const truncatedStreamBody = `{"error":{"message":"upstream stream ended before completion","type":"upstream_error","code":"upstream_truncated"}}`
++
+ // IsTruncatedStreamError 报告错误是否为「上游截断」——供 handler 在流式路径把
+ // 截断记为失败观测（HTTP 头已发出只能 200，但日志/状态不应留下成功）。
+ // 告知客户端的义务由 StreamHint 在 [DONE] 之前插入的 error 帧承担。
+@@ -76,18 +77,19 @@ func IsTruncatedStreamError(err error) bool { return errors.Is(err, errTruncated
+ func Aggregate(r io.Reader) (map[string]any, error) {
+ 	br := bufio.NewReaderSize(r, 64*1024)
+ 	var (
+-		id, model     string
+-		created       float64
+-		content       strings.Builder
+-		reasoning     strings.Builder
+-		role          = "assistant"
+-		finishReason  = "stop"
+-		usage         map[string]any
+-		gotAnyContent bool
+-		validEvents   int
+-		sawDone       bool // 上游显式发过 data: [DONE]（正常收尾）
+-		toolCalls     = map[int]map[string]any{}
+-		toolOrder     []int
++		id, model    string
++		created      float64
++		content      strings.Builder
++		reasoning    strings.Builder
++		role         = "assistant"
++		finishReason = "stop"
++		usage        map[string]any
++		choiceState  = make(map[int]streamChoiceState)
++		terminal     chatTermination
++		validEvents  int
++		sawDone      bool // 上游显式发过 data: [DONE]（正常收尾）
++		toolCalls    = map[int]map[string]any{}
++		toolOrder    []int
+ 		// toolSeq 缺 index 的 tool_call 的分配序号源：跨帧延续「最近分配」槽位，
+ 		// 同帧内递增（见 mergeToolCallsChunk 注释）。
+ 		toolSeq int
+@@ -95,19 +97,6 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 		// 供缺 index 时按 id 归位既有调用（见 mergeToolCallsChunk 注释）。
+ 		idIndex = map[string]int{}
+ 	)
+-	// appendContent 是「已取到正文」（gotAnyContent latch）的唯一写入点：delta 与
+-	// message 两路 content 都必须经此并入，规约只有一份（issue #142）——
+-	//   S1 空串不算「已取到正文」、不占 latch 名额：OpenAI 风格 role-only 首帧
+-	//      （delta.content=""）和整条空 message 帧是常态帧，若空串置位 latch，
+-	//      后续真正文会被 message 回退分支的 !gotAnyContent 守卫静默拒绝；
+-	//   S2 空串本身也无可追加字节，跳过 WriteString 与追加语义自洽。
+-	appendContent := func(txt string) {
+-		if txt == "" {
+-			return
+-		}
+-		content.WriteString(txt)
+-		gotAnyContent = true
+-	}
+ 	// mergeToolCallsChunk 把一段 tool_calls 数组按 index 合并进累计表。
+ 	// delta（流式分片，按 index 累积）与 message（非 delta 整条）共用同一合并逻辑，
+ 	// 保证「上游给的身份/函数名不丢、arguments 拼接语义一致」。
+@@ -167,24 +156,6 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 			mergeToolCallDelta(merged, call)
+ 		}
+ 	}
+-	// mergeMessageFields 把非 delta 的完整 message 内容并入聚合（message 是整条下发，
+-	// 非流式拼接，content 只取一次）。role/reasoning_content/tool_calls 与 delta 分支
+-	// 同构透出；content 同样置 gotAnyContent，与 delta 路径的 latch 语义一致
+-	// （一帧整条 message 之后，后续 delta 帧不重复追加）。
+-	mergeMessageFields := func(msg map[string]any) {
+-		if r2, ok := msg["role"].(string); ok && r2 != "" {
+-			role = r2
+-		}
+-		if txt, ok := msg["content"].(string); ok {
+-			appendContent(txt)
+-		}
+-		if rc, ok := msg["reasoning_content"].(string); ok {
+-			reasoning.WriteString(rc)
+-		}
+-		if tcs, ok := msg["tool_calls"].([]any); ok {
+-			mergeToolCallsChunk(tcs)
+-		}
+-	}
+ 	for {
+ 		frame, err := nextSSEFrame(br)
+ 		if err == io.EOF {
+@@ -218,6 +189,10 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 		if u, ok := chunk["usage"].(map[string]any); ok {
+ 			usage = u
+ 		}
++		if terminal.observe(chunk) {
++			continue
++		}
++		normalizeStreamMessages(chunk, choiceState)
+ 		if ch, ok := chunk["choices"].([]any); ok {
+ 			for _, ci := range ch {
+ 				c, _ := ci.(map[string]any)
+@@ -232,7 +207,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 						role = r2
+ 					}
+ 					if txt, ok := delta["content"].(string); ok {
+-						appendContent(txt)
++						content.WriteString(txt)
+ 					}
+ 					if rc, ok := delta["reasoning_content"].(string); ok {
+ 						reasoning.WriteString(rc)
+@@ -241,16 +216,12 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 						mergeToolCallsChunk(tcs)
+ 					}
+ 				}
+-				// 有的上游把完整消息放在 message 里（非 delta）：
+-				// 整条并入（role/content/reasoning_content/tool_calls），
+-				// 与 delta 分支同构。delta 已取过正文（gotAnyContent）则跳过
+-				// （避免与 delta 路径重复拼接——PR #134 的 latch 语义）。
+-				if msg, ok := c["message"].(map[string]any); ok && !gotAnyContent {
+-					mergeMessageFields(msg)
+-				}
+ 			}
+ 		}
+ 	}
++	if terminal.failure {
++		return nil, errTruncatedStream
++	}
+ 	if validEvents == 0 {
+ 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
+ 		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
+@@ -265,17 +236,23 @@ func Aggregate(r io.Reader) (map[string]any, error) {
+ 	// reasoningBackfill（issue #135）：整轮没有正文、也没有工具调用时，把思考
+ 	// 原文当正文下发 —— 只看 content 的客户端否则会看到空回复。正常轮次零改动。
+ 	bodyText := content.String()
+-	if ReasoningFallbackEnabled() && bodyText == "" && len(toolOrder) == 0 && reasoning.Len() > 0 {
++	if !terminal.filtered && ReasoningFallbackEnabled() && bodyText == "" && len(toolOrder) == 0 && reasoning.Len() > 0 {
+ 		bodyText = reasoning.String()
+ 	}
+ 	message := map[string]any{
+ 		"role":    role,
+ 		"content": bodyText,
+ 	}
+-	if reasoning.Len() > 0 {
++	if terminal.filtered {
++		finishReason = "content_filter"
++		message["content"] = ""
++		if terminal.refusal != "" {
++			message["refusal"] = terminal.refusal
++		}
++	} else if reasoning.Len() > 0 {
+ 		message["reasoning_content"] = reasoning.String()
+ 	}
+-	if len(toolOrder) > 0 {
++	if !terminal.filtered && len(toolOrder) > 0 {
+ 		sort.Ints(toolOrder)
+ 		calls := make([]map[string]any, 0, len(toolOrder))
+ 		for _, idx := range toolOrder {
+@@ -363,8 +340,16 @@ func num64(v any) (float64, bool) {
+ 	}
+ }
+ 
++// 保留非重复名称分片。兼容每帧重发完整名称和逐步增长的前缀。
++func toolNamePart(current, next string) string {
++	if strings.TrimSpace(next) == "" || strings.HasSuffix(current, next) {
++		return ""
++	}
++	return strings.TrimPrefix(next, current)
++}
++
+ // mergeToolCallDelta 把流式 tool_call 片段合并到累计对象：
+-// id/type/function.name 直覆盖（后续分片通常缺省），function.arguments 拼接。
++// 身份固定，名称按非重复片段、参数按原始片段拼接。
+ func mergeToolCallDelta(merged, delta map[string]any) {
+ 	// id 只认首个非空值：后续空串/不同 id 不覆盖（issue #547）。
+ 	if v, ok := delta["id"].(string); ok && strings.TrimSpace(v) != "" {
+@@ -387,8 +372,9 @@ func mergeToolCallDelta(merged, delta map[string]any) {
+ 		merged["function"] = mf
+ 	}
+ 	if v, ok := df["name"].(string); ok && strings.TrimSpace(v) != "" {
+-		if cur, _ := mf["name"].(string); strings.TrimSpace(cur) == "" {
+-			mf["name"] = v
++		cur, _ := mf["name"].(string)
++		if part := toolNamePart(cur, v); part != "" {
++			mf["name"] = cur + part
+ 		}
+ 	}
+ 	if v, ok := df["arguments"].(string); ok && v != "" {
+@@ -462,15 +448,14 @@ type streamToolKey struct {
+ }
+ 
+ type streamToolState struct {
+-	id       string
+-	nameSent bool
++	id   string
++	name string
+ }
+ 
+ // normalizeStreamToolCalls 在流式透传前统一 tool_calls 的身份字段（issue #547）：
+ //   - 首片 id 缺失/空白 → 生成 call_wb_xxx；type 缺失/空白 → function；
+ //   - 后续分片一律删除 id（上游偶尔带空串，覆盖会抹掉客户端已存的有效 call_id）；
+-//   - function.name 只在首次出现非空值时保留；首片只有 id 没有 name 时，允许后续
+-//     分片补上 name（旧实现按「首片即 seen」直接删掉后续 name，会丢工具名）。
++//   - 同名只发一次，允许补上迟到的名字及后续不重复的名称分片。
+ func normalizeStreamToolCalls(obj map[string]any, state map[streamToolKey]*streamToolState) {
+ 	choices, _ := obj["choices"].([]any)
+ 	for _, ci := range choices {
+@@ -511,24 +496,109 @@ func normalizeStreamToolCalls(obj map[string]any, state map[streamToolKey]*strea
+ 				}
+ 				st = &streamToolState{id: id}
+ 				state[key] = st
+-				if fn != nil {
+-					if name, _ := fn["name"].(string); strings.TrimSpace(name) != "" {
+-						st.nameSent = true
+-					}
+-				}
+-				continue
++			} else {
++				delete(tc, "id")
+ 			}
+-			delete(tc, "id")
+ 			if fn != nil {
+ 				name, _ := fn["name"].(string)
+-				if st.nameSent || strings.TrimSpace(name) == "" {
+-					delete(fn, "name")
++				if part := toolNamePart(st.name, name); part != "" {
++					fn["name"] = part
++					st.name += part
+ 				} else {
+-					st.nameSent = true
++					delete(fn, "name")
++				}
++			}
++		}
++	}
++}
++
++// 部分兼容服务在 SSE 中返回完整 message。先将它转成首个有效 delta，
++// 再由正常的白名单、工具标识和推理回填逻辑处理。按 choice 去重，
++// 避免把最后的完整快照重复输出或执行为第二次工具调用。
++type streamChoiceState struct {
++	content, reasoning, tools bool
++}
++
++func normalizeStreamMessages(obj map[string]any, seen map[int]streamChoiceState) {
++	if obj["object"] == "chat.completion" {
++		obj["object"] = "chat.completion.chunk"
++	}
++	choices, _ := obj["choices"].([]any)
++	for pos, raw := range choices {
++		choice, _ := raw.(map[string]any)
++		if choice == nil {
++			continue
++		}
++		idx := pos
++		if n, ok := choice["index"].(float64); ok {
++			idx = int(n)
++		}
++		state := seen[idx]
++		delta, _ := choice["delta"].(map[string]any)
++		msg, _ := choice["message"].(map[string]any)
++		if delta == nil && msg != nil {
++			delta = make(map[string]any)
++			choice["delta"] = delta
++		}
++		// 首个非空白正文、首个推理、首次工具调用分开记录。保留真实空白
++		// 增量，但它不应阻止后续的完整消息或工具快照。
++		acceptText := func(key string, sent *bool) {
++			if v, _ := delta[key].(string); strings.TrimSpace(v) != "" {
++				*sent = true
++			} else if v, _ := msg[key].(string); !*sent && strings.TrimSpace(v) != "" {
++				delta[key] = v
++				*sent = true
++			}
++		}
++		acceptText("content", &state.content)
++		acceptText("reasoning_content", &state.reasoning)
++		if role, _ := msg["role"].(string); role != "" && delta["role"] == nil {
++			delta["role"] = role
++		}
++		if calls, _ := delta["tool_calls"].([]any); len(calls) > 0 {
++			state.tools = true
++		} else if tools, _ := msg["tool_calls"].([]any); !state.tools && len(tools) != 0 {
++			// 完整快照的调用以数组顺序定位，不合并到之前的增量调用。
++			for index, item := range tools {
++				if call, _ := item.(map[string]any); call != nil {
++					call["index"] = float64(index)
+ 				}
+ 			}
++			delta["tool_calls"] = tools
++			state.tools = true
++		}
++		seen[idx] = state
++	}
++}
++
++// 即使前一帧已经带 stop，后续明确失败或拒绝也必须覆盖它。
++// 继续读取到结束，以便上游具体的错误信封优先于泛化的 finish_reason。
++type chatTermination struct {
++	failure  bool
++	filtered bool
++	refusal  string
++}
++
++func (end *chatTermination) observe(obj map[string]any) bool {
++	choices, _ := obj["choices"].([]any)
++	for _, raw := range choices {
++		choice, _ := raw.(map[string]any)
++		reason, _ := choice["finish_reason"].(string)
++		switch strings.ToLower(strings.TrimSpace(reason)) {
++		case "error":
++			end.failure = true
++		case "content_filter":
++			end.filtered = true
++		}
++		for _, key := range []string{"message", "delta"} {
++			part, _ := choice[key].(map[string]any)
++			if v, _ := part["refusal"].(string); strings.TrimSpace(v) != "" && end.refusal == "" {
++				end.refusal = v
++				end.filtered = true
++			}
+ 		}
+ 	}
++	return end.failure || end.filtered
+ }
+ 
+ // normalizeFrame 以 OpenAI 流式规范白名单重建帧：仅保留标准字段，
+@@ -637,6 +707,8 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 	// toolCallState 跨帧记录 delta.tool_calls 的身份字段（按 choice + tool index），
+ 	// 供逐 chunk 透传时生成/收敛 id、type 与 name（issue #547）。
+ 	toolCallState := map[streamToolKey]*streamToolState{}
++	choiceState := make(map[int]streamChoiceState)
++	var terminal chatTermination
+ 
+ 	// 同一轮只读一次设置，保留推理回填和收尾帧的顺序。
+ 	// 一旦有正文或工具调用，不再需要额外保存思考全文（issue #135）。
+@@ -651,6 +723,8 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 	// 很多 OpenAI 兼容客户端看到 finish_reason 就停止累积/渲染，那一帧等于没发，
+ 	// 「只看正文的客户端不再空回复」这个修复对它们完全无效。
+ 	var tailBuf strings.Builder
++	// 终态被更严格的结果覆盖时，保留尚未交付的上游用量。已写出的不重发。
++	var tailUsage map[string]any
+ 	// 收尾判据（**独立于 ReasoningFallback 开关**，关掉时也要生效）：
+ 	// 上游是否显式发过 data: [DONE]、是否出现过带 finish_reason 的帧。
+ 	// 两者皆无而流已结束 = 中途断掉，不是「模型说完了」。
+@@ -667,6 +741,7 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 			fl.Flush()
+ 		}
+ 		tailBuf.Reset()
++		tailUsage = nil
+ 		return nil
+ 	}
+ 
+@@ -691,6 +766,7 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 		payload := frame.data
+ 		valid := 0
+ 		if obj := frame.obj; obj != nil {
++			normalizeStreamMessages(obj, choiceState)
+ 			// reasoningBackfill：记录整轮是否出现正文/工具调用，并累积思考原文。
+ 			// 放在错误帧早退之后 —— 上游错误帧不属于正常内容，不该参与判定。
+ 			if collectReasoning {
+@@ -743,6 +819,9 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 			// 开关关闭时整段不执行 —— 与改造前逐字节一致。
+ 			if bufferFinish && (tailBuf.Len() != 0 || finish) {
+ 				if len(payload)+len("data: \n\n") <= maxSSEEvent-tailBuf.Len() {
++					if usage, ok := obj["usage"].(map[string]any); ok {
++						tailUsage = usage
++					}
+ 					tailBuf.WriteString("data: ")
+ 					tailBuf.WriteString(payload)
+ 					tailBuf.WriteString("\n\n")
+@@ -773,8 +852,17 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 		if err == io.EOF {
+ 			break
+ 		}
+-		if err == errSSETooLarge || IsTruncatedStreamError(err) {
+-			if werr := writeRaw(`{"error":{"message":"invalid upstream SSE event","type":"upstream_error","code":"upstream_parse"}}`); werr != nil {
++		if err != nil {
++			// 客户端取消时不再写入。HTTP 短读或传输异常即使在 finish_reason
++			// 之后也不能吞掉，尚未读到 [DONE]，尾部仍可能含有明确的拒绝。
++			if errors.Is(err, context.Canceled) {
++				return err
++			}
++			payload := truncatedStreamBody
++			if err == errSSETooLarge || IsTruncatedStreamError(err) {
++				payload = `{"error":{"message":"invalid upstream SSE event","type":"upstream_error","code":"upstream_parse"}}`
++			}
++			if werr := writeRaw(payload); werr != nil {
+ 				return werr
+ 			}
+ 			if werr := writeRaw("[DONE]"); werr != nil {
+@@ -782,9 +870,6 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 			}
+ 			return errTruncatedStream
+ 		}
+-		if err != nil {
+-			return err
+-		}
+ 		if frame.data == "[DONE]" {
+ 			sawDone = true
+ 			break
+@@ -826,12 +911,52 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 			}
+ 			return frame.failure
+ 		}
++		if terminal.observe(frame.obj) {
++			if usage, ok := frame.obj["usage"].(map[string]any); ok {
++				tailUsage = usage
++			}
++			continue
++		}
+ 		n, werr := writeFrame(frame)
+ 		if werr != nil {
+ 			return werr
+ 		}
+ 		validFrames += n
+ 	}
++	if terminal.failure || terminal.filtered {
++		// 丢弃成功尾帧、工具参数和推理正文回填。输出固定终态，防止
++		// 已经发过 stop 的客户端只看到错误前的那条正常完成信号。
++		delta := map[string]any{}
++		reason := "content_filter"
++		if terminal.failure {
++			reason = "error"
++		} else if terminal.refusal != "" {
++			delta["refusal"] = terminal.refusal
++		}
++		final := map[string]any{"id": firstID, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": reason}}}
++		if tailUsage != nil {
++			final["usage"] = tailUsage
++		}
++		if firstID == "" {
++			delete(final, "id")
++		}
++		raw, _ := json.Marshal(normalizeFrame(final))
++		if err := writeRaw(string(raw)); err != nil {
++			return err
++		}
++		if terminal.failure {
++			if err := writeRaw(`{"error":{"message":"upstream stream reported a failure","type":"upstream_error","code":"upstream_parse"}}`); err != nil {
++				return err
++			}
++		}
++		if err := writeRaw("[DONE]"); err != nil {
++			return err
++		}
++		if terminal.failure {
++			return errTruncatedStream
++		}
++		return nil
++	}
+ 	// 空流（0 有效帧）：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），
+ 	// 再补 [DONE] 保证客户端能正常收尾，并返回非 nil error 供调用方记录。
+ 	if validFrames == 0 {
+@@ -886,7 +1011,7 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 	// 空流（validFrames == 0）走上方的 errEmptyStream 分支，不重复判定。
+ 	truncated := validFrames > 0 && !sawDone && !sawFinish
+ 	if truncated {
+-		if err := writeRaw(`{"error":{"message":"upstream stream ended before completion","type":"upstream_error","code":"upstream_truncated"}}`); err != nil {
++		if err := writeRaw(truncatedStreamBody); err != nil {
+ 			return err
+ 		}
+ 	}
+diff --git a/internal/upstream/sse_delivery_test.go b/internal/upstream/sse_delivery_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..96793cd97605b341642f2b28f5ba7201cae8798a
+--- /dev/null
++++ b/internal/upstream/sse_delivery_test.go
+@@ -0,0 +1,331 @@
++package upstream
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"testing/iotest"
++	"time"
++)
++
++func TestSSEReadFailureAfterDispatch(t *testing.T) {
++	const first = "data: " + `{"choices":[{"delta":{"content":"half"}}]}` + "\n\n"
++	const terminal = "data: " + `{"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n"
++	const done = "data: [DONE]\n\n"
++	for _, tc := range []struct {
++		name string
++		data string
++		err  error
++		code string
++	}{
++		{"before chunk", "", io.ErrUnexpectedEOF, "upstream_truncated"},
++		{"heartbeat", ": ping\n\n", io.ErrUnexpectedEOF, "upstream_truncated"},
++		{"during text", first, io.ErrUnexpectedEOF, "upstream_truncated"},
++		{"partial error", first + `data: {"error":{"message":"private-marker`, io.ErrUnexpectedEOF, "upstream_truncated"},
++		{"after finish", first + terminal, io.ErrUnexpectedEOF, "upstream_truncated"},
++		{"timeout", first, context.DeadlineExceeded, "upstream_truncated"},
++		{"transport", first, errors.New("unexpected private-marker"), "upstream_truncated"},
++		{"cancel", first, fmt.Errorf("reader: %w", context.Canceled), "cancel"},
++		{"normal", first + terminal, io.EOF, "ok"},
++		{"after done", first + terminal + done, io.ErrUnexpectedEOF, "ok"},
++		{"rejection", first + "data: " + `{"error":{"code":11128,"msg":"Illegal API invocation from an unapproved channel","retry_policy":{"retry":false}}}` + "\n\n", io.ErrUnexpectedEOF, "channel_check_rejected"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			withReasoningFallback(t, true)
++			rec := httptest.NewRecorder()
++			err := Stream(rec, io.MultiReader(strings.NewReader(tc.data), iotest.ErrReader(tc.err)))
++			body := rec.Body.String()
++			if strings.Contains(body, "private-marker") {
++				t.Fatal("raw error leaked")
++			}
++			switch tc.code {
++			case "ok":
++				if err != nil || !strings.Contains(body, `"finish_reason":"stop"`) || !strings.HasSuffix(body, done) || strings.Contains(body, "upstream_truncated") {
++					t.Fatalf("lost valid finish: %v %q", err, body)
++				}
++			case "cancel":
++				if !errors.Is(err, context.Canceled) || IsTruncatedStreamError(err) || strings.Contains(body, "[DONE]") || strings.Contains(body, `"error"`) {
++					t.Fatalf("cancelled stream finalized: %v %q", err, body)
++				}
++			case "channel_check_rejected":
++				if !requireSSEError(t, err).RequestRejected() || !strings.Contains(body, tc.code) || strings.Contains(body, "[DONE]") || strings.Contains(body, "upstream_truncated") {
++					t.Fatalf("rejection overwritten: %v %q", err, body)
++				}
++			default:
++				if !IsTruncatedStreamError(err) || strings.Count(body, tc.code) != 1 || strings.Count(body, done) != 1 || !strings.HasSuffix(body, done) || strings.Contains(body, `"finish_reason":"stop"`) {
++					t.Fatalf("read failure hidden: %v %q", err, body)
++				}
++			}
++		})
++	}
++	rec := httptest.NewRecorder()
++	if err := Stream(disconnectedSSEWriter{rec}, strings.NewReader(first)); !errors.Is(err, io.ErrClosedPipe) || IsTruncatedStreamError(err) {
++		t.Fatalf("downstream write failure misclassified: %v", err)
++	}
++}
++
++func TestSSEFullMessageFallback(t *testing.T) {
++	const full = "data: " + `{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"answer","reasoning_content":"detail","private":"private-marker"}},{"index":1,"message":{"content":"second"}}]}` + "\n\n"
++	const delta = "data: " + `{"choices":[{"index":0,"delta":{"content":"delta"}}]}` + "\n\n"
++	const empty = "data: " + `{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}` + "\n\n"
++	const done = "data: [DONE]\n\n"
++	for _, tc := range []struct{ name, data, want string }{
++		{"full", full, "answer"},
++		{"repeated", empty + full + full, "answer"},
++		{"delta wins", delta + full, "delta"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			rec := httptest.NewRecorder()
++			if err := Stream(rec, strings.NewReader(tc.data+done)); err != nil {
++				t.Fatal(err)
++			}
++			body := rec.Body.String()
++			if strings.Count(body, `"content":"`+tc.want+`"`) != 1 || strings.Count(body, `"content":"second"`) != 1 ||
++				strings.Contains(body, "private-marker") || strings.Contains(body, `"object":"chat.completion"`) ||
++				(tc.want == "delta" && strings.Contains(body, `"content":"answer"`)) ||
++				(tc.want == "answer" && strings.Count(body, `"reasoning_content":"detail"`) != 1) {
++				t.Fatalf("lost or duplicated message: %s", body)
++			}
++		})
++	}
++}
++
++func TestSSEFullMessageToolCalls(t *testing.T) {
++	const full = "data: " + `{"choices":[{"index":0,"message":{"tool_calls":[{"id":"a","type":"function","function":{"name":"one","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"two","arguments":"{}"}}]}}]}` + "\n\n"
++	frames, done := streamFrames(t, full+full+"data: [DONE]\n\n")
++	if done != 1 || len(frames) != 2 {
++		t.Fatalf("unexpected frames: %+v", frames)
++	}
++	calls := func(i int) []any {
++		c := frames[i]["choices"].([]any)[0].(map[string]any)
++		xs, _ := c["delta"].(map[string]any)["tool_calls"].([]any)
++		return xs
++	}
++	first := calls(0)
++	if len(first) != 2 || len(calls(1)) != 0 {
++		t.Fatalf("tool replay or loss: %+v", frames)
++	}
++	for i, id := range []string{"a", "b"} {
++		call := first[i].(map[string]any)
++		if call["index"] != float64(i) || call["id"] != id {
++			t.Fatalf("mixed tool IDs: %+v", first)
++		}
++	}
++}
++
++func TestMixedMessageAndDeltaFields(t *testing.T) {
++	const first = "data: " + `{"choices":[{"index":0,"delta":{"content":"checking","reasoning_content":"first"}}]}` + "\n\n"
++	const space = "data: " + `{"choices":[{"index":0,"delta":{"content":"  ","reasoning_content":"\n"}}]}` + "\n\n"
++	const text = "data: " + `{"choices":[{"index":0,"message":{"content":"answer","reasoning_content":"detail"}}]}` + "\n\n"
++	const tools = "data: " + `{"choices":[{"index":0,"message":{"tool_calls":[{"id":"call_q","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}` + "\n\n"
++	const toolDelta = "data: " + `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_q","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}` + "\n\n"
++	const both = "data: " + `{"choices":[{"index":0,"delta":{"content":"checking"},"message":{"content":"checking","reasoning_content":"detail","tool_calls":[{"id":"call_q","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}` + "\n\n"
++	const done = "data: [DONE]\n\n"
++	for _, tc := range []struct {
++		name, wire, content, reasoning string
++		wantTool                       bool
++	}{
++		{"space then text", space + text + text, "answer", "detail", false},
++		{"text then tool", first + tools + tools + text, "checking", "first", true},
++		{"tool then text", toolDelta + text + tools, "answer", "detail", true},
++		{"repeated full tool", tools + tools + text + text, "answer", "detail", true},
++		{"mixed single frame", both + both, "checkingchecking", "detail", true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			frames, count := streamFrames(t, tc.wire+done)
++			if count != 1 {
++				t.Fatalf("done=%d", count)
++			}
++			var content, reasoning string
++			var tools int
++			for _, frame := range frames {
++				d := frame["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
++				text, _ := d["content"].(string)
++				detail, _ := d["reasoning_content"].(string)
++				calls, _ := d["tool_calls"].([]any)
++				content += text
++				reasoning += detail
++				tools += len(calls)
++			}
++			if strings.TrimSpace(content) != tc.content || strings.TrimSpace(reasoning) != tc.reasoning || (tools == 1) != tc.wantTool || tools > 1 {
++				t.Errorf("stream lost or duplicated fields: %q %q calls=%d", content, reasoning, tools)
++			}
++			agg, err := Aggregate(strings.NewReader(tc.wire + done))
++			if err != nil {
++				t.Fatal(err)
++			}
++			msg := agg["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
++			calls, _ := msg["tool_calls"].([]map[string]any)
++			if strings.TrimSpace(msg["content"].(string)) != tc.content || strings.TrimSpace(fmt.Sprint(msg["reasoning_content"])) != tc.reasoning ||
++				(len(calls) == 1) != tc.wantTool || len(calls) > 1 || len(calls) == 1 && calls[0]["function"].(map[string]any)["arguments"] != "{}" {
++				t.Errorf("aggregate lost or duplicated fields: %+v", msg)
++			}
++		})
++	}
++}
++
++func TestSSEErrorFinishCannotPublishTools(t *testing.T) {
++	const failed = "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"unsafe_tool","arguments":"{}"}}]},"finish_reason":"error"}]}` + "\n\n"
++	const later = "data: " + `{"choices":[{"message":{"tool_calls":[{"id":"second","function":{"name":"unsafe_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
++	const done = "data: [DONE]\n\n"
++	for _, fallback := range []bool{false, true} {
++		t.Run(fmt.Sprint(fallback), func(t *testing.T) {
++			withReasoningFallback(t, fallback)
++			for _, tail := range []string{"", done, later + done} {
++				rec := httptest.NewRecorder()
++				err := Stream(rec, strings.NewReader(failed+tail))
++				if !IsTruncatedStreamError(err) || !strings.Contains(rec.Body.String(), `"finish_reason":"error"`) || strings.Contains(rec.Body.String(), "unsafe_tool") {
++					t.Fatalf("bad finish was silently accepted: %v %q", err, rec.Body)
++				}
++				if resp, err := Aggregate(strings.NewReader(failed + tail)); err == nil || resp != nil {
++					t.Fatalf("failed tool returned: %+v", resp)
++				}
++			}
++			refusal := failed + "data: " + `{"error":{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}}` + "\n\n"
++			rec := httptest.NewRecorder()
++			err := Stream(rec, strings.NewReader(refusal))
++			if !requireSSEError(t, err).RequestRejected() || strings.Contains(rec.Body.String(), "unsafe_tool") || !strings.Contains(rec.Body.String(), "channel_check_rejected") {
++				t.Fatalf("business error lost: %v %s", err, rec.Body)
++			}
++		})
++	}
++}
++
++func TestSSENamedErrorNeverAccepted(t *testing.T) {
++	const start = "data: " + `{"choices":[{"delta":{"content":"first"}}]}` + "\n\n"
++	for _, msg := range []string{"data: private-marker", "data:", "data: [DONE]", "private-marker", "data: {private-marker"} {
++		t.Run(msg, func(t *testing.T) {
++			wire := start + "event: error\n" + msg + "\n\ndata: [DONE]\n\n"
++			rec := httptest.NewRecorder()
++			err := Stream(rec, strings.NewReader(wire))
++			if !IsTruncatedStreamError(err) || strings.Contains(rec.Body.String(), "private-marker") || !strings.Contains(rec.Body.String(), "upstream_parse") {
++				t.Fatalf("invalid error accepted: %q %v", rec.Body, err)
++			}
++			if out, err := Aggregate(strings.NewReader(wire)); err == nil || out != nil {
++				t.Fatal("invalid error aggregated as success")
++			}
++		})
++	}
++}
++
++func TestStreamIdleTimeoutVersusClientCancellation(t *testing.T) {
++	const first = "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
++	for _, fallback := range []bool{false, true} {
++		for _, external := range []bool{false, true} {
++			t.Run(fmt.Sprintf("fallback-%t/external-%t", fallback, external), func(t *testing.T) {
++				withReasoningFallback(t, fallback)
++				ctx, cancel := context.WithCancel(context.Background())
++				defer cancel()
++				idle := 20 * time.Millisecond
++				if external {
++					idle = time.Minute
++					cancel()
++				}
++				b := monitorBody(io.NopCloser(io.MultiReader(strings.NewReader(first), &ctxBoundReader{ctx: ctx})), idle, cancel)
++				defer b.Close()
++				rec := httptest.NewRecorder()
++				err := Stream(rec, b)
++				body := rec.Body.String()
++				if external {
++					if !errors.Is(err, context.Canceled) || IsTruncatedStreamError(err) || strings.Contains(body, "[DONE]") {
++						t.Fatalf("client cancel %v %q", err, body)
++					}
++				} else if !IsTruncatedStreamError(err) || strings.Count(body, "upstream_truncated") != 1 || !strings.HasSuffix(body, "data: [DONE]\n\n") {
++					t.Fatalf("timeout lost: %v %q", err, body)
++				}
++			})
++		}
++	}
++}
++
++func TestChatStreamSplitToolName(t *testing.T) {
++	const first = "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_q","type":"function","function":{"name":"look","arguments":"{\"x\":"}}]}}]}` + "\n\n"
++	const second = "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"up","arguments":"1}"}}]}}]}` + "\n\n"
++	const again = "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_q","function":{"name":"lookup","arguments":""}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
++	raw := first + second + again + "data: [DONE]\n\n"
++	frames, done := streamFrames(t, raw)
++	var names, args, ids string
++	for _, frame := range frames {
++		call := firstToolCall(t, frame)
++		fn := call["function"].(map[string]any)
++		id, _ := call["id"].(string)
++		name, _ := fn["name"].(string)
++		arg, _ := fn["arguments"].(string)
++		ids += id
++		names += name
++		args += arg
++	}
++	if done != 1 || ids != "call_q" || names != "lookup" || args != `{"x":1}` {
++		t.Errorf("stream emitted id=%q names=%q args=%q", ids, names, args)
++	}
++	agg, err := Aggregate(strings.NewReader(raw))
++	if err != nil {
++		t.Fatal(err)
++	}
++	call := agg["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["tool_calls"].([]map[string]any)[0]
++	fn := call["function"].(map[string]any)
++	if call["id"] != "call_q" || fn["name"] != "lookup" || fn["arguments"] != `{"x":1}` {
++		t.Fatalf("aggregate lost split name: %v", call)
++	}
++}
++
++func TestSSEKeepUsageOnSuppressedTurn(t *testing.T) {
++	const stats = `"usage":{"prompt_tokens":9,"completion_tokens":4,"credit":1.25}`
++	const filtered = `"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]`
++	for _, fallback := range []bool{true, false} {
++		for _, body := range []string{
++			"data: {" + filtered + "," + stats + "}\n\n",
++			"data: {" + filtered + "}\n\ndata: {" + stats + ",\"choices\":[]}\n\n",
++			"data: {" + stats + ",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {" + filtered + "}\n\n",
++		} {
++			withReasoningFallback(t, fallback)
++			rec := httptest.NewRecorder()
++			err := Stream(rec, strings.NewReader(body+"data: [DONE]\n\n"))
++			out := rec.Body.String()
++			if err != nil || !strings.Contains(out, `"finish_reason":"content_filter"`) ||
++				strings.Count(out, `"prompt_tokens":9`) != 1 || strings.Count(out, `"credit":1.25`) != 1 {
++				t.Fatalf("lost or repeated usage: fallback=%v err=%v output=%s", fallback, err, out)
++			}
++		}
++	}
++}
++
++func TestSSELateRefusalStopsCallsAndReasoningFallback(t *testing.T) {
++	const reason = "data: " + `{"choices":[{"delta":{"reasoning_content":"not-answer"}}]}` + "\n\n"
++	const stop = "data: " + `{"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n"
++	const tool = "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"forbidden_call","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n"
++	const done = "data: [DONE]\n\n"
++	for name, choice := range map[string]string{
++		"delta":       `{"delta":{"refusal":"refused"}}`,
++		"message":     `{"message":{"refusal":"refused"}}`,
++		"late filter": `{"delta":{},"finish_reason":"content_filter"}`,
++		"late error":  `{"delta":{},"finish_reason":"error"}`,
++	} {
++		t.Run(name, func(t *testing.T) {
++			withReasoningFallback(t, true)
++			reject := "data: {\"choices\":[" + choice + "]}\n\n"
++			for _, tail := range []string{done, tool + done} {
++				raw := reason + stop + reject + tail
++				rec := httptest.NewRecorder()
++				err := Stream(rec, strings.NewReader(raw))
++				body := rec.Body.String()
++				if strings.Contains(body, `"content":"not-answer"`) || strings.Contains(body, "forbidden_call") || (!strings.Contains(body, `"refusal":`) && !strings.Contains(body, `"finish_reason":"content_filter"`) && !strings.Contains(body, `"finish_reason":"error"`)) {
++					t.Errorf("stream allowed refused output: %v %s", err, body)
++				}
++				agg, err := Aggregate(strings.NewReader(raw))
++				if err != nil {
++					continue
++				}
++				c := agg["choices"].([]any)[0].(map[string]any)
++				msg := c["message"].(map[string]any)
++				if msg["content"] == "not-answer" || msg["tool_calls"] != nil || (msg["refusal"] == nil && c["finish_reason"] != "content_filter" && c["finish_reason"] != "error") {
++					t.Errorf("aggregate allowed refused output: %v", c)
++				}
++			}
++		})
++	}
++}
+diff --git a/internal/upstream/sse_reader.go b/internal/upstream/sse_reader.go
+index bb6332cf2d8e9d173b6ccf027053d8b9dc748fac..d7983aaa9e37fd0f5c82e698aa2a4c6a5b1be4c5 100644
+--- a/internal/upstream/sse_reader.go
++++ b/internal/upstream/sse_reader.go
+@@ -2,6 +2,7 @@ package upstream
+ 
+ import (
+ 	"bufio"
++	"bytes"
+ 	"encoding/json"
+ 	"errors"
+ 	"io"
+@@ -54,6 +55,62 @@ func decodeFrameObject(data string, obj *map[string]any) bool {
+ 	return fixed != data && HTTPError(http.StatusOK, nil, fixed).RequestRejected() && json.Unmarshal([]byte(fixed), obj) == nil
+ }
+ 
++// JSON 成功响应只接收一份完整的 Chat Completion。显式错误信封先由
++// HTTPError 处理；不把未分类的提示页、回显或被截断的 JSON 当回复。
++const maxChatJSON = 1 << 20
++
++func chatJSONStream(raw []byte) []byte {
++	if len(raw) > maxChatJSON {
++		return nil
++	}
++	raw = bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(raw), []byte("\xef\xbb\xbf")))
++	var obj map[string]any
++	if json.Unmarshal(raw, &obj) != nil || obj["error"] != nil {
++		return nil
++	}
++	if kind, exists := obj["object"]; exists && kind != "chat.completion" && kind != "chat.completion.chunk" {
++		return nil
++	}
++	if status, exists := obj["status"]; exists && status != "completed" {
++		return nil
++	}
++	choices, _ := obj["choices"].([]any)
++	if len(choices) == 0 {
++		return nil
++	}
++	for _, item := range choices {
++		choice, _ := item.(map[string]any)
++		msg, _ := choice["message"].(map[string]any)
++		if msg == nil || choice["delta"] != nil || choice["error"] != nil || msg["error"] != nil {
++			return nil
++		}
++		if role, ok := msg["role"]; ok && role != "assistant" || !ok && obj["object"] != "chat.completion" {
++			return nil
++		}
++		text, _ := msg["content"].(string)
++		refusal, _ := msg["refusal"].(string)
++		calls, _ := msg["tool_calls"].([]any)
++		if strings.TrimSpace(text) == "" && strings.TrimSpace(refusal) == "" && len(calls) == 0 && choice["finish_reason"] != "content_filter" && choice["finish_reason"] != "error" {
++			return nil
++		}
++		for _, rawCall := range calls {
++			call, _ := rawCall.(map[string]any)
++			fn, _ := call["function"].(map[string]any)
++			name, _ := fn["name"].(string)
++			if strings.TrimSpace(name) == "" {
++				return nil
++			}
++		}
++	}
++	var wire bytes.Buffer
++	wire.WriteString("data: ")
++	if json.Compact(&wire, raw) != nil {
++		return nil
++	}
++	wire.WriteString("\n\ndata: [DONE]\n\n")
++	return wire.Bytes()
++}
++
+ // nextSSEFrame 对两种输出使用同一协议边界。常见单行 JSON 读到即返回，
+ // 不等下一条心跳。只有未完成的对象才按 SSE 规则合并多行 data。
+ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
+@@ -76,6 +133,10 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
+ 				compact, _ := json.Marshal(obj)
+ 				return classifySSEFrame(string(compact), obj, namedError), nil
+ 			}
++			// 命名错误没有可解析的负载时，不允许后续结束标记把它变成成功。
++			if namedError {
++				return chatEvent{}, errTruncatedStream
++			}
+ 			if err == io.EOF {
+ 				return chatEvent{}, err
+ 			}
+@@ -115,6 +176,9 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
+ 			continue
+ 		}
+ 		if data == "[DONE]" {
++			if namedError {
++				return chatEvent{}, errTruncatedStream
++			}
+ 			return chatEvent{data: data}, nil
+ 		}
+ 		var obj map[string]any
