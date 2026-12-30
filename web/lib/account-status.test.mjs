@@ -35,6 +35,7 @@ import {
   degradedCount,
   interleave,
   isLongIdle,
+  manualCoolingUntil,
   mergePoolStatus,
   modelLimitEnd,
   poolTotals,
@@ -265,6 +266,28 @@ check(
   ),
   'unknown',
 );
+
+const hold = {
+  uid: 'u1', realm: 'cn', manual_disabled: true, healthy: false,
+  manual_reason: '手动冷却（到期 2099-12-31T23:59:59.123456+08:00）：临时休息',
+};
+for (const cooling of [true, false]) {
+  const upstream = status([], {total: 1, accounts: [{...hold, cooling}], disabled: 1, cooling: 0});
+  const [row] = mergePoolStatus([acct('a.json', 'u1')], upstream);
+  check('手动冷却不被签到重置的 until 影响', availabilityOf(row), 'cooling');
+  check('手动冷却仍可查看实时余额', accountBalance(row, {u1: 70.01}), 70.01);
+  check('展示冷却不解除禁用位或批量任务保护', [row.manual_disabled, canCheckin(row, 'batch')], [true, false]);
+  check('临时冷却归到冷却汇总且不增加健康数', poolTotals(upstream, 'cn'),
+    {total: 1, healthy: 0, cooling: 1, disabled: 0, known: true, globalOnly: true});
+  check('叠加真正禁用仍先显示禁用', availabilityOf({...row, disabled: true}), 'disabled');
+  check('叠加登录保护仍先显示保护', availabilityOf({...row, refresh_risk: {needs_review: true}}), 'riskPaused');
+}
+for (const reason of ['手动冷却', '手动冷却（到期 2099-01-01）：缺时区', '按额度排队',
+  '手动冷却（到期 2099-02-31T00:00:00Z）：无效', '手动冷却（到期 2020-01-01T00:00:00Z）：未清理']) {
+  const row = {...hold, cooling: true, manual_reason: reason};
+  check('非活动标记不覆盖停用意图', [manualCoolingUntil(row), availabilityOf(row)], [null, 'manualDisabled']);
+}
+check('标记未配合手动位时忽略', manualCoolingUntil({...hold, manual_disabled: false}), null);
 
 console.log('\naccountGroups：只取「配了本地账号目录」的分组');
 check(

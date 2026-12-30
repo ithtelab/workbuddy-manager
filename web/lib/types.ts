@@ -44,8 +44,10 @@ export interface Account {
   expires_at: number;
   is_expired: boolean;
   remain_seconds: number;
-  /** 当前可花费积分余额（上游聚合套餐剩余额度），null 表示尚未同步 */
+  /** 当前套餐积分总余额，可能包含模型专属积分。null 表示尚未同步 */
   credits?: number | null;
+  credit_breakdown?: CreditBreakdown;
+  credit_checked_at?: number;
   /** 来自 workbuddy2api /status 的运行时字段，可能为空 */
   healthy?: boolean | null;
   disabled?: boolean | null;
@@ -230,6 +232,7 @@ export interface CreditQueueStatus {
       disabled: number;
       failed: number;
       unknown: number;
+      unknown_reasons?: Record<string, number>;
       restore: boolean;
       reason: string;
     };
@@ -1286,8 +1289,22 @@ export interface CreditExpiry {
   amount: number;
 }
 
+/** 经账单核对的积分分类。来源合计已包含在余额中，缺项表示未确认。 */
+export interface CreditBreakdown {
+  general?: number;
+  model_exclusive?: number;
+  frozen?: number;
+  plan_base?: number;
+  plan_bonus?: number;
+  addon?: number;
+  benefit?: number;
+}
+
 /** 积分查询来源：实时查询 or 命中 60 秒缓存 */
 export interface CreditsMeta {
+  credit_query_failed?: boolean;
+  credit_breakdown?: CreditBreakdown;
+  credit_checked_at?: number;
   account_revision?: string;
   auth_status?: 'account_restricted' | null;
   cached: boolean;

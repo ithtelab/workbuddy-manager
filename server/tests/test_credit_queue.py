@@ -884,8 +884,9 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         self.patch(tencent, '_account_http_client', lambda auth: client)
 
         async def parse(auth, **kwargs):
-            resp = mock.Mock(status_code=200)
-            resp.json.return_value = {'code': 0, 'data': bills[auth['uid']]}
+            # 严格校验需要原始回执，保留上方故意构造的非法 NaN 报文。
+            body = json.dumps({'code': 0, 'data': bills[auth['uid']]}).encode()
+            resp = httpx.Response(200, content=body)
             client.post = mock.AsyncMock(return_value=resp)
             ok, amount, message, expiries = await tencent.fetch_credits(auth)
             return ok, amount, message, False, None, expiries

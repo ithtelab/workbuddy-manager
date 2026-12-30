@@ -123,4 +123,23 @@ test('credit queue illustrates a draft without writes and keeps restore separate
   assert.equal(find('creditQueue.restore'), undefined);
   assert.doesNotMatch(document.body.textContent, /creditQueue.remaining|creditQueue.parked/);
   assert.deepEqual(calls, ['read', 'read', 'on', 'read', 'run', 'read', 'off', 'read', 'restore', 'read', 'restore', 'read']);
+
+  plan = {...plan, enabled: true, revision: 'active'};
+  lastRound = {at: 1798555462, active: 6, enabled: 0, disabled: 0, failed: 0, unknown: 6, restore: false};
+  await act(refresh);
+  assert.match(document.body.textContent, /creditQueue.failures 6 0.*creditQueue.unverifiedKept/);
+  assert.doesNotMatch(document.body.textContent, /creditQueue.unknownReason/);
+  lastRound = {...lastRound, unknown_reasons: {schema: 4, group_mismatch: 2}};
+  await act(refresh);
+  assert.deepEqual([...document.querySelectorAll('li dl > div')].map(el => el.textContent), [
+    'creditQueue.unknownReason.schema4', 'creditQueue.unknownReason.group_mismatch2',
+  ]);
+  lastRound = {...lastRound, unknown_reasons: {'private-account': 6}};
+  await act(refresh);
+  assert.doesNotMatch(document.body.textContent, /private-account|creditQueue.unknownReason/);
+  lastRound = {...lastRound, active: 2, disabled: 4, unknown: 0};
+  await act(refresh);
+  assert.match(document.body.textContent, /creditQueue.results 2 0 4/);
+  assert.doesNotMatch(document.body.textContent, /creditQueue.unknownReason|creditQueue.unverifiedKept/);
+  assert.ok(calls.slice(-4).every(call => call === 'read'));
 });

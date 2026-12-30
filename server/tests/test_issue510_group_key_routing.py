@@ -775,15 +775,21 @@ class Issue510GroupKeyRoutingTest(unittest.TestCase):
         gid = self._create_same_instance_group('中途失败', self.group_a_dir)
         self._write_account(self.group_a_dir, UID_IN_1)
         key = self._create_key('partial', upstream_id=gid, realm='cn')
-        raw = (b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n'
-               b'data: {"code":11128,"msg":"channel verification"}\n\n')
-        self.harness.account_behaviors[UID_IN_1] = lambda *_: httpx.Response(200, content=raw)
-        result = self.client.post('/v1/chat/completions', headers={'Authorization': f"Bearer {key['key']}"},
-                                  json={'model': 'chat', 'messages': [{'role': 'user', 'content': 'hi'}]})
-        self.assertEqual(result.status_code, 502)
-        self.assertEqual(result.json()['error']['code'], 'upstream_stream_error')
-        self.assertEqual(len(self.harness.tencent_hits), 1)
-        self.assertEqual(self.harness.default_upstream_hits, [])
+        cases = (
+            (b'{"code":11128,"msg":"channel verification"}', 400, 'channel_check_rejected'),
+            (b'{"error":{"code":"stream_error","message":"interrupted"}}', 502, 'upstream_stream_error'),
+        )
+        for count, (error, status, code) in enumerate(cases, start=1):
+            with self.subTest(code=code):
+                raw = b'data: {"choices":[{"delta":{"content":"answer"}}]}\n\ndata: ' + error + b'\n\n'
+                self.harness.account_behaviors[UID_IN_1] = lambda *_, raw=raw: httpx.Response(200, content=raw)
+                result = self.client.post('/v1/chat/completions', headers={'Authorization': f"Bearer {key['key']}"},
+                                          json={'model': 'chat', 'messages': [{'role': 'user', 'content': 'hi'}]})
+                self.assertEqual(result.status_code, status, result.text)
+                self.assertEqual(result.json()['error']['code'], code)
+                self.assertNotIn('answer', result.text)
+                self.assertEqual(len(self.harness.tencent_hits), count)
+                self.assertEqual(self.harness.default_upstream_hits, [])
 
     def test_late_refusal_after_relogin_or_file_update_does_not_disable_new_credentials(self) -> None:
         from server.services import grouppool

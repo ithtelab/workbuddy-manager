@@ -72,7 +72,7 @@ _MODEL_MISSING_REASON = grouppin.MODEL_MISSING
 _MODEL_RATE_REASON = grouppin.MODEL_RATE
 # 消息解析、参数校验和工具历史错配均由请求体决定。即使出现在 200 SSE 的
 # 第一个错误事件中，也不能把合成的 502 当成账号故障去冷却整组（#440）。
-_REQUEST_REJECTIONS = frozenset({'11-128', '11128', '11158'})
+_REQUEST_REJECTIONS = frozenset({'11-128', '11128', '11158', *upstreamerrors.REQUEST_MESSAGES})
 _CHAT_BAD_REQUEST_CODES = frozenset({'11101', '11133', '11148'}) | _REQUEST_REJECTIONS
 _WAIT_STATUS = {'402': 402, '14018': 402, '403': 403, '429': 429, '6004': 429, '6020': 429,
                 '14003': 429, 'rate_limit_exceeded': 429, '503': 503}
@@ -1261,6 +1261,16 @@ def _oai_err_response(
     )
 
 
+def _reserve_error(*reasons: str) -> _GroupResponse:
+    # 多账号失败只汇总一致的原因，不暴露候选账号、余额、阈值或上游原文。
+    reason = reasons[0] if reasons and len(set(reasons)) == 1 else 'unverified'
+    return _GroupResponse(503, json_data={'error': {
+        'message': spendguard.MESSAGE, 'type': 'api_error', 'code': spendguard.CODE,
+        'reserve_source': 'panel',
+        'reserve_reason': reason if reason in spendguard.RESERVE_REASONS else 'unverified',
+    }})
+
+
 def _unavailable(reason: str, label: str = '', retry_at: float | None = None) -> _GroupResponse:
     return _oai_err_response(upstreamerrors.POOL_MESSAGES[reason], 503, code='no_healthy_account',
                              reason=reason, account_label=label, retry_at=retry_at)
@@ -1423,10 +1433,15 @@ def _pool_error(
     return _unavailable(reason, label)
 
 
+def _request_error(reason: str, label: str) -> _GroupResponse:
+    return _oai_err_response(upstreamerrors.REQUEST_MESSAGES[reason], 400,
+                             err_type='invalid_request_error', code=reason, account_label=label)
+
+
 def _failure_outcome(
     gkey: str, uid: str, bare_model: str, status: int, code: object, message: str,
     raw: str, path: str, label: str, *, headers=None, auth_signal: str = '',
-    attempt: _Attempt | None = None,
+    attempt: _Attempt | None = None, event: bool = False,
 ) -> dict:
     """流式和非流式错误共用同一分类、等待截止时间和对外文案。"""
     verdict = _classify_failure(gkey, uid, bare_model, status, code, raw, path=path,
@@ -1441,13 +1456,12 @@ def _failure_outcome(
         return {'kind': 'no_retry', 'reason': verdict, 'response': _model_busy(
             gkey, realm, bare_model, received=True, wait=wait, label=label)}
     if verdict == 'request_rejected':
-        channel = tencent._is_channel_check(code, raw)
-        reason = '上游渠道校验未通过' if channel else '上游拒绝了本次请求'
-        error_code = 'channel_check_rejected' if channel else (
-            '11158' if key == '11158' else 'content_blocked')
+        # 先处理认证和限流。只从同一错误节点判定请求拒绝，不能把事件的合成状态当成 HTTP 状态。
+        if reason := tencent._request_reason(key, raw, 200 if event else status):
+            return {'kind': 'no_retry', 'reason': verdict, 'response': _request_error(reason, label)}
         return {'kind': 'no_retry', 'response': _oai_err_response(
-            reason, 403 if status == 403 or key == '11158' else 400,
-            err_type='invalid_request_error', code=error_code,
+            '上游拒绝了本次请求', 403 if status == 403 or key == '11158' else 400,
+            err_type='invalid_request_error', code='11158' if key == '11158' else 'content_blocked',
             account_label=label, retry_at=retry_at)}
     if verdict == 'queue':
         return {'kind': 'no_retry', 'response': _oai_err_response(
@@ -1488,13 +1502,15 @@ def _preflight_rejection(guard: spendguard.SpendGuard, gkey: str, uid: str, labe
         return None
     status, code, signal, wait = guard.refusal
     if 300 <= status < 400:
-        return _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
+        return _reserve_error('unavailable')
+    if not signal and code in upstreamerrors.REQUEST_MESSAGES:
+        return _request_error(code, label)
     outcome = _failure_outcome(gkey, uid, '', status, code, '', '', '', label,
                                headers={'retry-after': str(wait)} if wait else None,
                                auth_signal=signal, attempt=attempt)
     if outcome['kind'] == 'no_retry':
         return outcome['response']
-    return _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
+    return _reserve_error(guard.reserve_reason)
 
 
 def _first_event_failure(
@@ -1527,7 +1543,7 @@ def _first_event_failure(
         signal = upstreamerrors.auth_signal(
             200, json.dumps({'error': {'code': code, 'message': message}}), access_only=True)
     return _failure_outcome(gkey, uid, bare_model, status, code, message, raw, path, label,
-                            headers=headers, auth_signal=signal, attempt=attempt)
+                            headers=headers, auth_signal=signal, attempt=attempt, event=True)
 
 
 def _draining(gkey: str, realm: str, owner: dict | None) -> bool:
@@ -1571,7 +1587,7 @@ def _pinned_candidates(group: dict, gkey: str, accounts: list[dict], realm: str,
             ]
             if not eligible:
                 if scoped and all(a.get('credit_reserve_conflict') for a in scoped):
-                    return [], _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
+                    return [], _reserve_error('identity')
                 if conflicts:
                     return [], _unavailable('unavailable')
                 return [], _pool_error(gkey, scoped, realm, model, paused=paused)
@@ -1788,7 +1804,7 @@ class GroupPoolClient:
 
         tried: set[str] = set()
         saw_any_attempt = False
-        reserve_skipped = False
+        reserve_skipped: list[str] = []
         all_model_missing = True
         paused: set[str] = set()
         last_account_label = ''
@@ -1814,7 +1830,7 @@ class GroupPoolClient:
             uid = acct['uid']
             tried.add(uid)
             if acct.get('credit_reserve_conflict'):
-                reserve_skipped = True
+                reserve_skipped.append('identity')
                 continue
             label = format_account_label(acct.get('nickname', ''), uid)
 
@@ -1845,7 +1861,7 @@ class GroupPoolClient:
 
             kind = outcome['kind']
             if kind == spendguard.CODE:
-                reserve_skipped = True
+                reserve_skipped.append(guard.reserve_reason)
                 continue
             saw_any_attempt = True
             last_account_label = label
@@ -1861,7 +1877,7 @@ class GroupPoolClient:
                 paused.add(uid)
 
         if not saw_any_attempt and reserve_skipped:
-            return _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
+            return _reserve_error(*reserve_skipped)
         if (saw_any_attempt and all_model_missing
                 and all(a['uid'] in tried for a in accounts if a['realm'] == target_realm)):
             return _oai_err_response(
@@ -1970,11 +1986,11 @@ class GroupPoolClient:
                         s_raw, path, label, headers=resp.headers, attempt=attempt)
                     if not stream_err.get('partial'):
                         return outcome
-                    # 已明确拒绝的请求绝不重放。保留结构化的频控、认证或池状态，
+                    # 已明确拒绝的请求绝不重放。保留结构化的请求拒绝、频控、认证或池状态，
                     # 其它中断仍按 502 处理，不能把生成的部分回答当成一次成功。
                     if outcome['kind'] == 'no_retry':
                         failure = outcome['response']
-                        if (failure.status_code == 429 or outcome.get('reason') == 'pool_error'
+                        if (failure.status_code == 429 or outcome.get('reason') in ('pool_error', 'request_rejected')
                                 or failure.json()['error']['code'] in upstreamerrors.GATEWAY_MESSAGES):
                             return outcome
                     return {
@@ -2100,9 +2116,13 @@ class GroupPoolClient:
                 try:
                     observe(first_chunk)
                     yield first_chunk
+                    if out_resp.wb_stream_error in upstreamerrors.REQUEST_MESSAGES:
+                        return
                     async for chunk in byte_iter:
                         observe(chunk)
                         yield chunk
+                        if out_resp.wb_stream_error in upstreamerrors.REQUEST_MESSAGES:
+                            return
                     observe(b'\n', eof=True)
                 finally:
                     await _close_resources()
@@ -2168,6 +2188,10 @@ class GroupPoolClient:
                 refused: set[str] = set()
 
                 def on_failure(status: int, signal: str, wait: int | None) -> None:
+                    if status == 400 and signal in upstreamerrors.REQUEST_MESSAGES:
+                        refused.add(signal)
+                        failures.append(_request_error(signal, label))
+                        return
                     if signal in ('request_rejected', 'upstream_queue'):
                         refused.add(signal)
                         queue = signal == 'upstream_queue'
@@ -2231,6 +2255,8 @@ class GroupPoolClient:
                             'session_dead': 7, 'token_expired': 6, 'auth_rejected': 5,
                             'rate_limit_exceeded': 4}.get(error.get('code'), 0)
                     wait = int(response.headers.get('retry-after', 0))
+                    if response.status_code == 400 and error['code'] in upstreamerrors.REQUEST_MESSAGES:
+                        return 2, 0
                     return rank or (3 if wait else 1), wait
                 return max(failures, key=priority)
             return _oai_err_response(
@@ -2275,7 +2301,7 @@ class GroupPoolClient:
             up_payload['freshness'] = body['freshness']
 
         tried: set[str] = set()
-        reserve_skipped = 0
+        reserve_skipped: list[str] = []
         paused: set[str] = set()
         last_label = ''
 
@@ -2295,7 +2321,7 @@ class GroupPoolClient:
             uid = acct['uid']
             tried.add(uid)
             if acct.get('credit_reserve_conflict'):
-                reserve_skipped += 1
+                reserve_skipped.append('identity')
                 continue
             attempt = _Attempt.start(gkey, acct)
             if await _account_paused(acct):
@@ -2314,7 +2340,7 @@ class GroupPoolClient:
                 if not await guard.allows(acct):
                     if rejection := _preflight_rejection(guard, gkey, uid, label, attempt):
                         return rejection
-                    reserve_skipped += 1
+                    reserve_skipped.append(guard.reserve_reason)
                     continue
                 last_label = label
                 if not _can_dispatch(self.upstream, gkey, attempt):
@@ -2365,6 +2391,8 @@ class GroupPoolClient:
                     verdict = _classify_failure(gkey, uid, '', status_code, signal, text,
                                                 headers=resp.headers, auth_signal=signal, attempt=attempt)
                     return _auth_error(verdict, label, gkey=gkey, uid=uid)
+                elif rejection := upstreamerrors.request_error(status_code, data):
+                    return _request_error(rejection['code'], label)
                 elif code in _REQUEST_REJECTIONS or code in ('14017', '11140'):
                     status_code = 403
                 elif code not in ('0', '200', '') or (isinstance(data, dict) and data.get('error')):
@@ -2381,6 +2409,8 @@ class GroupPoolClient:
             if verdict in upstreamerrors.AUTH_MESSAGES or verdict == 'account_changed':
                 return _auth_error(verdict, label, gkey=gkey, uid=uid)
             if verdict in ('request_rejected', 'queue'):
+                if verdict == 'request_rejected' and (reason := tencent._request_reason(code, text, resp.status_code)):
+                    return _request_error(reason, label)
                 wait = upstreamerrors.retry_seconds(resp.headers, text)
                 if verdict == 'queue':
                     return _oai_err_response('上游搜索排队中', 429, err_type='rate_limit_error',
@@ -2404,8 +2434,8 @@ class GroupPoolClient:
                                          code='invalid_search_request', account_label=label)
             return _oai_err_response('上游拒绝搜索请求', 502, code='upstream_error', account_label=label)
 
-        if reserve_skipped and reserve_skipped == len(tried):
-            return _oai_err_response(spendguard.MESSAGE, 503, code=spendguard.CODE)
+        if reserve_skipped and len(reserve_skipped) == len(tried):
+            return _reserve_error(*reserve_skipped)
         return _pool_error(gkey, accounts, realm, '', label=last_label, paused=paused)
 
 
@@ -2449,13 +2479,21 @@ async def _read_initial_data(chunks: AsyncIterator[bytes]) -> bytes:
         return first
     buf = bytearray(first)
     events = streamdecode.SSEEvents(limit)
+    plain_json = prefix.startswith(b'{')
     offset = 0
 
     def complete(line: bytearray) -> bool:
-        if line.lstrip().startswith(b':'):
+        # HTTP 200 也可能直接返回跨行 JSON 错误。复用事件解析器的有界拼接，
+        # 避免只读到第一行的左花括号就按成功开流。
+        text = line.decode('utf-8', errors='replace')
+        if plain_json:
+            if not text.strip():
+                return False
+            text = 'data: ' + text
+        elif line.lstrip().startswith(b':'):
             return True
         pending = bool(events.parts)
-        parsed = events.line(line.decode('utf-8', errors='replace'))
+        parsed = events.line(text)
         if pending and not parsed and not events.parts:
             # 遇到空行、[DONE] 或无效结尾时不能把未闭合的多行对象算成成功。
             raise _IncompleteFirstEvent

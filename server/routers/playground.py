@@ -147,7 +147,8 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         return failure.openai_response()
 
     content_type = resp.headers.get('content-type', 'text/event-stream')
-    if not body.stream or content_type.partition(';')[0].strip().lower() == 'application/json':
+    mime = content_type.partition(';')[0].strip().lower()
+    if not body.stream or mime == 'application/json' or mime.endswith('+json'):
         # 即使请求流式，某些上游也会返回 HTTP 200 的 JSON 业务错误。
         try:
             raw = await resp.aread()
@@ -169,7 +170,7 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         if event:
             status, detail = gateway._stream_log_result(resp.status_code, None, event)
             record(status, detail)
-            if event.get('type') == 'rate_limit_error':
+            if event.get('type') in ('rate_limit_error', 'invalid_request_error'):
                 return JSONResponse({'error': event}, status_code=status,
                                     headers=gateway._retry_after_header(event.get('retry_after')))
             return gateway._oai_error(event['message'][:320], status, 'api_error', event['code'])
@@ -189,13 +190,14 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
         pending = bytearray()
         decoder = streamdecode.decoder()
         events = streamdecode.SSEEvents(_SSE_LINE_LIMIT)
+        forward = gateway._SSEForward()
         errors: list[dict] = []
         error_text: str | None = None
         first_token_ms: int | None = None
         disconnected = getattr(request, 'is_disconnected', None)
 
         def scan(chunk: bytes) -> None:
-            """按字节限制未结束的单行，按完整行识别错误和用量，不重写透传内容。"""
+            """按字节限制未结束的单行，按完整行识别错误和用量。"""
             nonlocal first_token_ms, error_text
             offset = 0
             while offset < len(chunk):
@@ -209,7 +211,10 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
                 if end < 0:
                     return
                 pending.extend(b'\n')
-                _, saw_content = gateway._scan_sse(decoder.decode(pending), usage, errors, resp.headers, events)
+                _, saw_content = gateway._scan_sse(decoder.decode(pending), usage, errors, resp.headers, events,
+                                                   forward)
+                if forward.rejection:
+                    return
                 pending.clear()
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
@@ -222,10 +227,22 @@ async def chat(body: ChatIn, request: Request, user: dict = Depends(security.req
                     break
                 if not error_text:
                     scan(chunk)
-                yield chunk
+                if events.overflow:
+                    error_text = '上游响应异常：数据流事件超限'
+                    break
+                for part in forward.release(chunk, final=bool(error_text)):
+                    yield part
+                if forward.rejection:
+                    break
+                if forward.size > _SSE_LINE_LIMIT:
+                    error_text = '上游响应异常：数据流事件超限'
+                    break
             else:
                 if pending:
                     scan(b'\n')
+                if not events.overflow:
+                    for part in forward.release(final=True):
+                        yield part
         except (asyncio.CancelledError, GeneratorExit):
             error_text = error_text or gateway.CLIENT_DISCONNECTED
             raise

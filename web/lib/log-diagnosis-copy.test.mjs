@@ -102,6 +102,25 @@ test('clipboard permission denial still permits selecting the redacted diagnosis
     assert.deepEqual(writes, [expected, expected], 'normal copy still uses the exact same redacted information');
     assert.deepEqual(notices.at(-1), ['common.copiedToClipboard']);
     assert.equal(fallbackAttempts, 1);
+
+    for (const [entry, label] of [
+      [{error: '积分保留保护已拦截新请求，请检查可用余额或稍后重试'}, /logs.reserveSource.unknown.*logs.hintReserve/],
+      [{error: JSON.stringify({error: {code: 'credit_reserve', reserve_source: 'panel', reserve_reason: 'schema',
+        message: 'private-account'}})}, /logs.reserveSource.panel.*logs.reserveReason.schema/],
+      [{error: JSON.stringify({error: {code: 'credit_reserve', reserve_source: 'gateway', reserve_reason: 'busy',
+        message: 'private-username'}})}, /logs.reserveSource.gateway.*logs.reserveReason.busy/],
+      [{status: 400, stream: true, error: JSON.stringify({http_status: 200,
+        error: {code: 'channel_check_rejected', message: 'private-id'}})}, /logs.streamFailure.*logs.hintChannel/],
+    ]) {
+      const next = {...detail, ...entry};
+      await act(async () => root.render(React.createElement(View, {detail: next})));
+      assert.match(document.querySelector('aside').textContent, label);
+      await act(async () => document.querySelector('button[aria-label="logs.copyDiagnosis"]').click());
+      const sanitized = requestLogDiagnosis(next).summary;
+      assert.equal(writes.at(-1), sanitized);
+      assert.equal(document.querySelector('textarea').value, sanitized);
+      assert.doesNotMatch(sanitized, /private|积分保留/);
+    }
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

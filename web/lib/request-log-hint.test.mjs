@@ -13,6 +13,14 @@ const legacy = JSON.stringify({error: {code: 'rate_limit_exceeded',
   gateway_hint: 'rate limited by upstream; retry after reset', message: JSON.stringify(busy)}}).slice(0, 500);
 const current = JSON.stringify({error: {code: 'rate_limit_exceeded', reason: 'model_busy', retry_after: 30}});
 const long = 'x'.repeat(600);
+const balanceReasons = ['schema', 'group_mismatch', 'identity', 'incomplete', 'amount',
+  'unverified', 'timeout', 'unavailable', 'stale'];
+const reserveReasons = [...balanceReasons, 'insufficient', 'busy'];
+const channelError = {
+  code: 11128, msg: 'Illegal API invocation from an unapproved channel', requestId: 'private-id',
+  retry_policy: {retry: false}, displayMsg: {zh: '请求被拦截，请重新发送'},
+  displayTips: {en: 'This call failed channel verification, possibly because it was not sent from an official client.'},
+};
 
 const hints = [
   ...Object.entries({
@@ -42,6 +50,9 @@ const hints = [
   [404, '{"error":{"code":"model_not_found","message":"11102: service info not found"}}', 'hintModel'],
   [403, '{"code":11140,"msg":"The model provider is rate-limiting requests"}', 'hintModelRate'],
   [503, '积分保留保护已拦截新请求，请检查可用余额或稍后重试', 'hintReserve'],
+  [400, 'status_code=400, ' + JSON.stringify(channelError), 'hintChannel'],
+  [400, '{"error":{"code":"request_rejected"}}', 'hintRejected'],
+  [400, '{"error":{"code":"content_blocked"}}', 'hintContentBlocked'],
   [503, '{"error":{"code":"no_healthy_account","requestId":"req-11102"}}', 'hintPool'],
   [503, '绑定分组内当前没有可用的国内版账号（最后原因：14018: insufficient credit）', 'hintCredits'],
   [503, JSON.stringify({error: {message: JSON.stringify({code: 12153, msg: 'expired'})}}), 'hintSession'],
@@ -124,6 +135,128 @@ test('diagnostics use an allowlist of historical data, including the legacy trun
   assert.doesNotMatch(session.summary, /private|token_revoked|restricted|retry_after/);
 });
 
+test('reserve details use explicit, allowlisted source and reason only', () => {
+  const row = {status: 503, account_expected: false, key_name: 'private-key', ip: 'private-ip'};
+  for (const reserve_source of ['panel', 'gateway']) {
+    for (const reserve_reason of reserveReasons) {
+      const error = JSON.stringify({error: {code: 'credit_reserve', reserve_source, reserve_reason,
+        message: 'private-message', account: 'private-account', retry_after: 30, reason: 'cooling'}});
+      const result = requestLogDiagnosis({...row, error});
+      assert.equal(result.hint, 'logs.hintReserve');
+      assert.equal(result.reserveSource, reserve_source);
+      assert.equal(result.reserveReason, reserve_reason);
+      assert.deepEqual(JSON.parse(result.summary), {
+        http: 503, account: 'not_expected', codes: ['credit_reserve'], reserve_source, reserve_reason,
+      });
+    }
+  }
+  const metadata = {reserve_source: 'gateway', reserve_reason: 'insufficient'};
+  for (const error of [
+    '积分保留保护已拦截新请求，请检查可用余额或稍后重试',
+    JSON.stringify({error: {code: 'credit_reserve', metadata, message: JSON.stringify(metadata)}, ...metadata}),
+    JSON.stringify({error: {code: 'credit_reserve', reserve_source: 'panel'}}),
+    JSON.stringify({error: {code: 'credit_reserve', reserve_reason: 'insufficient'}}),
+    JSON.stringify({error: {code: 'credit_reserve', reserve_source: 'gateway', reserve_reason: 'private'}}),
+    JSON.stringify({error: {code: 'credit_reserve', reserve_source: 'private', reserve_reason: 'schema'}}),
+    ...['constructor', '__proto__', 'private', 'panel ', ['panel'], null, 2].map(value =>
+      JSON.stringify({error: {code: 'credit_reserve', reserve_source: value, reserve_reason: value}})),
+  ]) {
+    const result = requestLogDiagnosis({...row, error});
+    assert.equal(result.reserveSource, 'unknown');
+    assert.equal(result.reserveReason, undefined);
+    assert.doesNotMatch(result.summary, /reserve_source|reserve_reason|private|panel|gateway/);
+  }
+  const pool = requestLogDiagnosis({...row, error: JSON.stringify({error: {code: 'no_healthy_account', ...metadata}})});
+  assert.equal(pool.reserveSource, undefined);
+  assert.doesNotMatch(pool.summary, /reserve_source|reserve_reason/);
+  for (const extra of [{code: 401}, {success: true}, {choices: []}]) {
+    const error = JSON.stringify({...extra, error: {code: 'credit_reserve', ...metadata}});
+    const result = requestLogDiagnosis({...row, error});
+    assert.equal(result.reserveSource, undefined);
+    assert.doesNotMatch(result.summary, /credit_reserve|reserve_source|reserve_reason/);
+  }
+});
+
+test('channel verification is a terminal error with a fixed code in redacted summaries', () => {
+  const message = JSON.stringify(channelError);
+  for (const error of [
+    {error: {code: 'channel_check_rejected', message: 'private-user', retry_after: 90}},
+    channelError, {code: '11-128', displayTips: {zh: '这次调用没通过渠道校验'}},
+    {code: '11128', displayTips: {'zh-hant': '本次呼叫未通過通路驗證'}},
+    {error: {code: null, message}}, {error: {message: 'status_code=400, ' + message}},
+    {error: {code: '400', message: JSON.stringify({...channelError, padding: long})}},
+  ]) {
+    const result = requestLogDiagnosis({status: 400, account: 'private-account', error: JSON.stringify(error).slice(0, 500)});
+    assert.equal(result.hint, 'logs.hintChannel');
+    assert.deepEqual(JSON.parse(result.summary), {http: 400, account: 'recorded', codes: ['channel_check_rejected']});
+  }
+  const stream = requestLogDiagnosis({status: 400, stream: true,
+    error: JSON.stringify({http_status: 200, error: {code: 'channel_check_rejected', message: 'private-id'}})});
+  assert.equal(stream.hint, 'logs.hintChannel');
+  assert.equal(stream.openingStatus, 200);
+  assert.deepEqual(JSON.parse(stream.summary), {
+    http: 200, terminal_status: 400, stream: true, account: 'unknown', codes: ['channel_check_rejected'],
+  });
+  const legacyStream = requestLogDiagnosis({status: 502, stream: true,
+    error: JSON.stringify({http_status: 200, error: {code: 'upstream_error', message}})});
+  assert.equal(legacyStream.hint, 'logs.hintChannel');
+  assert.equal(JSON.parse(legacyStream.summary).terminal_status, 502);
+});
+
+test('11128 distinguishes explicit security policy and generic rejections without assuming the channel', () => {
+  for (const [error, code, hint] of [
+    [{code: 11128, msg: 'Request blocked. Please send it again.'}, 'request_rejected', 'hintRejected'],
+    [{code: '11-128', displayMsg: {zh: '请求已被拦截，请重新发送'}}, 'request_rejected', 'hintRejected'],
+    [{code: '11128', msg: 'Request blocked by security policy', displayMsg: {zh: '请求被拦截'}},
+      'content_blocked', 'hintContentBlocked'],
+    [{code: '11128', msg: 'Request blocked', displayTips: {zh: '这次调用没通过渠道校验'}},
+      'channel_check_rejected', 'hintChannel'],
+    [{code: 'content_blocked', msg: channelError.msg}, 'content_blocked', 'hintContentBlocked'],
+    [{code: 'request_rejected', msg: channelError.msg}, 'request_rejected', 'hintRejected'],
+  ]) {
+    const result = requestLogDiagnosis({status: 400, error: JSON.stringify({error: {...error, requestId: 'private'}})});
+    assert.equal(result.hint, 'logs.' + hint);
+    assert.deepEqual(JSON.parse(result.summary), {http: 400, account: 'unknown', codes: [code]});
+  }
+  for (const msg of ['Request blockedness', 'private Request blocked', 'Content review failed', '']) {
+    assert.equal(requestLogHint(400, JSON.stringify({code: 11128, msg})), 'logs.hintRejected');
+    const stream = JSON.stringify({http_status: 200, error: {code: 11128, msg}});
+    assert.equal(requestLogHint(502, stream), null);
+  }
+  assert.equal(requestLogHint(403, '{"code":11128}'), 'logs.hintRejected');
+  assert.equal(requestLogHint(502, '{"http_status":200,"error":{"code":11128,"msg":"Request blocked"}}'), 'logs.hintRejected');
+});
+
+test('authorization conflicts override an inferred rejection and never expose private metadata', () => {
+  for (const extra of [{data: {code: 'token_revoked'}}, {extError: {code: 'invalid_token'}}, {externalRevocation: true},
+    {error_description: 'The access token was revoked'}, {message: '账号访问受限'}, {displayTips: {en: 'offline user session not found'}}]) {
+    const error = JSON.stringify({...channelError, ...extra});
+    const result = requestLogDiagnosis({status: 400, error});
+    assert.doesNotMatch(result.summary, /channel_check_rejected|content_blocked|request_rejected|private/);
+    assert.notEqual(result.hint, 'logs.hintChannel');
+  }
+});
+
+test('a content check sharing 11128, echoed text or conflicting code cannot imply a channel rejection', () => {
+  const message = JSON.stringify(channelError);
+  for (const error of [
+    {code: 11128, msg: 'Content review failed', displayTips: {zh: '内容审核未通过'}},
+    {code: 11128, msg: '请求被拦截，请重新发送', metadata: channelError, requestId: channelError.msg},
+    {code: 11128, displayTips: {metadata: channelError.msg}}, {code: 11128, message},
+    {msg: channelError.msg}, {code: 11133, msg: channelError.msg}, {code: 11128, message: 'unofficial client'},
+    {code: 11128, error: {msg: channelError.msg}}, {msg: channelError.msg, error: {code: 11128}},
+    {code: 401, error: channelError}, {error: {code: 'account_restricted', message}},
+    {error: {code: '400', errCode: 11128, message}}, {error: {code: 'upstream_error', message}},
+    {...channelError, errCode: 11133}, {...channelError, success: true}, {...channelError, choices: []},
+  ]) {
+    const result = requestLogDiagnosis({status: 400, error: JSON.stringify(error)});
+    assert.notEqual(result.hint, 'logs.hintChannel');
+    assert.doesNotMatch(result.summary, /11128|channel_check_rejected|private/);
+  }
+  assert.equal(requestLogHint(200, message), null);
+  assert.equal(requestLogHint(429, message), 'logs.hintRateUnknown');
+});
+
 test('stream errors distinguish the opening HTTP status from the terminal failure', () => {
   for (const [status, code, message, hint] of [
     [429, 'rate_limit_exceeded', '6004: model rate limit', 'hintModelRate'],
@@ -202,7 +335,11 @@ test('untrusted or missing fields cannot supply codes, identifiers or a waiting 
 test('every diagnostic has a localized explanation', () => {
   for (const locale of ['zh-CN', 'zh-TW', 'en', 'ja', 'ko']) {
     const path = new URL('./i18n/locales/' + locale + '.json', import.meta.url);
-    const {logs} = JSON.parse(readFileSync(path, 'utf8'));
+    const {logs, creditQueue} = JSON.parse(readFileSync(path, 'utf8'));
+    for (const key of ['panel', 'gateway', 'unknown']) assert.ok(logs.reserveSource[key]?.trim(), locale + key);
+    for (const key of reserveReasons) assert.ok(logs.reserveReason[key]?.trim(), locale + key);
+    for (const key of balanceReasons) assert.ok(creditQueue.unknownReason[key]?.trim(), locale + key);
+    assert.ok(creditQueue.unverifiedKept?.trim(), locale);
     for (const key of new Set(['troubleshooting', 'copyDiagnosis', 'retryAfter', 'accountNotAssigned', ...hints.map(([, , key]) => key)])) {
       assert.ok(logs[key]?.trim(), locale + ' missing logs.' + key);
     }

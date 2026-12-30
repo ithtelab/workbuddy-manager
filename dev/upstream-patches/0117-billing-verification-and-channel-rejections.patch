@@ -1,0 +1,2119 @@
+diff --git a/internal/server/channel_terminal_test.go b/internal/server/channel_terminal_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..406268337fd7cba41bb2316148836c5e638a6d21
+--- /dev/null
++++ b/internal/server/channel_terminal_test.go
+@@ -0,0 +1,184 @@
++package server
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"testing/iotest"
++	"time"
++
++	"workbuddy2api/internal/session"
++)
++
++const channelDenied = `{"code":11128,"msg":"Illegal API invocation from an unapproved channel","requestId":"private-trace","displayTips":{"zh":"本次调用没有通过渠道校验","en":"This call failed channel verification."},"retry_policy":{"retry":false},"other":"private-echo"}`
++
++func assertChannelResponse(t *testing.T, rec *httptest.ResponseRecorder, started bool) {
++	t.Helper()
++	want := http.StatusBadRequest
++	body := rec.Body.String()
++	if started {
++		want = http.StatusOK
++		if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/event-stream") || strings.Count(body, `"error"`) != 1 {
++			t.Fatalf("expected one SSE error, got %q", body)
++		}
++		last := strings.Split(strings.TrimSpace(body), "\n")
++		body = strings.TrimPrefix(last[len(last)-1], "data: ")
++	} else if rec.Header().Get("Content-Type") != "application/json" {
++		t.Fatalf("wrong response type %v", rec.Header())
++	}
++	if rec.Code != want || rec.Header().Get("Retry-After") != "" || rec.Header().Get("X-WB-Group-Account") != "" {
++		t.Fatalf("unexpected status or headers %d %v", rec.Code, rec.Header())
++	}
++	for _, forbidden := range []string{"private-", "requestId", "retry_policy", "gateway_hint", "displayTips", "[DONE]", "after-denial"} {
++		if strings.Contains(rec.Body.String(), forbidden) {
++			t.Fatalf("unexpected %q in %s", forbidden, rec.Body)
++		}
++	}
++	var result struct{ Error map[string]string }
++	if json.Unmarshal([]byte(body), &result) != nil || result.Error["code"] != "channel_check_rejected" ||
++		result.Error["message"] != "本次请求未通过上游渠道校验，请使用官方支持的客户端。" {
++		t.Fatalf("invalid channel rejection %q", body)
++	}
++}
++
++func TestChannelRejectionTerminalAcrossChatTransports(t *testing.T) {
++	const delta = "data: " + `{"choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n"
++	const tail = "\n\ndata: " + `{"choices":[{"delta":{"content":"after-denial"}}]}` + "\n\ndata: [DONE]\n\n"
++	event := "event: error\r\ndata: " + strings.Replace(channelDenied, ",", ",\r\ndata: ", 1) + tail
++	for _, tc := range []struct {
++		name, body                string
++		status                    int
++		jsonBody, stream, started bool
++	}{
++		{"http", channelDenied, 400, true, false, false},
++		{"forbidden", channelDenied, 403, true, false, false},
++		{"http-with-secret", strings.Replace(channelDenied, "other", "Authorization", 1), 400, true, true, false},
++		{"embedded-json", channelDenied, 200, true, true, false},
++		{"first-event", event, 200, false, true, false},
++		{"first-raw-object", channelDenied, 200, false, true, false},
++		{"nested-first", "data: " + `{"error":` + channelDenied + "}" + tail, 200, false, true, false},
++		{"legacy-first", "data: " + strings.Replace(channelDenied, "11128", "11-128", 1) + tail, 200, false, true, false},
++		{"after-output", delta + event, 200, false, true, true},
++		{"after-ping", ": private-comment\n\n" + event, 200, false, true, true},
++		{"aggregate", delta + event, 200, false, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			resetMetricsForTest(t)
++			var calls atomic.Int32
++			up := policyClient(func(*http.Request) *http.Response {
++				calls.Add(1)
++				resp := sseResponse(tc.status, tc.body)
++				if tc.jsonBody {
++					resp = policyReply(tc.status, tc.body, "")
++				}
++				resp.Header.Set("Retry-After", "123")
++				resp.Body = io.NopCloser(iotest.OneByteReader(strings.NewReader(tc.body)))
++				return resp
++			})
++			a, b := reserveAuth("private-one", 0), reserveAuth("private-two", 0)
++			store := newBindStore()
++			sess := session.New(session.Config{TTL: time.Minute, Store: store, Available: func() []string { return []string{a.UID, b.UID} }})
++			h := NewHandler(Config{Pool: testPoolWith(a, b), Upstream: up, Session: sess, MaxRotate: 3})
++			sess.Bind("conv-1", a.UID)
++			req := reserveChatBody
++			if tc.stream {
++				req = strings.Replace(req, "{", `{"stream":true,`, 1)
++			}
++			res := postWithReserve(h, policyChat, req)
++			assertChannelResponse(t, res, tc.started)
++			if uid, ok := store.lastUID("conv-1"); !ok || uid != a.UID || calls.Load() != 1 {
++				t.Fatalf("binding or call count changed %q, %d", uid, calls.Load())
++			}
++			if tc.started && strings.HasPrefix(tc.body, delta) && !strings.Contains(res.Body.String(), "partial") {
++				t.Fatal("dropped previously delivered content")
++			}
++			for _, state := range h.cfg.Pool.List() {
++				if state.Disabled || state.Cooling || state.ConsecutiveFails != 0 || len(state.RateLimitedModels) != 0 || state.InFlight != 0 {
++					t.Fatalf("altered account after channel rejection %+v", state)
++				}
++			}
++			if rows := MetricsSnapshotOf().Models; len(rows) != 1 || rows[0].Failed != 1 || rows[0].Success != 0 {
++				t.Fatalf("wrong terminal metrics %+v", rows)
++			}
++		})
++	}
++}
++
++func TestChannelRejectionStopsSearchMediaAndPreflight(t *testing.T) {
++	for _, tc := range []struct{ path, body string }{
++		{policyChat, reserveChatBody}, {policyImage, policyImageBody}, {policyVideo, policyVideoBody}, {policySearch, reserveSearchBody},
++	} {
++		for _, floor := range []int64{0, 10} {
++			var calls atomic.Int32
++			up := policyClient(func(*http.Request) *http.Response {
++				calls.Add(1)
++				return policyReply(400, channelDenied, "")
++			})
++			h := newSearchHandler(up, reserveAuth("private-one", floor), reserveAuth("private-two", floor))
++			req := httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body))
++			req.Header.Set("X-WB-Want-Account", "1")
++			res := httptest.NewRecorder()
++			h.ServeHTTP(res, req)
++			assertChannelResponse(t, res, false)
++			if calls.Load() != 1 || len(h.cfg.Pool.AvailableUIDs()) != 2 {
++				t.Fatalf("%s floor=%d calls=%d", tc.path, floor, calls.Load())
++			}
++		}
++	}
++}
++
++func TestRequestBlockedWithoutChannelOrContentEvidence(t *testing.T) {
++	const denied = `{"code":11128,"msg":"Request blocked. Please send it again","requestId":"private-trace"}`
++	for _, status := range []int{200, 400} {
++		for _, stream := range []bool{false, true} {
++			var calls atomic.Int32
++			up := policyClient(func(*http.Request) *http.Response {
++				calls.Add(1)
++				if status == 200 {
++					return sseResponse(200, "data: "+denied+"\n\ndata: [DONE]\n\n")
++				}
++				return policyReply(400, denied, "")
++			})
++			h := newSearchHandler(up, reserveAuth("private-one", 0), reserveAuth("private-two", 0))
++			req := reserveChatBody
++			if stream {
++				req = strings.Replace(req, "{", `{"stream":true,`, 1)
++			}
++			res := postWithReserve(h, policyChat, req)
++			assertJSONErrorCode(t, res.Body.String(), "request_rejected")
++			if calls.Load() != 1 || res.Code != 400 || strings.Contains(res.Body.String(), "private-") ||
++				!strings.Contains(res.Body.String(), "上游已拒绝本次请求，未提供具体原因。") {
++				t.Fatalf("status=%d calls=%d body=%s", res.Code, calls.Load(), res.Body)
++			}
++			for _, state := range h.cfg.Pool.List() {
++				if state.Disabled || state.Cooling || state.ConsecutiveFails != 0 || state.InFlight != 0 {
++					t.Fatalf("account changed on request rejection: %+v", state)
++				}
++			}
++		}
++	}
++}
++
++func TestAmbiguousAndContentRefusalFirstFrame(t *testing.T) {
++	for _, tc := range []struct{ body, code string }{
++		{`{"code":11128}`, "request_rejected"},
++		{`{"code":"11-128","error":{"message":"channel verification"}}`, "request_rejected"},
++		{`{"code":11128,"msg":"blocked by security policy: content rejected","retry_policy":{"retry":false}}`, "content_blocked"},
++	} {
++		var calls atomic.Int32
++		up := policyClient(func(*http.Request) *http.Response {
++			calls.Add(1)
++			return sseResponse(200, "event: error\ndata: "+tc.body+"\n\ndata: [DONE]\n\n")
++		})
++		h := newSearchHandler(up, reserveAuth("private-one", 0), reserveAuth("private-two", 0))
++		res := postWithReserve(h, policyChat, strings.Replace(reserveChatBody, "{", `{"stream":true,`, 1))
++		assertJSONErrorCode(t, res.Body.String(), tc.code)
++		if calls.Load() != 1 || res.Code != 400 || strings.Contains(res.Body.String(), "[DONE]") {
++			t.Fatalf("status=%d calls=%d body=%s", res.Code, calls.Load(), res.Body)
++		}
++	}
++}
+diff --git a/internal/server/credit_reserve.go b/internal/server/credit_reserve.go
+index 5110e6ba34a53a35ea47cd8c780f933e6b97a105..8f32ccb0ea6c4b88bfeaae3ba93d078d81f1c785 100644
+--- a/internal/server/credit_reserve.go
++++ b/internal/server/credit_reserve.go
+@@ -19,6 +19,7 @@ import (
+ // independently, even if the operator configured a very large account pool.
+ type creditChecks struct {
+ 	denied                      int
++	reason                      string
+ 	elapsed                     time.Duration
+ 	modelWait                   time.Duration
+ 	refusal                     *upstream.Error
+@@ -35,7 +36,14 @@ func (c *creditChecks) more(ctx context.Context) bool {
+ 	return c.modelWait == 0 && c.refusal == nil && c.renewal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
+ }
+ 
+-func (c *creditChecks) reject() bool {
++func (c *creditChecks) reject(reason string) bool {
++	// Do not expose per-account results or turn mixed evidence into a
++	// claim that every account ran out of credit.
++	if c.denied == 0 {
++		c.reason = reason
++	} else if c.reason != reason {
++		c.reason = "unverified"
++	}
+ 	c.denied++
+ 	return false
+ }
+@@ -86,14 +94,20 @@ func (h *Handler) sameCreditAccount(a *auth.Auth) bool {
+ }
+ 
+ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, model string, body []byte) bool {
+-	if !h.sameCreditAccount(a) || ctx.Err() != nil {
+-		return c.reject()
++	if !h.sameCreditAccount(a) {
++		return c.reject("stale")
++	}
++	if err := ctx.Err(); err != nil {
++		return c.reject(upstream.ReserveFailureReason(err))
+ 	}
+ 	if a.CreditReserve == 0 {
+ 		return true
+ 	}
++	if c.elapsed >= reserveCheckTime {
++		return c.reject("timeout")
++	}
+ 	if a.CreditReserve < 0 || !c.more(ctx) {
+-		return c.reject()
++		return c.reject("unverified")
+ 	}
+ 	start := time.Now()
+ 	probe, cancel := context.WithTimeout(ctx, reserveCheckTime-c.elapsed)
+@@ -114,8 +128,15 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
+ 		c.authUID, c.authNick, c.authLine = a.UID, a.Nickname, a.ProxyName
+ 		return false
+ 	}
+-	if err != nil || !ok || probe.Err() != nil || !h.sameCreditAccount(a) {
+-		return c.reject()
++	switch {
++	case !h.sameCreditAccount(a):
++		return c.reject("stale")
++	case probe.Err() != nil:
++		return c.reject(upstream.ReserveFailureReason(probe.Err()))
++	case err != nil:
++		return c.reject(upstream.ReserveFailureReason(err))
++	case !ok:
++		return c.reject("insufficient")
+ 	}
+ 	return true
+ }
+@@ -128,7 +149,7 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
+ 		release := h.cfg.Pool.Lease(a)
+ 		if release == nil {
+ 			if a.CreditReserve != 0 {
+-				c.reject()
++				c.reject("busy")
+ 			}
+ 			return false
+ 		}
+@@ -176,6 +197,8 @@ func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatSta
+ 	st.uid, st.nick, st.line = c.authUID, c.authNick, c.authLine
+ 	if c.renewal != nil {
+ 		st.status = c.renewal.write(w, false)
++	} else if c.refusal.RequestRejected() {
++		st.status = writeRequestRejection(w, c.refusal)
+ 	} else if upstream.StopAuthDispatch(c.refusal.Kind) {
+ 		st.status = http.StatusServiceUnavailable
+ 		writeAuthFailure(w, c.refusal)
+@@ -186,7 +209,17 @@ func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatSta
+ 	return true
+ }
+ 
+-func reserveUnavailable(w http.ResponseWriter) {
+-	writeOpenAIError(w, http.StatusServiceUnavailable, "credit_reserve",
+-		"No eligible account passed the credit reserve check. Check the balance and model pricing.")
++func (c *creditChecks) reserveUnavailable(w http.ResponseWriter) {
++	reason := c.reason
++	switch reason {
++	case "schema", "group_mismatch", "identity", "incomplete", "amount",
++		"timeout", "unavailable", "stale", "insufficient", "busy":
++	default:
++		reason = "unverified"
++	}
++	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{
++		"type": "api_error", "code": "credit_reserve",
++		"message":        "No eligible account passed the credit reserve check. Check the balance and model pricing.",
++		"reserve_source": "gateway", "reserve_reason": reason,
++	}})
+ }
+diff --git a/internal/server/credit_reserve_reason_test.go b/internal/server/credit_reserve_reason_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff6534fca9331eea208faab83536ab6ba21d8b15
+--- /dev/null
++++ b/internal/server/credit_reserve_reason_test.go
+@@ -0,0 +1,97 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++func assertReserveReason(t *testing.T, res *httptest.ResponseRecorder, want string) {
++	t.Helper()
++	var payload struct{ Error map[string]string }
++	if res.Code != 503 || json.Unmarshal(res.Body.Bytes(), &payload) != nil ||
++		payload.Error["code"] != "credit_reserve" || payload.Error["type"] != "api_error" ||
++		payload.Error["reserve_source"] != "gateway" || payload.Error["reserve_reason"] != want {
++		t.Fatalf("expected 503 credit_reserve %q, got %d %s", want, res.Code, res.Body)
++	}
++	if len(payload.Error) != 5 || res.Header().Get("X-WB-Group-Account") != "" || res.Header().Get("Retry-After") != "" {
++		t.Fatalf("unexpected attribution or fields %v, %s", res.Header(), res.Body)
++	}
++	for _, private := range []string{"private-", "19283", "74832", "CycleRemainCapacity", "Packages", "tried"} {
++		if strings.Contains(res.Body.String(), private) {
++			t.Fatalf("private data in %s", res.Body)
++		}
++	}
++}
++
++func TestCreditReserveReportsOnlyVerifiedReason(t *testing.T) {
++	const valid = `"Packages":[{"PackageCode":"private-plan","CapacityUnit":"credits","CycleTotalCapacity":19283,"CycleUsedCapacity":0,"CycleRemainCapacity":19283}]`
++	for _, tc := range []struct{ reason, fields string }{
++		{"insufficient", valid},
++		{"identity", `"UserID":"private-other",` + valid},
++		{"schema", `"unknown":true,` + valid},
++		{"amount", `"TotalCredits":1,` + valid},
++		{"group_mismatch", `"CreditGroups":[{"Kind":"private-extra"}],` + valid},
++		{"incomplete", `"Packages":[]`},
++	} {
++		t.Run(tc.reason, func(t *testing.T) {
++			fake := &reserveTransport{price: "x1", summary: `{"code":0,"data":{` + tc.fields + `}}`}
++			h := newSearchHandler(fake.client(), reserveAuth("private-id", 74832))
++			res := postWithReserve(h, policyChat, reserveChatBody)
++			assertReserveReason(t, res, tc.reason)
++			if fake.sent.Load() != 0 || fake.probes.Load() != 1 || len(h.cfg.Pool.AvailableUIDs()) != 1 {
++				t.Fatal("local reserve refusal dispatched a request or changed account health")
++			}
++		})
++	}
++}
++
++func TestCreditReserveReasonsAcrossEndpoints(t *testing.T) {
++	for _, tc := range []struct{ path, body string }{
++		{policyChat, reserveChatBody}, {policyImage, policyImageBody}, {policyVideo, policyVideoBody}, {policySearch, reserveSearchBody},
++	} {
++		t.Run(tc.path, func(t *testing.T) {
++			fake := &reserveTransport{price: "x1", balance: "19283"}
++			h := newSearchHandler(fake.client(), reserveAuth("private-id", 74832))
++			req := httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body))
++			req.Header.Set("X-WB-Want-Account", "1")
++			res := httptest.NewRecorder()
++			h.ServeHTTP(res, req)
++			assertReserveReason(t, res, "insufficient")
++			if fake.sent.Load() != 0 {
++				t.Fatal("chargeable work dispatched")
++			}
++		})
++	}
++}
++
++func TestCreditReserveStaleTimeoutAndMixedReasons(t *testing.T) {
++	a := reserveAuth("private-id", 10)
++	fake := &reserveTransport{balance: "19283"}
++	h := newSearchHandler(fake.client(), a)
++	fake.onCheck = func() { h.cfg.Pool.SyncToDir([]*auth.Auth{reserveAuth(a.UID, 74832)}) }
++	assertReserveReason(t, postWithReserve(h, policyChat, reserveChatBody), "stale")
++	if fake.sent.Load() != 0 {
++		t.Fatal("stale snapshot used")
++	}
++
++	up := fake.client()
++	up.HTTP.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, context.DeadlineExceeded })
++	h = newSearchHandler(up, reserveAuth("private-id", 74832))
++	assertReserveReason(t, postWithReserve(h, policyChat, reserveChatBody), "timeout")
++
++	for _, reasons := range [][]string{{"insufficient", "identity"}, {"schema", "insufficient", "insufficient"}, {"private-unknown"}, {""}} {
++		var guard creditChecks
++		for _, reason := range reasons {
++			guard.reject(reason)
++		}
++		rec := httptest.NewRecorder()
++		guard.reserveUnavailable(rec)
++		assertReserveReason(t, rec, "unverified")
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 30eb5905e54e8953227abcb9b98fdcc82a73cd37..dd703cc896bc7983f67341e987d80fd8423796e6 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -1013,6 +1013,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 
+ 		if !guard.allow(r.Context(), h, acct, bareModel, body) {
++			if guard.refusal.RequestRejected() {
++				guard.reportPreflightFailure(w, st)
++				return
++			}
+ 			fail(acct.UID)
+ 			if single || !guard.more(r.Context()) {
+ 				break
+@@ -1090,6 +1094,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		if uerr != nil {
+ 			kind := uerr.Kind
++			if uerr.RequestRejected() {
++				st.status = writeRequestRejection(w, uerr)
++				return
++			}
+ 			if upstream.StopAuthDispatch(kind) {
+ 				h.noteAuthFailure(acct, uerr, false, origin)
+ 				fail(acct.UID)
+@@ -1101,14 +1109,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 				status = http.StatusBadGateway
+ 			}
+ 			st.status = status
+-			// 拒绝只属于本次请求。不改变角色、内容、线路或账号重发。
+-			if upstream.IsChannelCheck(string(respBody)) {
+-				fail(acct.UID)
+-				st.status = status
+-				writeOpenAIErrorHint(w, status, "channel_check_rejected", string(respBody),
+-					"upstream channel verification rejected this request; account availability is unchanged")
+-				return
+-			}
+ 			if kind == upstream.ErrContentBlocked {
+ 				// 内容命中网关内容防火墙：立即回客户端，**不轮转**——换任何账号都会撞同一
+ 				// 审核，轮转纯属浪费时间。不罚账号（ErrContentBlocked 分支无冷却/熔断/NoteError）。
+@@ -1275,7 +1275,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			sErr := upstream.StreamWithFirstError(w, stats, upstream.ChatRetryAfter(rc), upstream.FrameHintFunc(func() upstream.HintContext {
+ 				return h.hintContext(bareModel, reqHasImage)
+ 			}), func(first *upstream.Error) bool {
+-				if first.Kind.Throttled() {
++				if first.Kind.Throttled() || first.RequestRejected() {
+ 					firstResponse = w
+ 					return true
+ 				}
+@@ -1284,6 +1284,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			if sErr == nil {
+ 				noteSuccess()
+ 			} else if errors.As(sErr, &uerr) {
++				if uerr.RequestRejected() {
++					rc.Close()
++					st.ttfb = stats.TTFB()
++					st.status = writeRequestRejection(firstResponse, uerr)
++					return
++				}
+ 				// 已开流时只记录失败，不重发请求或重复写入错误。
+ 				if !h.modelBusy(firstResponse, st, dispatchRealm, bareModel, uerr) {
+ 					st.status = h.noteChatFrameError(acct, bareModel, uerr, origin)
+@@ -1345,6 +1351,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		rc.Close()
+ 		if err != nil {
+ 			if errors.As(err, &uerr) {
++				if uerr.RequestRejected() {
++					st.status = writeRequestRejection(w, uerr)
++					return
++				}
+ 				if h.modelBusy(w, st, dispatchRealm, bareModel, uerr) {
+ 					return
+ 				}
+@@ -1385,7 +1395,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	if guard.denied > 0 && lastErr == nil {
+ 		st.status = http.StatusServiceUnavailable
+ 		st.reserveDenied = true
+-		reserveUnavailable(w)
++		guard.reserveUnavailable(w)
+ 		return
+ 	}
+ 	// 认证失败已单独处理。限流和排队返回 429，其余暂不可用返回 503。
+@@ -1606,8 +1616,8 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 		// 账号 —— 于是被校验到的号在面板上显示「已禁用（需重新登录）」，用户以为凭证
+ 		// 坏了去重扫，扫完还是被禁（凭证从来没问题）。账号本身是好的，禁用是误判。
+ 		// 渠道校验属于本次请求，不清凭证、不标禁用。
+-		if upstream.IsChannelCheck(body) {
+-			// chatCompletions 已直接透传；防御调用同样不罚账号。
++		if uerr.RequestRejected() || upstream.IsChannelCheck(body) {
++			// 错误摘要可能已脱敏，优先使用解析原始信封时得到的判据。
+ 			return
+ 		}
+ 		if upstream.IsUpstreamRestriction(body) {
+diff --git a/internal/server/images.go b/internal/server/images.go
+index b24df85728b6cc46ff7d6cdd8a3b53eba28c8e85..10fdfb3f21a431174e6ca70d0cc56a0e383ba613 100644
+--- a/internal/server/images.go
++++ b/internal/server/images.go
+@@ -146,7 +146,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
+ 	if guard.denied > 0 && lastErr == nil {
+ 		st.status = http.StatusServiceUnavailable
+ 		st.reserveDenied = true
+-		reserveUnavailable(w)
++		guard.reserveUnavailable(w)
+ 		return
+ 	}
+ 	if st.status != 499 {
+@@ -209,6 +209,9 @@ func imageMode(edit bool) string {
+ 
+ // 媒体路由不存在或参数错误时，换号没有意义。只有账号类型不支持时才按账号和模型冷却。
+ func (h *Handler) rejectMediaRequest(w http.ResponseWriter, a *auth.Auth, model string, ue *upstream.Error, origin dispatchIdentity) int {
++	if ue.RequestRejected() {
++		return writeRequestRejection(w, ue)
++	}
+ 	// 某些端点会把明确的会话失效或账号限制装在 HTTP 200、400 或 404 中。
+ 	if upstream.StopAuthDispatch(ue.Kind) {
+ 		h.noteAuthFailure(a, ue, false, origin)
+diff --git a/internal/server/status_cooling_test.go b/internal/server/status_cooling_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c8d7234de7976d0afc1843cfebc8160cbd79c82
+--- /dev/null
++++ b/internal/server/status_cooling_test.go
+@@ -0,0 +1,76 @@
++package server
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/pool"
++)
++
++// 面板按自己的到期任务解除手动冷却。网关不解析原因或提前放行，
++// /status 必须保留原始手动位、独立的账号冷却以及当前积分。
++func TestStatusPanelCooldown630(t *testing.T) {
++	a := reserveAuth("paused", 50)
++	p := testPoolWith(a)
++	h := NewHandler(Config{Pool: p, AdminEnabled: true})
++	const route = "/admin/accounts/paused/"
++	reason := "手动冷却（到期 " + time.Now().UTC().Add(time.Hour).Format(time.RFC3339) + "）：维护"
++	rec, out := doAdmin(t, h, http.MethodPost, route+"disable", `{"reason":"`+reason+`"}`)
++	if rec.Code != http.StatusOK || !out.Changed || !out.ManualDisabled || out.Disabled || out.ManualReason != reason {
++		t.Fatalf("pause: HTTP %d, %+v", rec.Code, out)
++	}
++
++	status := func(credits int64, healthy, cooling, disabled int) pool.Status {
++		t.Helper()
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/status", nil))
++		var got struct {
++			Accounts []pool.Status `json:"accounts"`
++			Healthy  int           `json:"healthy"`
++			Cooling  int           `json:"cooling"`
++			Disabled int           `json:"disabled"`
++		}
++		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), a.AccessToken) {
++			t.Fatalf("unexpected status response (HTTP %d)", w.Code)
++		}
++		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
++			t.Fatal(err)
++		}
++		if len(got.Accounts) != 1 || got.Healthy != healthy || got.Cooling != cooling || got.Disabled != disabled ||
++			len(p.AvailableUIDs()) != healthy {
++			t.Fatalf("unexpected account availability: %+v", got)
++		}
++		row := got.Accounts[0]
++		if row.UID != a.UID || row.Credits != credits || row.CreditReserve != 50 {
++			t.Fatalf("lost balance during cooldown: %+v", row)
++		}
++		return row
++	}
++
++	p.SetCredits(a.UID, 2143)
++	if row := status(2143, 0, 0, 1); !row.ManualDisabled || row.ManualReason != reason || row.Disabled || row.Cooling {
++		t.Fatalf("manual cooldown: %+v", row)
++	}
++	p.Cooldown(a.UID, pool.CoolSoft, time.Minute, "429 rate limit")
++	p.SetCredits(a.UID, 2070)
++	if row := status(2070, 0, 0, 1); !row.ManualDisabled || row.ManualReason != reason || !row.Cooling || row.Disabled {
++		t.Fatalf("independent timers: %+v", row)
++	}
++	rec, out = doAdmin(t, h, http.MethodPost, route+"enable", "")
++	if rec.Code != http.StatusOK || !out.Changed || out.ManualDisabled {
++		t.Fatalf("resume: HTTP %d, %+v", rec.Code, out)
++	}
++	row := status(2070, 0, 1, 0)
++	if row.ManualDisabled || row.ManualReason != "" || row.Disabled || !row.Cooling ||
++		row.CoolKind != "soft_rate" || row.CoolRemaining <= 0 || row.CoolRemaining > 60 || row.Until.IsZero() {
++		t.Fatalf("cooling without a manual pause: %+v", row)
++	}
++	p.Cooldown(a.UID, pool.CoolSoft, 0, "expired")
++	if row := status(2070, 1, 0, 0); row.Cooling || row.CoolRemaining != 0 || row.CoolKind != "" || row.Reason != "" {
++		t.Fatalf("expired cooldown: %+v", row)
++	}
++}
+diff --git a/internal/server/tool_search.go b/internal/server/tool_search.go
+index 6081edd20074611c6c1de09ffe7d4c061514edc1..2b5e04a8ba1ce37a19affdf196d31ecf86fd45dd 100644
+--- a/internal/server/tool_search.go
++++ b/internal/server/tool_search.go
+@@ -139,6 +139,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 
+ 		var uerr *upstream.Error
+ 		if errors.As(err, &uerr) {
++			if uerr.RequestRejected() {
++				writeRequestRejection(w, uerr)
++				return
++			}
+ 			if upstream.StopAuthDispatch(uerr.Kind) {
+ 				h.noteAuthFailure(acct, uerr, false, origin)
+ 				writeSearchAuthFailure(w, uerr)
+@@ -239,6 +243,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if guard.refusal != nil {
++		if guard.refusal.RequestRejected() {
++			writeRequestRejection(w, guard.refusal)
++			return
++		}
+ 		setSearchAccount(w, r, guard.authUID)
+ 		if upstream.StopAuthDispatch(guard.refusal.Kind) {
+ 			writeSearchAuthFailure(w, guard.refusal)
+@@ -248,7 +256,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if guard.denied > 0 && lastStatus == 0 && lastBody == "" {
+-		reserveUnavailable(w)
++		guard.reserveUnavailable(w)
+ 		return
+ 	}
+ 	status := http.StatusServiceUnavailable
+diff --git a/internal/server/upstream_policy.go b/internal/server/upstream_policy.go
+index 202d5026072d563377e062fbe3966217f5f88832..cdd33142539268a4e4b57330871a6784e11e79a7 100644
+--- a/internal/server/upstream_policy.go
++++ b/internal/server/upstream_policy.go
+@@ -1,6 +1,7 @@
+ package server
+ 
+ import (
++	"encoding/json"
+ 	"net/http"
+ 	"time"
+ 
+@@ -50,6 +51,16 @@ func writeAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
+ 		upstream.GatewayHint(ue.Kind, ue.Msg, upstream.HintContext{}))
+ }
+ 
++// 已写出 SSE 时，流处理器已转发唯一一帧脱敏错误。此处只登记终态，
++// 不追加第二条错误，不解除已有的会话绑定，也不记录账号失败。
++func writeRequestRejection(w http.ResponseWriter, ue *upstream.Error) int {
++	if w != nil {
++		w.Header().Del("X-WB-Group-Account")
++		writeJSON(w, http.StatusBadRequest, json.RawMessage(ue.RedactedBody()))
++	}
++	return http.StatusBadRequest
++}
++
+ // Search and media endpoints can report depleted credits inside an HTTP
+ // 200 or 429 envelope. Only a definite billing refusal warrants this path.
+ func explicitCreditRefusal(ue *upstream.Error) bool {
+diff --git a/internal/server/videos.go b/internal/server/videos.go
+index 45a9b031c4d555f4337a12d30cf4e2dfcaae7931..443a963b1d5244dade92439f469952bdfa1daedd 100644
+--- a/internal/server/videos.go
++++ b/internal/server/videos.go
+@@ -528,7 +528,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
+ 	if guard.denied > 0 && lastErr == nil {
+ 		st.status = http.StatusServiceUnavailable
+ 		st.reserveDenied = true
+-		reserveUnavailable(w)
++		guard.reserveUnavailable(w)
+ 		return
+ 	}
+ 	if st.status != 499 {
+@@ -836,6 +836,8 @@ func writeVideoNotFound(w http.ResponseWriter, taskID, hint string) {
+ 
+ func writeVideoTaskRefusal(w http.ResponseWriter, st *chatStat, ue *upstream.Error) bool {
+ 	switch {
++	case ue.RequestRejected():
++		st.status = writeRequestRejection(w, ue)
+ 	case upstream.StopAuthDispatch(ue.Kind):
+ 		st.status = http.StatusServiceUnavailable
+ 		writeAuthFailure(w, ue)
+diff --git a/internal/upstream/channel_rejection_test.go b/internal/upstream/channel_rejection_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3493f86ae55e1d3167e315279869153a3995bef1
+--- /dev/null
++++ b/internal/upstream/channel_rejection_test.go
+@@ -0,0 +1,83 @@
++package upstream
++
++import (
++	"encoding/json"
++	"net/http"
++	"strings"
++	"testing"
++)
++
++func TestChannelRejectionNeedsSameEnvelopeEvidence(t *testing.T) {
++	for _, body := range []string{
++		`{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`,
++		`{"code":"11-128","message":"Illegal API invocation from an unapproved channel."}`,
++		`{"code":11-128,"displayTips":{"en":"This call failed channel verification"}}`,
++		`{"code":400,"error":{"code":"11128","displayMsg":{"zh":"渠道校验失败"}}}`,
++		`{"error":{"errCode":11128,"displayTips":"不符合渠道校驗"}}`,
++		`{"error_code":"11128","msg":"request illegal","displayTips":{"en":"not sent from an official client"}}`,
++		`{"error":{"code":"channel_check_rejected","message":"private"}}`,
++	} {
++		for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusForbidden} {
++			ue := HTTPError(status, http.Header{"Retry-After": {"123"}}, body)
++			if !IsChannelCheck(body) || !ue.RequestRejected() || !ue.StopsReplay() || ue.RetryAfter != 0 {
++				t.Fatalf("unrecognized channel error for %s, %v", body, ue)
++			}
++			if ue.Msg != channelMessage || !json.Valid([]byte(ue.RedactedBody())) || !IsChannelCheck(ue.RedactedBody()) ||
++				strings.Contains(ue.RedactedBody(), "private") || strings.Contains(ue.RedactedBody(), "retry_after") {
++				t.Fatalf("invalid sanitized response %q", ue.RedactedBody())
++			}
++		}
++	}
++	for _, body := range []string{
++		`{"code":11128,"msg":"blocked by security policy","requestId":"channel verification"}`,
++		`{"code":11128,"msg":"blocked by security policy","data":{"displayTips":"渠道校验失败"}}`,
++		`{"code":"11128","error":{"message":"channel verification"}}`,
++		`{"message":"channel verification","error":{"code":"11128"}}`,
++		`{"code":11128,"msg":"unapproved channel"}`,
++		`{"code":11128,"msg":"request illegal"}`,
++		`{"code":111280,"msg":"channel verification"}`,
++		`{"msg":"Illegal API invocation from an unapproved channel"}`,
++		`{"choices":[{"delta":{"content":"channel verification","code":11128}}]}`,
++		`{"data":{"code":11128,"displayTips":{"zh":"渠道校验失败"}}}`,
++		`{"data":{"error":{"code":"channel_check_rejected"}}}`,
++		`{"code":11128,"msg":"channel verification"`,
++	} {
++		if IsChannelCheck(body) || HTTPError(http.StatusBadRequest, nil, body).rejection == "channel_check_rejected" {
++			t.Fatalf("false positive %s", body)
++		}
++	}
++	ue := HTTPError(400, nil, `{"code":11128,"msg":"blocked by security policy","requestId":"official client"}`)
++	if ue.Kind != ErrContentBlocked || !ue.StopsReplay() {
++		t.Fatal("content-policy classification was lost")
++	}
++}
++
++func TestRequestRejectionAmbiguous11128(t *testing.T) {
++	for _, body := range []string{
++		`{"code":11128}`,
++		`{"code":"11-128","msg":"unrelated"}`,
++		`{"error":{"code":11128},"displayMsg":{"zh":"请求被拦截，请重新发送"}}`,
++		`{"code":11128,"error":{"message":"channel verification"}}`,
++		`{"code":11128,"msg":"Request blocked. Please send it again"}`,
++		`{"code":11-128,"msg":"请求被拦截，请重新发送"}`,
++		`{"error":{"code":"11-128","displayMsg":{"zh":"请求被拦截，请重新发送"}}}`,
++		`{"error":{"code":"request_rejected"}}`,
++	} {
++		for _, status := range []int{200, 400, 403} {
++			ue := HTTPError(status, nil, body)
++			if IsChannelCheck(body) || !ue.RequestRejected() || ue.rejection != "request_rejected" || !ue.StopsReplay() {
++				t.Fatalf("wrong ambiguous denial %q: %v", body, ue)
++			}
++		}
++	}
++	for _, body := range []string{
++		`{"code":"11-128","msg":"conversation id missing"}`,
++		`{"code":11128,"msg":"blocked by security policy","displayMsg":{"zh":"请求被拦截，请重新发送"}}`,
++		`{"code":11128,"msg":"Request blocked by security policy"}`,
++		`{"choices":[{"delta":{"content":"Request blocked. Please send it again","code":11128}}]}`,
++	} {
++		if HTTPError(400, nil, body).RequestRejected() {
++			t.Fatalf("false rejection classification %q", body)
++		}
++	}
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index f777852b9862361439e52eea3ec573dbb699fecc..f127f4c9783c75b11e2905f2371a793eadaa00ae 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -185,9 +185,16 @@ type Error struct {
+ 	// 挂载点」）：Kind 决定「罚不罚」，RetryAfter 决定「罚多久」，同为上游
+ 	// 响应的一等公民，与 Kind/Status/Msg 同居信封而非另开解析层。
+ 	RetryAfter    time.Duration
+-	retryDisabled bool // 原始信封明确禁止重试，脱敏或截断后仍需保留。
+-	accessExpired bool // 仅作下一次独立请求的续期依据，不可据此重发当前请求。
+-	gatewayPage   bool // 不透传 HTML 网关页，避免回显账号或请求信息。
++	retryDisabled bool   // 原始信封明确禁止重试，脱敏或截断后仍需保留。
++	accessExpired bool   // 仅作下一次独立请求的续期依据，不可据此重发当前请求。
++	gatewayPage   bool   // 不透传 HTML 网关页，避免回显账号或请求信息。
++	rejection     string // 本次请求的拒绝类别，脱敏后仍须保留该判据。
++}
++
++// RequestRejected reports a request-level rejection. It is not evidence
++// against the account, its session, or the model.
++func (e *Error) RequestRejected() bool {
++	return e != nil && e.rejection != ""
+ }
+ 
+ func (e *Error) Error() string {
+@@ -683,9 +690,24 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
+ 		return ErrHardCredit
+ 	}
+ 	lower := strings.ToLower(body)
+-	// 渠道校验单独识别，防止误禁用账号，调用方收到拒绝后停止派发。
+-	if IsChannelCheck(body) {
+-		return ErrAccountFault
++	// 同一业务码可能是渠道校验、内容策略或仅说明本次请求被拦截。
++	// 保留既有分类，但不能因通用拒绝文案换号重发或标记账号故障。
++	if status == http.StatusBadRequest || status == http.StatusForbidden || status >= 200 && status < 300 {
++		if signals.channelCode != "" {
++			return ErrAccountFault
++		}
++		if signals.contentCode != "" {
++			return ErrContentBlocked
++		}
++		if signals.requestCode != "" {
++			if strings.Contains(signals.text, "conversation id missing") {
++				return ErrAccountFault
++			}
++			if contentBlockedRule.hit(signals.text, signals.text) {
++				return ErrContentBlocked
++			}
++			return ErrClient
++		}
+ 	}
+ 	if accountFaultRule.hit(body, lower) {
+ 		return ErrAccountFault
+@@ -1473,13 +1495,7 @@ func IsUpstreamRestriction(body string) bool {
+ 
+ // IsChannelCheck 同时核对业务码和渠道校验措辞，避免混淆同码内容审核。
+ func IsChannelCheck(body string) bool {
+-	lower := strings.ToLower(body)
+-	if !codeMarker(lower, "11128") && !codeMarker(lower, "11-128") {
+-		return false
+-	}
+-	return strings.Contains(body, "渠道校验") ||
+-		strings.Contains(lower, "channel verification") ||
+-		strings.Contains(lower, "official client")
++	return readErrorSignals(body).channelCode != ""
+ }
+ 
+ // ChatStream 发 chat 请求并返回原始 SSE body 流（调用方负责 Close）。
+diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
+index 7afd4f177283e9ff66bf83b85003ae817e1b7d06..35f686b70622129586773d0f6192f3a6e8caad42 100644
+--- a/internal/upstream/client_test.go
++++ b/internal/upstream/client_test.go
+@@ -291,7 +291,7 @@ func TestClassifyContentBlocked(t *testing.T) {
+ 		`{"code":11128,"msg":"blocked by security policy"}`,
+ 		`{"code":"11128","msg":"blocked by security policy"}`,
+ 		`Illegal API invocation from an unapproved channel`,
+-		`{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`,
++		`{"code":11128,"msg":"unapproved channel"}`, // 缺少 #629 的完整渠道提示
+ 	} {
+ 		if got := Classify(400, body); got != ErrContentBlocked {
+ 			t.Errorf("Classify(400, %q)=%v want ErrContentBlocked", body, got)
+diff --git a/internal/upstream/credit_reserve.go b/internal/upstream/credit_reserve.go
+index 77dcd80305593e8a42198de30c1f0833ade674be..e84237352e9cd44c3be82d3dc3c7a147ef1b2509 100644
+--- a/internal/upstream/credit_reserve.go
++++ b/internal/upstream/credit_reserve.go
+@@ -8,12 +8,14 @@ import (
+ 	"io"
+ 	"maps"
+ 	"math"
++	"net"
+ 	"net/http"
+ 	"regexp"
+ 	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
++	"unicode"
+ 	"unicode/utf8"
+ 
+ 	"workbuddy2api/internal/auth"
+@@ -33,6 +35,46 @@ var (
+ 	summaryID         = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+ )
+ 
++// A caller may rely on errors.Is(err, errReserveUnknown), but must never
++// forward a billing response, an account identifier or a raw transport error.
++type reserveFailure string
++
++const (
++	reserveBadSchema  reserveFailure = "schema"
++	reserveBadGroup   reserveFailure = "group_mismatch"
++	reserveWrongOwner reserveFailure = "identity"
++	reserveIncomplete reserveFailure = "incomplete"
++	reserveBadAmount  reserveFailure = "amount"
++	reserveTimeout    reserveFailure = "timeout"
++)
++
++func (reserveFailure) Error() string { return errReserveUnknown.Error() }
++func (reserveFailure) Unwrap() error { return errReserveUnknown }
++
++// ReserveFailureReason 只给调用方提供固定类别。余额不高于保留值且无免费例外时，
++// 检查返回 false, nil。此处不把无错误或不认识的错误推断成余额不足。
++func ReserveFailureReason(err error) string {
++	if errors.Is(err, context.DeadlineExceeded) {
++		return "timeout"
++	}
++	var failure reserveFailure
++	if errors.As(err, &failure) {
++		switch failure {
++		case reserveBadSchema, reserveBadGroup, reserveWrongOwner, reserveIncomplete, reserveBadAmount, reserveTimeout:
++			return string(failure)
++		}
++	}
++	return "unverified"
++}
++
++func reserveReadFailure(err error) error {
++	var network net.Error
++	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Timeout() {
++		return reserveTimeout
++	}
++	return errReserveUnknown
++}
++
+ // CheckCreditReserve 只读的请求前准入。floor 是整数积分；空 chatModel 表示
+ // 搜索、媒体等不能按聊天目录判价的请求。余额未知时连免费例外也不放行。
+ // 这是一次实时快照，不预计本次消费，也不修改选号权重、冷却或缓存。
+@@ -81,7 +123,7 @@ func (c *Client) CheckCreditReserve(ctx context.Context, a *auth.Auth, floor int
+ 		if ctx.Err() != nil {
+ 			ok, err = false, ctx.Err()
+ 		} else if !current() {
+-			ok, err = false, errReserveUnknown
++			ok, err = false, reserveWrongOwner
+ 		}
+ 	}()
+ 
+@@ -94,21 +136,22 @@ func (c *Client) CheckCreditReserve(ctx context.Context, a *auth.Auth, floor int
+ 	if enterprise {
+ 		path, scale = reserveEnterprisePath, reserveScale
+ 	} else if uid == "" || strings.TrimSpace(uid) != uid {
+-		return false, errReserveUnknown
++		return false, reserveWrongOwner
+ 	}
+ 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, billing+path, strings.NewReader("{}"))
+ 	if err != nil {
+ 		return false, errReserveUnknown
+ 	}
+ 	c.BillingHeaders(req, a)
+-	if !current() || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-User-Id") != uid {
+-		return false, errReserveUnknown
++	if !current() || req.Header.Get("Authorization") != "Bearer "+token || req.Header.Get("X-User-Id") != uid ||
++		req.Header.Get("X-Enterprise-Id") != enterpriseID || req.Header.Get("X-Tenant-Id") != enterpriseID {
++		return false, reserveWrongOwner
+ 	}
+ 	data, err := readReserveData(client, req)
+ 	if err != nil {
+ 		return false, err
+ 	}
+-	remain, err := reserveBalance(data, enterprise, uid)
++	remain, err := reserveBalance(data, uid, enterpriseID)
+ 	if err != nil {
+ 		return false, err
+ 	}
+@@ -165,7 +208,7 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
+ 	req.Header.Set("Cache-Control", "no-cache, no-store")
+ 	resp, err := client.Do(req)
+ 	if err != nil {
+-		return nil, errReserveUnknown
++		return nil, reserveReadFailure(err)
+ 	}
+ 	defer resp.Body.Close()
+ 	if ue := redirectError(resp.StatusCode); ue != nil {
+@@ -182,7 +225,7 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
+ 		if ue := incompleteRejection(resp); ue != nil {
+ 			return nil, ue
+ 		}
+-		return nil, errReserveUnknown
++		return nil, reserveReadFailure(err)
+ 	}
+ 	// 保留明确拒绝及等待指示，绝不透传原始账单。
+ 	if ue := HTTPError(resp.StatusCode, resp.Header, string(raw)); ue != nil {
+@@ -202,11 +245,28 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
+ 		Code *int
+ 		Data json.RawMessage
+ 	}
+-	if json.Unmarshal(raw, &envelope) != nil || envelope.Code == nil || *envelope.Code != 0 ||
+-		len(envelope.Data) == 0 || !validBillingFields(req.Context(), raw, true) {
++	mode := billingReserve
++	switch req.URL.Path {
++	case resourceSummaryPath:
++		mode = billingPersonalReserve
++	case reserveEnterprisePath:
++		mode = billingEnterpriseReserve
++	}
++	if !validBillingFields(req.Context(), raw, mode) || json.Unmarshal(raw, &envelope) != nil || envelope.Code == nil {
++		return nil, reserveBadSchema
++	}
++	if *envelope.Code != 0 {
+ 		return nil, errReserveUnknown
+ 	}
+-	if req.URL.Path == resourceSummaryPath {
++	if len(envelope.Data) == 0 || envelope.Data[0] != '{' {
++		return nil, reserveBadSchema
++	}
++	switch mode {
++	case billingEnterpriseReserve:
++		if _, err := reserveEnterpriseFields(raw, req.Header.Get("X-User-Id"), req.Header.Get("X-Enterprise-Id"), true); err != nil {
++			return nil, err
++		}
++	case billingPersonalReserve:
+ 		if _, err := reserveSummaryFields(raw, req.Header.Get("X-User-Id"), "code", "data", "message", "msg",
+ 			"success", "ok", "traceid", "requestid", "trace_id", "request_id"); err != nil {
+ 			return nil, err
+@@ -215,9 +275,27 @@ func readReserveData(client *http.Client, req *http.Request) (json.RawMessage, e
+ 	return envelope.Data, nil
+ }
+ 
++type billingFieldMode uint8
++
++const (
++	billingDisplay billingFieldMode = iota
++	billingReserve
++	billingEnterpriseReserve
++	billingPersonalReserve
++)
++
++func reserveASCII(s string) bool {
++	for i := 0; i < len(s); i++ {
++		if s[i] >= utf8.RuneSelf {
++			return false
++		}
++	}
++	return true
++}
++
+ // encoding/json 会合并重复键，可能把付费条目覆盖为免费，或混合两份账单。
+ // null 对字符串、bool 等字段也会静默保留零值。按结构逐层检查，显式限制深度。
+-func validBillingFields(ctx context.Context, raw []byte, reserve bool) bool {
++func validBillingFields(ctx context.Context, raw []byte, mode billingFieldMode) bool {
+ 	dec := json.NewDecoder(bytes.NewReader(raw))
+ 	dec.UseNumber()
+ 	var visit func(int, string) bool
+@@ -229,11 +307,16 @@ func validBillingFields(ctx context.Context, raw []byte, reserve bool) bool {
+ 		if err != nil {
+ 			return false
+ 		}
+-		if t == nil {
++		if mode == billingPersonalReserve {
++			// 保留整数负号。个人账单的 null 由对应字段校验，以区分账号与分组错误。
++			if t == json.Number("-0") {
++				return false
++			}
++		} else if t == nil {
+ 			switch field {
+ 			case "CYCLEENDTIME":
+-				// 展示时可以回退到其他到期字段，准入时不接受不明确的有效期。
+-				return !reserve
++				// 展示时可以回退到其他到期字段。企业账单在核对归属后检查并报告过期原因。
++				return mode == billingDisplay || mode == billingEnterpriseReserve
+ 			case "CAPACITYUNIT", "ORIGINUNIT", "TOTALCOUNT", "DISABLED", "TAGS", "MAXOUTPUTTOKENS":
+ 				return false
+ 			}
+@@ -247,7 +330,9 @@ func validBillingFields(ctx context.Context, raw []byte, reserve bool) bool {
+ 			if t == json.Delim('{') {
+ 				k, err := dec.Token()
+ 				name, ok := k.(string)
+-				if err != nil || !ok {
++				// 个人保底账单的协议键均为 ASCII。拒绝大小写折叠后与已知键
++				// 重合的兼容字符，展示值中的中文等 Unicode 文本仍可使用。
++				if err != nil || !ok || mode == billingPersonalReserve && !reserveASCII(name) {
+ 					return false
+ 				}
+ 				key = strings.ToUpper(name)
+@@ -284,40 +369,77 @@ func reserveFixed(amount, padding string) (int64, error) {
+ 	return units, nil
+ }
+ 
+-type reserveAmount struct {
+-	units int64
+-	set   bool
+-}
++var enterpriseCycleTime = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$`)
+ 
+-func (v *reserveAmount) UnmarshalJSON(raw []byte) error {
+-	units, err := reserveFixed(string(raw), "000000")
+-	if err != nil {
+-		return err
++// 旧版企业账单可省略归属和到期时间。若有回显，信封与明细必须分别
++// 和请求相符。保留无关的企业元数据，不从另一套账单或别名推测额度。
++func reserveEnterpriseFields(raw json.RawMessage, uid, enterpriseID string, envelope bool) (resourceFields, error) {
++	var obj resourceFields
++	if json.Unmarshal(raw, &obj) != nil || obj == nil {
++		return nil, reserveBadSchema
++	}
++	// 仅折叠 ASCII 账单键。避免非协议字段（如含有 İ 的拼写）覆盖实际 credit。
++	fields := make(resourceFields, len(obj))
++	for key, value := range obj {
++		if reserveASCII(key) {
++			fields[strings.ToLower(key)] = value
++		}
++	}
++	if !fields.ownedBy(uid, enterpriseID) {
++		return nil, reserveWrongOwner
++	}
++	if fields["error"] != nil || fields["code"] != nil && string(fields["code"]) != "0" ||
++		fields["success"] != nil && string(fields["success"]) != "true" ||
++		fields["ok"] != nil && string(fields["ok"]) != "true" {
++		return nil, errReserveUnknown
+ 	}
+-	v.units, v.set = units, true
+-	return nil
++	if fields.get("response", "packages", "accounts", "limit_num", "used_num") != nil ||
++		envelope && fields.get("credit", "limitnum") != nil || !envelope && fields["data"] != nil {
++		return nil, reserveBadAmount
++	}
++	if expiry := fields["cycleendtime"]; expiry != nil && string(expiry) != `""` {
++		var when string
++		if json.Unmarshal(expiry, &when) != nil || !enterpriseCycleTime.MatchString(when) {
++			return nil, reserveIncomplete
++		}
++		at, err := time.ParseInLocation(packageEndLayout, strings.Replace(when, "T", " ", 1), softRateResetLoc)
++		if err != nil || !at.After(time.Now()) {
++			return nil, reserveIncomplete
++		}
++	}
++	return fields, nil
+ }
+ 
+-func reserveBalance(data json.RawMessage, enterprise bool, uid string) (int64, error) {
+-	if !enterprise {
++func reserveBalance(data json.RawMessage, uid, enterpriseID string) (int64, error) {
++	if enterpriseID == "" {
+ 		return reserveSummaryBalance(data, uid)
+ 	}
++	fields, err := reserveEnterpriseFields(data, uid, enterpriseID, false)
++	if err != nil {
++		return 0, err
++	}
+ 	// 企业专用接口的 credit 是本周期已用，limitNum 是分配额度。
+ 	// 不限量(-1)与未知的响应均不构成可核验的数值余额。
+-	var e struct {
+-		LimitNum, Credit reserveAmount
+-		CycleEndTime     string
++	limit, e1 := reserveFixed(string(fields["limitnum"]), "000000")
++	used, e2 := reserveFixed(string(fields["credit"]), "000000")
++	if e1 != nil || e2 != nil || used > limit {
++		return 0, reserveBadAmount
+ 	}
+-	if json.Unmarshal(data, &e) != nil || !e.LimitNum.set || !e.Credit.set || e.Credit.units > e.LimitNum.units {
+-		return 0, errReserveUnknown
++	return limit - used, nil
++}
++
++// 展示名称只做类型和长度校验，不用于计算余额，也不写进错误信息。
++func validSummaryLabel(raw json.RawMessage, allowEmpty bool) bool {
++	var text string
++	if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &text) != nil || utf8.RuneCountInString(text) > 256 || !allowEmpty && strings.TrimSpace(text) == "" {
++		return false
+ 	}
+-	if e.CycleEndTime != "" {
+-		at, err := time.ParseInLocation(packageEndLayout, strings.Replace(e.CycleEndTime, "T", " ", 1), softRateResetLoc)
+-		if err != nil || !at.After(time.Now()) {
+-			return 0, errReserveUnknown
++	for _, r := range text {
++		if r == utf8.RuneError || unicode.IsControl(r) {
++			return false
+ 		}
+ 	}
+-	return e.LimitNum.units - e.Credit.units, nil
++	return true
+ }
+ 
+ // 仅消费准入使用严格的 summary 格式。拒绝企业字段、混合的明细/汇总、
+@@ -325,32 +447,56 @@ func reserveBalance(data json.RawMessage, enterprise bool, uid string) (int64, e
+ func reserveSummaryFields(raw json.RawMessage, uid string, allowed ...string) (resourceFields, error) {
+ 	var fields map[string]json.RawMessage
+ 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+-		return nil, errReserveUnknown
++		return nil, reserveBadSchema
+ 	}
+ 	out := make(resourceFields, len(fields))
+ 	for key, v := range fields {
+ 		key = strings.ToLower(key)
+-		if string(v) == "null" || out[key] != nil {
+-			return nil, errReserveUnknown
++		if out[key] != nil {
++			return nil, reserveBadSchema
+ 		}
+ 		switch key {
+ 		case "uid", "userid", "user_id":
+ 			var id string
+-			if json.Unmarshal(v, &id) != nil || id != uid {
+-				return nil, errReserveUnknown
++			if v[0] != '"' || json.Unmarshal(v, &id) != nil || id != uid {
++				return nil, reserveWrongOwner
+ 			}
++		case "enterpriseid", "enterprise_id", "tenantid", "tenant_id":
++			return nil, reserveWrongOwner
+ 		default:
+-			if !slices.Contains(allowed, key) {
+-				return nil, errReserveUnknown
++			if string(v) == "null" || !slices.Contains(allowed, key) {
++				return nil, reserveBadSchema
+ 			}
+ 			switch key {
++			case "capacityunit", "originunit":
++				var unit string
++				if json.Unmarshal(v, &unit) != nil || !reserveASCII(unit) {
++					return nil, reserveBadSchema
++				}
++			case "subscriptionpackagecode":
++				var code string
++				if json.Unmarshal(v, &code) != nil || code != "" && !summaryID.MatchString(code) {
++					return nil, reserveBadSchema
++				}
++			case "subscriptionpackagename":
++				if !validSummaryLabel(v, true) {
++					return nil, reserveBadSchema
++				}
++			case "ispaiduser", "isprotectedpriceuser":
++				if string(v) != "true" && string(v) != "false" {
++					return nil, reserveBadSchema
++				}
++			case "protrialstatus":
++				if !summaryCount(v) {
++					return nil, reserveBadSchema
++				}
+ 			case "message", "msg", "traceid", "requestid", "trace_id", "request_id", "packagename":
+ 				if v[0] != '"' {
+-					return nil, errReserveUnknown
++					return nil, reserveBadSchema
+ 				}
+ 			case "success", "ok":
+ 				if string(v) != "true" {
+-					return nil, errReserveUnknown
++					return nil, reserveBadSchema
+ 				}
+ 			}
+ 		}
+@@ -448,28 +594,46 @@ func (t summaryTotals) matches(key string, n int64) bool {
+ 	return false
+ }
+ 
++// 套餐与来源组使用同一种定点和冻结规则；不能通过宽松的展示字段
++// 猜测当前周期，也不能从另一层汇总补齐缺失金额。
++func summaryCycle(item resourceFields) (summaryTotals, error) {
++	size, e1 := reserveSummaryAmount(item["cycletotalcapacity"])
++	used, e2 := reserveSummaryAmount(item["cycleusedcapacity"])
++	remain, e3 := reserveSummaryAmount(item["cycleremaincapacity"])
++	frozen, e4 := summaryFrozen(item["cyclefrozencapacity"])
++	available, e5 := availableCycleCredits(size, used, remain, frozen)
++	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
++		return summaryTotals{}, reserveBadAmount
++	}
++	return summaryTotals{size: size, used: used, remain: remain, frozen: frozen, available: available}, nil
++}
++
+ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
+ 	page, err := reserveSummaryFields(data, uid, "packages", "totalcount", "pagenumber", "pagesize", "hasmore",
+-		"totalpages", "success", "ok", "traceid", "requestid", "trace_id", "request_id", "totalcredits", "creditgroups")
++		"totalpages", "success", "ok", "traceid", "requestid", "trace_id", "request_id", "totalcredits", "creditgroups",
++		"subscriptionpackagecode", "subscriptionpackagename", "ispaiduser", "isprotectedpriceuser", "protrialstatus")
++	if err != nil {
++		return 0, err
++	}
+ 	var packages []json.RawMessage
+-	if err != nil || json.Unmarshal(page["packages"], &packages) != nil || len(packages) == 0 || len(packages) > 100 {
+-		return 0, errReserveUnknown
++	if json.Unmarshal(page["packages"], &packages) != nil || len(packages) == 0 || len(packages) > 100 {
++		return 0, reserveIncomplete
+ 	}
+ 	if (page["pagenumber"] != nil || page["pagesize"] != nil) &&
+ 		page["totalcount"] == nil && page["totalpages"] == nil && page["hasmore"] == nil {
+-		return 0, errReserveUnknown
++		return 0, reserveIncomplete
+ 	}
+ 	for k, want := range map[string]string{
+ 		"totalcount": strconv.Itoa(len(packages)), "pagenumber": "1", "totalpages": "1", "hasmore": "false",
+ 	} {
+ 		if raw := page[k]; raw != nil && string(raw) != want {
+-			return 0, errReserveUnknown
++			return 0, reserveIncomplete
+ 		}
+ 	}
+ 	if raw := page["pagesize"]; raw != nil {
+ 		n, err := strconv.ParseInt(string(raw), 10, 64)
+ 		if err != nil || n < int64(len(packages)) {
+-			return 0, errReserveUnknown
++			return 0, reserveIncomplete
+ 		}
+ 	}
+ 
+@@ -485,7 +649,7 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
+ 		}
+ 		// 套餐内的 TotalCount 与外层的完整分页证明无关。
+ 		if n := item["totalcount"]; n != nil && !summaryCount(n) {
+-			return 0, errReserveUnknown
++			return 0, reserveBadSchema
+ 		}
+ 		var code string
+ 		for _, field := range []string{"packagecode", "packageid"} {
+@@ -494,11 +658,11 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
+ 			}
+ 			var id string
+ 			if json.Unmarshal(item[field], &id) != nil || !summaryID.MatchString(id) {
+-				return 0, errReserveUnknown
++				return 0, reserveBadSchema
+ 			}
+ 			key := field + ":" + strings.ToLower(id)
+ 			if seen[key] {
+-				return 0, errReserveUnknown
++				return 0, reserveBadSchema
+ 			}
+ 			seen[key] = true
+ 			if field == "packagecode" {
+@@ -506,48 +670,43 @@ func reserveSummaryBalance(data json.RawMessage, uid string) (int64, error) {
+ 			}
+ 		}
+ 		if status := item["status"]; status != nil && string(status) != "0" {
+-			return 0, errReserveUnknown
++			return 0, reserveBadSchema
+ 		}
+ 		for _, k := range []string{"cycleendtime", "deductionendtime", "expiredtime"} {
+ 			if item[k] != nil && !reserveSummaryExpiry(item[k]) {
+-				return 0, errReserveUnknown
++				return 0, reserveIncomplete
+ 			}
+ 		}
+ 		var unit, origin string
+ 		if json.Unmarshal(item["capacityunit"], &unit) != nil || item["originunit"] != nil &&
+ 			(json.Unmarshal(item["originunit"], &origin) != nil || strings.ToLower(origin) != strings.ToLower(unit)) {
+-			return 0, errReserveUnknown
++			return 0, reserveBadSchema
+ 		}
+-		size, e1 := reserveSummaryAmount(item["cycletotalcapacity"])
+-		used, e2 := reserveSummaryAmount(item["cycleusedcapacity"])
+-		remain, e3 := reserveSummaryAmount(item["cycleremaincapacity"])
+-		frozen, e4 := summaryFrozen(item["cyclefrozencapacity"])
+-		available, e5 := availableCycleCredits(size, used, remain, frozen)
+-		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
+-			return 0, errReserveUnknown
++		row, err := summaryCycle(item)
++		if err != nil {
++			return 0, err
+ 		}
+ 		switch strings.ToLower(unit) {
+ 		case "point", "points":
+ 			continue
+ 		case "credit", "credits":
+-			row := summaryTotals{size: size, used: used, remain: remain, frozen: frozen, available: available}
+ 			if !totals.add(row) {
+-				return 0, errReserveUnknown
++				return 0, reserveBadAmount
+ 			}
+ 			credits[code] = summaryPackage{item, row}
+ 		default:
+-			return 0, errReserveUnknown
++			return 0, reserveBadSchema
+ 		}
+ 	}
++	if len(credits) == 0 {
++		return 0, reserveIncomplete
++	}
+ 	if raw := page["totalcredits"]; raw != nil {
+ 		if n, err := reserveSummaryAmount(raw); err != nil || !totals.matches("totalcredits", n) {
+-			return 0, errReserveUnknown
++			return 0, reserveBadAmount
+ 		}
+ 	}
+-	if len(credits) == 0 || !totals.validCreditGroups(page["creditgroups"], uid, credits) {
+-		return 0, errReserveUnknown
+-	}
+-	return totals.available, nil
++	return totals.generalCredits(page["creditgroups"], uid, credits)
+ }
+ 
+ func sameSummaryValue(a, b json.RawMessage) bool {
+@@ -600,31 +759,108 @@ func (t *summaryTotals) addGroupReferences(group resourceFields, credits map[str
+ 	return true
+ }
+ 
+-// CreditGroups 是附加展示信息。分组不能替代 Packages、改变分页或累加到余额。
+-// 只接受可识别的展示字段。若分组还报告金额，各组须使用相同口径且合计与套餐相符。
+-func (t summaryTotals) validCreditGroups(raw json.RawMessage, uid string, credits map[string]summaryPackage) bool {
++// 新账单的来源分组与旧式的金额/套餐引用分组互斥。分组描述同一份
++// 额度，不能叠加。尚无可信的专属模型映射，因此只返回可核实的通用余额。
++func (t summaryTotals) generalCredits(raw json.RawMessage, uid string, credits map[string]summaryPackage) (int64, error) {
+ 	if raw == nil {
+-		return true
++		return t.available, nil
+ 	}
+ 	var groups []json.RawMessage
+ 	if json.Unmarshal(raw, &groups) != nil || groups == nil || len(groups) > 100 {
+-		return false
++		return 0, reserveBadGroup
++	}
++	if len(groups) > 0 {
++		first, err := decodeResource(groups[0])
++		if err != nil {
++			return 0, reserveBadGroup
++		}
++		if first["kind"] != nil {
++			return t.sourceCredits(groups, uid)
++		}
++	}
++	if err := t.checkLegacyGroups(groups, uid, credits); err != nil {
++		return 0, err
++	}
++	return t.available, nil
++}
++
++func reserveGroupFields(raw json.RawMessage, uid string, allowed ...string) (resourceFields, error) {
++	fields, err := reserveSummaryFields(raw, uid, allowed...)
++	if err != nil && !errors.Is(err, reserveWrongOwner) {
++		return nil, reserveBadGroup
++	}
++	return fields, err
++}
++
++func (t summaryTotals) sourceCredits(groups []json.RawMessage, uid string) (int64, error) {
++	seen := make(map[string]bool)
++	var sum summaryTotals
++	var exclusive int64
++	for _, raw := range groups {
++		group, err := reserveGroupFields(raw, uid, "kind", "name", "status", "success", "ok", "capacityunit", "originunit",
++			"cycletotalcapacity", "cycleusedcapacity", "cycleremaincapacity", "cyclefrozencapacity", "totalcount")
++		if err != nil {
++			return 0, err
++		}
++		var kind, unit, origin string
++		if json.Unmarshal(group["kind"], &kind) != nil || seen[kind] {
++			return 0, reserveBadGroup
++		}
++		switch kind {
++		case "plan_base", "plan_bonus", "addon", "benefit", "model_exclusive":
++		default:
++			return 0, reserveBadGroup
++		}
++		seen[kind] = true
++		if label := group["name"]; label != nil && !validSummaryLabel(label, false) {
++			return 0, reserveBadGroup
++		}
++		// TotalCount 是该来源的批次数，可以是零，和分组数、页面行数无关。
++		if count := group["totalcount"]; count != nil && !summaryCount(count) {
++			return 0, reserveBadGroup
++		}
++		if status := group["status"]; status != nil && string(status) != "0" {
++			return 0, reserveBadGroup
++		}
++		if json.Unmarshal(group["capacityunit"], &unit) != nil || group["originunit"] != nil &&
++			(json.Unmarshal(group["originunit"], &origin) != nil || strings.ToLower(origin) != strings.ToLower(unit)) {
++			return 0, reserveBadGroup
++		}
++		if unit = strings.ToLower(unit); unit != "credit" && unit != "credits" {
++			return 0, reserveBadGroup
++		}
++		row, err := summaryCycle(group)
++		if err != nil || !sum.add(row) {
++			return 0, reserveBadGroup
++		}
++		if kind == "model_exclusive" {
++			exclusive = row.available
++		}
++	}
++	// 冻结已扣与未扣的账单可以有不同的原始 remain，只比较核实后的净额。
++	if sum.size != t.size || sum.used != t.used || sum.frozen != t.frozen || sum.available != t.available {
++		return 0, reserveBadGroup
+ 	}
++	return t.available - exclusive, nil
++}
++
++// 旧版分组若报告金额，各组须使用相同口径且合计与套餐相符。
++func (t summaryTotals) checkLegacyGroups(groups []json.RawMessage, uid string, credits map[string]summaryPackage) error {
+ 	seen := make(map[string]bool)
+ 	sums := make(map[string]int64)
+ 	for i, raw := range groups {
+-		group, err := reserveSummaryFields(raw, uid, "status", "success", "ok", "capacityunit", "originunit",
++		group, err := reserveGroupFields(raw, uid, "status", "success", "ok", "capacityunit", "originunit",
+ 			"group", "groupid", "groupname", "grouptype", "creditgroup", "creditgroupid", "creditgroupname",
+ 			"creditgrouptype", "credittype", "name", "id", "type", "code", "label", "title", "description",
+ 			"packages", "packagecode", "packageid", "packagename", "credits", "totalcredits", "usedcredits",
+ 			"remaincredits", "remainingcredits", "availablecredits", "frozencredits")
+ 		if err != nil {
+-			return false
++			return err
+ 		}
+ 		var referenced summaryTotals
+ 		hasReference := group.get("packagecode", "packageid", "packages") != nil
+ 		if hasReference && !referenced.addGroupReferences(group, credits, seen) {
+-			return false
++			return reserveBadGroup
+ 		}
+ 		var unit string
+ 		hasContent := hasReference
+@@ -636,41 +872,41 @@ func (t summaryTotals) validCreditGroups(raw json.RawMessage, uid string, credit
+ 				continue
+ 			case "status":
+ 				if string(v) != "0" {
+-					return false
++					return reserveBadGroup
+ 				}
+ 			case "capacityunit", "originunit":
+ 				if json.Unmarshal(v, &s) != nil {
+-					return false
++					return reserveBadGroup
+ 				}
+ 				s = strings.ToLower(s)
+ 				if (s != "credit" && s != "credits") || (unit != "" && s != unit) {
+-					return false
++					return reserveBadGroup
+ 				}
+ 				unit = s
+ 			case "credits", "totalcredits", "usedcredits", "remaincredits", "remainingcredits", "availablecredits", "frozencredits":
+ 				n, err := reserveSummaryAmount(v)
+ 				sum, present := sums[key]
+ 				if err != nil || n > math.MaxInt64-sum || (i > 0 && !present) || (hasReference && !referenced.matches(key, n)) {
+-					return false
++					return reserveBadGroup
+ 				}
+ 				sums[key] = sum + n
+ 				amounts++
+ 				hasContent = true
+ 			default:
+ 				if !summaryCount(v) && (json.Unmarshal(v, &s) != nil || strings.TrimSpace(s) == "") {
+-					return false
++					return reserveBadGroup
+ 				}
+ 				hasContent = true
+ 			}
+ 		}
+ 		if !hasContent || amounts != len(sums) {
+-			return false
++			return reserveBadGroup
+ 		}
+ 	}
+ 	var totals, balances int
+ 	for key, n := range sums {
+ 		if !t.matches(key, n) {
+-			return false
++			return reserveBadGroup
+ 		}
+ 		switch key {
+ 		case "credits", "totalcredits":
+@@ -679,5 +915,8 @@ func (t summaryTotals) validCreditGroups(raw json.RawMessage, uid string, credit
+ 			balances++
+ 		}
+ 	}
+-	return totals <= 1 && balances <= 1
++	if totals > 1 || balances > 1 {
++		return reserveBadGroup
++	}
++	return nil
+ }
+diff --git a/internal/upstream/credit_reserve_sources_test.go b/internal/upstream/credit_reserve_sources_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd744236d05f2a7c3a972bb3c2f7c603376e2c28
+--- /dev/null
++++ b/internal/upstream/credit_reserve_sources_test.go
+@@ -0,0 +1,257 @@
++package upstream
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"strings"
++	"testing"
++
++	"workbuddy2api/internal/auth"
++)
++
++// The summary and each source group describe the same allocation. Neither
++// their totals nor their counts can be treated as additional credit.
++func TestReserveSourceBreakdown(t *testing.T) {
++	const metadata = `"SubscriptionPackageCode":"","SubscriptionPackageName":"体验版","IsPaidUser":false,"IsProtectedPriceUser":false,`
++	const plan = `{"PackageCode":"base","CapacityUnit":"credits","CycleTotalCapacity":"500","CycleUsedCapacity":"0","CycleRemainCapacity":"500","CycleFrozenCapacity":"0","TotalCount":1}`
++	const reward = `{"PackageCode":"bonus","CapacityUnit":"credits","CycleTotalCapacity":"2385","CycleUsedCapacity":"211.77999968","CycleRemainCapacity":"2173.22000032","CycleFrozenCapacity":"0","TotalCount":23}`
++	const planGroup = `{"Kind":"plan_base","Name":"套餐","CapacityUnit":"credits","CycleTotalCapacity":"500","CycleUsedCapacity":0,"CycleRemainCapacity":"500","TotalCount":1}`
++	const rewardGroup = `{"Kind":"benefit","Name":"奖励","CapacityUnit":"credits","CycleTotalCapacity":"2385","CycleUsedCapacity":"211.77999968","CycleRemainCapacity":"2173.22000032","CycleFrozenCapacity":0,"TotalCount":23}`
++	empty := func(kind string) string {
++		return fmt.Sprintf(`{"Kind":%q,"CapacityUnit":"credits","CycleTotalCapacity":0,"CycleUsedCapacity":0,"CycleRemainCapacity":0,"CycleFrozenCapacity":0,"TotalCount":0}`, kind)
++	}
++	const partial = `"TotalCredits":"2673.22000032","Packages":[` + plan + "," + reward + `]`
++	groups := `"CreditGroups":[` + strings.Join([]string{planGroup, empty("plan_bonus"), empty("addon"), rewardGroup, empty("model_exclusive")}, ",") + "]"
++	intl := `{` + metadata + `"ProTrialStatus":1,"TotalCredits":"99.81",
++           "Packages":[{"PackageCode":"free","CapacityUnit":"credits","CycleTotalCapacity":"100","CycleRemainCapacity":"99.81","CycleUsedCapacity":"0.19","CycleFrozenCapacity":"0","TotalCount":1}],
++           "CreditGroups":[{"Kind":"plan_base","Name":"Free","CycleTotalCapacity":100,"CycleUsedCapacity":0.19,"CycleRemainCapacity":"99.81","CapacityUnit":"credits","TotalCount":1},` +
++		empty("plan_bonus") + "," + empty("addon") + "," + empty("benefit") + "]}"
++	for _, tc := range []struct {
++		name, domain, data string
++		want               int64
++	}{
++		{"domestic", "www.codebuddy.cn", "{" + metadata + partial + "," + groups + "}", 267322000032},
++		{"groups only", "www.codebuddy.cn", "{" + partial + "," + groups + "}", 267322000032},
++		{"subscriptions only", "www.codebuddy.cn", "{" + metadata + partial + "}", 267322000032},
++		{"paid", "www.codebuddy.cn", `{"SubscriptionPackageCode":"vip_01","SubscriptionPackageName":"","IsPaidUser":true,"IsProtectedPriceUser":true,"ProTrialStatus":0,` + partial + "}", 267322000032},
++		{"trial only", "www.workbuddy.ai", `{"ProTrialStatus":1,` + partial + "}", 267322000032},
++		{"international", "www.workbuddy.ai", intl, 9981000000},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if r.URL.Hostname() != tc.domain || r.URL.Path != resourceSummaryPath {
++					t.Fatalf("unexpected lookup: %s", r.URL.Path)
++				}
++				return jsonResp(200, `{"code":0,"data":`+tc.data+"}"), nil
++			})
++			ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{UID: "uid", AccessToken: "test", Domain: tc.domain}, 50, "paid")
++			if !ok || err != nil || calls != 1 {
++				t.Fatalf("allow=%v err=%v requests=%d", ok, err, calls)
++			}
++			if got, err := reserveSummaryBalance([]byte(tc.data), "uid"); err != nil || got != tc.want {
++				t.Fatalf("got %d, %v; want %d", got, err, tc.want)
++			}
++		})
++	}
++}
++
++func TestReserveExclusiveCreditsAndFrozen(t *testing.T) {
++	// 120 total, 10 used, 5 frozen, 105 available. The model-specific portion
++	// also has frozen funds. Compare net amounts, preserving all 8 decimals.
++	const account = `{"Packages":[{"PackageCode":"A","CapacityUnit":"credits",
++        "CycleTotalCapacity":"120","CycleUsedCapacity":10,"CycleRemainCapacity":110,"CycleFrozenCapacity":"5"}],
++        "TotalCredits":"105","CreditGroups":[`
++	for _, tc := range []struct {
++		general, exclusive string
++		allow              bool
++		want               int64
++	}{
++		{"49.99999999", "55.00000001", false, 4999999999},
++		{"50", "55", false, 5000000000},
++		{"50.00000001", "54.99999999", true, 5000000001},
++		{"0", "105", false, 0},
++	} {
++		t.Run(tc.general, func(t *testing.T) {
++			capacity := func(n int64) string { return fmt.Sprintf("%d.%08d", n/reserveSummaryScale, n%reserveSummaryScale) }
++			bonus := fmt.Sprintf(`{"Kind":"plan_bonus","CapacityUnit":"credit","CycleTotalCapacity":"%s","CycleUsedCapacity":0,"CycleRemainCapacity":"%s"}`, tc.general, tc.general)
++			other := fmt.Sprintf(`{"Kind":"model_exclusive","CapacityUnit":"credits","OriginUnit":"CREDITS","CycleTotalCapacity":"%s","CycleUsedCapacity":10,"CycleRemainCapacity":"%s","CycleFrozenCapacity":5}`, capacity(120*reserveSummaryScale-tc.want), tc.exclusive)
++			data := account + bonus + "," + other + "]}"
++			for _, raw := range []string{data, strings.Replace(data, `"CycleRemainCapacity":110`, `"CycleRemainCapacity":105`, 1)} {
++				if got, err := reserveSummaryBalance([]byte(raw), "uid"); err != nil || got != tc.want {
++					t.Fatalf("got %d %v want %d", got, err, tc.want)
++				}
++				calls := 0
++				c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++					calls++
++					return jsonResp(200, `{"code":0,"data":`+raw+"}"), nil
++				})
++				ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{UID: "uid", AccessToken: "test"}, 50, "")
++				if ok != tc.allow || err != nil || calls != 1 {
++					t.Fatalf("allowed %v err %v requests %d", ok, err, calls)
++				}
++			}
++		})
++	}
++}
++
++func TestReserveUnverifiedSources(t *testing.T) {
++	const unit = `"CapacityUnit":"credits","CycleTotalCapacity":100,"CycleUsedCapacity":10,"CycleRemainCapacity":85,"CycleFrozenCapacity":5`
++	const pkg = `"Packages":[{"PackageCode":"plan",` + unit + "}]"
++	const group = `{"Kind":"benefit",` + unit + "}"
++	const zero = `{"Kind":"benefit","CapacityUnit":"credits","CycleTotalCapacity":0,"CycleUsedCapacity":0,"CycleRemainCapacity":0}`
++	fields := func(extra string) string { return "{" + pkg + "," + extra + "}" }
++	grouped := func(items string) string { return fields(`"CreditGroups":[` + items + "]") }
++	add := func(extra string) string { return grouped(strings.TrimSuffix(group, "}") + "," + extra + "}") }
++	for _, tc := range []struct{ name, data, reason string }{
++		{"trial type", fields(`"ProTrialStatus":"1"`), "schema"},
++		{"trial overflow", fields(`"ProTrialStatus":9223372036854775808`), "schema"},
++		{"negative zero", fields(`"ProTrialStatus":-0`), "schema"},
++		{"negative", fields(`"ProTrialStatus":-1`), "schema"},
++		{"protection type", fields(`"IsProtectedPriceUser":0`), "schema"},
++		{"paid type", fields(`"IsPaidUser":"false"`), "schema"},
++		{"null", fields(`"IsPaidUser":null`), "schema"},
++		{"duplicate", fields(`"IsPaidUser":true,"ispaiduser":true`), "schema"},
++		{"untrusted code", fields(`"SubscriptionPackageCode":"bad package"`), "schema"},
++		{"subscription type", fields(`"SubscriptionPackageName":{"uid":"uid"}`), "schema"},
++		{"control", fields(`"SubscriptionPackageName":"a\u0000b"`), "schema"},
++		{"surrogate", fields(`"SubscriptionPackageName":"\ud800"`), "schema"},
++		{"oversize", fields(`"SubscriptionPackageName":"` + strings.Repeat("额", 257) + `"`), "schema"},
++		{"unicode key", grouped(strings.Replace(group, "Kind", "Kind", 1)), "schema"},
++		{"unicode package unit", "{" + strings.Replace(pkg, "credits", "credİts", 1) + "}", "schema"},
++		{"unicode source unit", grouped(strings.Replace(group, "credits", "credİts", 1)), "group_mismatch"},
++		{"null user", fields(`"UID":null`), "identity"},
++		{"null group user", add(`"UserId":null`), "identity"},
++		{"null group unit", add(`"OriginUnit":null`), "group_mismatch"},
++		{"all points", "{" + strings.Replace(pkg, "credits", "points", 1) + `,"TotalCredits":85}`, "incomplete"},
++		{"wrong unit", grouped(strings.Replace(group, `"credits"`, `"points"`, 1)), "group_mismatch"},
++		{"wrong origin", add(`"OriginUnit":"point"`), "group_mismatch"},
++		{"wrong owner", add(`"UserId":"another-user"`), "identity"},
++		{"tenant", add(`"TenantId":"another-tenant"`), "identity"},
++		{"misplaced", add(`"IsPaidUser":true`), "group_mismatch"},
++		{"mismatched balance", grouped(strings.Replace(group, ":85", ":84", 1)), "group_mismatch"},
++		{"same net, different size", grouped(strings.Replace(strings.Replace(group, ":100", ":110", 1), ":10,", ":20,", 1)), "group_mismatch"},
++		{"same net, missing frozen", grouped(strings.Replace(strings.Replace(group, ":100", ":95", 1), ":5}", ":0}", 1)), "group_mismatch"},
++		{"missing amount", grouped(strings.Replace(group, `,"CycleUsedCapacity":10`, "", 1)), "group_mismatch"},
++		{"bad count", add(`"TotalCount":false`), "group_mismatch"},
++		{"blank name", add(`"Name":" "`), "group_mismatch"},
++		{"status", add(`"Status":1`), "group_mismatch"},
++		{"unconfirmed", add(`"Success":false`), "group_mismatch"},
++		{"unsupported", grouped(strings.Replace(group, "benefit", "other", 1)), "group_mismatch"},
++		{"repeated", grouped(group + "," + zero), "group_mismatch"},
++		{"mixed references", add(`"PackageCode":"plan"`), "group_mismatch"},
++		{"mixed legacy", grouped(group + `,{"GroupName":"old"}`), "group_mismatch"},
++		{"legacy first", grouped(`{"GroupName":"old"},` + group), "group_mismatch"},
++		{"cannot double", grouped(group + "," + strings.Replace(group, "benefit", "addon", 1)), "group_mismatch"},
++		{"partial", fields(`"HasMore":true`), "incomplete"},
++		{"amount", fields(`"TotalCredits":"85.01"`), "amount"},
++		{"undeclared", fields(`"FutureBalance":123`), "schema"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if r.URL.Path != resourceSummaryPath {
++					t.Fatal("unverified bill must not probe prices")
++				}
++				return jsonResp(200, `{"code":0,"data":`+tc.data+"}"), nil
++			})
++			ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{UID: "uid", AccessToken: "test"}, 50, "paid")
++			if ok || !errors.Is(err, errReserveUnknown) || calls != 1 || ReserveFailureReason(err) != tc.reason {
++				t.Fatalf("allow %v err %v calls %d reason %s want %s", ok, err, calls, ReserveFailureReason(err), tc.reason)
++			}
++			if err.Error() != errReserveUnknown.Error() {
++				t.Fatal("unredacted billing error")
++			}
++		})
++	}
++}
++
++func TestReserveFailureReasonRedacted(t *testing.T) {
++	for _, tc := range []struct {
++		err  error
++		want string
++	}{
++		{context.DeadlineExceeded, "timeout"},
++		{fmt.Errorf("sensitive: %w", reserveBadGroup), "group_mismatch"},
++		{reserveFailure("raw service response"), "unverified"},
++		{errors.New("sensitive"), "unverified"},
++		{errReserveUnknown, "unverified"},
++		{nil, "unverified"},
++	} {
++		if got := ReserveFailureReason(tc.err); got != tc.want {
++			t.Fatalf("got %s want %s", got, tc.want)
++		}
++	}
++	c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++		return nil, fmt.Errorf("sensitive: %w", context.DeadlineExceeded)
++	})
++	allow, err := c.CheckCreditReserve(context.Background(), &auth.Auth{UID: "uid", AccessToken: "test"}, 50, "")
++	if allow || !errors.Is(err, errReserveUnknown) || ReserveFailureReason(err) != "timeout" || strings.Contains(err.Error(), "sensitive") {
++		t.Fatalf("allow=%v reason=%s", allow, ReserveFailureReason(err))
++	}
++}
++
++func TestReserveEnterpriseEvidence(t *testing.T) {
++	const valid = `"limitNum":200,"credit":45`
++	for _, tc := range []struct {
++		name, envelope, fields, reason string
++		allow                          bool
++	}{
++		{"legacy", "", valid, "", true},
++		{"explicit ownership", `"uid":"sample","tenant_id":"team","success":true,`, valid + `,"UserId":"sample","EnterpriseId":"team","ok":true`, "", true},
++		{"metadata", `"TraceId":"trace",`, valid + `,"EnterpriseName":"示例","CycleEndTime":""`, "", true},
++		{"time", "", valid + `,"cycleEndTime":"2035-01-01 12:00:00"`, "", true},
++		{"milliseconds", "", valid + `,"cycleEndTime":"2035-01-01T12:00:00.000"`, "", true},
++		{"microseconds", "", valid + `,"cycleEndTime":"2035-01-01T12:00:00.123456"`, "", true},
++		{"envelope owner", `"user_id":"other",`, valid, "identity", false},
++		{"envelope enterprise", `"tenantId":"other",`, valid, "identity", false},
++		{"owner", "", valid + `,"uid":"other"`, "identity", false},
++		{"enterprise", "", valid + `,"enterprise_id":"other"`, "identity", false},
++		{"tenant", "", valid + `,"enterpriseId":"team","tenant_id":"other"`, "identity", false},
++		{"null owner", "", valid + `,"uid":null`, "identity", false},
++		{"empty enterprise", "", valid + `,"enterpriseId":""`, "identity", false},
++		{"failure", "", valid + `,"success":false`, "unverified", false},
++		{"envelope failure", `"success":false,`, valid, "unverified", false},
++		{"failure code", "", valid + `,"code":1`, "unverified", false},
++		{"failure flag", "", valid + `,"ok":0`, "unverified", false},
++		{"error", "", valid + `,"error":"redact this"`, "unverified", false},
++		{"two measures", "", valid + `,"used_num":190`, "amount", false},
++		{"two quotas", "", valid + `,"limit_num":30`, "amount", false},
++		{"two payloads", "", valid + `,"data":{}`, "amount", false},
++		{"envelope quota", `"credit":149,`, valid, "amount", false},
++		{"personal mix", "", valid + `,"packages":[]`, "amount", false},
++		{"past", "", valid + `,"cycleEndTime":"2000-01-01 12:00:00"`, "incomplete", false},
++		{"envelope past", `"cycleEndTime":"2000-01-01 12:00:00",`, valid, "incomplete", false},
++		{"null expiry", "", valid + `,"cycleEndTime":null`, "incomplete", false},
++		{"timestamp", "", valid + `,"cycleEndTime":2192909064`, "incomplete", false},
++		{"over limit", "", `"limitNum":200,"credit":201`, "amount", false},
++		{"negative zero", "", `"limitNum":200,"credit":-0`, "amount", false},
++		{"confusable", "", `"limitNum":200,"credİt":1`, "amount", false},
++		{"eight digits", "", `"limitNum":200,"credit":149.99999999`, "amount", false},
++		{"six digits", "", `"limitNum":200,"credit":149.999999`, "", true},
++		{"at floor", "", `"limitNum":200,"credit":150`, "", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			calls := 0
++			c := reserveTestClient(func(r *http.Request) (*http.Response, error) {
++				calls++
++				if r.URL.Path != reserveEnterprisePath || r.Header.Get("X-User-Id") != "sample" ||
++					r.Header.Get("X-Enterprise-Id") != "team" || r.Header.Get("X-Tenant-Id") != "team" {
++					t.Fatal("unexpected enterprise lookup")
++				}
++				return jsonResp(200, `{"code":0,`+tc.envelope+`"data":{`+tc.fields+`}}`), nil
++			})
++			ok, err := c.CheckCreditReserve(context.Background(), &auth.Auth{UID: "sample", AccessToken: "test", EnterpriseID: "team"}, 50, "")
++			if ok != tc.allow || calls != 1 || (err == nil) != (tc.reason == "") {
++				t.Fatalf("allow=%v err=%v calls=%d", ok, err, calls)
++			}
++			if err != nil && (!errors.Is(err, errReserveUnknown) || ReserveFailureReason(err) != tc.reason || err.Error() != errReserveUnknown.Error()) {
++				t.Fatalf("unexpected failure %s, want %s", ReserveFailureReason(err), tc.reason)
++			}
++		})
++	}
++}
+diff --git a/internal/upstream/http_error.go b/internal/upstream/http_error.go
+index 2f4a0ecbff6ff6ad81de8a25afcb250435f109fb..f620dfcbe6c296816bb0d25a36e90391c9ba1fe9 100644
+--- a/internal/upstream/http_error.go
++++ b/internal/upstream/http_error.go
+@@ -47,6 +47,8 @@ func authSummary(kind ErrKind) string {
+ }
+ 
+ var (
++	requestBlocked      = regexp.MustCompile(`(?i)^(?:request (?:blocked|rejected)|(?:本次)?请求(?:已)?被(?:拦截|拒绝)|(?:本次)?請求(?:已)?被(?:攔截|拒絕))(?:$|[.!?,。！？，:：;；])`)
++	legacyChannelCode   = regexp.MustCompile(`("(?:code|errCode|error_code)"\s*:\s*)11-128(\s*[,}])`)
+ 	busyModelMessage    = regexp.MustCompile(`(?i)^(?:model busy|this model is currently saturated|模型繁忙)(?:$|[.。!！,，:：;；])`)
+ 	numericBusinessCode = regexp.MustCompile(`^[0-9]{1,8}(-[0-9]{1,4})?$`)
+ 	secretMarker        = regexp.MustCompile(`(?i)authorization|(?:access|refresh|device|id)[_. -]?token|(?:api|private|secret)[_. -]?key|password|passphrase|client[_-]?secret|\bcookie\b|\bbearer\s+|["']?(?:token|secret)["']?\s*[:=]|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.|(?:https?|socks5h?)://[^\s/@]+@`)
+@@ -60,6 +62,14 @@ var (
+ // RedactedBody reconstructs a minimal public error from trusted fields, even
+ // when an upstream error contains an authorization header or another secret.
+ func (e *Error) RedactedBody() string {
++	if e.RequestRejected() {
++		fields := map[string]string{"type": "api_error", "code": e.rejection, "message": e.rejectionMessage()}
++		if e.Code == "11128" || e.Code == "11-128" {
++			fields["upstream_code"] = e.Code
++		}
++		raw, _ := json.Marshal(map[string]any{"error": fields})
++		return string(raw)
++	}
+ 	code := e.Kind.String()
+ 	if numericBusinessCode.MatchString(e.Code) {
+ 		code = e.Code
+@@ -102,6 +112,10 @@ func SafeErrorBody(body string) string {
+ // Extract only the business envelope. Request IDs, echoed prompts, choices
+ // and successful data can contain strings resembling error codes.
+ type errorSignals struct {
++	policyCode     string
++	channelCode    string
++	contentCode    string
++	requestCode    string
+ 	accessConflict bool
+ 	accessWait     time.Duration
+ 	failed         bool
+@@ -155,14 +169,21 @@ func responseSignals(status int, body string) errorSignals {
+ 		}
+ 		return s
+ 	}
+-	if json.Unmarshal([]byte(trimmed), &root) != nil {
+-		return s
++	legacy := json.Unmarshal([]byte(trimmed), &root) != nil
++	if legacy {
++		// #201 曾有未加引号的 11-128。兼容这一种写法，仍须能解析
++		// 完整信封，绝不在无法解析的正文或回显数据里猜拒绝原因。
++		if !strings.Contains(trimmed, "11-128") || json.Unmarshal([]byte(quoteLegacyCode(trimmed)), &root) != nil {
++			return s
++		}
+ 	}
+ 	s.readNode(root, true)
+-	s.failed = s.failed || string(root["success"]) == "false"
++	explicitError := string(root["success"]) == "false"
++	s.failed = s.failed || explicitError
+ 	if raw := root["error"]; len(raw) != 0 && string(raw) != "null" && string(raw) != `""` && string(raw) != "false" && string(raw) != "0" {
+ 		var node map[string]json.RawMessage
+ 		if json.Unmarshal(raw, &node) == nil {
++			explicitError = explicitError || len(node) > 0
+ 			s.failed = s.failed || len(node) > 0
+ 			// A transport status may wrap a more specific error. Do not
+ 			// discard conflicting business codes or alias fields.
+@@ -188,6 +209,17 @@ func responseSignals(status int, body string) errorSignals {
+ 		s.readNested(root["data"])
+ 		s.readNested(root["extError"])
+ 	}
++	// HTTP 拒绝、明确的 error 事件或非零业务码的独立错误信封都不能重发。
++	// 仅码不能推断渠道或审核，不在正常输出或成功数据里搜索业务码。
++	if s.policyCode != "" && s.requestCode == "" &&
++		(status == http.StatusBadRequest || status == http.StatusForbidden || explicitError ||
++			status >= 200 && status < 300 && string(root["success"]) != "true" &&
++				root["choices"] == nil && root["data"] == nil && root["usage"] == nil) {
++		s.requestCode = s.policyCode
++	}
++	if legacy && s.policyCode == "" {
++		return errorSignals{}
++	}
+ 	if s.rate14003 {
+ 		// An error node may be nested while its retry policy is attached to
+ 		// the response itself. Never look inside data or another request.
+@@ -204,6 +236,29 @@ func (s *errorSignals) readNested(raw json.RawMessage) {
+ 	}
+ }
+ 
++const channelMessage = "本次请求未通过上游渠道校验，请使用官方支持的客户端。"
++
++func (e *Error) rejectionMessage() string {
++	switch e.rejection {
++	case "channel_check_rejected":
++		return channelMessage
++	case "content_blocked":
++		return "本次请求未通过上游内容审核。"
++	}
++	return "上游已拒绝本次请求，未提供具体原因。"
++}
++
++func quoteLegacyCode(body string) string {
++	return legacyChannelCode.ReplaceAllString(body, `$1"11-128"$2`)
++}
++
++func channelMessageMatches(msg string) bool {
++	lower := strings.ToLower(strings.TrimSpace(msg))
++	return strings.Contains(lower, "渠道校验") || strings.Contains(lower, "渠道校驗") ||
++		strings.Contains(lower, "channel verification") || strings.Contains(lower, "official client") ||
++		strings.TrimSuffix(lower, ".") == "illegal api invocation from an unapproved channel"
++}
++
+ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool) {
+ 	if policy := node["retry_policy"]; len(policy) > 0 {
+ 		s.readAccessPolicy(policy)
+@@ -211,13 +266,45 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool)
+ 	// Never infer revocation from the field name, a string, or a success payload.
+ 	s.revoked = s.revoked || string(node["externalRevocation"]) == "true"
+ 	var busyCode bool
++	var policyCode string
+ 	for _, key := range []string{"code", "errCode", "error_code"} {
+ 		if raw := node[key]; len(raw) != 0 {
+-			if s.readCode(raw) == "14003" && envelope {
++			code := s.readCode(raw)
++			if !envelope {
++				continue
++			}
++			switch code {
++			case "14003":
+ 				busyCode = true
+ 				s.rate14003 = true
++			case "11128", "11-128":
++				policyCode = code
++				s.policyCode = code
++			case "channel_check_rejected":
++				s.channelCode = code
++			case "content_blocked":
++				s.contentCode = code
++			case "request_rejected":
++				s.requestCode = code
++			}
++		}
++	}
++	// 同码也用于内容审核。只检查带码的同一错误节点，不取 requestId、
++	// data、输入消息或工具参数中的文案。翻译字段与单一字符串同等处理。
++	readMessage := func(key, msg string) {
++		if policyCode != "" {
++			switch {
++			case channelMessageMatches(msg):
++				s.channelCode = policyCode
++			case strings.Contains(strings.ToLower(msg), "blocked by security policy"):
++				s.contentCode = policyCode
++			case requestBlocked.MatchString(strings.TrimSpace(msg)):
++				s.requestCode = policyCode
+ 			}
+ 		}
++		if busyCode && key != "error_description" && busyModelMessage.MatchString(strings.TrimSpace(msg)) {
++			s.modelBusy = true
++		}
+ 	}
+ 	for _, key := range []string{"msg", "message", "error_description", "displayMsg", "displayTips"} {
+ 		raw := node[key]
+@@ -227,9 +314,7 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool)
+ 		var msg string
+ 		if json.Unmarshal(raw, &msg) == nil {
+ 			s.text += " " + strings.ToLower(msg)
+-			if busyCode && key != "error_description" && busyModelMessage.MatchString(strings.TrimSpace(msg)) {
+-				s.modelBusy = true
+-			}
++			readMessage(key, msg)
+ 		} else {
+ 			var translations map[string]string
+ 			if json.Unmarshal(raw, &translations) == nil {
+@@ -237,9 +322,7 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool)
+ 				for _, t := range translations {
+ 					text.WriteByte(' ')
+ 					text.WriteString(strings.ToLower(t))
+-					if busyCode && key != "error_description" && busyModelMessage.MatchString(strings.TrimSpace(t)) {
+-						s.modelBusy = true
+-					}
++					readMessage(key, t)
+ 				}
+ 				s.text += text.String()
+ 			}
+@@ -492,6 +575,26 @@ func (signals errorSignals) httpError(status int, header http.Header, body strin
+ 		body = ""
+ 	}
+ 	e := &Error{Kind: kind, Status: status, Code: signals.code}
++	if classificationStatus == http.StatusBadRequest || classificationStatus == http.StatusForbidden {
++		var code string
++		switch {
++		case signals.channelCode != "" && kind == ErrAccountFault:
++			e.rejection, code = "channel_check_rejected", signals.channelCode
++		case signals.contentCode != "" && kind == ErrContentBlocked && (status < 400 || signals.contentCode == "content_blocked"):
++			// 已开流时不能回显审核信封。普通 HTTP 的旧版审核提示由 handler 保留。
++			e.rejection, code = "content_blocked", signals.contentCode
++		case signals.requestCode != "" && kind == ErrClient:
++			e.rejection, code = "request_rejected", signals.requestCode
++		}
++		if e.RequestRejected() {
++			if code == "11128" || code == "11-128" {
++				e.Code = code
++			}
++			e.retryDisabled = true
++			e.Msg = e.rejectionMessage()
++			return e
++		}
++	}
+ 	if kind == ErrModelBusy || kind == ErrSoftRate && rate14003 {
+ 		e.Code = "14003"
+ 		// Do not take a request-wide wait from echoed data or free-form text.
+diff --git a/internal/upstream/resource_summary.go b/internal/upstream/resource_summary.go
+index fac1039581a2ac9207f69db9d2d1ebeff9aaa588..0ea8dce54761595320c2bd5ec3b1074ad2b033a9 100644
+--- a/internal/upstream/resource_summary.go
++++ b/internal/upstream/resource_summary.go
+@@ -158,7 +158,7 @@ func (f resourceFields) completePage(size int, detail bool) bool {
+ }
+ 
+ func resourceList(raw json.RawMessage, uid, enterpriseID string, detail bool) (resourcePage, error) {
+-	if !validBillingFields(context.Background(), raw, false) {
++	if !validBillingFields(context.Background(), raw, billingDisplay) {
+ 		return resourcePage{}, errResourceUnknown
+ 	}
+ 	for range 5 {
+diff --git a/internal/upstream/sse.go b/internal/upstream/sse.go
+index 446f0e4d8ed4e51a228a6484c6bddd945b6763ad..51eed6a58bf84e4db01c77e613f446886e89f812 100644
+--- a/internal/upstream/sse.go
++++ b/internal/upstream/sse.go
+@@ -618,7 +618,7 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
+ 	return StreamHint(w, r, nil)
+ }
+ 
+-// StreamHint 遇到上游错误时向客户端发一帧错误和一个 [DONE]，
++// StreamHint 遇到明确的请求级拒绝只发一帧错误并终止，其他错误保持原有 [DONE] 收尾，
+ // 并返回 *Error 供调用方登记失败。hintFn 只接收经脱敏的错误帧。
+ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) error {
+ 	return StreamWithFirstError(w, r, ChatRetryAfter(r), hintFn, nil)
+@@ -808,6 +808,13 @@ func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Du
+ 		}
+ 		if frame.failure != nil {
+ 			payload := frame.data
++			if frame.failure.RequestRejected() {
++				// 上游已明确拒绝，禁止追加建议重试的提示或成功收尾。
++				if werr := writeRaw(payload); werr != nil {
++					return errors.Join(frame.failure, werr)
++				}
++				return frame.failure
++			}
+ 			if hint := frameGatewayHint(hintFn, payload); hint != "" {
+ 				payload = attachHintToErrorFrame(payload, hint)
+ 			}
+diff --git a/internal/upstream/sse_reader.go b/internal/upstream/sse_reader.go
+index a57873a80b92c84e640421f335eaa2233cd90fdc..bb6332cf2d8e9d173b6ccf027053d8b9dc748fac 100644
+--- a/internal/upstream/sse_reader.go
++++ b/internal/upstream/sse_reader.go
+@@ -41,6 +41,19 @@ type chatEvent struct {
+ 	comment bool
+ }
+ 
++func decodeFrameObject(data string, obj *map[string]any) bool {
++	if json.Unmarshal([]byte(data), obj) == nil {
++		return *obj != nil
++	}
++	// Keep the HTTP compatibility for an unquoted legacy code limited to
++	// complete, confirmed error envelopes. Never repair a partial delta.
++	if !strings.Contains(data, "11-128") {
++		return false
++	}
++	fixed := quoteLegacyCode(data)
++	return fixed != data && HTTPError(http.StatusOK, nil, fixed).RequestRejected() && json.Unmarshal([]byte(fixed), obj) == nil
++}
++
+ // nextSSEFrame 对两种输出使用同一协议边界。常见单行 JSON 读到即返回，
+ // 不等下一条心跳。只有未完成的对象才按 SSE 规则合并多行 data。
+ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
+@@ -56,7 +69,7 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
+ 		if line == "" {
+ 			if parts.Len() > 0 {
+ 				var obj map[string]any
+-				if json.Unmarshal([]byte(parts.String()), &obj) != nil {
++				if !decodeFrameObject(parts.String(), &obj) {
+ 					return chatEvent{}, errTruncatedStream
+ 				}
+ 				// 多行 JSON 必须重新编码，不能向下游 data: 行注入裸换行。
+@@ -81,7 +94,7 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
+ 			// 个别上游 HTTP 200 直接返回一行 JSON 业务错误，不能当注释透传。
+ 			if parts.Len() == 0 && strings.HasPrefix(strings.TrimSpace(line), "{") {
+ 				var obj map[string]any
+-				if json.Unmarshal([]byte(line), &obj) == nil {
++				if decodeFrameObject(line, &obj) {
+ 					if frame := classifySSEFrame(line, obj, namedError); frame.failure != nil {
+ 						return frame, nil
+ 					}
+@@ -105,7 +118,7 @@ func nextSSEFrame(r *bufio.Reader) (chatEvent, error) {
+ 			return chatEvent{data: data}, nil
+ 		}
+ 		var obj map[string]any
+-		if json.Unmarshal([]byte(data), &obj) == nil && obj != nil {
++		if decodeFrameObject(data, &obj) {
+ 			return classifySSEFrame(data, obj, namedError), nil
+ 		}
+ 		if strings.HasPrefix(data, "{") {
+@@ -160,7 +173,7 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
+ 			"type": "upstream_error", "code": ue.Kind.String(), "message": ue.Msg,
+ 		}})
+ 		data = string(b)
+-	} else if ue.Kind == ErrModelBusy || SafeErrorBody(data) != data {
++	} else if ue.RequestRejected() || ue.Kind == ErrModelBusy || SafeErrorBody(data) != data {
+ 		// Model errors carry a public reason and validated retry delay, never
+ 		// identifiers from a previous request or an echoed prompt.
+ 		data = ue.RedactedBody()

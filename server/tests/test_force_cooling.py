@@ -82,8 +82,104 @@ class ForceSetCoolingTest(unittest.TestCase):
         target = json.loads(self.state_path.read_text(encoding='utf-8'))['accounts']['target']
         self.assertFalse(target.get('manual_disabled'))
         self.assertNotIn('manual_reason', target)
+        self.assertEqual(target['until'], '0001-01-01T00:00:00Z')
+        self.assertNotIn('cool_kind', target)
+        self.assertNotIn('reason', target)
         self.assertEqual(control.await_args_list[0].args, (False,))
         self.assertEqual(control.await_args_list[1].args, (True,))
+
+    def test_expiry_keeps_independent_cooldowns_and_system_disable(self) -> None:
+        """#630 到期只释放本次人工保护，不能顺带解开上游新增的保护。"""
+        data = json.loads(self.state_path.read_text(encoding='utf-8'))
+        expired = '2020-01-01T08:00:00.123456+08:00'
+        future = '2099-01-02T00:00:00Z'
+        signals = {
+            'model_cooldowns': {'model-a': {'until': future, 'reason': '6004'}},
+            'breaker_until': future, 'degrade_until': future, 'soft_streak': 3,
+            'retry_count': 4, 'consecutive_fails': 5, 'credits': 123,
+        }
+        entries = {
+            'target': {**signals, 'until': future, 'cool_kind': 1, 'reason': 'upstream 502'},
+            'blocked': {**signals, 'disabled': True, 'reason': '401 token revoked', 'until': expired},
+            'checkin': {**signals, 'until': '0001-01-01T00:00:00Z'},
+        }
+        for uid, entry in entries.items():
+            data['accounts'][uid] = {
+                **entry, 'manual_disabled': True,
+                'manual_reason': wb2api._manual_cooling_reason(expired, '定时冷却'),
+            }
+        self.state_path.write_text(json.dumps(data), encoding='utf-8')
+        with (
+            mock.patch.object(wb2api, '_set_upstream_running', new=mock.AsyncMock(return_value=(True, ''))),
+            mock.patch.object(wb2api, '_atomic_write_json', wraps=wb2api._atomic_write_json) as write,
+        ):
+            self.assertEqual(asyncio.run(wb2api.clear_expired_manual_cooling()), 3)
+        write.assert_called_once()
+        accounts = json.loads(self.state_path.read_text(encoding='utf-8'))['accounts']
+        for uid, entry in entries.items():
+            self.assertEqual(accounts[uid], {**entry, 'manual_disabled': False})
+        self.assertEqual(accounts['other'], data['accounts']['other'])
+
+    def test_expiry_rechecks_marker_after_stop_before_writing(self) -> None:
+        for replacement in (
+            wb2api._manual_cooling_reason('2099-01-01T00:00:00Z', '延长冷却'),
+            wb2api._manual_cooling_reason('2020-01-01T00:00:00Z', '不同的冷却'),
+            '运维停用', '额度排队：余额 88',
+        ):
+            with self.subTest(replacement=replacement):
+                data = json.loads(self.state_path.read_text(encoding='utf-8'))
+                target = data['accounts']['target']
+                target.update(manual_disabled=True, manual_reason='手动冷却（到期 2020-01-01T00:00:00Z）：原冷却')
+                self.state_path.write_text(json.dumps(data), encoding='utf-8')
+
+                async def control(start: bool):
+                    if not start:
+                        target.update(manual_reason=replacement, until='2099-01-01T00:00:00Z')
+                        self.state_path.write_text(json.dumps(data), encoding='utf-8')
+                    return True, ''
+
+                with (
+                    mock.patch.object(wb2api, '_set_upstream_running', side_effect=control) as process,
+                    mock.patch.object(wb2api, '_atomic_write_json') as write,
+                ):
+                    self.assertEqual(asyncio.run(wb2api.clear_expired_manual_cooling()), 0)
+                write.assert_not_called()
+                self.assertEqual(process.await_args_list, [mock.call(False), mock.call(True)])
+                self.assertEqual(json.loads(self.state_path.read_text(encoding='utf-8')), data)
+
+    def test_expiry_does_not_follow_changed_state_path(self) -> None:
+        wb2api.set_account_cooling_state('target', '2020-01-01T00:00:00Z', '定时冷却')
+        before = self.state_path.read_bytes()
+        other = self.state_path.with_name('other.json')
+        other.write_bytes(before)
+        with (
+            mock.patch.object(wb2api, '_set_upstream_running', new=mock.AsyncMock(return_value=(True, ''))) as control,
+            mock.patch.object(wb2api, 'upstream_state_file', side_effect=[self.state_path, other]),
+        ):
+            self.assertEqual(asyncio.run(wb2api.clear_expired_manual_cooling()), 0)
+        self.assertEqual(control.await_args_list, [mock.call(False), mock.call(True)])
+        self.assertEqual(self.state_path.read_bytes(), before)
+        self.assertEqual(other.read_bytes(), before)
+
+    def test_expiry_ignores_invalid_markers_and_restarts_on_failed_save(self) -> None:
+        data = json.loads(self.state_path.read_text(encoding='utf-8'))
+        data['accounts']['target'].update(manual_disabled=True, manual_reason='手动冷却（到期 2020-01-01）：备注')
+        data['accounts']['other'].update(manual_disabled='false', manual_reason='手动冷却（到期 2020-01-01T00:00:00Z）：临时')
+        self.state_path.write_text(json.dumps(data), encoding='utf-8')
+        with mock.patch.object(wb2api, '_set_upstream_running') as control:
+            self.assertEqual(asyncio.run(wb2api.clear_expired_manual_cooling()), 0)
+        control.assert_not_called()
+
+        wb2api.set_account_cooling_state('target', '2020-01-01T00:00:00Z', '定时冷却')
+        before = self.state_path.read_bytes()
+        with (
+            mock.patch.object(wb2api, '_set_upstream_running', new=mock.AsyncMock(return_value=(True, ''))) as control,
+            mock.patch.object(wb2api, '_atomic_write_json', side_effect=OSError('disk full')),
+            self.assertLogs(wb2api.logger, level='WARNING'),
+        ):
+            self.assertEqual(asyncio.run(wb2api.clear_expired_manual_cooling()), 0)
+        self.assertEqual(control.await_args_list, [mock.call(False), mock.call(True)])
+        self.assertEqual(self.state_path.read_bytes(), before)
 
     def test_permanent_or_user_manual_disable_is_not_cleared(self) -> None:
         wb2api.set_account_cooling_state(
@@ -95,6 +191,20 @@ class ForceSetCoolingTest(unittest.TestCase):
         data['accounts']['target']['until'] = '2020-01-01T00:00:00Z'
         self.state_path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
         self.assertEqual(wb2api.expired_manual_cooling_uids(), [])
+
+    def test_read_and_expiry_share_timezone_and_fractional_deadline(self) -> None:
+        until = '2099-03-01T08:00:00.000001+08:00'
+        wb2api.set_account_cooling_state('target', until, '旧面板时区')
+        row = json.loads(self.state_path.read_text(encoding='utf-8'))['accounts']['target']
+        self.assertTrue(wb2api.manual_cooling_active(row))
+        before = datetime.datetime(2099, 3, 1, tzinfo=datetime.timezone.utc)
+        self.assertEqual(wb2api.expired_manual_cooling_uids(before), [])
+        self.assertEqual(wb2api.expired_manual_cooling_uids(before.replace(microsecond=1)), ['target'])
+        for invalid in ('2099-02-29T00:00:00Z', '2099-03-01T08:00:00+08:60', '2099-03-01T08:00:00'):
+            wb2api.set_account_cooling_state('target', invalid, '非标准标记')
+            row = json.loads(self.state_path.read_text(encoding='utf-8'))['accounts']['target']
+            self.assertFalse(wb2api.manual_cooling_active(row))
+            self.assertEqual(wb2api.expired_manual_cooling_uids(before.replace(year=2100)), [])
 
     def test_upstream_checkin_resetting_until_does_not_expire_cooling(self) -> None:
         """签到会把 until 重置成零值；到期判断必须看 reason 里的标记。"""

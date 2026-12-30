@@ -289,12 +289,13 @@ def _check_login_refusal(resp: httpx.Response) -> None:
     rejection = _dispatch_rejection(resp)
     if not rejection:
         return
-    status, _, signal, wait = rejection
+    status, business, signal, wait = rejection
     if status == 429:
         raise LoginWait(wait or 60)
     if signal and signal != 'auth_gateway_unavailable':
         raise LoginRejected(upstreamerrors.AUTH_MESSAGES[signal])
-    if (status in (401, 402, 403) and not signal) or _retry_disabled(resp.text):
+    if (business in upstreamerrors.REQUEST_MESSAGES or (status in (401, 402, 403) and not signal)
+            or _retry_disabled(resp.text)):
         raise LoginRejected('服务端拒绝本次扫码授权，请检查账号状态')
     if wait:
         raise LoginWait(wait)
@@ -1478,7 +1479,37 @@ def _account_error_code(signal: str, status: int) -> int:
     return status if status in (400, 401, 403) else 401
 
 
+def credit_verification(auth: dict, reason: str = '') -> None:
+    """只给本轮严格核验的调用者返回分类，不修改凭证或把诊断写进积分缓存。"""
+    state = auth.get('_credit_verification')
+    if (auth.get('_strict_credits') or auth.get('_spend_check')) and isinstance(state, dict) and state is not auth:
+        state.pop('valid_until', None)
+        if reason:
+            state['reason'] = reason
+        else:
+            state.pop('reason', None)
+
+
+def _credit_unverified(auth: dict, response: httpx.Response | None = None, exc: Exception | None = None) -> None:
+    if not (auth.get('_strict_credits') or auth.get('_spend_check')):
+        return
+    status = getattr(response, 'status_code', None)
+    headers = getattr(response, 'headers', None)
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)) or status in (408, 504):
+        reason = 'timeout'
+    elif isinstance(exc, (httpx.RequestError, OSError)) or status not in (None, 200):
+        reason = 'unavailable'
+    elif isinstance(headers, Mapping) and headers.get('Age') not in (None, '0'):
+        reason = 'stale'
+    elif exc is not None:
+        reason = spendbalance.failure_reason(exc)
+    else:
+        reason = 'unavailable'
+    credit_verification(auth, reason)
+
+
 def _credit_failure(resp: httpx.Response, code: int | None, auth: dict, *, enterprise: bool = False) -> str:
+    _credit_unverified(auth, resp)
     # 只把服务端的等待秒数交回本次查询，不保留原始头、错误正文或凭据。
     timing = auth.get('_credit_timing')
     if isinstance(timing, dict):
@@ -1559,6 +1590,11 @@ def _credit_envelope(resp: httpx.Response) -> tuple[int | None, Any]:
     return (401, None) if resp.status_code == 401 else (code, data)
 
 
+def _strict_personal_result(resp: httpx.Response, auth: dict) -> tuple[bool, float, str, list[dict]]:
+    value = spendbalance.read_balance(resp, uid=auth.get('uid'), verification=auth.get('_credit_verification'))
+    return True, value, '查询成功', []
+
+
 async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list[dict]]:
     """查询账号**实时**积分余额与各套餐到期时间。
 
@@ -1573,15 +1609,20 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
     余额的套餐**（余额为 0 的套餐到期与否不影响任何决策）。上游只用它算一个
     「快过期总额」的数字、不下发到期时刻，所以倒计时只能我们自己在这里取。
     """
+    credit_verification(auth)
     access_token = str(auth.get('access_token') or '')
     if not access_token:
+        credit_verification(auth, 'identity')
         return False, None, '该账号无有效 accessToken', []
     realm = routable_realm(auth)
     if realm is None:
+        credit_verification(auth, 'unavailable')
         return False, None, upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'], []
     enterprise_id = str(auth.get('enterprise_id') or '')
     if enterprise_id != enterprise_id.strip():
+        credit_verification(auth, 'identity')
         return False, None, '无法确认企业身份', []
+    resp = None
     try:
         # 头走 billing 域（带 X-User-Id / X-Enterprise-Id / X-Tenant-Id 身份头，
         # 对齐上游 BillingHeaders）。企业与个人两条路共用同一份头。
@@ -1609,14 +1650,18 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
             if auth.get('_spend_check'):
                 if isinstance(guard := auth['_spend_check'], spendguard.SpendGuard):
                     guard.observe(resp)
-                return True, spendbalance.read_balance(resp, uid=auth.get('uid')), '查询成功', []
-            code, _ = _credit_envelope(resp)
+                return _strict_personal_result(resp, auth)
+            code, data = _credit_envelope(resp)
             if resp.status_code != 200 or code not in (0, 200):
                 return False, None, _credit_failure(resp, code, auth), []
+            # 让严格校验器先核对新版清单。否则展示解析会先抛出通用异常，丢失身份、分页等分类。
+            if (auth.get('_strict_credits') and isinstance(data, dict)
+                    and any(k.lower() == 'packages' for k in data)):
+                return _strict_personal_result(resp, auth)
             kind, items = resourcesummary.rows(resp, uid)
             if kind == 'packages':
                 if auth.get('_strict_credits'):
-                    return True, spendbalance.read_balance(resp, uid=auth.get('uid')), '查询成功', []
+                    return _strict_personal_result(resp, auth)
                 summary = resourcesummary.packages(items)
                 details = []
                 for path, body in resourcesummary.detail_requests(summary):
@@ -1635,14 +1680,24 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                             for p in resourcesummary.expiring(summary, details, previous=previous)]
 
                 projection = auth.get('_credit_projection')
+                # 复用本次汇总。新字段、分组对不上等只意味着无法提供分类，
+                # 不影响展示原来已核对的个人总额和到期批次。
+                breakdown = auth.get('_credit_breakdown')
+                if isinstance(breakdown, dict):
+                    try:
+                        breakdown.update(spendbalance.summary_breakdown(resp, uid=uid))
+                    except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                        pass
                 return _personal_credit_result(float(sum(p.remain for p in summary)), dated(),
                                                projection, dated(previous=True) if isinstance(projection, dict) else None)
 
-        # 部分上游仍在新版 URL 直接返回 Accounts。保留原有金额钳位，不把缺字段当成 0。
+        # 部分上游仍在新版 URL 直接返回 Accounts。严格核验须在展示解析丢弃分组、
+        # 冻结和原始精度之前完成，不能拿钳位或反推的余额去启停账号。
+        if auth.get('_strict_credits'):
+            return _verified_legacy_accounts(resp, items, auth)
         accounts = resourcesummary.legacy_accounts(items)
         if not _has_legacy_balances(accounts):
-            return False, None, '无法确认积分包余额', []
-        if auth.get('_strict_credits') and not _verified_packages(accounts):
+            credit_verification(auth, 'amount')
             return False, None, '无法确认积分包余额', []
         total = 0.0
         expiries: list[dict] = []
@@ -1663,6 +1718,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 previous_expiries.append({'at': at, 'amount': remain, 'created': created})
         return _personal_credit_result(total, expiries, auth.get('_credit_projection'), previous_expiries)
     except Exception as exc:  # noqa: BLE001
+        _credit_unverified(auth, resp, exc)
         return False, None, f'查询异常: {_credit_exception(exc)}', []
 
 
@@ -1677,6 +1733,7 @@ async def _fetch_enterprise_credits(
     故 remain = limitNum - credit（与个人接口语义相反）。
     """
     path = '/v2/billing/meter/get-enterprise-user-usage'
+    resp = None
     try:
         base = billing_base(realm)
         options = spendbalance.billing_options(auth, realm, base)
@@ -1688,14 +1745,16 @@ async def _fetch_enterprise_credits(
         if auth.get('_spend_check'):
             if isinstance(guard := auth['_spend_check'], spendguard.SpendGuard):
                 guard.observe(resp)
-            return True, spendbalance.read_balance(resp, enterprise=True), '查询成功（企业额度）', []
-        code, data = _credit_envelope(resp)
-        if resp.status_code != 200 or code not in (0, 200) or not isinstance(data, dict):
-            return False, None, _credit_failure(resp, code, auth, enterprise=True), []
-
-        if auth.get('_strict_credits') and not (
-                code == 0 and _credit_number(data.get('limitNum')) and _credit_number(data.get('credit'))):
-            return False, None, '无法确认企业额度', []
+        else:
+            code, data = _credit_envelope(resp)
+            if resp.status_code != 200 or code not in (0, 200) or not isinstance(data, dict):
+                return False, None, _credit_failure(resp, code, auth, enterprise=True), []
+        if auth.get('_spend_check') or auth.get('_strict_credits'):
+            # 额度排队也必须核实组织、账号和周期，不能使用过期的企业额度。
+            value = spendbalance.read_balance(resp, enterprise=True, uid=auth.get('uid'),
+                                              enterprise_id=auth.get('enterprise_id'),
+                                              verification=auth.get('_credit_verification'))
+            return True, value, '查询成功（企业额度）', []
         remain, at = resourcesummary.enterprise_usage(
             resp, str(auth.get('uid') or ''), str(auth.get('enterprise_id') or ''))
         if remain is None:
@@ -1708,6 +1767,7 @@ async def _fetch_enterprise_credits(
             expiries.append({'at': at, 'amount': credits})
         return True, credits, '查询成功（企业额度）', expiries
     except Exception as exc:  # noqa: BLE001
+        _credit_unverified(auth, resp, exc)
         return False, None, f'企业额度查询异常: {_credit_exception(exc)}', []
 
 
@@ -1803,6 +1863,10 @@ async def fetch_models(
                         # 两个主接口并发，保留另一路已取得的目录；拒绝后不再尝试备用路径。
                         denied = True
                         status, business, signal, wait = refusal
+                        if business in upstreamerrors.REQUEST_MESSAGES:
+                            if on_failure:
+                                on_failure(status, business, None)
+                            return None, upstreamerrors.REQUEST_MESSAGES[business]
                         if not signal and business in ('11128', '11-128', '11158'):
                             signal = 'request_rejected'
                         if not signal and business == '6020':
@@ -2303,10 +2367,6 @@ def _personal_credit_result(total: float, expiries: list[dict], projection: dict
     return True, _credit_amount(total), '查询成功', expiries
 
 
-def _credit_number(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0
-
-
 def _has_legacy_balances(accounts: list) -> bool:
     for item in accounts:
         value = item.get('CycleCapacityRemain' if _num(item, 'CycleCapacitySize') > 0 else 'CapacityRemain')
@@ -2315,16 +2375,121 @@ def _has_legacy_balances(accounts: list) -> bool:
     return True
 
 
-def _verified_packages(accounts: list) -> bool:
-    for item in accounts:
-        size = item.get('CycleCapacitySize', 0)
-        if not _credit_number(size):
-            return False
-        if size > 0 and not _credit_number(item.get('CycleCapacityUsed', 0)):
-            return False
-        if not _credit_number(item.get('CycleCapacityRemain' if size > 0 else 'CapacityRemain')):
-            return False
-    return bool(accounts)
+def _verified_legacy_accounts(
+    response: httpx.Response, items: list, auth: dict,
+) -> tuple[bool, int | float | None, str, list[dict]]:
+    """旧 Accounts 没有新版套餐与来源的对应关系，只接受能独立核实的通用余额。"""
+    from decimal import Decimal
+
+    def failed(reason: str):
+        credit_verification(auth, reason)
+        return False, None, '无法确认积分包余额', []
+
+    def amount(row: dict, key: str, aliases: tuple[str, ...] = ()) -> Decimal | None:
+        # 旧协议只接受 JSON 数值。沿用账单金额上下限及小数精度，核对前不转浮点。
+        if isinstance(row.get(key), str):
+            raise ValueError('旧账单金额类型异常')
+        value = resourcesummary._amount(row, key)
+        # 精确字段可以是十进制文本。它与普通金额、同一周期的别名必须一致。
+        for name in aliases or (key + 'precise',):
+            if name in row and resourcesummary._amount(row, name) != value:
+                raise ValueError('旧账单余额与精确金额不一致')
+        return value
+
+    def frozen(source: dict) -> bool:
+        # 旧字段没有约定冻结额是否已扣除，不能照搬新版 Packages 的推算规则。
+        return any(type(value) not in (int, Decimal) or value != 0
+                   for key, value in source.items() if 'frozen' in key)
+
+    # rows 已校验过各层归属和分页。还要检查同一响应各层的分组及总额，
+    # 避免带专属额度的清单被降级成普通 Accounts 使用。
+    envelope = response.json(parse_float=Decimal)
+    totals = []
+    while isinstance(envelope, dict):
+        page = {key.lower(): value for key, value in envelope.items()}
+        if page.get('creditgroups', []) != [] or 'kind' in page:
+            return failed('group_mismatch')
+        if frozen(page):
+            return failed('amount')
+        if 'totalcredits' in page:
+            totals.append(page)
+        envelope = page.get('data', page.get('response'))
+
+    total = Decimal(0)
+    seen = set()
+    deadlines, expiries = [], []
+    found = False
+    try:
+        for item in items:
+            row, period, units = resourcesummary._package_fields(item)
+            if units and units <= {'point', 'points'}:
+                continue
+            if units - {'', 'credit', 'credits'}:
+                return failed('schema')
+            if 'packagecode' in row:
+                code = row['packagecode']
+                if not isinstance(code, str) or not code.strip() or code.strip().casefold() in seen:
+                    return failed('schema')
+                seen.add(code.strip().casefold())
+            periods = row.get('sliceperiodusagedetails', [])
+            if not isinstance(periods, list) or len(periods) > 1:
+                return failed('incomplete')
+            ends = []
+            for source in (row, period):
+                if 'kind' in source or source.get('creditgroups', []) != []:
+                    return failed('group_mismatch')
+                if frozen(source):
+                    return failed('amount')
+                for key in ('cycleendtime', 'deductionendtime', 'expiredtime'):
+                    if key not in source:
+                        continue
+                    raw = source[key]
+                    if type(raw) not in (str, int):
+                        return failed('incomplete')
+                    if raw in ('', '0', 0):
+                        continue
+                    at = resourcesummary._timestamp(raw, strict=True)
+                    if not at or at <= time.time():
+                        return failed('incomplete')
+                    ends.append(at)
+
+            size = amount(row, 'cyclecapacitysize', resourcesummary._CYCLE_SIZE)
+            cycle_remain = amount(row, 'cyclecapacityremain', resourcesummary._CYCLE_REMAIN)
+            cycle_used = amount(row, 'cyclecapacityused', resourcesummary._CYCLE_USED)
+            for names, expected in ((resourcesummary._CYCLE_SIZE, size),
+                                    (resourcesummary._CYCLE_REMAIN, cycle_remain),
+                                    (resourcesummary._CYCLE_USED, cycle_used)):
+                if any(k in period and resourcesummary._amount(period, k) != expected for k in names):
+                    return failed('amount')
+            if size:
+                remain, used = cycle_remain, cycle_used
+            else:
+                if cycle_remain or cycle_used:
+                    return failed('amount')
+                size = amount(row, 'capacitysize')
+                remain = amount(row, 'capacityremain')
+                used = amount(row, 'capacityused')
+            # 兼容仅给 CapacityRemain 或省略 Used 的旧清单；回显时必须守恒。
+            if remain is None or (size is not None and (
+                    remain > size or (used is not None and used + remain != size))):
+                return failed('amount')
+            found = True
+            total += remain
+            if ends:
+                end = min(ends)
+                deadlines.append(end)
+                if remain:
+                    created = _package_created({'CreateTime': row.get('createtime')})
+                    expiries.append({'at': end, 'amount': float(remain), 'created': created})
+        if not found or total > resourcesummary._LIMIT or any(
+                resourcesummary._amount(page, 'totalcredits') != total for page in totals):
+            return failed('amount')
+    except (ValueError, ArithmeticError):
+        return failed('amount')
+    state = auth.get('_credit_verification')
+    if deadlines and isinstance(state, dict) and state is not auth:
+        state['valid_until'] = min(deadlines)
+    return _personal_credit_result(float(total), expiries)
 
 
 def _package_remain(item: dict) -> float:
@@ -2633,6 +2798,8 @@ def _dispatch_rejection(response) -> tuple[int, str, str, int | None] | None:
     key = str(code).strip()
     if status == 200 and key == '0' and not signal:
         return None
+    if not signal and (reason := _request_reason(key, raw, status)):
+        return 400, reason, '', None
     wait = upstreamerrors.retry_seconds(headers, '' if signal == 'auth_gateway_unavailable' else raw)
     # 503 和 429 等真实网关错误不能被正文里的认证码改判为登录失效。
     if status in (401, 402, 429, 503):
@@ -2702,9 +2869,10 @@ def _probe_failure(status: int, raw: str, headers, *, wait_info: dict | None = N
     elif (key == 'rate_limit_exceeded' or _provider_rate_limit(key, message)
           or (status == 429 and key not in ('6004', '6020', '14017', '14018'))):
         key = '429'
+    if reason := _request_reason(key, raw, status):
+        return f'上游返回 code={key}，{upstreamerrors.REQUEST_MESSAGES[reason]}未重试。'
     if key in ('11-128', '11128'):
-        reason = '渠道校验未通过' if _is_channel_check(code, raw) else '上游拒绝了请求内容或格式'
-        return f'上游返回 code={key}，{reason}，未重试。'
+        return f'上游返回 code={key}，上游拒绝了请求内容或格式，未重试。'
     if key in ('429', '6004', '6020'):
         reason = '上游正在排队' if key == '6020' else '上游限制请求频率'
         wait = upstreamerrors.retry_seconds(headers, raw)
@@ -2784,18 +2952,26 @@ async def probe_model(auth: dict, model: str) -> dict:
     }
 
 
-def _is_channel_check(code: object, raw: str) -> bool:
-    """判上游的「渠道校验」拒绝（与上游 `IsChannelCheck` 同一口径）。
+def _request_reason(code: object, raw: str, status: int) -> str:
+    """目录、预检和探测都只读同一错误节点。内容审核与渠道校验共用 11128。"""
+    key = str(code or '').strip()
+    if key not in ('11-128', '11128') and key not in upstreamerrors.REQUEST_MESSAGES:
+        return ''
+    if not (200 <= status < 300 or status in (400, 403)):
+        return ''
+    try:
+        result = upstreamerrors.request_error(status, json.loads(raw))
+    except (ValueError, RecursionError):
+        return ''
+    return result['code'] if result else ''
 
-    指纹**两条同时成立**：业务码（实测体里是带横线的写法，报告方另见无横线写法，
-    两种都认）**且**文案里出现渠道校验的措辞。只认码不行 —— 同一个码还承载
-    「内容审核拦截」，那种要按内容问题处理（不换路径）。
-    码的字面量用拼接构造：它极易手抄成 1138/1128，而判据写错不会有人发现。
-    """
-    if str(code or '').strip() not in ('11-128', '11128'):
-        return False
-    low = raw.lower()
-    return ('渠道校验' in raw or 'channel verification' in low or 'official client' in low)
+
+def _is_channel_check(code: object, raw: str) -> bool:
+    """兼容单独传入已提取的业务码和错误文案，也支持原始 JSON 回执。"""
+    if raw.lstrip().startswith(('{', '[')):
+        return _request_reason(code, raw, 400) == upstreamerrors.CHANNEL_CODE
+    return str(code or '').strip() in ('11-128', '11128') and upstreamerrors.channel_message(raw)
+
 
 def _error_fields(error: dict, fallback: object = None) -> tuple[object, str]:
     """读取实际业务码。OpenAI 错误的 message 还可能嵌着一层 {code,msg}。"""

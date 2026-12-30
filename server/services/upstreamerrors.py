@@ -297,6 +297,91 @@ def chat_failure(event: dict) -> bool:
     return type(code) in (int, str) and str(code).strip().lower() not in ('', '0', '200', 'ok', 'success')
 
 
+CHANNEL_CODE = 'channel_check_rejected'
+CHANNEL_MESSAGE = '本次请求未通过上游渠道校验，请使用官方支持的客户端。'
+REQUEST_MESSAGES = {
+    CHANNEL_CODE: CHANNEL_MESSAGE,
+    'content_blocked': '本次请求未通过上游内容审核。',
+    'request_rejected': '上游已拒绝本次请求，未提供具体原因。',
+}
+_REQUEST_CODES = {'11128', '11-128'}
+_REQUEST_DENIED = re.compile(
+    r'^(?:request blocked|request rejected|请求被拦截|请求已被拦截|请求被拒绝|請求被攔截|請求被拒絕)(?:$|[\s.,!?;:。，！？；：])',
+    re.I,
+)
+_CHANNEL_TEXT = re.compile(
+    r'渠道校[验驗]|通路驗證|\b(?:channel verification|official client|illegal api invocation from an unapproved channel)\b',
+    re.I,
+)
+
+
+def channel_message(text: str) -> bool:
+    """只检测渠道语义。调用方还须核对同一错误的业务码。"""
+    return bool(_CHANNEL_TEXT.search(text))
+
+
+def request_error(status: int, data: object) -> dict | None:
+    """11128 由渠道校验、内容审核等共用。只读错误节点和旧网关的一层 JSON message。"""
+    if not (200 <= status < 300 or status in (400, 403)):
+        return None
+    if not isinstance(data, dict) or not chat_failure(data):
+        return None
+    source = data['error'] if isinstance(data.get('error'), dict) else data
+    # 外层认证拒绝、限流等错误不能被内层的示例覆盖。
+    if source is not data and _codes(data) - {'', '0', '200', '400', '403'}:
+        return None
+    if source.get('choices') or source.get('success') is True or source.get('externalRevocation') is True:
+        return None
+    auth_envelope = data
+    codes = _codes(source)
+    message = source.get('message')
+    if (source is not data and len(codes) <= 1
+            and (codes <= _REQUEST_CODES | {'', '400', '403'} or source.get('code', '') is None)
+            and isinstance(message, str) and message.lstrip().startswith('{')):
+        try:
+            source = json.loads(message)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(source, dict):
+            return None
+        # 还原结构后再查认证信号，防止把字符串内的 requestId 等当成凭据错误。
+        auth_envelope = {**data, 'error': source}
+        codes = _codes(source)
+    if len(codes) != 1 or source.get('choices') or source.get('success') is True:
+        return None
+    code = next(iter(codes))
+    if code not in REQUEST_MESSAGES and code not in _REQUEST_CODES:
+        return None
+    # 真实凭据拒绝优先。不要把撤销、登录失效或权限受限变成渠道问题。
+    if auth_signal(status, json.dumps(auth_envelope)):
+        return None
+    if code not in REQUEST_MESSAGES:
+        details = [source.get('msg'), source.get('message')]
+        for key in ('displayTips', 'displayMsg'):
+            value = source.get(key)
+            if isinstance(value, dict):
+                details.extend(value.get(k) for k in ('zh', 'en', 'zh-CN', 'zh-TW', 'zh-hant'))
+            else:
+                details.append(value)
+        messages = [v[:4096].strip() for v in details
+                    if isinstance(v, str) and not v.lstrip().startswith(('{', '['))]
+        if any(channel_message(msg) for msg in messages):
+            code = CHANNEL_CODE
+        elif any('blocked by security policy' in msg.casefold() for msg in messages):
+            code = 'content_blocked'
+        elif status in (400, 403) or any(_REQUEST_DENIED.match(msg) for msg in messages):
+            # 明确的 HTTP 拒绝允许给出通用摘要。2xx 或 SSE 的裸码不足以认定原因。
+            code = 'request_rejected'
+        else:
+            return None
+    return {'type': 'invalid_request_error', 'code': code, 'message': REQUEST_MESSAGES[code]}
+
+
+def channel_error(status: int, data: object) -> dict | None:
+    error = request_error(status, data)
+    return error if error and error['code'] == CHANNEL_CODE else None
+
+
 def _rate_node(data: object) -> dict | None:
     """只展开一层旧网关的 error.message。不扫描请求回显、模型回答或任意字符串。"""
     if isinstance(data, str):

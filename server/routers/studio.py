@@ -205,7 +205,8 @@ async def optimize_prompt(request: Request,
                     latency, ua, error, False, usage=usage, account_expected=not reserved)
     if reserved:
         # 原有测试台读取 detail，同时保留协议错误码供客户端识别。
-        return JSONResponse({'detail': error, **gateway._reserve_error_body()}, status_code=503)
+        public = gateway._reserve_error_body()
+        return JSONResponse({'detail': public['error']['message'], **public}, status_code=503)
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code,
                                     detail=error or f'上游返回 {resp.status_code}')

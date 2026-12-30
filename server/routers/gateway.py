@@ -102,6 +102,23 @@ def _reserve_error_body() -> dict:
     return {'error': {'type': 'api_error', 'code': spendguard.CODE, 'message': spendguard.MESSAGE}}
 
 
+def _reserve_log_body(data: dict) -> dict:
+    """只有管理日志能看到拦截位置和原因。公开错误体仍沿用原协议。"""
+    body = _reserve_error_body()
+    error = data.get('error')
+    if isinstance(error, dict) and error.get('code') == spendguard.CODE:
+        source, reason = error.get('reserve_source'), error.get('reserve_reason')
+        # 缺任一字段或枚举未知时，不推断来源和原因。
+        if source in ('gateway', 'panel') and isinstance(reason, str) and reason in spendguard.RESERVE_REASONS:
+            body['error'].update(reserve_source=source, reserve_reason=reason)
+    return body
+
+
+def _reserve_log_text(data: dict) -> str:
+    body = _reserve_log_body(data)
+    return json.dumps(body, ensure_ascii=False) if 'reserve_source' in body['error'] else spendguard.MESSAGE
+
+
 def _redacted_failure(text: str) -> dict:
     """上游把凭证误拼进错误体时，最多保留已知的业务码。"""
     safe = logsafe.redacted_message(text)
@@ -127,6 +144,7 @@ class _UpstreamFailure(NamedTuple):
     text: str
     headers: dict[str, str]
     provider_rate: bool = False
+    request_rejected: bool = False
 
     @property
     def missing_model(self) -> bool:
@@ -144,7 +162,7 @@ class _UpstreamFailure(NamedTuple):
     @property
     def structured_error(self) -> bool:
         """只有本地重建的错误可跨协议保留其结构化字段。"""
-        return self.provider_rate or self.pool_error
+        return self.provider_rate or self.pool_error or self.request_rejected
 
     def openai_response(self) -> JSONResponse:
         body = self.body if self.body is not None else {
@@ -164,8 +182,13 @@ def _embedded_pool_error(data: dict, raw: str) -> dict | None:
 def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailure | None:
     """三个协议统一判断上游的 HTTP 错误，再按各自格式返回。成功路径不读正文。"""
     status = resp.status_code
+    if _is_credit_reserve(status, data):
+        return _UpstreamFailure(status, _reserve_error_body(), _reserve_log_text(data), {})
     pool_error = upstreamerrors.pool_error(status, data)
     if isinstance(data, dict) and upstreamerrors.chat_failure(data):
+        if rejection := upstreamerrors.request_error(status, data):
+            body = {'error': rejection}
+            return _UpstreamFailure(400, body, json.dumps(body, ensure_ascii=False), {}, request_rejected=True)
         if rate := upstreamerrors.rate_error(status, data, getattr(resp, 'headers', None)):
             body = {'error': rate}
             return _UpstreamFailure(429, body, json.dumps(body, ensure_ascii=False),
@@ -177,8 +200,6 @@ def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailu
                 status = 503
     if status < 400:
         return None
-    if _is_credit_reserve(status, data):
-        return _UpstreamFailure(status, _reserve_error_body(), spendguard.MESSAGE, {})
     if text is None:
         text = getattr(resp, 'text', '') or (str(data) if data is not None else '')
     if not text.strip():
@@ -1208,6 +1229,8 @@ def _stream_event_error(obj: dict, headers=None) -> dict | None:
     if not upstreamerrors.chat_failure(obj):
         return None
     err = obj.get('error')
+    if rejection := upstreamerrors.request_error(200, obj):
+        return rejection
     if rate := upstreamerrors.rate_error(200, obj, headers):
         return rate
     raw = json.dumps(obj)
@@ -1250,7 +1273,12 @@ def _stream_log_result(status: int, error: str | None, event: dict | None,
     message = (event or {}).get('message') or observed or error or '上游流式请求失败'
     if observed in upstreamerrors.AUTH_MESSAGES or observed == 'account_changed':
         code = observed
-    if code in upstreamerrors.GATEWAY_MESSAGES:
+    elif code == 'upstream_error' and observed in upstreamerrors.REQUEST_MESSAGES:
+        code = observed
+    if code in upstreamerrors.REQUEST_MESSAGES:
+        message = upstreamerrors.REQUEST_MESSAGES[code]
+        result = 400
+    elif code in upstreamerrors.GATEWAY_MESSAGES:
         message = upstreamerrors.GATEWAY_MESSAGES[code]
         result = 503
     elif pool := upstreamerrors.pool_error(503, event):
@@ -1272,8 +1300,51 @@ def _stream_log_result(status: int, error: str | None, event: dict | None,
     return result, json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
 
 
+class _SSEForward:
+    """只暂存当前未解析完的 SSE 事件，正常帧仍按上游字节透传。
+
+    同一网络分片可能既有正文又有错误，错误本身也可能跨分片或多行。
+    扫描器按行标记可公开的前缀，避免先发出半个错误再尝试脱敏。
+    """
+    def __init__(self):
+        self.held: list[bytes] = []
+        self.size = self.lines = self.safe_lines = 0
+        self.rejection: dict | None = None
+
+    def release(self, chunk: bytes = b'', *, final: bool = False) -> list[bytes]:
+        ready = []
+        if final and not self.rejection:
+            cut = len(chunk)
+        elif self.lines == self.safe_lines:
+            cut = chunk.rfind(b'\n') + 1
+        else:
+            # 扫描器可能已在拒绝事件处停止，之后的字节不计入行数。
+            cut = 0
+            for _ in range(self.safe_lines):
+                cut = chunk.find(b'\n', cut) + 1
+        self.lines = self.safe_lines = 0
+        if cut or (final and not self.rejection):
+            ready, self.held = self.held, []
+            self.size = 0
+            if cut:
+                ready.append(chunk[:cut])
+        if self.rejection:
+            self.held.clear()
+            # 请求级拒绝是终态。丢弃该事件原文和后续的 [DONE] 等成功标记。
+            raw = json.dumps({'error': self.rejection}, ensure_ascii=False).encode()
+            ready.append(b'data: ' + raw + b'\n\n')
+        elif cut < len(chunk):
+            self.held.append(chunk[cut:])
+            self.size += len(chunk) - cut
+            # 极端的小块分片不能无限积累对象。字节总量由调用者的事件上限约束。
+            if len(self.held) >= 4096:
+                self.held = [b''.join(self.held)]
+        return ready
+
+
 def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None,
-              headers=None, events: streamdecode.SSEEvents | None = None) -> tuple[str, bool]:
+              headers=None, events: streamdecode.SSEEvents | None = None,
+              forward: _SSEForward | None = None) -> tuple[str, bool]:
     """扫描 SSE 文本片段：提取 usage，并判断是否已出现首个正文。
 
     返回 (未处理完的残留缓冲, 本次是否见到正文 delta)。
@@ -1284,13 +1355,24 @@ def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None,
     reader = events or streamdecode.SSEEvents()
     offset = 0
     while (end := pending.find('\n', offset)) >= 0:
-        parsed = reader.line(pending[offset:end])
+        line = pending[offset:end]
+        parsed = reader.line(line)
         offset = end + 1
+        if forward is not None:
+            forward.lines += 1
+        if parsed and errors is not None and (err := _stream_event_error(parsed[0], headers)):
+            if not errors:
+                errors.append(err)
+            if forward is not None and err['code'] in upstreamerrors.REQUEST_MESSAGES:
+                forward.rejection = err
+                return '', saw_content
+        if (forward is not None and not reader.parts
+                and not line.lstrip().startswith(('id:', 'event:', 'retry:'))):
+            # 事件元数据也可能含请求标识，在确认 data 之前不要提前发出。
+            forward.safe_lines = forward.lines
         if not parsed:
             continue
         obj, _ = parsed
-        if errors is not None and not errors and (err := _stream_event_error(obj, headers)):
-            errors.append(err)
         if isinstance(obj.get('usage'), dict):
             usage.update(obj['usage'])
         choices = obj.get('choices')
@@ -1973,6 +2055,7 @@ async def _chat(request: Request, upstream_path: str):
         usage: dict = {}
         pending = ''
         stream_errors: list[dict] = []
+        forward = _SSEForward()
         decoder = streamdecode.decoder()
         events = streamdecode.SSEEvents(8 * 1024 * 1024)
         error_text: str | None = None
@@ -1997,13 +2080,13 @@ async def _chat(request: Request, upstream_path: str):
         idle_limit = config.STREAM_IDLE_TIMEOUT
         last_activity_at = time.monotonic()
         try:
-            async for chunk in chunks:
+            async for upstream_chunk in chunks:
                 # 客户端已经走了就没必要继续占着上游连接与并发名额：断开上游、
                 # 结束生成器。`is_disconnected` 是非阻塞的，每块查一次成本可忽略。
                 if await request.is_disconnected():
                     error_text = CLIENT_DISCONNECTED
                     break
-                piece = decoder.decode(chunk)
+                piece = decoder.decode(upstream_chunk)
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次，且与下面的 `last_activity_at` 互不干扰
                 # （各自独立的变量，一个记「首次到达」，一个记「最近活跃」）。
@@ -2035,15 +2118,28 @@ async def _chat(request: Request, upstream_path: str):
                                   % idle_limit)
                     break
                 pending += piece
-                pending, saw_content = _scan_sse(pending, usage, stream_errors, resp.headers, events)
-                if len(pending) > 8 * 1024 * 1024:
+                pending, saw_content = _scan_sse(pending, usage, stream_errors, resp.headers, events, forward)
+                if len(pending) > events.limit:
                     error_text = '上游响应异常：数据流缺少分隔'
                     break
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
-                yield chunk
+                if events.overflow:
+                    error_text = '上游响应异常：数据流事件超限'
+                    break
+                for chunk in forward.release(upstream_chunk):
+                    yield chunk
+                if forward.rejection:
+                    break
+                if forward.size > events.limit:
+                    error_text = '上游响应异常：数据流事件超限'
+                    break
             else:
-                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors, resp.headers, events)
+                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors, resp.headers,
+                          events, forward)
+                if not events.overflow:
+                    for chunk in forward.release(final=True):
+                        yield chunk
         except (httpx.HTTPError, OSError):
             error_text = '上游响应读取失败'
             raise
@@ -2080,7 +2176,8 @@ async def _chat(request: Request, upstream_path: str):
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
                     path=upstream_path, protocol='chat', status=log_status,
                     latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                    text=raw_stream.text(), usage=usage, error=error_text,
+                    text=None if forward.rejection or events.overflow else raw_stream.text(),
+                    usage=usage, error=error_text,
                     upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
                 )
 
@@ -2273,8 +2370,14 @@ async def tools_search(request: Request):
             data = resp.json()
         except Exception:  # noqa: BLE001
             data = None
+        if rejection := upstreamerrors.request_error(resp.status_code, data):
+            data = {'error': rejection}
+            error = json.dumps(data, ensure_ascii=False)
+            output = JSONResponse(data, status_code=400)
+            return output
         pool_error = upstreamerrors.pool_error(resp.status_code, data)
         if _is_credit_reserve(resp.status_code, data):
+            error = _reserve_log_text(data)
             data, account = _reserve_error_body(), None
         elif pool_error is not None:
             if isinstance(data.get('error'), str):
@@ -2290,7 +2393,7 @@ async def tools_search(request: Request):
                  and not _is_credit_reserve(resp.status_code, data) else None)
         if pool_error is not None:
             error = _pool_log_text(pool_error, retry)
-        elif resp.status_code >= 400:
+        elif resp.status_code >= 400 and error is None:
             error = str(data)[:500] if data is not None else resp.text[:500]
         output = JSONResponse(result, status_code=resp.status_code, headers=_retry_after_header(retry))
     except upstreamsvc.UpstreamUnavailable as exc:

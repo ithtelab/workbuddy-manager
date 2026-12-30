@@ -11,7 +11,7 @@ import {Label} from '@/components/ui/label';
 import {Switch} from '@/components/ui/switch';
 import {accountApi, errText} from '@/lib/api';
 import {
-  QUEUE_FIELDS, QUEUE_LIMITS, queueDraft, queueFieldValid, queueSubmission, type QueueDraft,
+  QUEUE_FIELDS, QUEUE_LIMITS, queueDraft, queueFieldValid, queueSubmission, queueUnknownReasons, type QueueDraft,
 } from '@/lib/credit-queue';
 import {fmtDateTime} from '@/lib/format';
 import {useT} from '@/lib/i18n/provider';
@@ -23,6 +23,8 @@ function GroupResult({group}: {group: CreditQueueStatus['groups'][number]}) {
   const t = useT();
   const last = group.last_round;
   const reason = group.reason || last?.reason;
+  const skipped = last && !last.restore && !group.reason && last.unknown > 0;
+  const breakdown = skipped ? queueUnknownReasons(last.unknown_reasons, last.unknown) : [];
   return (
     <li className="space-y-1 py-2 text-xs leading-5">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
@@ -44,6 +46,21 @@ function GroupResult({group}: {group: CreditQueueStatus['groups'][number]}) {
             </span>
           )}
         </p>
+      )}
+      {skipped && (
+        <div className="space-y-1 border-l-2 border-amber-500/40 pl-2.5 text-amber-800 [overflow-wrap:anywhere] dark:text-amber-300">
+          <p>{t('creditQueue.unverifiedKept')}</p>
+          {breakdown.length > 0 && (
+            <dl className="flex flex-wrap gap-x-4 gap-y-1">
+              {breakdown.map(({reason, count}) => (
+                <div key={reason} className="flex min-w-0 items-baseline gap-1.5">
+                  <dt className="text-foreground">{t(`creditQueue.unknownReason.${reason}`)}</dt>
+                  <dd className="font-semibold tabular-nums">{count}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </div>
       )}
       {reason && <p className="text-amber-800 dark:text-amber-300">{t(`creditQueue.reason.${reason}`)}</p>}
     </li>

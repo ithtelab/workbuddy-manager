@@ -430,7 +430,7 @@ async def _read_response_payload(resp: object, limit: int, *,
         payload = None
     # 准入被拒时没有真实任务和消费。记账、绑定任务和读取诊断之前丢弃额外字段。
     if gateway._is_credit_reserve(resp.status_code, payload):
-        return gateway._reserve_error_body(), b''
+        return gateway._reserve_log_body(payload), b''
     if expected_task_id:
         _receipt_task_id(payload, expected_task_id)
     if resp.status_code >= 400:
@@ -521,6 +521,9 @@ def _error_text(payload: object, raw: bytes) -> str | None:
     if isinstance(payload, dict):
         err = payload.get('error')
         if isinstance(err, dict):
+            # 有诊断的准入拒绝在 _read_response_payload 中已清空原始报文。
+            if not raw and 'reserve_source' in err and 'reserve_reason' in err:
+                return gateway._reserve_log_text(payload)
             return logsafe.redact_log_text(err.get('message') or payload)
         if err:
             return logsafe.redact_log_text(err)
