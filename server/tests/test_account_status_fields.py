@@ -36,6 +36,24 @@ class CoolRemainingPassthroughTest(unittest.TestCase):
         self.assertTrue(a['cooling'])
         self.assertEqual(a['cool_remaining_sec'], 1800)
 
+    def test_snapshot_keeps_fractional_credits_and_rejects_invalid_numbers(self) -> None:
+        for n in (0, 1, 0.00000001, 2143.9800007):
+            self.assertEqual(self._merge({'cooling': True, 'credits': n})['credits'], n)
+        for n in (None, False, True, -1, float('inf'), float('nan'), '42'):
+            self.assertIsNone(self._merge({'credits': n})['credits'])
+
+    def test_only_panel_timed_holds_are_manual_cooling(self) -> None:
+        for expiry in ('2099-12-31T23:59:59+00:00', '2099-12-31T23:59:59.123456Z'):
+            reason = wb2api._manual_cooling_reason(expiry, '临时冷却')
+            row = self._merge({'manual_disabled': True, 'manual_reason': reason, 'cooling': False})
+            self.assertTrue(wb2api.manual_cooling_active(row))
+            self.assertTrue(row['manual_disabled'])
+            self.assertFalse(wb2api.manual_cooling_active({**row, 'manual_disabled': False}))
+        for text in ('', '按额度排队', '手动冷却', '手动冷却（到期 2099-01-01）：测试',
+                     '手动冷却（到期 2099-02-31T00:00:00Z）：测试',
+                     '手动冷却（到期 2010-12-01T00:00:00Z）：测试'):
+            self.assertFalse(wb2api.manual_cooling_active({'manual_disabled': True, 'manual_reason': text}))
+
     def test_missing_field_is_none(self) -> None:
         """上游旧版本没有这个字段 → None，界面不显示倒计时（而不是显示 0 分钟）。"""
         a = self._merge({'cooling': True})

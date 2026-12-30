@@ -374,6 +374,19 @@ export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
   return mode === 'single' || !(a.skip_tasks || a.disabled_by_panel || a.manual_disabled);
 }
 
+/** 手动冷却借用 manual_disabled 防止签到提前恢复接单。仅在展示层区分这两种状态。
+ *  原因由面板写入，不能用 cooling / until 推断：签到后它们可能已提前清空。 */
+export function manualCoolingUntil(a: {manual_disabled?: unknown; manual_reason?: unknown}): number | null {
+  if (a.manual_disabled !== true || typeof a.manual_reason !== 'string') return null;
+  const match = /^手动冷却（到期 (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)）：/.exec(a.manual_reason);
+  if (!match) return null;
+  // Date.parse 可能把 2 月 31 日归到 3 月，拒绝这种无效标记。
+  const wallTime = Date.parse(match[1] + 'Z');
+  if (!Number.isFinite(wallTime) || new Date(wallTime).toISOString().slice(0, 19) !== match[1]) return null;
+  const until = Date.parse(match[1] + match[3]) + Number(('0.' + (match[2] ?? '0'))) * 1000;
+  return Number.isFinite(until) && until > Date.now() ? until : null;
+}
+
 /** 该账号的可用性分档（顺序即优先级，见模块注释）。 */
 export function availabilityOf(a: Account): AvailabilityTier {
   // 版本恢复后继续显示原有停用或认证状态，不改写账号的状态位。
@@ -383,9 +396,10 @@ export function availabilityOf(a: Account): AvailabilityTier {
   // 若不先判就会落到 notLoaded，显示成「未加载 / 账号文件可能有问题」——
   // 而它其实是用户自己刚点的「停用」，看着像故障（实测会在界面上造成这种误导）。
   if (a.disabled_by_panel) return 'disabledByPanel';
+  const timedHold = manualCoolingUntil(a);
   // 限制不能靠重登解除。人工停用也不能因为一次认证失败被拉进恢复队列。
   if (!isAccountBanned(a)) {
-    if (a.manual_disabled === true) return 'manualDisabled';
+    if (a.manual_disabled === true && !timedHold) return 'manualDisabled';
     if (!a.disabled && creditQueryRestricted(a)) return 'creditRestricted';
     if (sessionInvalid(a)) return 'needsRelogin';
   }
@@ -394,7 +408,7 @@ export function availabilityOf(a: Account): AvailabilityTier {
   if (a.poolUnknown) return 'unknown';
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return 'riskPaused';
   if (a.is_expired) return 'expired';
-  if (a.cooling) return 'cooling';
+  if (a.cooling || timedHold) return 'cooling';
   // 判据用 success_count 而不是 last_success：后者是 Go 的 time.Time 配
   // omitempty，而 omitempty 对结构体类型**不生效**——从未成功过的账号会序列化成
   // "0001-01-01T00:00:00Z"，在 JS 里是**真值**，判空永远不命中（实测确认）。
@@ -822,12 +836,18 @@ export interface PoolTotals {
  */
 export function poolTotals(upstream: UpstreamStatus | null, realm: string): PoolTotals {
   const perRealm = upstream?.realm_totals?.[realm];
+  // 配套网关在汇总中先计 manual_disabled。仅移动已确认的对应行，保持总数与健康数不变。
+  const rows = upstream?.accounts;
+  const holds = upstream?.connected && Array.isArray(rows) && completeCount(upstream, rows)
+    ? rows.filter(row => poolUid(row) && (!perRealm || (row.realm ?? row.Realm) === realm)
+      && !row.disabled && !row.realm_unavailable && manualCoolingUntil(row)).length : 0;
+  const timed = Math.min(holds, perRealm?.disabled ?? upstream?.disabled ?? 0);
   if (perRealm) {
     return {
       total: perRealm.total,
       healthy: perRealm.healthy,
-      cooling: perRealm.cooling,
-      disabled: perRealm.disabled,
+      cooling: perRealm.cooling + timed,
+      disabled: perRealm.disabled - timed,
       known: true,
       globalOnly: false,
     };
@@ -836,8 +856,8 @@ export function poolTotals(upstream: UpstreamStatus | null, realm: string): Pool
   return {
     total: upstream?.total ?? 0,
     healthy: upstream?.healthy ?? 0,
-    cooling: upstream?.cooling ?? 0,
-    disabled: upstream?.disabled ?? 0,
+    cooling: (upstream?.cooling ?? 0) + timed,
+    disabled: (upstream?.disabled ?? 0) - timed,
     known: hasTop,
     globalOnly: hasTop,
   };

@@ -298,7 +298,8 @@ class FrontendContractTest(unittest.TestCase):
         """
         src = self._read('web/lib/account-status.ts')
         self.assertIn("| 'manualDisabled'", src, '没有 manualDisabled 分档')
-        self.assertIn("if (a.manual_disabled === true) return 'manualDisabled';", src)
+        self.assertIn('const timedHold = manualCoolingUntil(a);', src)
+        self.assertIn("if (a.manual_disabled === true && !timedHold) return 'manualDisabled';", src)
         # 必须在 disabled 之前判：它也是「主动停用」，落到 disabled 会被标红成故障
         seg = src[src.index('export function availabilityOf'):]
         seg = seg[:seg.index('\n}')]

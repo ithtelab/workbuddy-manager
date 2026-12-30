@@ -130,6 +130,14 @@ v2.19.2 追加 0116。网关在同一时刻读取账号详情与汇总，兼容�
 `fd83c8dd1e5371b6fc752f58c888d44fbe7e8ec99dbce219504e65299c114502`，源码标识为
 `8da4f5c7ce1b33706a92085baa3f1ce8db797fc9e121a45368e1ddb19f3ac0a9`。
 
+v2.19.3 追加 0117。核对个人与企业账单，区分可用、专属和冻结积分，保留拒绝原因。
+已确认的请求级拒绝在首帧前和输出后均终止，不重放请求或处罚账号。
+重放时运行 `dev/verify_credit_contract.py`，用同一组合成数据核对面板和网关的准入决定。
+另以手动冷却、独立模型限流叠加和查分期间重新登录检查账号状态。
+发布附件 SHA-256 为
+`5132bbf170c85abbfbd7657186fa4b228582a82656663a40cb55af47b0461ce2`，源码标识为
+`ca59f1b29e6c25c32dd60ba6fb5d5626182288adfb44e0c0f6941d740a5f7f2f`。
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、

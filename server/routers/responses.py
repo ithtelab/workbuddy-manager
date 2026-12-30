@@ -46,7 +46,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
-from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
 from . import gateway
 
 logger = logging.getLogger('workbuddy.responses')
@@ -2130,7 +2130,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
                     path='/v1/responses', protocol='responses', status=log_status,
                     latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                    text=raw_stream.text(), usage=usage, error=error_text,
+                    text=(None if events.overflow or (stream_error or {}).get('code') in upstreamerrors.REQUEST_MESSAGES
+                          else raw_stream.text()),
+                    usage=usage, error=error_text,
                     upstream_body=payload, upstream_headers=up_headers,
                     trace_id=trace_id, client_response=client_stream.text() or None,
                 )

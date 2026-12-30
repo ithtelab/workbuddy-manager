@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 import anyio
+import httpx
 
 from . import realm, spendbalance
 from .creditreserve import validate_credit_reserve
@@ -15,6 +16,11 @@ from .creditreserve import validate_credit_reserve
 CODE = 'credit_reserve'
 MESSAGE = '积分保留保护已拦截新请求，请检查可用余额或稍后重试'
 PROBE_MESSAGE = '积分保留保护已跳过本次探测（credit_reserve）'
+_VERIFICATION_REASONS = frozenset({
+    'schema', 'group_mismatch', 'identity', 'incomplete', 'amount',
+    'unverified', 'timeout', 'unavailable', 'stale',
+})
+RESERVE_REASONS = _VERIFICATION_REASONS | {'insufficient', 'busy'}
 _CHECK_TIMEOUT = 5.0
 _CHAT = {'cn': 'https://copilot.tencent.com', 'global': 'https://www.workbuddy.ai'}
 _ZERO = re.compile(r'x0(?:\.0+)?')
@@ -65,6 +71,7 @@ class SpendGuard:
     def __init__(self) -> None:
         self._key: tuple[str, str] | None = None
         self._protected = False
+        self.reserve_reason = 'unverified'
         # 预检中的远端拒绝与本地余额不足分开处理，不保存上游原文和身份头。
         self.refusal: tuple[int, str, str, int | None] | None = None
 
@@ -72,6 +79,10 @@ class SpendGuard:
         from . import tencent
 
         self.refusal = tencent._dispatch_rejection(response)
+
+    def _deny(self, reason: str) -> bool:
+        self.reserve_reason = reason
+        return False
 
     def _acquire(self, key: tuple[str, str], *, protected: bool) -> bool:
         # 未开启时并行度保持不变，但记住尚未结束的请求。管理员在流输出中
@@ -101,44 +112,67 @@ class SpendGuard:
     async def allows(self, auth: dict, *, chat_model: str = '', chat_base: str = '') -> bool:
         from . import tencent
 
+        self.reserve_reason = 'unverified'
         try:
             reserve = validate_credit_reserve(auth.get('credit_reserve', 0))
             uid = str(auth.get('uid') or '').strip()
             version = realm.realm_of(auth)
             if reserve == 0:
-                return _current_source(auth) and (not uid or self._acquire((version, uid), protected=False))
+                if not _current_source(auth):
+                    return self._deny('stale')
+                if uid and not self._acquire((version, uid), protected=False):
+                    return self._deny('busy')
+                return True
             token = auth.get('access_token')
             if not uid or not isinstance(token, str) or not token.strip():
-                return False
+                return self._deny('identity')
             stored = auth.get('_stored_realm') or realm.resolve_realm(auth.get('realm'), auth.get('domain'))
             if version != stored or realm.chat_base(version).rstrip('/') != _CHAT[version]:
-                return False
+                return self._deny('identity')
             if chat_base and chat_base.rstrip('/') != _CHAT[version]:
-                return False
+                return self._deny('identity')
             domain = str(auth.get('domain') or '')
             if '://' in domain and domain.rstrip('/') != _CHAT[version]:
-                return False
+                return self._deny('identity')
             enterprise = auth.get('enterprise_id') or ''
             if enterprise != enterprise.strip() or (version == 'global' and enterprise):
-                return False
-            if not _current_source(auth) or not self._acquire((version, uid), protected=True):
-                return False
+                return self._deny('identity')
+            if not _current_source(auth):
+                return self._deny('stale')
+            if not self._acquire((version, uid), protected=True):
+                return self._deny('busy')
 
             # 只查本次实际使用的凭据和线路，不读面板余额缓存、历史用量或公共模型表。
             snapshot = dict(auth)
+            verification: dict = {}
             with anyio.fail_after(_CHECK_TIMEOUT):
                 ok, balance, _, _ = await tencent.fetch_credits({
                     **snapshot, '_strict_credits': True, '_spend_check': self,
+                    '_credit_verification': verification,
                 })
-                if (self.refusal or not ok or type(balance) not in (int, float)
-                        or not math.isfinite(balance) or balance < 0):
+                if self.refusal or not ok:
+                    # 严格查询失败只能说明无法核实。余额不足仅由本次已核实的值判断。
+                    reason = verification.get('reason')
+                    if isinstance(reason, str) and reason in _VERIFICATION_REASONS:
+                        return self._deny(reason)
                     return False
-                if balance <= reserve:
-                    if not isinstance(chat_model, str) or not chat_model or chat_model.strip() != chat_model:
-                        return False
-                    if not await _confirmed_free(snapshot, version, chat_model, self):
-                        return False
-                return snapshot == auth and realm.realm_of(auth) == version and _current_source(auth)
+                if type(balance) not in (int, float) or not math.isfinite(balance) or balance < 0:
+                    return self._deny('amount')
+                allowed = balance > reserve or (
+                    isinstance(chat_model, str) and bool(chat_model) and chat_model.strip() == chat_model
+                    and await _confirmed_free(snapshot, version, chat_model, self)
+                )
+                if self.refusal:
+                    return self._deny('unavailable')
+                if snapshot != auth or realm.realm_of(auth) != version or not _current_source(auth):
+                    return self._deny('stale')
+                if not allowed:
+                    return self._deny('insufficient')
+                return True
+        except (TimeoutError, httpx.TimeoutException):
+            return self._deny('timeout')
+        except httpx.RequestError:
+            return self._deny('unavailable')
         except Exception:  # noqa: BLE001 - 查询失败或配置异常都不能放行，也不向外泄露凭据
             return False
 

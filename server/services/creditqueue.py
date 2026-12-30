@@ -16,7 +16,7 @@ from urllib.parse import quote
 from weakref import WeakValueDictionary
 
 from .. import db, upstreamsvc
-from . import accountcache, accountrisk, credits, globalinit, reload, taskpacing, taskrun, updater, wb2api
+from . import accountcache, accountrisk, credits, globalinit, reload, renew, taskpacing, taskrun, updater, wb2api
 from .realm import routable_realm
 
 logger = logging.getLogger(__name__)
@@ -25,6 +25,10 @@ _KEY = 'credit_queue'
 _PREFIX = '额度排队：'
 _DEFAULT = {'enabled': False, 'slots': 2, 'threshold': 100, 'interval_minutes': 5}
 _LIMITS = {'slots': (1, 50), 'threshold': (0, 1_000_000), 'interval_minutes': (1, 1440)}
+_UNKNOWN_REASONS = frozenset({
+    'schema', 'group_mismatch', 'identity', 'incomplete', 'amount', 'unverified',
+    'timeout', 'unavailable', 'stale',
+})
 _guard = threading.Lock()
 _scheduler: asyncio.Task | None = None
 _running: asyncio.Task | None = None
@@ -171,11 +175,18 @@ def _summary(last: dict | None) -> dict | None:
             or last.get('reason') not in ('', 'offline', 'ambiguous', 'changed', 'task_busy',
                                          'updating', 'scope_changed', 'no_route', 'error')):
         return None
-    return {
+    summary = {
         'at': last['at'], 'active': last.get('active'), 'reason': last['reason'],
         'enabled': len(last['enabled']), 'disabled': len(last['disabled']),
         'unknown': last['unknown'], 'failed': last['failed'], 'restore': last['restore'],
     }
+    # 老版本只保存失败总数。损坏或包含未知字段的明细也只显示总数。
+    reasons = last.get('unknown_reasons')
+    if (isinstance(reasons, dict) and reasons and reasons.keys() <= _UNKNOWN_REASONS
+            and all(type(n) is int and n > 0 for n in reasons.values())
+            and sum(reasons.values()) == last['unknown']):
+        summary['unknown_reasons'] = dict(reasons)
+    return summary
 
 
 def status() -> dict:
@@ -297,6 +308,9 @@ class _Round:
                      'disabled': [], 'enabled': [], 'failed': 0, 'unknown': 0}
         self.accounts: dict[str, dict] = {}
         self.balances: dict[str, int | float] = {}
+        # 与本轮实查的余额一一对应，只在内存中保留，不能写入队列设置。
+        self.sessions: dict[str, str] = {}
+        self.valid_until: dict[str, int] = {}
 
     def check(self) -> None:
         if self.version != self.writer.version or _plan() != self.plan:
@@ -351,35 +365,86 @@ class _Round:
             accounts[uid] = a
         return accounts
 
+    def unknown(self, reason: object) -> bool:
+        if not isinstance(reason, str) or reason not in _UNKNOWN_REASONS:
+            reason = 'unverified'
+        counts = self.last.setdefault('unknown_reasons', {})
+        counts[reason] = counts.get(reason, 0) + 1
+        self.last['unknown'] += 1
+        return False
+
     async def balance(self, account: dict) -> bool:
         self.check()
         await self.pacer.wait(interrupt=_plan_changed)
         self.check()
         uid = account['uid']
+        self.balances.pop(uid, None)
+        self.sessions.pop(uid, None)
+        self.valid_until.pop(uid, None)
+        verification = {}
         try:
-            if (self.path / account['file']).is_symlink():
-                raise ValueError('changed')
+            if (not account.get('account_revision')
+                    or wb2api.account_revision(self.path / account['file']) != account['account_revision']):
+                raise _Pause('changed')
             raw = wb2api.read_account_file(account['file'], self.path)
             auth = globalinit.auth_dict_from_raw(raw, self.path)
             # 等待期间文件或版本开关可能改变。版本不再匹配时，原账号也不能继续占用名额。
             if routable_realm(raw) != account['realm'] or routable_realm(auth) != account['realm']:
                 raise _Pause('changed')
-            if (auth['uid'] != uid or auth['enterprise_id'] != account['enterprise_id']
-                    or auth['expires_at'] and auth['expires_at'] <= time.time()):
-                raise ValueError('changed')
+            if auth['uid'] != uid or auth['enterprise_id'] != account['enterprise_id']:
+                return self.unknown('identity')
+            if auth['expires_at'] and auth['expires_at'] <= time.time():
+                return self.unknown('stale')
+            session = credits.session_fingerprint(account['file'], renew._account_payload(raw, self.path))
             auth['_strict_credits'] = True
             auth['_credit_file'] = account['file']
+            auth['_credit_verification'] = verification
             ok, value, _, cached, *_ = await credits.get_credits(
                 auth, force=True, nickname=auth['nickname'])
-            if ok is True and not cached and _valid_balance(value):
-                self.balances[uid] = value
-                return True
+            if cached is not False:
+                return self.unknown('stale')
+            if ok is not True or 'reason' in verification:
+                return self.unknown(verification.get('reason'))
+            if not _valid_balance(value):
+                return self.unknown('amount')
+            if 'valid_until' in verification:
+                deadline = verification['valid_until']
+                if type(deadline) is not int or deadline <= time.time():
+                    return self.unknown('stale')
+                self.valid_until[uid] = deadline
+            self.balances[uid] = value
+            self.sessions[uid] = session
+            return True
         except _Pause:
             raise
+        except TimeoutError:
+            return self.unknown('timeout')
         except Exception:  # 不记上游异常原文，可能含敏感字段。
-            pass
-        self.last['unknown'] += 1
-        return False
+            return self.unknown(verification.get('reason'))
+
+    def check_deadlines(self, involved: set[str]) -> None:
+        # 即使登录态未变，查分、等候下一账号或复核 /status 也可能跨过账单截止时刻。
+        now = time.time()
+        expired = [uid for uid in involved if uid in self.valid_until and self.valid_until[uid] <= now]
+        if expired:
+            for _ in expired:
+                self.unknown('stale')
+            raise _Pause('changed')
+
+    def check_sessions(self, live: dict, involved: set[str]) -> None:
+        # 等待其它账号查分或上游 /status 时，目标或保底账号都可能已重登。
+        # UID、文件名甚至时间戳都可能没变，再核对一次实际凭证和续期信息。
+        for uid in involved:
+            account = live[uid]
+            filename = account['file']
+            revision = account['account_revision']
+            if (not revision or revision != self.accounts[uid]['account_revision']
+                    or (account['expires_at'] and account['expires_at'] <= time.time())):
+                raise _Pause('changed')
+            current = credits._file_state(filename, self.path)
+            if (not current or current[1] != self.sessions.get(uid)
+                    or wb2api.account_revision(self.path / filename) != revision):
+                raise _Pause('changed')
 
     @staticmethod
     def active(accounts: dict, realm: str) -> set[str]:
@@ -419,6 +484,9 @@ class _Round:
                     or active != self.active(self.accounts, realm)
                     or any(not _same_identity(live[k], self.accounts[k]) for k in active)):
                 raise _Pause('changed')
+            if not self.restore:
+                involved = self.known(active) | {uid}
+                self.check_deadlines(involved)
             reason = ''
             previous = managed.get(uid)
             if disable:
@@ -434,8 +502,27 @@ class _Round:
                 managed[uid] = dict(previous, pending='enable')
             else:
                 raise _Pause('changed')
+
+            def undo_intent():
+                if previous is None:
+                    managed.pop(uid)
+                else:
+                    managed[uid] = previous
+                self.save()
+
             # 先持久化意图。写请求超时或进程重启后，下次只认完全匹配的回显。
             self.save()
+            if not self.restore:
+                try:
+                    # SQLite 等锁期间凭据、计划、任务或账单周期都可能变化。
+                    # 在最后一次等待之后复核实际文件，避免按旧会话启停。
+                    await asyncio.to_thread(self.check_sessions, live, involved)
+                    self.check()
+                    self.check_deadlines(involved)
+                except BaseException:
+                    # 尚未发送。取消或读取失败也必须撤销本地的待确认标记，再原样抛出。
+                    undo_intent()
+                    raise
             try:
                 ok, _, code = await wb2api.set_manual_disabled(
                     uid, disable, reason, report_rejection=True, **self.endpoint)
@@ -443,11 +530,7 @@ class _Round:
                 ok, code = False, 'error'
             if not ok and code in ('no_route', 'not_found', 'rejected'):
                 # 明确拒绝，撤销本次意图。网络超时等不确定的结果不得走此分支。
-                if previous is None:
-                    managed.pop(uid)
-                else:
-                    managed[uid] = previous
-                self.save()
+                undo_intent()
                 self.balances.pop(uid, None)
                 self.last['failed'] += 1
                 if code == 'no_route':
@@ -518,6 +601,7 @@ class _Round:
             return False
 
         known = self.known(active)
+        self.check_deadlines(known)
         ranked = [uid for uid in self.accounts if uid in known and uid not in self.state['exempt']]
         for uid in sorted(ranked, key=self.balances.get):
             low = self.balances[uid] < threshold

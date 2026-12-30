@@ -39,7 +39,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
-from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
 from ..services.anthropic_search import (
     InvalidSearchResult,
     build_web_search_message as _build_web_search_message,
@@ -1033,7 +1033,7 @@ async def _serve_web_search(request: Request, key: dict, ip: str, model: str, ma
     started = time.monotonic()
     ua = request.headers.get('user-agent')
     headers: dict = {}
-    payload = data = account = doc = error = retry_after = None
+    payload = data = account = doc = error = retry_after = rejection = None
     status, err_type = 502, 'api_error'
     try:
         path, payload = gateway._search_target(key, search_payload(query, tool), mapped or model)
@@ -1045,7 +1045,15 @@ async def _serve_web_search(request: Request, key: dict, ip: str, model: str, ma
             headers = gateway._search_headers(upstream)
             resp = await gateway._post_search(upstream, path, payload, headers)
             account = gateway._search_response_account(resp, upstream)
-            if resp.status_code == 429:
+            try:
+                data = resp.json()
+            except (ValueError, RecursionError):
+                data = None
+            rejection = upstreamerrors.request_error(resp.status_code, data)
+            if rejection:
+                status, doc = 400, {'type': 'error', 'error': rejection}
+                error = json.dumps({'error': rejection}, ensure_ascii=False)
+            elif resp.status_code == 429:
                 status, error, err_type = 429, '网页搜索配额不足或请求过于频繁', 'rate_limit_error'
                 retry_after = gateway._search_retry_after(resp)
             elif not 200 <= resp.status_code < 300:
@@ -1053,10 +1061,7 @@ async def _serve_web_search(request: Request, key: dict, ip: str, model: str, ma
                 error = f'上游网页搜索失败（HTTP {resp.status_code}）'
                 if status == 503:
                     retry_after = gateway._search_retry_after(resp)
-                    try:
-                        failure = gateway._http_failure(resp, resp.json())
-                    except ValueError:
-                        failure = None
+                    failure = gateway._http_failure(resp, data) if data is not None else None
                     if failure and failure.pool_error:
                         # 仅复用网关已识别、脱敏的账号池信封。
                         doc = {'type': 'error', **failure.body}
@@ -1064,7 +1069,6 @@ async def _serve_web_search(request: Request, key: dict, ip: str, model: str, ma
                         if failure.credit_reserved:
                             account = retry_after = None
             else:
-                data = resp.json()
                 doc = _build_web_search_message(model, payload, data)
                 status = 200
         except upstreamsvc.UpstreamUnavailable as exc:
@@ -1080,7 +1084,7 @@ async def _serve_web_search(request: Request, key: dict, ip: str, model: str, ma
     finally:
         if error and status != 499 and doc is None:
             doc = {'type': 'error', 'error': {'type': err_type, 'message': error}}
-        content = _web_search_stream(doc) if stream and doc else None
+        content = _web_search_stream(doc) if stream and doc and not rejection else None
         usage = doc.get('usage') if doc else None
         latency = int((time.monotonic() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', status, 0, 0, latency, ua, error, stream,
@@ -1093,7 +1097,7 @@ async def _serve_web_search(request: Request, key: dict, ip: str, model: str, ma
             client_response=content.decode() if content else doc,
         )
     response_headers = gateway._retry_after_header(retry_after)
-    if stream:
+    if content is not None:
         return Response(content, status_code=status, media_type='text/event-stream', headers=response_headers)
     return JSONResponse(doc, status_code=status, headers=response_headers)
 
@@ -1285,13 +1289,17 @@ async def messages(request: Request):
 
     failure, chunks = await gateway._stream_handshake(resp, client, limit=MAX_SSE_BUFFER)
     if failure:
-        # 握手已经失败，不能再向客户端宣告 HTTP 200。仍保留兼容客户端期待的
-        # error → message_stop 事件顺序。真正开流后的错误由下方生成器处理。
+        # 握手已失败。请求级拒绝在开流前按 HTTP 错误返回，旧错误仍保留客户端
+        # 期待的 error → message_stop 事件顺序。
         latency = int((time.time() - started) * 1000)
         error = failure.text[:500]
         if failure.structured_error:
             account_fields = gateway._account_fields(resp, failure, backfill=backfill)
-            content = _error_stream({'type': 'error', **failure.body})
+            doc = {'type': 'error', **failure.body}
+            if failure.request_rejected:
+                content = JSONResponse(doc).body
+            else:
+                content = _error_stream(doc)
         else:
             translator = _StreamTranslator(model, thinking=want_thinking)
             content = _event('error', {
@@ -1308,8 +1316,8 @@ async def messages(request: Request):
             upstream_body=payload, upstream_headers=up_headers,
             trace_id=trace_id, client_response=content.decode('utf-8'),
         )
-        return Response(content, status_code=failure.status, media_type='text/event-stream',
-                        headers=failure.headers)
+        mime = 'application/json' if failure.request_rejected else 'text/event-stream'
+        return Response(content, status_code=failure.status, media_type=mime, headers=failure.headers)
 
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，存不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
@@ -1431,6 +1439,8 @@ async def messages(request: Request):
                 })
                 client_stream.feed(err_event.decode('utf-8', 'ignore'))
                 yield err_event
+                if stream_error and stream_error['code'] in upstreamerrors.REQUEST_MESSAGES:
+                    return
             # 仍补一套收尾事件（含 message_start，若流尚未开始）：部分客户端期
             # 待流以 message_stop 结束，缺了会一直等（挂住）。error 已先发出，
             # 不会再被吞掉。
@@ -1468,7 +1478,9 @@ async def messages(request: Request):
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
                     path='/v1/messages', protocol='anthropic', status=log_status,
                     latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                    text=raw_stream.text(), usage=usage, error=error_text,
+                    text=(None if events.overflow or (stream_error or {}).get('code') in upstreamerrors.REQUEST_MESSAGES
+                          else raw_stream.text()),
+                    usage=usage, error=error_text,
                     upstream_body=payload, upstream_headers=up_headers,
                     trace_id=trace_id, client_response=client_stream.text() or None,
                 )

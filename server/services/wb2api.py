@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 from stat import S_ISREG
+from typing import NamedTuple
 from urllib.parse import quote
 
 from .. import config
@@ -739,7 +741,10 @@ def merge_pool_status(accounts: list[dict], status: dict,
         if a.get('auth_status') or unavailable:
             a['credits'] = None
         elif not a['needs_relogin']:
-            a['credits'] = int(credits) if isinstance(credits, (int, float)) else None
+            # 部分网关保留小数。快照与实时账单只在金额完全相同时才可共用明细。
+            a['credits'] = credits if (
+                type(credits) in (int, float) and 0 <= credits <= 2**53 - 1 and math.isfinite(credits)
+            ) else None
         a['cooling'] = bool(p.get('cooling'))
         # 冷却剩余秒数：上游状态机给的是权威值（可能是它解析出的「上游重置时刻」，
         # 也可能是无时间文案时的有界退避）。展示出来，用户就知道还要等多久，
@@ -1387,6 +1392,34 @@ def _is_manual_cooling_reason(value: object) -> bool:
     return bool(_MANUAL_COOLING_RE.match(str(value or '')))
 
 
+class _ManualCooling(NamedTuple):
+    marker: str
+    until: datetime.datetime
+    reason: str
+
+
+def _manual_cooling(account: dict) -> _ManualCooling | None:
+    """旧面板使用所在时区，当前版本统一写 UTC。单独的日期或缺时区的备注不算。"""
+    text = account.get('manual_reason')
+    if account.get('manual_disabled') is not True or not isinstance(text, str):
+        return None
+    marker = _MANUAL_COOLING_RE.match(text)
+    if not marker or not re.fullmatch(
+        r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)',
+        marker.group(1), re.ASCII,
+    ):
+        return None
+    until = _cooling_until(marker.group(1))
+    return _ManualCooling(text, until, text[marker.end():]) if until is not None else None
+
+
+def manual_cooling_active(account: dict) -> bool:
+    """只读查分时识别面板设置的定时冷却。调度仍严格执行 manual_disabled。"""
+    # 签到可能提前清空 until。真正到期后也要等清理任务确认，再恢复正常状态。
+    hold = _manual_cooling(account)
+    return hold is not None and hold.until > datetime.datetime.now(datetime.timezone.utc)
+
+
 def _cooling_until(value: object) -> datetime.datetime | None:
     """解析 state.json 的 until；无法解析返回 None（不猜、不清）。"""
     raw = str(value or '').strip()
@@ -1805,40 +1838,34 @@ async def force_set_account_cooling(
     return True, '已强制设定冷却状态，上游已重启生效', changed
 
 
-def expired_manual_cooling_uids(
-    now: datetime.datetime | None = None,
-) -> list[str]:
-    """列出「强制冷却已到期」的 uid。
-
-    只认 `manual_reason` 里带 `_MANUAL_COOLING_PREFIX` 标记、且**标记中的
-    到期时间**已过的条目；用户自己摘流量的 manual_disabled（reason 是别的
-    文案）不在范围内。到期时间必须取自 reason，不能取 `until` —— 上游签到
-    会把 until 重置成零值，拿它判断会在签到后立刻清掉冷却。
-    读不到/解析不了 state.json 时返回空列表，让调用方下一轮再试。
-    """
-    try:
-        path = upstream_state_file()
-        state = json.loads(path.read_text(encoding='utf-8'))
-    except Exception:  # noqa: BLE001
-        return []
-    accounts = state.get('accounts') if isinstance(state, dict) else None
-    if not isinstance(accounts, dict):
-        return []
+def _expired_manual_markers(
+    state: dict, now: datetime.datetime | None = None,
+) -> dict[str, _ManualCooling]:
+    """只认面板生成的完整标记。签到可重置 until，因此到期依据始终取自 manual_reason。"""
     current = now or datetime.datetime.now(datetime.timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=datetime.timezone.utc)
-    expired: list[str] = []
-    for uid, account in accounts.items():
-        if not isinstance(account, dict) or not account.get('manual_disabled'):
-            continue
-        reason = str(account.get('manual_reason') or '')
-        match = _MANUAL_COOLING_RE.match(reason)
-        if not match:
-            continue
-        until = _cooling_until(match.group(1))
-        if until is not None and until <= current:
-            expired.append(str(uid))
-    return sorted(expired)
+    expired = {}
+    for uid, account in state['accounts'].items():
+        hold = _manual_cooling(account)
+        if uid and hold is not None and hold.until <= current:
+            expired[uid] = hold
+    return expired
+
+
+def _pending_manual_cooling(
+    now: datetime.datetime | None = None,
+) -> tuple[Path | None, dict[str, _ManualCooling]]:
+    try:
+        path, state = _read_cooling_state()
+        return path, _expired_manual_markers(state, now)
+    except (OSError, ValueError):
+        return None, {}
+
+
+def expired_manual_cooling_uids(now: datetime.datetime | None = None) -> list[str]:
+    """列出已到期的强制冷却。状态文件不可用时等下一轮。"""
+    return sorted(_pending_manual_cooling(now)[1])
 
 
 async def clear_expired_manual_cooling() -> int:
@@ -1849,8 +1876,8 @@ async def clear_expired_manual_cooling() -> int:
     只在真的有过期条目时才停上游（写 state.json 必须离线，否则周期 Flush
     会覆盖），清完立刻启动。
     """
-    uids = expired_manual_cooling_uids()
-    if not uids:
+    expected_path, expected = _pending_manual_cooling()
+    if not expected:
         return 0
     stopped, stop_message = await _set_upstream_running(False)
     if not stopped:
@@ -1858,12 +1885,30 @@ async def clear_expired_manual_cooling() -> int:
         return 0
     cleared = 0
     try:
-        for uid in uids:
-            try:
-                clear_account_cooling_state(uid)
-                cleared += 1
-            except Exception as exc:  # noqa: BLE001
-                logger.warning('强制冷却到期清理失败 uid=%s: %s', uid, exc)
+        # 停服前后可能有改期、手动摘流量或队列接管。必须用最终落盘状态重核标记。
+        path, state = _read_cooling_state()
+        if path != expected_path:
+            return 0
+        for uid, hold in _expired_manual_markers(state).items():
+            if expected.get(uid) != hold:
+                continue
+            account = state['accounts'][uid]
+            account['manual_disabled'] = False
+            account.pop('manual_reason')
+            # 只撤销同一次手动操作留下的硬冷却。主动清除才有权重置模型限流、
+            # 熔断、降权或故障计数，自动到期不得调用 clear_account_cooling_state。
+            if (not account.get('disabled') and account.get('cool_kind', 0) == 0
+                    and account.get('reason') == hold.reason and _cooling_until(account.get('until')) == hold.until):
+                account['until'] = '0001-01-01T00:00:00Z'
+                account.pop('cool_kind', None)
+                account.pop('reason', None)
+            cleared += 1
+        if cleared:
+            shutil.copy2(path, path.with_name(path.name + '.force-clear.bak'))
+            _atomic_write_json(path, state)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('强制冷却到期清理失败：%s', exc)
+        return 0
     finally:
         started, start_message = await _set_upstream_running(True)
         if not started:
