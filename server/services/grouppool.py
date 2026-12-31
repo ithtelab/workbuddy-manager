@@ -91,6 +91,9 @@ class _AccountRuntime:
     manual_reason: str = ''
     cool_until: float = 0.0
     cool_reason: str = ''
+    # 无明确等待时的连续限流退避计数（按模型隔离；账号级另计，成功/有显式重置时间清零）。
+    rate_streak: int = 0
+    model_rate_streaks: dict[str, int] = field(default_factory=dict)
     # 登录可撤销临时认证等待，不能撤销服务器要求的等待。
     auth_until: float = 0.0
     auth_failure: str = ''
@@ -1037,14 +1040,53 @@ def _classify_failure(
 
         # 1) 模型级 / 账号级限流（6004 / 429）
         if code_str in ('429', '6004'):
-            until = _parse_reset_until(raw_text, now, headers)
-            if bare_model and code_str == '6004':
+            # resetAt/字段解析在 upstreamerrors.retry_seconds 中统一完成；这里按
+            # 显式重置与默认退避区分，并避免较短的新回执改写更长的既有冷却原因。
+            wait = upstreamerrors.retry_seconds(headers, raw_text, now=now)
+            model_scoped = bool(bare_model) and code_str == '6004'
+            if wait is None:
+                # 无任何明确等待：60s 起按连续限流有界指数退避（封顶 2h）；冷却中的
+                # 再次 429 不推进、不延长。按模型/账号分别计数，成功后清零；显式
+                # 重置时间只清零对应范围。
+                if model_scoped:
+                    model_cooling = (rt.model_blocks.get(bare_model) or (0.0, ''))[0] > now
+                    if model_cooling:
+                        wait = _DEFAULT_SOFT_COOLDOWN
+                    else:
+                        streak = min(max(rt.model_rate_streaks.get(bare_model, 0), 0) + 1, 8)
+                        rt.model_rate_streaks[bare_model] = streak
+                        rt.rate_until = now + min(_DEFAULT_SOFT_COOLDOWN * (2 ** (streak - 1)), 7200.0)
+                        wait = min(_DEFAULT_SOFT_COOLDOWN * (2 ** (streak - 1)), 7200.0)
+                else:
+                    if rt.cool_until > now:
+                        wait = _DEFAULT_SOFT_COOLDOWN
+                    else:
+                        rt.rate_streak = min(max(rt.rate_streak, 0) + 1, 8)
+                        wait = min(_DEFAULT_SOFT_COOLDOWN * (2 ** (rt.rate_streak - 1)), 7200.0)
+                        rt.rate_until = now + wait
+            else:
+                if model_scoped:
+                    rt.model_rate_streaks.pop(bare_model, None)
+                else:
+                    rt.rate_streak = 0
+            until = now + wait
+            if model_scoped:
                 previous = rt.model_blocks.get(bare_model)
                 if previous and previous[1] == _MODEL_RATE_REASON:
                     until = max(until, previous[0])
                 rt.model_blocks[bare_model] = (until, _MODEL_RATE_REASON)
             else:
-                rt.wait_until(until, '429 rate limit')
+                # 既有更长冷却（如积分耗尽/5xx）不被较短或更长 429 改标签或缩短；
+                # 只有已过期或 429 自身的冷却才更新。
+                if rt.cool_until <= now:
+                    rt.cool_until = until
+                    rt.cool_reason = '429 rate limit'
+                elif rt.cool_reason == '429 rate limit':
+                    # Late/duplicate 429 receipts must never shorten an existing
+                    # account cooldown, even when the current receipt has no wait.
+                    rt.cool_until = max(rt.cool_until, until)
+                if rt.cool_reason == '429 rate limit':
+                    rt.rate_until = max(rt.rate_until, rt.cool_until)
             return 'rate_limit'
 
         # 2) 账号封禁（渠道校验已在前面排除）
@@ -1077,13 +1119,17 @@ def _classify_failure(
         return 'client_error'
 
 
-def _note_success(gkey: str, uid: str, attempt: _Attempt | None = None) -> None:
+def _note_success(gkey: str, uid: str, attempt: _Attempt | None = None,
+                  bare_model: str = '') -> None:
     now = time.time()
     with _state_change(gkey, uid, attempt) as rt:
         if rt is None:
             return
         rt.success_count += 1
         rt.consecutive_fails = 0
+        rt.rate_streak = 0
+        if bare_model:
+            rt.model_rate_streaks.pop(bare_model, None)
         # 同一凭证更早发出的慢请求可能在过期回执之后成功，不能撤销预续期。
         stale = attempt and (rt.renewal_blocked(attempt.account) or (
             rt.expired_credential and rt.expired_credential == grouppin.access_generation(attempt.account)))
@@ -2002,7 +2048,7 @@ class GroupPoolClient:
                         ),
                     }
 
-                _note_success(gkey, uid, attempt)
+                _note_success(gkey, uid, attempt, bare_model)
                 return {
                     'kind': 'ok',
                     'response': _GroupResponse(
@@ -2101,7 +2147,7 @@ class GroupPoolClient:
                         # Messages / Responses 在 [DONE] 所在块就停止读取，须在交付前
                         # 登记一次。没有结束帧时只有自然 EOF 才算成功，取消不算。
                         if observer.events.done or eof:
-                            _note_success(gkey, uid, attempt)
+                            _note_success(gkey, uid, attempt, bare_model)
                         return
                     code, msg, raw = event
                     result = _first_event_failure(gkey, uid, bare_model, code, msg, raw, path, label,
