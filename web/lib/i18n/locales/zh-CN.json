@@ -1223,7 +1223,7 @@
     "refetchDone": "拉取成功",
     "refetchDoneHint": "模型列表已更新",
     "refetchFailed": "拉取失败",
-    "refetchFailedHint": "仍显示上一次的模型列表，可稍后重试",
+    "refetchFailedHint": "模型列表未能更新，可稍后重新拉取。",
     "source": "数据来源：{label}",
     "sourceVia": "· 取自 {via}",
     "sourceCached": "· 缓存 {n} 秒前",

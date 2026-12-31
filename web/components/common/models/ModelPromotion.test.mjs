@@ -49,7 +49,7 @@ async function mount(t) {
     '@/lib/utils': {cn: (...args) => args.join(' ')},
     '@/lib/i18n/provider': {useT: () => (key, args) => [key, ...Object.values(args ?? {})].join(' ')},
     '@/lib/realm-context': {useRealm: () => ({realm: 'cn'})},
-    '@/lib/use-async-data': {useAsyncAll: () => ({values: {catalog}})},
+    '@/lib/use-async-data': {useAsyncAll: () => ({values: {catalog}, errors: {}})},
     '@/lib/format': {fmtDateTime: String},
     '@/components/ui/button': {Button: 'button'}, '@/components/ui/badge': {Badge: 'span'},
     '@/components/ui/input': {Input: 'input'},

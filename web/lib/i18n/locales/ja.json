@@ -1223,7 +1223,7 @@
     "refetchDone": "再取得に成功しました",
     "refetchDoneHint": "モデル一覧を更新しました",
     "refetchFailed": "再取得に失敗しました",
-    "refetchFailedHint": "前回のモデル一覧を表示したままです。しばらくしてから再試行してください",
+    "refetchFailedHint": "モデル一覧を更新できませんでした。しばらくしてから再取得してください。",
     "source": "データソース: {label}",
     "sourceVia": "· {via} より取得",
     "sourceCached": "· {n} 秒前のキャッシュ",

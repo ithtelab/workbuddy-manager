@@ -1259,7 +1259,7 @@
     "refetchDone": "Refetch succeeded",
     "refetchDoneHint": "The model list has been updated",
     "refetchFailed": "Refetch failed",
-    "refetchFailedHint": "The previous model list is still shown — try again in a moment",
+    "refetchFailedHint": "The model list could not be updated. Try again later.",
     "source": "Source: {label}",
     "sourceVia": "· via {via}",
     "sourceCached": "· cached {n}s ago",
