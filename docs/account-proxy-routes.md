@@ -166,3 +166,21 @@ v2.13.2 配套上游。聊天服务和独立命令都读取 `url` 并跳过 `ena
 | 基线源码包 | `8c2d89b7cf939752573a09549b3427e024b16c2ec66939174e25cc500711273a` |
 | 本次源码包 | `bb22ba73645da4ce8fdd0cf757c9dac05de46e267e7911d26538a0ff55b426af` |
 | 包内 `.upstream-id` | `80170c97785fd336093ce7224fc686a1670dc5d4d78788ceece04adbc4604e98` |
+
+## 账号路由优先级与网关策略（API）
+
+账号文件顶层可写整数 `priority`（-1000~1000，缺省 0；写 0 会清除该键）。上游选号
+会在冷却/禁用/在途/成本过滤后先只在最高可用 priority 层内选择，该层全部不可用时
+才降级下一层（需上游补丁 0121；旧版上游读取时忽略该键，行为与升级前一致）。
+
+- `GET  /api/accounts`：每个账号增加 `priority`（非法值按 0 回显）。
+- `PUT  /api/accounts/{filename}/priority`（仅管理员）：body `{priority}`，校验整数范围并原子写账号文件；
+  未变化时不重写，不改其它字段；`priority=0` 清除。
+- `PUT  /api/accounts/priorities`（仅管理员）：body `{items: [{file, priority}], upstream_id?}`，
+  逐账号写入、单条失败不影响其它条，返回 `{ok, saved, results, reload_triggered}`。
+- `GET/PUT /api/accounts/routing`：网关策略（`strategy`=`weighted_round_robin`（默认）|`round_robin`|`priority_fill`，
+  `affinity`/`affinity_ttl_seconds`，`failover`=`tier_fallback`（默认）|`fail_closed`）。
+  保存到面板设置并在存在 `WB_UPSTREAM_CONFIG` 时镜像到其 `account_routing` 段
+  （上游约 5 秒热重载；旧版上游忽略未知段）。PUT 仅会话管理员。
+
+导入/重登时若账号条目明确给出 `priority` 会保留（0 清除）；未提供则沿用旧文件值。

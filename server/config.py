@@ -327,6 +327,94 @@ DEFAULT_POOL = {
 }
 STRATEGIES = ('priority', 'round_robin', 'random', 'least_connections')
 
+DEFAULT_ACCOUNT_ROUTING = {
+    'strategy': 'weighted_round_robin',
+    'affinity': True,
+    'affinity_ttl_seconds': 1800,
+    'failover': 'tier_fallback',
+}
+ACCOUNT_ROUTING_STRATEGIES = ('round_robin', 'weighted_round_robin', 'priority_fill')
+ACCOUNT_ROUTING_FAILOVER = ('fail_closed', 'tier_fallback')
+
+
+def account_routing_config() -> dict:
+    """账号路由编排的网关策略（存 settings.account_routing，缺省兼容旧行为）。"""
+    try:
+        from . import db
+        stored = db.get_setting('account_routing', {}) or {}
+    except Exception:  # noqa: BLE001
+        stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    out = dict(DEFAULT_ACCOUNT_ROUTING)
+    strategy = str(stored.get('strategy') or out['strategy']).lower()
+    if strategy in ACCOUNT_ROUTING_STRATEGIES:
+        out['strategy'] = strategy
+    out['affinity'] = stored.get('affinity', True) is not False
+    try:
+        ttl = int(stored.get('affinity_ttl_seconds', out['affinity_ttl_seconds']))
+    except (TypeError, ValueError):
+        ttl = out['affinity_ttl_seconds']
+    out['affinity_ttl_seconds'] = max(0, min(86400, ttl))
+    failover = str(stored.get('failover') or out['failover']).lower()
+    if failover in ACCOUNT_ROUTING_FAILOVER:
+        out['failover'] = failover
+    return out
+
+
+def save_account_routing_config(patch: dict) -> dict:
+    """校验并保存账号路由网关策略；未知值拒绝（400）。"""
+    if not isinstance(patch, dict):
+        raise ValueError('网关策略必须是对象')
+    current = account_routing_config()
+    if 'strategy' in patch:
+        strategy = str(patch.get('strategy') or '').lower()
+        if strategy not in ACCOUNT_ROUTING_STRATEGIES:
+            raise ValueError('strategy 只能是 round_robin / weighted_round_robin / priority_fill')
+        current['strategy'] = strategy
+    if 'affinity' in patch:
+        if not isinstance(patch['affinity'], bool):
+            raise ValueError('affinity 必须是布尔值')
+        current['affinity'] = patch['affinity']
+    if 'affinity_ttl_seconds' in patch:
+        raw_ttl = patch['affinity_ttl_seconds']
+        # JSON 里 true 会被 Python 当成 int 子类（int(True)==1）；12.5 会被静默
+        # 截断成 12。两者都必须拒绝，与前端校验保持同一口径。
+        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, (int, float)):
+            raise ValueError('affinity_ttl_seconds 必须是整数')
+        if isinstance(raw_ttl, float) and (not raw_ttl.is_integer() or raw_ttl in (float('inf'), float('-inf'))):
+            raise ValueError('affinity_ttl_seconds 必须是整数')
+        ttl = int(raw_ttl)
+        if not 0 <= ttl <= 86400:
+            raise ValueError('affinity_ttl_seconds 需在 0 到 86400 之间')
+        current['affinity_ttl_seconds'] = ttl
+    if 'failover' in patch:
+        failover = str(patch.get('failover') or '').lower()
+        if failover not in ACCOUNT_ROUTING_FAILOVER:
+            raise ValueError('failover 只能是 fail_closed / tier_fallback')
+        current['failover'] = failover
+    # Mirror to upstream config.json before committing DB so a read-only or
+    # corrupted config file fails the save cleanly instead of leaving policy
+    # half-applied. The Go default pool hot-reloads this section every ~5s;
+    # local group pool reads the DB copy (missing file = pure env deploy skips).
+    path = UPSTREAM_CONFIG
+    try:
+        if path.is_file():
+            import json
+            from .services.filelock import upstream_config_lock
+            from .services.tencent import _atomic_write_json
+            with upstream_config_lock():
+                raw = json.loads(path.read_text(encoding='utf-8'))
+                if not isinstance(raw, dict):
+                    raise ValueError('上游配置文件不是合法的 JSON 对象')
+                raw['account_routing'] = dict(current)
+                _atomic_write_json(path, raw)
+    except OSError as exc:
+        raise ValueError(f'上游配置文件写不进去：{path}（{exc}）') from None
+    from . import db
+    db.set_setting('account_routing', current)
+    return current
+
 # least_connections 用「最近调用次数」近似连接数：面板发出的都是短请求（登录/签到/
 # 积分/模型），排队长度基本等于最近这段时间的调用量 —— 与其报一个假的并发数，
 # 不如用这个能自圆其说的近似，并在界面上写明口径。
