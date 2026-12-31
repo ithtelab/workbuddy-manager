@@ -23,6 +23,8 @@ export interface Account {
    * 写在上游 auth 文件顶层 `weight` 里 —— 上游刷新 token 时会保留它。
    */
   weight?: number;
+  /** 账号路由优先级（账号路由编排）：默认 0，范围 -1000..1000；只在最高可用层内选号。 */
+  priority?: number;
   /** 仅该账号的转发余额下限。未配置或 0 时沿用全池策略。 */
   credit_reserve?: number;
   /** 上游已加载的值。旧上游或未入池的账号可能没有这项。 */
@@ -408,6 +410,14 @@ export interface ProxyProbe {
   error?: string;
   /** 失败时的处理建议（协议 / 端口 / 认证 / 规则） */
   hint?: string;
+}
+
+/** 账号路由编排的网关策略（settings.account_routing）。 */
+export interface AccountRoutingConfig {
+  strategy: 'round_robin' | 'weighted_round_robin' | 'priority_fill';
+  affinity: boolean;
+  affinity_ttl_seconds: number;
+  failover: 'fail_closed' | 'tier_fallback';
 }
 
 export interface ProxySettings {

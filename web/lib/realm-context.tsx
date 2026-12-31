@@ -1,6 +1,6 @@
 'use client';
 
-import {createContext, useCallback, useContext, useEffect, useMemo, useState} from 'react';
+import {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
 
 import {t as translate} from './i18n';
 import {useI18n} from './i18n/provider';
@@ -27,6 +27,12 @@ interface RealmCtx {
   setRealm: (r: Realm) => void;
   /** 国际版标签，用于界面文案 */
   label: string;
+  /**
+   * 设置「切换版本前」的守卫（返回 true 表示已拦截，proceed 供确认后真正切换）。
+   * 目前账号页在新版路由编排有未保存修改时使用：切 CN/Global 会卸载编排面板并
+   * 丢失草稿，因此先确认再真正切换；其它页面默认不注册，行为不变。
+   */
+  setRealmGuard: (guard: ((next: Realm, proceed: () => void) => boolean) | null) => void;
 }
 
 const Ctx = createContext<RealmCtx | null>(null);
@@ -34,6 +40,7 @@ const Ctx = createContext<RealmCtx | null>(null);
 export function RealmProvider({children}: {children: React.ReactNode}) {
   const [realm, setRealmState] = useState<Realm>('cn');
   const {t} = useI18n();
+  const realmGuardRef = useRef<((next: Realm, proceed: () => void) => boolean) | null>(null);
 
   // 首屏后读 localStorage：直接读会让服务端渲染与客户端不一致
   useEffect(() => {
@@ -45,7 +52,7 @@ export function RealmProvider({children}: {children: React.ReactNode}) {
     }
   }, []);
 
-  const setRealm = useCallback((r: Realm) => {
+  const applyRealm = useCallback((r: Realm) => {
     setRealmState(r);
     try {
       window.localStorage.setItem(STORAGE_KEY, r);
@@ -54,9 +61,19 @@ export function RealmProvider({children}: {children: React.ReactNode}) {
     }
   }, []);
 
+  const setRealm = useCallback((r: Realm) => {
+    const guard = realmGuardRef.current;
+    if (guard && r !== realm && guard(r, () => applyRealm(r))) return;
+    applyRealm(r);
+  }, [realm, applyRealm]);
+
+  const setRealmGuard = useCallback((guard: ((next: Realm, proceed: () => void) => boolean) | null) => {
+    realmGuardRef.current = guard;
+  }, []);
+
   const value = useMemo<RealmCtx>(
-    () => ({realm, setRealm, label: realm === 'global' ? t('realm.global') : t('realm.cn')}),
-    [realm, setRealm, t],
+    () => ({realm, setRealm, setRealmGuard, label: realm === 'global' ? t('realm.global') : t('realm.cn')}),
+    [realm, setRealm, setRealmGuard, t],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
