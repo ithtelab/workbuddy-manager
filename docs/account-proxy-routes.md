@@ -45,6 +45,10 @@ office=https://proxy.example:8443
 
 - **策略**：`优先级`（权重最大的先用）、`轮询`（依次轮）、`随机`（按权重加权随机）、
   `最少调用`（最近一分钟调用最少的那条，近似「最少连接」）。
+- **优先级层（可选，新版路由编排写入）**：每条线路可在 `proxies` 对象里带整数
+  `priority`（-1000~1000，越大越优先，缺省 0）。池选择只在**当前最高可用优先级**
+  的一层内按池策略挑选；该层全部停用或冷却后才会落到下一层。旧配置没有 `priority`
+  字段时全部线路同为 0 层，排序与旧版完全一致。
 - **权重**：写在线路旁边的数字，缺省 100；越大越常被选中。只有一条线路时不必管它。
 - **启用**：停用的线路不参与池挑选；**绑着它的账号请求会失败**并说明是这条线路停了，
   而不是被换到别处。
@@ -120,6 +124,69 @@ v2.13.2 配套上游。聊天服务和独立命令都读取 `url` 并跳过 `ena
 
 账号线路表是管理端共享的配置。使用多个上游实例时，各实例应配置相同名称和地址的
 线路，账号的读取、写入及重载仍作用于当前选中的分组。
+
+
+## 流量分类路由与代理池（可选）
+
+「API 推理」与「账号类流量」可以分别配置出口策略，不再是全有全无。两者都默认
+`inherit`（沿用上面叙述的绑定 → 代理池 → 全局 → 直连顺序），升级不会改变现有部署。
+
+| 策略 | 含义 |
+|---|---|
+| `inherit` | 沿用既有优先级（默认） |
+| `direct` | 该类流量强制直连；绕过代理池与全局代理 |
+| `proxy` | 该类流量强制走代理；没有可用代理时明确报错，不静默直连 |
+
+配置方式（`PUT /api/settings/proxy-pool` 可一并保存到 `settings.proxy_routing`，或
+`.env` 的 `WB_ROUTING_*` 作为默认值；显式保存的面板值优先）：
+
+- API 推理：`WB_ROUTING_INFERENCE_MODE=direct|proxy|inherit`（作用于本端分组账号池
+  的账号出口，以及默认/异址上游这一跳；远端上游选择哪个账号仍由上游负责）。
+- 账号类（登录、刷新令牌、签到、积分查询、任务、探测）：
+  `WB_ROUTING_ACCOUNT_MODE=direct|proxy|inherit`。
+
+`proxy` 模式下账号显式绑定 `__direct__` 会明确报错（防止类别要求走代理时静默直连）。
+
+**代理池健康与故障切换**：运行时按线路记录最近失败次数与延迟（真实业务请求；手动「测试」成功可恢复，失败不冷却）；连续失败达
+`WB_ROUTING_FAILURE_THRESHOLD`（默认 3）后进入 `WB_ROUTING_FAILURE_COOLDOWN_SECONDS`
+（默认 60 秒）冷却，冷却期间池选择跳过它。故障切换策略显式可配：
+
+- `account_failover`：`fail_closed`（默认；代理失败时报错，**不静默直连**泄漏真实出口）
+  / `pool`（换池内其它健康线路） / `direct`（显式允许直连）。`inference_failover` 同理。
+- 所有候选都在冷却且策略为 `fail_closed` 时请求明确失败，不会悄悄落到全局代理或直连。
+
+**粘性**：默认沿用既有时间窗（`WB_ROUTING_STICKY_MODE=window`）；设 `hash` 按账号
+uid 做加权 rendezvous 哈希稳定映射到线路（100 个号场景推荐：同一账号尽量固定同一
+出口；增删一条线路时只移动受影响的账号，其余保持原出口）；`off` 每次按池策略重挑。
+
+**限流与错峰**：`WB_ROUTING_EXIT_CONCURRENCY`（每出口并发）、
+`WB_ROUTING_EXIT_RATE_PER_MIN`（每出口每分钟请求数）、`WB_ROUTING_ACCOUNT_CONCURRENCY`
+（每账号并发）均为 0=不限制。批量签到/任务用 `schedule.account_delay_min/max_seconds`
+（或 `WB_CHECKIN_DELAY_MIN/MAX_SECONDS`）随机错峰；100 个号建议设 30–120 秒级间隔。
+
+**多进程 / 多 worker 说明**：健康冷却、连接池、限流器（`ExitLimiter`）和
+`least_connections` 近似计数都在**单个管理端进程内存**中，不跨多 worker 共享。
+单实例部署（docker compose / systemd 默认单进程 uvicorn）行为完整；若你自行以
+`--workers N` 启动多个 uvicorn worker，每个 worker 各自最多允许配置的并发/速率，
+总并发约乘以 worker 数，冷却状态也不会互相可见。多 worker 部署请把并发/速率阈值
+按 worker 数调小，或改用单 worker；面板的粘性记录（`proxy_sticky`）存在 SQLite
+设置表，跨 worker 可见但读改写不是原子锁，极端并发下可能互相覆盖（结果仍会落到
+某条可用出口，不会损坏配置）。
+
+**单出口风险与容量提示**：`WB_ROUTING_MAX_ACCOUNTS_PER_EXIT`（默认 3）是建议阈值。
+当账号数超过「已启用出口数 × 阈值」，或选择 `direct` 且账号数超过阈值时，启动日志、
+代理列表接口（`/api/proxy-routes` 的 `capacity`）与账号列表接口（`egress_capacity`）会
+给出警告（代理列表与账号列表接口返回，启动日志同步告警）——软件不能凭空增加出口 IP，
+扩容方式是新增代理池节点/线路（或为每账号绑定独立会话）。
+估算：所需出口数 ≈ 账号数 ÷ 每出口阈值
+（100 号、每出口 3 个 ≈ 34 个出口；每出口 10 个则 ≈ 10 个出口）。
+
+**TTFT/TTFB 观测**：请求日志新增 `first_byte_ms`（建连/TTFB，首字节/响应头到达）与
+`egress_route`（本端实际出口标签：线路名 / `direct` / `global` / `internal`）。对比
+`first_byte_ms` 与 `first_frame_ms` 可区分 SOCKS5 握手慢还是模型出字慢；按路由对比
+`first_frame_ms` / `first_token_ms` 即可评估直连与各代理线路的 TTFT。日志不记录代理
+地址和凭据。连接池 keepalive 可用 `WB_HTTP_KEEPALIVE_SECONDS`、`WB_HTTP_MAX_KEEPALIVE`、
+`WB_HTTP_MAX_CONNECTIONS` 调整（默认 keepalive_expiry=5s / max_keepalive=20 / max_connections=100；慢 SOCKS5 可调到 30s 减少反复握手）。
 
 ## 上游兼容条件
 

@@ -29,6 +29,33 @@ def scheduled_execution():
         _bounds.reset(bounds_token)
 
 
+@contextmanager
+def account_traffic():
+    """标记当前上下文发起的请求属于「账号类流量」（登录/签到/积分/刷新/任务）。
+
+    路由层（services.egress）据此在账号类配置为 direct 时绕过代理、在 proxy 时
+    强制走代理；未显式设置时默认就是 account，因此本上下文主要是语义显式化，
+    并供任务子进程/批量调度传入。
+    """
+    from . import egress
+    token = egress._CURRENT_CLASS.set('account')       # noqa: SLF001
+    try:
+        yield
+    finally:
+        egress._CURRENT_CLASS.reset(token)             # noqa: SLF001
+
+
+@contextmanager
+def inference_traffic():
+    """标记当前上下文属于「API 推理流量」（可选，服务端调用点已显式传类别）。"""
+    from . import egress
+    token = egress._CURRENT_CLASS.set('inference')     # noqa: SLF001
+    try:
+        yield
+    finally:
+        egress._CURRENT_CLASS.reset(token)             # noqa: SLF001
+
+
 def is_scheduled() -> bool:
     return _scheduled.get()
 

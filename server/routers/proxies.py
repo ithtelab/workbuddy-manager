@@ -73,16 +73,20 @@ def list_proxy_routes(upstream_id: int | None = Query(None),
     """
     auth_dir = _auth_dir(upstream_id)
     routes = routesvc.list_routes(auth_dir)
+    threshold = config.proxy_routing_config()['max_accounts_per_exit']
     for item in routes:
         # 一条线路上挂太多账号是风控特征（同一个出口 IP 上的号会被上游按 IP 聚类），
-        # 界面据此给出提示，阈值 3。
-        item['shared_warning'] = item['bound'] >= 3
+        # 界面据此给出提示，阈值可配（wb routing.max_accounts_per_exit，默认 3）。
+        item['shared_warning'] = item['bound'] >= threshold
+    pool = routesvc.pool_settings()
     return {
         'routes': routes,
         'default': config.DEFAULT_ACCOUNT_PROXY,
         'schemes': list(routesvc.SCHEMES),
         'bound_total': sum(item['bound'] for item in routes),
-        'pool': routesvc.pool_settings(),
+        'pool': pool,
+        'capacity': pool['capacity'],
+        'routing': pool['routing'],
         'probe_daily': proxyrefresh.get_enabled(),
     }
 
@@ -92,6 +96,7 @@ async def create_proxy_route(request: Request, body: dict = Body(...),
                              user: dict = Depends(security.require_session_admin)) -> dict:
     item = await _write_route(routesvc.upsert, body.get('name'), body.get('url'),
                               weight=body.get('weight'), enabled=body.get('enabled'),
+                              priority=body.get('priority'),
                               allow_overwrite=False)
     await asyncio.to_thread(security.audit, user, 'create_proxy_route', item['name'],
                             f'地址 {item["masked"]}；来源 {client_ip(request)}')
@@ -115,7 +120,7 @@ async def update_proxy_route(name: str, request: Request, body: dict = Body(...)
                                 f'来源 {client_ip(request)}')
         return item
     item = await _write_route(routesvc.upsert, name, body.get('url'), weight=body.get('weight'),
-                              enabled=body.get('enabled'))
+                              enabled=body.get('enabled'), priority=body.get('priority'))
     await asyncio.to_thread(security.audit, user, 'update_proxy_route', item['name'],
                             f'地址 {item["masked"]}；来源 {client_ip(request)}')
     return item
@@ -242,9 +247,13 @@ def save_proxy_pool(request: Request, body: dict = Body(...),
         result = routesvc.save_pool_settings(body)
     except routesvc.RouteError as exc:
         raise _wrap(exc) from exc
+    routing = result.get('routing') or {}
     security.audit(user, 'update_proxy_pool', '',
                    f'enabled={result["enabled"]}；策略={result["strategy"]}；'
-                   f'间隔={result["interval_seconds"]}s；来源 {client_ip(request)}')
+                   f'间隔={result["interval_seconds"]}s；'
+                   f'inference={routing.get("inference_mode")}；'
+                   f'account={routing.get("account_mode")}；'
+                   f'来源 {client_ip(request)}')
     return result
 
 

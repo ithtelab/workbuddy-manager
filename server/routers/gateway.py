@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, logsafe, upstreamsvc
 from ..services import streamdecode, upstreamerrors
-from ..services import grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, spendguard, tap as tap_svc, tencent, upstreamtimeout
+from ..services import egress, grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, spendguard, tap as tap_svc, tencent, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -870,7 +870,11 @@ def _account_expected_after_error(exc: Exception) -> bool:
 
     ConnectError 覆盖 DNS、连接拒绝和建连失败；ConnectTimeout / PoolTimeout
     分别发生在建连与取得连接前。不能按 502 或所有 TransportError 一刀切。
+    出口策略错误（EgressError，例如线路冷却 fail-closed / 无可用代理）同样
+    未发送到上游，也不应留作待回填的账号请求。
     """
+    if egress.is_egress_error(exc):
+        return False
     return not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
 
 
@@ -881,15 +885,23 @@ def _response_account(resp: object) -> str | None:
 
 
 def _account_fields(resp: object, failure: _UpstreamFailure | None = None, *, backfill: bool = True) -> dict:
-    """同址分组直接返回账号，不产生默认上游日志；空组或命中模型台账时也不等回填。"""
+    """同址分组直接返回账号，不产生默认上游日志；空组或命中模型台账时也不等回填。
+
+    同时带上本次推理实际使用的出口标签（`wb_egress_route`）：本端分组池直接
+    知道选中的线路；远端上游无法知道其内部账号出口，此时留空由日志页显示「—」。
+    """
     if failure and failure.credit_reserved:
         return {'account': None, 'account_expected': False}
-    return {'account': _response_account(resp),
-            'account_expected': backfill and getattr(resp, 'wb_group_account', None) is None}
+    fields = {'account': _response_account(resp),
+              'account_expected': backfill and getattr(resp, 'wb_group_account', None) is None}
+    route = str(getattr(resp, 'wb_egress_route', '') or '').strip()
+    if route:
+        fields['egress_route'] = route
+    return fields
 
 
 @db.recording_usage()
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False, search_realm: str = '') -> None:
+def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, first_byte: int | None = None, egress_route: str | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False, search_realm: str = '') -> None:
     """记录调用日志与用量。
 
     credit 为上游返回的真实扣费（usage.credit）。None 表示上游没给，
@@ -902,6 +914,12 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
 
     first_token 为首字延迟（毫秒）。None 表示未采集到：非流式请求本来就没有
     中间过程，历史记录也没这个值，因此同样用 NULL 存，而不是 0。
+
+    first_byte 为首字节延迟（毫秒）：流式=响应头/首个原始块到达，非流式=响应头；
+    用于把「建连 + SOCKS5 握手」的耗时与「上游开始出帧」分开，便于对比直连与代理。
+
+    egress_route 为本次实际出口标签（线路名 / direct / global / internal），
+    不传时取当前请求上下文（egress.current_request_route）；绝不写入代理地址。
 
     first_frame 为首帧延迟（毫秒）：上游**第一个带负载的 `data:` 帧**到达时刻，
     不区分 role / 推理 / 正文，与上游 TTFB 同口径。为什么单独一列——first_token
@@ -958,6 +976,8 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             latency_ms=latency,
             first_token_ms=first_token,
             first_frame_ms=first_frame,
+            first_byte_ms=first_byte,
+            egress_route=(egress_route or egress.current_request_route() or None),
             ua=db._clean(ua, 512),
             # 错误体由存储层先检查凭证再截断。提前删 TAB 会把 Bearer 与令牌拼在一起。
             error=error or '',
@@ -1972,11 +1992,15 @@ async def _chat(request: Request, upstream_path: str):
         up_headers['X-Trace-ID'] = trace_id
     started = time.time()
     await imagebudget.apply(body)
+    egress.set_current_route(egress.hop_route_label(upstream))
 
     if not stream:
         try:
             async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
+                if egress.route_of(client):
+                    egress.set_current_route(egress.route_of(client))
                 resp = await client.post(url, json=body, headers=up_headers)
+            first_byte_ms = int((time.time() - started) * 1000)
             latency = int((time.time() - started) * 1000)
             usage = {}
             try:
@@ -1991,10 +2015,13 @@ async def _chat(request: Request, upstream_path: str):
             ct = int(usage.get('completion_tokens') or 0)
             error = failure.text[:500] if failure else None
             rec_status = failure.status if failure else resp.status_code
+            rec_fields = _account_fields(resp, failure, backfill=backfill)
+            rec_fields.setdefault('egress_route',
+                                  egress.route_of(client) or egress.hop_route_label(upstream))
             _record(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error, False, usage=usage, effort=effort,
-                **_account_fields(resp, failure, backfill=backfill),
+                first_byte=first_byte_ms, **rec_fields,
             )
             # 抓包（Trace Tap）：在记账之后、响应返回之前落库。放在这里而不是
             # 转发之前，是因为非流式要拿到完整响应体才算「这一轮到底回了什么」。
@@ -2025,10 +2052,20 @@ async def _chat(request: Request, upstream_path: str):
             return _unavailable_response()
 
     # 流式转发
-    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
+    try:
+        client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
+        if egress.route_of(client):
+            egress.set_current_route(egress.route_of(client))
+    except Exception as exc:  # noqa: BLE001 —— 出口策略错误也要回标准 502
+        diagnostic = _upstream_diagnostic(exc, upstream)
+        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
+                int((time.time() - started) * 1000), ua, diagnostic, True, effort=effort,
+                account_expected=False)
+        return _unavailable_response()
     try:
         req = client.build_request('POST', url, json=body, headers=up_headers)
         resp = await client.send(req, stream=True)
+        first_byte_ms = int((time.time() - started) * 1000)
     except Exception as exc:  # noqa: BLE001
         diagnostic = _upstream_diagnostic(exc, upstream)
         await client.aclose()
@@ -2040,18 +2077,21 @@ async def _chat(request: Request, upstream_path: str):
     status_code = resp.status_code
     content_type = resp.headers.get('content-type', 'text/event-stream')
     failure, chunks = await _stream_handshake(resp, client)
+    account_fields = _account_fields(resp, failure, backfill=backfill)
+    account_fields.setdefault('egress_route',
+                              egress.route_of(client) or egress.hop_route_label(upstream))
     if failure:
         latency = int((time.time() - started) * 1000)
         _record(key, ip, requested_model or '', mapped or '', failure.status, 0, 0,
-                latency, ua, failure.text[:500], True, effort=effort, **_account_fields(resp, failure, backfill=backfill))
+                latency, ua, failure.text[:500], True, effort=effort,
+                first_byte=first_byte_ms, **account_fields)
         return failure.openai_response()
-
-    account_fields = _account_fields(resp, backfill=backfill)
     # 抓包用的原始流缓冲。与 `pending` 分开：`pending` 会被 _scan_sse 消费掉
     # （它只保留残缺的最后一行），照它入库会丢掉前面所有数据帧。
     raw_stream = tap_svc.RawStream()
 
     async def generator():
+        nonlocal first_byte_ms
         usage: dict = {}
         pending = ''
         stream_errors: list[dict] = []
@@ -2065,6 +2105,7 @@ async def _chat(request: Request, upstream_path: str):
         # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
         # 与上面的首字分开记，见 `_record` 的注释。
         first_frame_ms: int | None = None
+        first_body_seen = False
         # `aiter_bytes` 不保证按行/按帧切块，`data:` 可能被 chunk 边界切开，
         # 所以留一段跨块残片再判定。判定成功后清空，不再累积；未成功时只保留
         # 最后一行 —— 纯保活流会一直发 `: keepalive`，不能让缓冲无限长。
@@ -2086,6 +2127,9 @@ async def _chat(request: Request, upstream_path: str):
                 if await request.is_disconnected():
                     error_text = CLIENT_DISCONNECTED
                     break
+                if not first_body_seen:
+                    first_body_seen = True
+                    first_byte_ms = int((time.time() - started) * 1000)
                 piece = decoder.decode(upstream_chunk)
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次，且与下面的 `last_activity_at` 互不干扰
@@ -2169,7 +2213,8 @@ async def _chat(request: Request, upstream_path: str):
                 _record(
                     key, ip, requested_model or '', mapped or '', log_status, pt, ct,
                     latency, ua, error_text, True, usage=usage,
-                    first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
+                    first_token=first_token_ms, first_frame=first_frame_ms,
+                    first_byte=first_byte_ms, effort=effort,
                     **account_fields,
                 )
                 tap_svc.capture(

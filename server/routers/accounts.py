@@ -1277,6 +1277,21 @@ async def list_accounts(upstream_id: int | None = Query(None),
         'auth_dir': str(base_dir or ''),
         'manageable': base_dir is not None,
     }
+    # 出口容量提示（单出口多账号风险）：随账号列表返回并在日志中去重告警，保证
+    # 真实使用路径（打开账号页）也能看到，而不是只在启动日志里打一次。
+    try:
+        from ..services import egress
+        enabled_routes = sum(1 for on in config.proxy_route_enabled().values() if on)
+        bound_counts: dict[str, int] = {}
+        for a in accounts:
+            name = str(a.get('proxy') or '').strip()
+            if name and name != config.DIRECT_ROUTE:
+                bound_counts[name] = bound_counts.get(name, 0) + 1
+        capacity = egress.capacity_report(len(accounts), enabled_routes, bound_counts)
+        egress.warn_capacity(capacity)
+        payload['egress_capacity'] = capacity
+    except Exception:            # noqa: BLE001 —— 提示是旁路，失败不影响账号列表
+        pass
     if signature is not None and _current_pool_status(accounts, status):
         accountcache.put(cache_key, payload, read=read, signature=signature)
     return _with_credit_metadata(payload, base_dir)

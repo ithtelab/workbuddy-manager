@@ -1180,9 +1180,12 @@ class _GroupResponse:
         byte_stream: AsyncIterator[bytes] | None = None,
         closer=None,
         account_label: str = '',
+        route: str = '',
     ) -> None:
         self.status_code = status_code
         self.wb_group_account = str(account_label or '').strip()
+        # 本次推理使用的出口标签（线路名 / direct / global）；网关据此写日志。
+        self.wb_egress_route = str(route or '').strip()
         self.wb_stream_error = ''
         self._json_data = json_data
         if raw_bytes is not None:
@@ -1236,6 +1239,42 @@ class _GroupResponse:
         self._closed = True
         if self._closer is not None:
             await self._closer()
+
+
+def _egress_policy_error(exc: BaseException, acct: dict | None = None) -> str:
+    """出口路由策略错误（代理线路缺失/停用/全部冷却/模式要求代理）→ 可读原因。
+
+    返回空串表示普通传输故障（按既有 rotate 逻辑处理账号）。账号绑定线路
+    自身失效（不存在/停用/校验失败）属于该账号问题：返回空串并打标记，让
+    调用方冷却该账号并轮转到其它账号，而不是把整个分组判成策略不可用。
+    """
+    from . import egress
+    cause = exc
+    while cause is not None:
+        if isinstance(cause, (egress.EgressError, ValueError)):
+            text = str(cause) or type(cause).__name__
+            safe = egress._safe_error(text)
+            bound = str((acct or {}).get('proxy') or '').strip()
+            if bound and isinstance(cause, ValueError):
+                if ('账号绑定的代理线路' in str(cause)
+                        and ('不存在' in str(cause) or '已停用' in str(cause))):
+                    return ''
+                if '账号绑定了直连' in str(cause):
+                    return ''
+            # 去掉可能带凭据的片段（路由错误本身不应含地址，再兜一层）。
+            return safe
+        cause = cause.__cause__
+    return ''
+
+
+def _egress_policy_failure(label: str, reason: str) -> dict:
+    """出口策略失败：不罚账号、不轮转（换号无法解决线路配置问题），明确报错。"""
+    return {
+        'kind': 'client_error',
+        'response': _oai_err_response(
+            f'出口线路不可用：{reason}', 503, code='egress_unavailable',
+            account_label=label),
+    }
 
 
 def _oai_err_response(
@@ -1736,11 +1775,18 @@ class GroupPoolClient:
     def _auth_dir(self) -> Path:
         return Path(str(self.upstream.get('auth_dir') or '').strip())
 
-    async def _open_account_client(self, acct: dict):
-        proxy = config.account_proxy(acct)
-        if proxy is None:
-            return config.http_client(self.timeout, connect=self.connect)
-        return config.http_client(self.timeout, connect=self.connect, proxy=proxy)
+    async def _open_account_client(self, acct: dict, klass: str = 'inference'):
+        """按流量类别选出口并返回带健康/限流的客户端包装。
+
+        `klass='inference'`（默认，聊天/生图/视频生成）：
+          默认（WB_ROUTING_INFERENCE_MODE=inherit）行为与历史一致：绑定线路 →
+          代理池 → 全局 → 直连；跟随全局「聊天走 SOCKS5」开关（inference_direct）。
+        `klass='account'`（账号任务类，如 /v1/tools/search）：始终走账号绑定
+          线路，不受「聊天直连」开关影响（与上游 account 流量分类一致）。
+        """
+        from . import egress
+        return egress.open_client(acct, klass, timeout=self.timeout,
+                                  connect=self.connect)
 
     async def _prepare_dispatch(
         self, gkey: str, attempt: _Attempt, label: str, model: str = '',
@@ -1962,7 +2008,10 @@ class GroupPoolClient:
                                 if status_code < 300:
                                     raise
                                 raw = None
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    policy = _egress_policy_error(exc, acct)
+                    if policy:
+                        return _egress_policy_failure(label, policy)
                     return _failure_outcome(gkey, uid, bare_model, 502, 'transport_error', '',
                                             '', path, label, attempt=attempt)
 
@@ -2012,22 +2061,29 @@ class GroupPoolClient:
                             'content-type': 'application/json',
                             GROUP_ACCOUNT_HEADER: label,
                         },
+                        route=getattr(client, 'egress_route', '') or '',
                     ),
                 }
 
             # 流式路径：先建连并预读首块，以拦截 HTTP >= 400、空流或首帧渠道校验失败
             client = None
+            route = ''
             try:
-                client = await self._open_account_client(acct)
+                bound = await self._open_account_client(acct)
+                client = bound
+                route = getattr(bound, 'egress_route', '') or ''
                 req = client.build_request('POST', url, json=outbound_body, headers=headers)
                 resp = await client.send(req, stream=True, **guard.request_options)
             except anyio.get_cancelled_exc_class():
                 if client is not None:
                     await _close_group_stream(None, client)
                 raise
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 if client is not None:
                     await _close_group_stream(None, client)
+                policy = _egress_policy_error(exc, acct)
+                if policy:
+                    return _egress_policy_failure(label, policy)
                 return _failure_outcome(gkey, uid, bare_model, 502, 'transport_error', '',
                                         '', path, label, attempt=attempt)
 
@@ -2138,6 +2194,7 @@ class GroupPoolClient:
                 },
                 byte_stream=_stream_bytes(),
                 closer=_close_resources,
+                route=(getattr(client, 'egress_route', '') or route),
             )
             res_dict = {'kind': 'ok', 'response': out_resp}
             # 标记该返回由流生成器自行释放 in_flight
@@ -2348,21 +2405,33 @@ class GroupPoolClient:
                 acct_realm, _, headers = tencent.build_chat_headers_for_account(acct)
                 headers['Accept'] = 'application/json'
                 search_base = AGENTTOOL_BASE_GLOBAL if acct_realm == 'global' else AGENTTOOL_BASE_CN
-                async with (await self._open_account_client(acct)) as client:
-                    resp = await client.post(
-                        f'{search_base}{AGENTTOOL_SEARCH_PATH}',
-                        json=up_payload,
-                        headers=headers,
-                        **guard.request_options,
-                    )
-                    raw = await resp.aread()
-                    status_code = resp.status_code
-            except Exception:  # noqa: BLE001
-                verdict = _classify_failure(gkey, uid, '', 502, 'transport_error', '', attempt=attempt)
-                if verdict == 'account_changed':
-                    return _auth_error(verdict, last_label)
-                return _oai_err_response('上游搜索连接失败', 502, code='upstream_unavailable',
-                                         account_label=last_label)
+                search_route = ''
+                try:
+                    bound_search = await self._open_account_client(acct, 'account')
+                    search_route = getattr(bound_search, 'egress_route', '') or ''
+                    async with bound_search as client:
+                        resp = await client.post(
+                            f'{search_base}{AGENTTOOL_SEARCH_PATH}',
+                            json=up_payload,
+                            headers=headers,
+                            **guard.request_options,
+                        )
+                        raw = await resp.aread()
+                        status_code = resp.status_code
+                except Exception as exc:  # noqa: BLE001
+                    policy = _egress_policy_error(exc, acct)
+                    if policy:
+                        failure = _egress_policy_failure(label, policy)
+                        return _oai_err_response(
+                            failure['response'].json()['error']['message'],
+                            failure['response'].status_code,
+                            err_type='api_error', code='egress_unavailable',
+                            account_label=label)
+                    verdict = _classify_failure(gkey, uid, '', 502, 'transport_error', '', attempt=attempt)
+                    if verdict == 'account_changed':
+                        return _auth_error(verdict, last_label)
+                    return _oai_err_response('上游搜索连接失败', 502, code='upstream_unavailable',
+                                             account_label=last_label)
             finally:
                 _finish_attempt(gkey, uid, guard)
 
@@ -2400,7 +2469,8 @@ class GroupPoolClient:
                 else:
                     if code == '0':
                         _note_success(gkey, uid, attempt)
-                    return _GroupResponse(200, json_data=data, account_label=label)
+                    return _GroupResponse(200, json_data=data, account_label=label,
+                                          route=search_route)
             else:
                 code, _ = tencent._parse_error_body(text, status_code)
 
@@ -2591,13 +2661,16 @@ def _detect_first_chunk_error(text: str) -> tuple[object, str, str] | None:
 
 def upstream_client(upstream: dict | None, timeout: float, *, connect: float = 5):
     """按分组路由形态返回对应的异步客户端：
-    · 同址独立账号目录分组 → `GroupPoolClient`（严格组内选号直连）；
-    · 默认分组或异址独立上游实例 → `config.http_client`（既有远端转发路径，零改动）。
+    · 同址独立账号目录分组 → `GroupPoolClient`（严格组内选号，按 inference 类别选出口）；
+    · 默认分组或异址独立上游实例 → 管理端→上游这一跳的客户端：按 inference 流量
+      类别决定是否强制直连/走全局代理（inherit 时与历史调用完全一致）。
     """
     if upstreamsvc.uses_local_group_pool(upstream):
         assert upstream is not None
         return GroupPoolClient(upstream, timeout=timeout, connect=connect)
-    return config.http_client(timeout, connect=connect)
+    from . import egress
+    return egress.upstream_hop_client(upstream, timeout=timeout, connect=connect,
+                                      klass='inference')
 
 
 def _pin_status(gkey: str, realm: str, pins: dict, accounts: list[dict], pauses: dict, now: float) -> dict:

@@ -191,7 +191,7 @@ def _is_local(host: str) -> bool:
     return bool(addr.is_private or addr.is_loopback or addr.is_link_local)
 
 
-def describe(name: str, url: str, *, weight: int = 100, enabled: bool = True) -> dict:
+def describe(name: str, url: str, *, weight: int = 100, enabled: bool = True, priority: int = 0) -> dict:
     """给界面用的一条线路（凭据已脱敏）。
 
     `enabled` 是池里的开关：停用的线路不会被**自动挑选**（池策略跳过它），但被账号
@@ -211,6 +211,7 @@ def describe(name: str, url: str, *, weight: int = 100, enabled: bool = True) ->
         'has_auth': has_auth,
         'masked': mask_url(url),
         'weight': int(weight),
+        'priority': int(priority),
         'enabled': bool(enabled),
         'local': _is_local(host),
     }
@@ -251,6 +252,7 @@ def keep_secret(url: str, stored: str) -> str:
 def list_routes(auth_dir: Path | None = None) -> list[dict]:
     """池里的线路列表（脱敏、按名字排序）：带权重、启用开关与绑定概览。"""
     weights = config.proxy_route_weights()
+    priorities = config.proxy_route_priorities()
     enabled = config.proxy_route_enabled()
     accounts = account_rows(auth_dir)
     out: list[dict] = []
@@ -259,7 +261,7 @@ def list_routes(auth_dir: Path | None = None) -> list[dict]:
     for name, url in sorted(current.items()):
         bound = [a for a in accounts if a['proxy'] == name and name != config.DIRECT_ROUTE]
         item = describe(name, url, weight=weights.get(name, 100),
-                        enabled=enabled.get(name, True))
+                        enabled=enabled.get(name, True), priority=priorities.get(name, 0))
         item['probe'] = healthy.get(name)
         item['bound'] = len(bound)
         item['bound_names'] = [a['nickname'] or a['uid'] for a in bound[:3]]
@@ -286,11 +288,22 @@ def _route_url(raw_url: str, stored: str) -> str:
 
 
 def _update_entry(table: dict, name: str, url: str, *,
-                  weight: object = None, enabled: object = None) -> dict:
+                  weight: object = None, enabled: object = None,
+                  priority: object = None) -> dict:
     """仅修改内存里的表。相同内容不替换文件，批量导入也只落盘一次。"""
     current = table.get(name)
     fields = current if isinstance(current, dict) else {}
     clean_weight = _validate_weight(fields.get('weight') if weight in (None, '') else weight)
+    stored_priority = fields.get('priority', 0)
+    if priority in (None, ''):
+        try:
+            clean_priority = _validate_priority(stored_priority)
+        except RouteError:
+            # Keep CRUD usable with a hand-edited legacy entry. The config
+            # reader already treats malformed priorities as the default tier.
+            clean_priority = 0
+    else:
+        clean_priority = _validate_priority(priority)
     if enabled in (None, ''):
         clean_enabled = fields.get('enabled', True) is not False
     elif isinstance(enabled, bool):
@@ -299,18 +312,25 @@ def _update_entry(table: dict, name: str, url: str, *,
         raise RouteError('启用状态必须是 true 或 false')
     changed = (url != _stored_url(current)
                or clean_weight != fields.get('weight', 100)
+               or clean_priority != fields.get('priority', 0)
                or clean_enabled is not fields.get('enabled', True))
     if changed:
-        if clean_weight == 100 and clean_enabled and not isinstance(current, dict):
+        if clean_weight == 100 and clean_priority == 0 and clean_enabled and not isinstance(current, dict):
             table[name] = url
         else:
-            table[name] = {**fields, 'url': url, 'weight': clean_weight, 'enabled': clean_enabled}
-    return {**describe(name, url, weight=clean_weight, enabled=clean_enabled), 'changed': changed}
+            entry = {**fields, 'url': url, 'weight': clean_weight,
+                     'priority': clean_priority, 'enabled': clean_enabled}
+            if clean_priority == 0:
+                entry.pop('priority', None)
+            table[name] = entry
+    return {**describe(name, url, weight=clean_weight, enabled=clean_enabled,
+                       priority=clean_priority), 'changed': changed}
 
 
 @upstream_config_lock()
 def upsert(name: object, url: object, *, weight: object = None,
-           enabled: object = None, allow_overwrite: bool = True) -> dict:
+           enabled: object = None, priority: object = None,
+           allow_overwrite: bool = True) -> dict:
     clean_name = validate_name(name)
     cfg = _load()
     table = cfg.get('proxies') if isinstance(cfg.get('proxies'), dict) else {}
@@ -319,11 +339,29 @@ def upsert(name: object, url: object, *, weight: object = None,
     stored = _stored_url(table.get(clean_name))
     # 只改权重或启用状态时沿用原地址，即使该地址没有密码。
     clean_url = stored if url is None and stored else _route_url(str(url or ''), stored)
-    item = _update_entry(table, clean_name, clean_url, weight=weight, enabled=enabled)
+    item = _update_entry(table, clean_name, clean_url, weight=weight,
+                         enabled=enabled, priority=priority)
     if item['changed']:
         cfg['proxies'] = table
         _save(cfg)
     return item
+
+
+def _validate_priority(priority: object) -> int:
+    if priority in (None, ''):
+        return 0
+    if isinstance(priority, bool) or isinstance(priority, float):
+        raise RouteError('优先级必须是 -1000~1000 的整数')
+    if isinstance(priority, str):
+        text = priority.strip()
+        if not re.fullmatch(r'[+-]?\d+', text):
+            raise RouteError('优先级必须是 -1000~1000 的整数')
+        priority = int(text)
+    elif not isinstance(priority, int):
+        raise RouteError('优先级必须是 -1000~1000 的整数')
+    if not -1000 <= priority <= 1000:
+        raise RouteError('优先级必须在 -1000 到 1000 之间')
+    return priority
 
 
 def _validate_weight(weight: object) -> int:
@@ -435,9 +473,13 @@ def rename(old: object, new: object, *, auth_dir: Path | None = None) -> dict:
         url = _stored_url(current)
         if not url:
             raise RouteError('原线路地址为空，请先修正地址', 409)
+        priority = fields.get('priority', 0)
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            priority = 0
         item = describe(clean_new, url,
                         weight=_validate_weight(fields.get('weight')),
-                        enabled=fields.get('enabled', True))
+                        enabled=fields.get('enabled', True),
+                        priority=_validate_priority(priority))
         table[clean_new] = current
         cfg['proxies'] = table
         failed = _save_with_bindings(cfg, bound, clean_new)
@@ -693,13 +735,40 @@ def pool_settings() -> dict:
     """池配置 + 一览（界面用）：开关 / 策略 / 间隔 / 启用中的线路数。"""
     pool = config.proxy_pool_config()
     enabled_routes = [name for name, on in config.proxy_route_enabled().items() if on]
+    routing = config.proxy_routing_config()
+    from . import egress
+    # 容量评估必须便宜（列表接口每次都会调用）：只读账号目录，避免再全量扫盘。
+    try:
+        rows = account_rows()
+    except OSError:
+        rows = []
+    accounts = len(rows)
+    bound_counts: dict[str, int] = {}
+    for row in rows:
+        name = str(row.get('proxy') or '').strip()
+        if name and name != config.DIRECT_ROUTE:
+            bound_counts[name] = bound_counts.get(name, 0) + 1
+    capacity = egress.capacity_report(
+        accounts,
+        len(enabled_routes),
+        bound_counts,
+        inference_mode=routing.get('inference_mode'),
+        account_mode=routing.get('account_mode'),
+    )
+    egress.warn_capacity(capacity)
     return {**pool, 'strategies': list(config.STRATEGIES),
             'routes_total': len(config.proxy_routes()),
-            'routes_enabled': len(enabled_routes)}
+            'routes_enabled': len(enabled_routes),
+            'routing': routing, 'capacity': capacity,
+            'health': egress.health_snapshot()}
 
 
 def save_pool_settings(body: dict) -> dict:
-    """保存池配置（开关 / 策略 / 间隔）。策略必须是已知值，间隔 0~86400 秒。"""
+    """保存池配置（开关 / 策略 / 间隔）与流量分类路由配置。
+
+    池配置保持原字段；流量路由（inference_mode/account_mode/...）可选，
+    单独存 `proxy_routing` 设置，缺省沿用原值/默认。未知模式直接拒绝。
+    """
     from .. import db
 
     current = config.proxy_pool_config()
@@ -708,13 +777,57 @@ def save_pool_settings(body: dict) -> dict:
         raise RouteError('未知的池策略')
     try:
         interval = int(body.get('interval_seconds', current['interval_seconds']))
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise RouteError('间隔必须是整数秒') from exc
     if interval < 0 or interval > 86400:
         raise RouteError('间隔要在 0~86400 秒之间（0 = 每次重新挑）')
+    routing_keys = ('inference_mode', 'account_mode', 'sticky_mode',
+                    'inference_failover', 'account_failover', 'exit_concurrency',
+                    'exit_rate_per_min', 'account_concurrency',
+                    'max_accounts_per_exit', 'failure_threshold',
+                    'failure_cooldown_seconds')
+    routing_update = None
+    if any(key in body for key in routing_keys):
+        # 只把本次显式提交的键写进 DB（保留未提交项继续跟随 env/默认值）。
+        # 校验基于「当前生效值 + 本次提交」计算，但不把 env/默认值快照落库。
+        stored_routing = db.get_setting('proxy_routing', {}) or {}
+        if not isinstance(stored_routing, dict):
+            stored_routing = {}
+        explicit = {key: body[key] for key in routing_keys
+                    if key in body and body[key] not in (None, '')}
+        for key, allowed in (('inference_mode', config.ROUTING_MODES),
+                             ('account_mode', config.ROUTING_MODES),
+                             ('sticky_mode', config.ROUTING_STICKY),
+                             ('inference_failover', config.ROUTING_FAILOVER),
+                             ('account_failover', config.ROUTING_FAILOVER)):
+            if key in explicit:
+                value = str(explicit[key]).lower()
+                if value not in allowed:
+                    raise RouteError(f'{key} 必须是 {" / ".join(allowed)}')
+                explicit[key] = value
+        for key, low, high in (('exit_concurrency', 0, 10_000),
+                               ('exit_rate_per_min', 0, 1_000_000),
+                               ('account_concurrency', 0, 1_000),
+                               ('max_accounts_per_exit', 1, 1_000),
+                               ('failure_threshold', 1, 100),
+                               ('failure_cooldown_seconds', 0, 86_400)):
+            if key in explicit:
+                if isinstance(explicit[key], bool):
+                    raise RouteError(f'{key} 必须是整数')
+                try:
+                    value = int(explicit[key])
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise RouteError(f'{key} 必须是整数') from exc
+                if not low <= value <= high:
+                    raise RouteError(f'{key} 要在 {low}~{high} 之间')
+                explicit[key] = value
+        routing_update = {**stored_routing, **explicit}
+    # 校验全部通过后才落库：非法 routing 不应让 proxy_pool 已被改掉。
     db.set_setting('proxy_pool', {'enabled': bool(body.get('enabled', current['enabled'])),
                                   'strategy': strategy,
                                   'interval_seconds': interval})
+    if routing_update is not None:
+        db.set_setting('proxy_routing', routing_update)
     return pool_settings()
 
 
@@ -793,6 +906,11 @@ def record_probe(name: str, result: dict, *, ticket: str | None = None,
             raise RouteError('线路或检测结果已更新，请刷新列表', 409)
         probe = _probe_result(result, url)
         table[name] = {**probe, '_source': source}
+    if probe.get('ok'):
+        # 成功的探测可作为线路恢复信号；失败不计入业务流量冷却（探测目标
+        # ipinfo 可能被代理规则拦截，不能因此把可用线路打进冷却）。
+        from . import egress
+        egress.note_success(egress._route_label(name), probe.get('ms'))  # noqa: SLF001
     return probe
 
 
@@ -971,8 +1089,10 @@ async def probe_url(proxy: str, *, timeout: float = 8.0,
             return {'ok': False, 'ms': ms, 'error': '检测接口没有返回有效的出口 IP'}
         return probe
     except Exception as exc:
+        from . import egress
+        detail = egress._safe_error(f'{type(exc).__name__}: {exc}')  # noqa: SLF001
         result = {'ok': False, 'ms': int((time.monotonic() - started) * 1000),
-                  'error': type(exc).__name__}
+                  'error': detail}
         hint = _proxy_error_hint(exc)
         if hint:
             result['hint'] = hint

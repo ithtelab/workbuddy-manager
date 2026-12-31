@@ -192,6 +192,12 @@ def list_logs(
             # 与首字不同口径（不区分 role/推理/正文），所以单独给读端一列；
             # 同样是 NULL = 未采集（非流式、纯保活+[DONE] 的空流、旧记录）。
             'first_frame_ms': r['first_frame_ms'],
+            # 首字节/建连延迟（ms）：流式首个原始块、非流式响应头到达时刻。
+            # 与 first_frame_ms 对比用于判断慢在建连/SOCKS5 还是在流式输出。
+            'first_byte_ms': r['first_byte_ms'],
+            # 本次请求实际使用的出口标签（线路名 / direct / global / internal）。
+            # NULL = 未采集（远端上游内部路由不可见）或旧记录。
+            'egress_route': r['egress_route'],
             # 提示词缓存三段（issue #69）：NULL = 上游没给这三个字段（老上游），
             # 与「给了 0」不同 —— 界面据此显示「—」而不是 0%。
             'cache_hit_tokens': r['cache_hit_tokens'],

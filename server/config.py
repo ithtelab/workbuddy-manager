@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import secrets
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -327,21 +328,128 @@ DEFAULT_POOL = {
 }
 STRATEGIES = ('priority', 'round_robin', 'random', 'least_connections')
 
+# ── 流量分类出口路由与代理池健康（默认全部向后兼容）──────────────────────
+# 取值全部存面板 settings（key=`proxy_routing`），缺项回落默认值：
+#   · inference_mode / account_mode：inherit（沿用既有优先级）| direct | proxy；
+#     direct = 该类别不经代理直接出网；proxy = 该类别必须经代理（无可用代理时
+#     明确报错，不静默直连）；
+#   · sticky_mode：window（既有时间窗）| hash（按 uid 稳定映射）| off；
+#   · account_failover：代理故障时账号类流量的动作 —— 默认 fail_closed（不直连），
+#     可显式配 pool（换池里其它健康线路）或 direct；
+#   · inference_failover：同上，默认 fail_closed（推理通常要求低延迟，不强求代理）；
+#   · exit_concurrency / exit_rate_per_min / account_concurrency：0=不限制；
+#   · max_accounts_per_exit：建议阈值（容量警告用）；
+#   · failure_threshold / failure_cooldown_seconds：传输失败冷却。
+DEFAULT_ROUTING = {
+    'inference_mode': 'inherit',
+    'account_mode': 'inherit',
+    'sticky_mode': 'window',
+    'inference_failover': 'fail_closed',
+    'account_failover': 'fail_closed',
+    'exit_concurrency': 0,
+    'exit_rate_per_min': 0,
+    'account_concurrency': 0,
+    'max_accounts_per_exit': 3,
+    'failure_threshold': 3,
+    'failure_cooldown_seconds': 60,
+}
+ROUTING_MODES = ('inherit', 'direct', 'proxy')
+ROUTING_FAILOVER = ('fail_closed', 'pool', 'direct')
+ROUTING_STICKY = ('window', 'hash', 'off')
+
+
+def _routing_int(value: object, default: int, low: int, high: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(low, min(high, n))
+
+
+# 环境变量名 → proxy_routing 键（.env.example 的 `WB_ROUTING_*`）。
+_ROUTING_ENV = {
+    'inference_mode': 'WB_ROUTING_INFERENCE_MODE',
+    'account_mode': 'WB_ROUTING_ACCOUNT_MODE',
+    'sticky_mode': 'WB_ROUTING_STICKY_MODE',
+    'inference_failover': 'WB_ROUTING_INFERENCE_FAILOVER',
+    'account_failover': 'WB_ROUTING_ACCOUNT_FAILOVER',
+    'exit_concurrency': 'WB_ROUTING_EXIT_CONCURRENCY',
+    'exit_rate_per_min': 'WB_ROUTING_EXIT_RATE_PER_MIN',
+    'account_concurrency': 'WB_ROUTING_ACCOUNT_CONCURRENCY',
+    'max_accounts_per_exit': 'WB_ROUTING_MAX_ACCOUNTS_PER_EXIT',
+    'failure_threshold': 'WB_ROUTING_FAILURE_THRESHOLD',
+    'failure_cooldown_seconds': 'WB_ROUTING_FAILURE_COOLDOWN_SECONDS',
+}
+
+
+def _env_routing(name: str, key: str, default: object) -> object:
+    raw = os.environ.get(name, '').strip()
+    return raw if raw else default
+
+
+def proxy_routing_config() -> dict:
+    """读取流量分类路由 / 限流 / 健康配置（缺项补默认值，向后兼容）。
+
+    优先级：面板 settings.proxy_routing > `WB_ROUTING_*` 环境变量 > 内置默认。
+    环境变量在缺省时填进 `stored` 前端，再由同一套校验/钳制处理；非法值回落
+    默认值而不是让请求失败。默认全部是 inherit / 既有阈值，老部署升级无突变。
+    """
+    try:
+        from . import db
+        stored = db.get_setting('proxy_routing', {}) or {}
+    except Exception:            # noqa: BLE001 —— 读不到就全用默认（与升级前一致）
+        stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    merged = dict(stored)
+    for key, env_name in _ROUTING_ENV.items():
+        if key not in merged or merged.get(key) in (None, ''):
+            merged[key] = _env_routing(env_name, key, DEFAULT_ROUTING[key])
+    out = dict(DEFAULT_ROUTING)
+    for key in ('inference_mode', 'account_mode'):
+        value = str(merged.get(key) or out[key]).lower()
+        out[key] = value if value in ROUTING_MODES else out[key]
+    value = str(merged.get('sticky_mode') or out['sticky_mode']).lower()
+    out['sticky_mode'] = value if value in ROUTING_STICKY else out['sticky_mode']
+    for key in ('inference_failover', 'account_failover'):
+        value = str(merged.get(key) or out[key]).lower()
+        out[key] = value if value in ROUTING_FAILOVER else out[key]
+    out['exit_concurrency'] = _routing_int(
+        merged.get('exit_concurrency'), DEFAULT_ROUTING['exit_concurrency'], 0, 10_000)
+    out['exit_rate_per_min'] = _routing_int(
+        merged.get('exit_rate_per_min'), DEFAULT_ROUTING['exit_rate_per_min'], 0, 1_000_000)
+    out['account_concurrency'] = _routing_int(
+        merged.get('account_concurrency'), DEFAULT_ROUTING['account_concurrency'], 0, 1_000)
+    out['max_accounts_per_exit'] = _routing_int(
+        merged.get('max_accounts_per_exit'), DEFAULT_ROUTING['max_accounts_per_exit'], 1, 1_000)
+    out['failure_threshold'] = _routing_int(
+        merged.get('failure_threshold'), DEFAULT_ROUTING['failure_threshold'], 1, 100)
+    out['failure_cooldown_seconds'] = _routing_int(
+        merged.get('failure_cooldown_seconds'),
+        DEFAULT_ROUTING['failure_cooldown_seconds'], 0, 86_400)
+    return out
+
 # least_connections 用「最近调用次数」近似连接数：面板发出的都是短请求（登录/签到/
 # 积分/模型），排队长度基本等于最近这段时间的调用量 —— 与其报一个假的并发数，
 # 不如用这个能自圆其说的近似，并在界面上写明口径。
 _RECENT_CALLS: dict[str, list[float]] = {}
 _RECENT_WINDOW = 60.0
 _ROUND_ROBIN = {'cursor': 0}
+# 粘性表读改写锁：多线程/多请求同时写整个 proxy_sticky JSON 会互相覆盖。
+_STICKY_LOCK = threading.RLock()
 
 
 def _raw_routes() -> dict[str, dict]:
-    """线路表的**原始**形态：名字 → {url, weight, enabled}。
+    """线路表的**原始**形态：名字 → {url, weight, enabled, priority}。
 
     值允许三种写法（老配置不用动）：
       `"名字": "地址"`                      → 权重 100、启用
       `"名字": {"url": "地址", "weight": 30}` → 权重 30、启用
       `"名字": {"url": "地址", "enabled": false}` → 停用（池里跳过，绑定它的账号报错）
+    新版的 tier 编排额外写入 `priority`（整数，越大越优先，缺省 0）；
+    旧线路没有该字段时按 0 处理，排序与旧版完全一致。
     """
     try:
         table = json.loads(UPSTREAM_CONFIG.read_text(encoding='utf-8')).get('proxies') or {}
@@ -355,7 +463,7 @@ def _raw_routes() -> dict[str, dict]:
             continue
         if isinstance(value, str):
             if value.strip():
-                out[name] = {'url': value, 'weight': 100, 'enabled': True}
+                out[name] = {'url': value, 'weight': 100, 'enabled': True, 'priority': 0}
         elif isinstance(value, dict):
             url = value.get('url')
             if not isinstance(url, str) or not url.strip():
@@ -363,8 +471,13 @@ def _raw_routes() -> dict[str, dict]:
             weight = value.get('weight', 100)
             if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight <= 0:
                 weight = 100
+            priority = value.get('priority', 0)
+            if isinstance(priority, bool) or not isinstance(priority, int):
+                priority = 0
+            priority = max(-1000, min(1000, priority))
             out[name] = {'url': url, 'weight': int(weight),
-                         'enabled': value.get('enabled', True) is not False}
+                         'enabled': value.get('enabled', True) is not False,
+                         'priority': priority}
     return out
 
 
@@ -376,6 +489,11 @@ def proxy_routes() -> dict[str, str]:
 def proxy_route_weights() -> dict[str, int]:
     """线路名 → 权重（按权重分摊/挑选时用；老写法默认 100）。"""
     return {name: entry['weight'] for name, entry in _raw_routes().items()}
+
+
+def proxy_route_priorities() -> dict[str, int]:
+    """线路名 → 优先级（tier 层级，越大越优先；缺省 0）。"""
+    return {name: entry.get('priority', 0) for name, entry in _raw_routes().items()}
 
 
 def proxy_route_enabled() -> dict[str, bool]:
@@ -441,12 +559,24 @@ def note_route_use(name: str) -> None:
             _RECENT_CALLS.pop(key, None)
 
 
+def _highest_priority_routes(names: list[str]) -> list[str]:
+    """只保留候选里优先级最高的一层（缺省优先级全为 0，旧行为不变）。"""
+    priorities = proxy_route_priorities()
+    best = max((priorities.get(n, 0) for n in names), default=0)
+    return [n for n in names if priorities.get(n, 0) == best]
+
+
 def choose_pool_route(names: list[str]) -> str:
-    """按池策略从候选里挑一条（names 都已确认可用且启用）。"""
+    """按池策略从候选里挑一条（names 都已确认可用且启用）。
+
+    优先级层：只在当前最高可用优先级的一层内按策略分配；该层全部冷却/停用后，
+    候选集合才会落到下一层。旧配置没有 priority 字段时所有线路同为 0 层。
+    """
     pool = proxy_pool_config()
     strategy = pool['strategy']
     weights = proxy_route_weights()
-    ordered = sorted(names, key=lambda n: (-weights.get(n, 100), n))
+    ordered = sorted(_highest_priority_routes(names),
+                     key=lambda n: (-weights.get(n, 100), n))
     if strategy == 'priority':
         return ordered[0]
     if strategy == 'round_robin':
@@ -469,37 +599,64 @@ def _sticky_pick(auth: dict, candidates: list[str]) -> str:
 
     为什么要有窗口：一会儿换一个出口在风控眼里就是特征（mihomo 的 sticky-sessions
     是同一个道理）。窗口长度就是池配置里的「间隔」。
+
+    新增 `proxy_routing.sticky_mode`（默认 window = 既有行为）：
+      · hash：按 uid 对线路表做稳定加权映射（100 账号也尽量固定同一出口，线路表
+        变化时才重排部分账号）；
+      · off：每次按池策略重新挑（等价 interval=0）；
+      · window：原有时间窗粘性；线路不可用/冷却时只在候选集合内按策略重选并
+        更新记录（不再选到不可用线路）。
     """
+    # 延迟导入避免 config ↔ services 顶层循环；单测可直接替换。
+    from .services import egress
+    mode = egress.sticky_mode()
+    # 层级优先：粘性只在当前最高可用优先级层内挑选，备用层仅在上层不可用时
+    # 才进入候选（冷却与停用已在调用方过滤）。
+    candidates = _highest_priority_routes(candidates)
+    if len(candidates) == 1:
+        return candidates[0]
+    uid = str(auth.get('uid') or '').strip()
+    if mode == 'hash':
+        return egress.weighted_hash_pick(uid or route_session_name(auth), candidates,
+                                         proxy_route_weights())
     interval = proxy_pool_config()['interval_seconds']
-    if len(candidates) == 1 or interval <= 0:
+    if mode == 'off' or interval <= 0:
         return choose_pool_route(candidates)
-    uid = str(auth.get('uid') or '').strip() or '?'
-    try:
-        from . import db
-        table = db.get_setting('proxy_sticky', {}) or {}
-    except Exception:            # noqa: BLE001 —— 读不到就当作没有粘性
-        table = {}
-    entry = table.get(uid) if isinstance(table, dict) else None
-    if isinstance(entry, dict):
-        last = str(entry.get('route') or '')
-        at = int(entry.get('at') or 0)
-        if last in candidates and time.time() - at < interval:
-            return last
-    chosen = choose_pool_route(candidates)
-    try:
-        from . import db
-        table = db.get_setting('proxy_sticky', {}) or {}
-        if not isinstance(table, dict):
+    key = uid or '?'
+    with _STICKY_LOCK:
+        try:
+            from . import db
+            table = db.get_setting('proxy_sticky', {}) or {}
+        except Exception:            # noqa: BLE001 —— 读不到就当作没有粘性
             table = {}
-        table[uid] = {'route': chosen, 'at': int(time.time())}
-        if len(table) > 2000:      # 上限：粘性过期后自然被覆盖，不会无限膨胀
-            keep = sorted(table.items(), key=lambda kv: int(kv[1].get('at') or 0),
-                          reverse=True)[:2000]
-            table = dict(keep)
-        db.set_setting('proxy_sticky', table)
-    except Exception:            # noqa: BLE001 —— 写不进去只是少了粘性
-        pass
-    return chosen
+        entry = table.get(key) if isinstance(table, dict) else None
+        if isinstance(entry, dict):
+            last = str(entry.get('route') or '')
+            try:
+                at = int(entry.get('at') or 0)
+            except (TypeError, ValueError):
+                at = 0
+            if last in candidates and time.time() - at < interval:
+                return last
+        chosen = choose_pool_route(candidates)
+        try:
+            from . import db
+            table = db.get_setting('proxy_sticky', {}) or {}
+            if not isinstance(table, dict):
+                table = {}
+            table[key] = {'route': chosen, 'at': int(time.time())}
+            if len(table) > 2000:      # 上限：粘性过期后自然被覆盖，不会无限膨胀
+                def _stamp(kv):
+                    try:
+                        return int(kv[1].get('at') or 0)
+                    except (TypeError, ValueError, AttributeError):
+                        return 0
+                keep = sorted(table.items(), key=_stamp, reverse=True)[:2000]
+                table = dict(keep)
+            db.set_setting('proxy_sticky', table)
+        except Exception:            # noqa: BLE001 —— 写不进去只是少了粘性
+            pass
+        return chosen
 
 
 # ── 兼容 1.0.84 的 `{account}` 会话模板 ─────────────────────────────────
@@ -545,24 +702,37 @@ DIRECT_ROUTE = '__direct__'
 RESERVED_PROXY_ROUTES = frozenset({DIRECT_ROUTE, '__pool__', '.', '..'})
 
 
-def resolve_account_proxy(auth: dict) -> str | None:
-    """这个账号这次该走哪条线路。顺序（与参考项目的语义一致）：
+def resolve_account_proxy_route(
+    auth: dict,
+    *,
+    require_proxy: bool = False,
+    exclude: frozenset[str] | set[str] | None = None,
+) -> tuple[str | None, str, str]:
+    """解析出口并返回 ``(proxy, route_label, source)``。
 
-      1. **账号绑定的线路**（「指定代理」）—— 存在就必须可用：线路被删或地址非法时
-         抛错，而不是悄悄换出口（出口被换掉在风控里是特征变化）；
-         绑定的线路被**停用**同样报错，让用户明确知道「这条线暂停了」。
-      2. **代理池**（开启且有启用中的线路）→ 按策略挑一条（间隔内粘住）。
-      3. **全局上游代理**（开启且配了地址）。
-      4. 直连。
+    既有 ``resolve_account_proxy`` 只回代理地址，丢失了线路名（日志/指标/健康
+    需要它）。这里保留完全相同的前缀顺序与报错语义，新增：
+      · ``require_proxy``：流量类别强制走代理时使用（没有可用代理会明确报错，
+        不静默回落直连）；
+      · ``exclude``：跳过处于冷却中的线路；代理池里全部线路被排除时报
+        「冷却」错误，由 ``services.egress`` 按 failover 策略处理。
+
+    ``proxy`` 的三种取值与历史一致：非空串=代理地址；``''``=强制直连；
+    ``None``=未配置（沿用 http_client 的默认全局代理/直连）。
     """
+    excluded = set(exclude or ())
     bound = str(auth.get('proxy') or '').strip()
     if bound:
         if bound == DIRECT_ROUTE:
+            if require_proxy:
+                raise ValueError(
+                    f'账号绑定了直连（{DIRECT_ROUTE}），但当前流量类别要求强制走代理；'
+                    '请改绑代理线路或把该类别设为 inherit/direct')
             # 强制直连：返回空串（而不是 None）—— None 会让调用方回落到
             # `effective_http_proxy()`，也就是仍走 WB_HTTP_PROXY；空串在
             # `_build_client` 里是「不建 proxy transport + trust_env=False」，
             # 那才是真正的直连。
-            return ''
+            return '', DIRECT_ROUTE, 'bound-direct'
         # 走公开访问器（而不是自己重读文件）：既有调用点/测试按这两个函数打桩，
         # 绕过它们会出现「线路表长什么样」的第二个真相来源。
         on = proxy_route_enabled()
@@ -575,22 +745,44 @@ def resolve_account_proxy(auth: dict) -> str | None:
             raise ValueError(f'账号绑定的代理线路 {bound!r} 已停用')
         _validate_route(bound, entry['url'])
         note_route_use(bound)
-        return _render_for(auth, entry['url'])
+        return _render_for(auth, entry['url']), bound, 'bound'
 
     pool = proxy_pool_config()
     if pool['enabled']:
         available = pool_routes()
-        if available:
-            chosen = _sticky_pick(auth, list(available))
+        candidates = [name for name in available if name not in excluded]
+        if candidates:
+            chosen = _sticky_pick(auth, candidates)
             _validate_route(chosen, available[chosen])
             note_route_use(chosen)
-            return _render_for(auth, available[chosen])
+            return _render_for(auth, available[chosen]), chosen, 'pool'
+        if available:
+            # 池已启用且有线路，但全部处于冷却：明确报错让上层走 failover 策略，
+            # 而不是悄悄落到全局代理/直连。
+            raise ValueError('代理池中的线路全部处于冷却期')
 
     global_proxy = global_http_proxy()
     if global_proxy:
         _validate_route('全局上游代理', global_proxy)
-        return global_proxy
-    return None
+        return global_proxy, 'global', 'global'
+    if require_proxy:
+        raise ValueError('当前流量类别要求走代理，但没有可用的代理线路（代理池关闭或无启用线路，'
+                         '且未配置全局出口代理）')
+    return None, 'direct', 'direct'
+
+
+def resolve_account_proxy(auth: dict) -> str | None:
+    """这个账号这次该走哪条线路。顺序（与参考项目的语义一致）：
+
+      1. **账号绑定的线路**（「指定代理」）—— 存在就必须可用：线路被删或地址非法时
+         抛错，而不是悄悄换出口（出口被换掉在风控里是特征变化）；
+         绑定的线路被**停用**同样报错，让用户明确知道「这条线暂停了」。
+      2. **代理池**（开启且有启用中的线路）→ 按策略挑一条（间隔内粘住）。
+      3. **全局上游代理**（开启且配了地址）。
+      4. 直连。
+    """
+    proxy, _route, _source = resolve_account_proxy_route(auth)
+    return proxy
 
 
 def global_http_proxy() -> str:
@@ -630,6 +822,10 @@ def new_secret() -> str:
 # `modelcatalog.fetch_ids_blocking`）。不同循环各建一个，互不干扰。
 _CLIENTS: dict[tuple, tuple] = {}
 _CLIENTS_MAX = 24
+# 活跃借用计数：淘汰时不能关闭仍被借出（可能正在流式读取）的客户端，否则
+# 并发下会表现为「偶发请求失败」。超上限时先尝试淘汰空闲条目；全是活跃条目
+# 才跳过本次淘汰（宁可临时多留几个客户端，也不掐断在途流）。
+_CLIENT_ACTIVE: dict[tuple, int] = {}
 
 
 class _BorrowedClient:
@@ -647,10 +843,20 @@ class _BorrowedClient:
     淘汰与退出清理里。
     """
 
-    __slots__ = ('_client',)
+    __slots__ = ('_client', '_key', '_released')
 
-    def __init__(self, client) -> None:  # noqa: ANN001
+    def __init__(self, client, key: tuple | None = None) -> None:  # noqa: ANN001
         self._client = client
+        self._key = key
+        self._released = False
+
+    def _release(self) -> None:
+        if self._released or self._key is None:
+            return
+        self._released = True
+        _CLIENT_ACTIVE[self._key] = max(0, _CLIENT_ACTIVE.get(self._key, 1) - 1)
+        if not _CLIENT_ACTIVE[self._key]:
+            _CLIENT_ACTIVE.pop(self._key, None)
 
     def __getattr__(self, name: str):  # noqa: ANN201
         # 借用包装要能当客户端用（post/stream/headers/... 一律转发）
@@ -660,11 +866,12 @@ class _BorrowedClient:
         return self._client
 
     async def __aexit__(self, *exc: object) -> bool:
+        self._release()
         return False
 
     async def aclose(self) -> None:
         """借用语义：只归还，不真关（共享客户端由池统一管理）。"""
-        return None
+        self._release()
 
 
 def _timeout_key(tmo) -> tuple:  # noqa: ANN001
@@ -696,7 +903,7 @@ def _is_internal_host(host: str | None) -> bool:
                 or addr.is_reserved or addr.is_unspecified)
 
 
-def _proxy_transport(proxy: str):  # noqa: ANN202
+def _proxy_transport(proxy: str, limits=None):  # noqa: ANN001, ANN202
     """「内网/本机直连、其余走代理」的 httpx transport。
 
     用自定义 transport 而不是 `mounts=`：mounts 只能按主机名模式匹配，表达不了
@@ -705,13 +912,18 @@ def _proxy_transport(proxy: str):  # noqa: ANN202
 
     类建在这里而不是模块顶层，是因为 httpx 在本模块是**按需导入**的（保持冷启动
     不加载它）；每个 (循环, 超时, 代理) 组合只建一次客户端，这点构造开销可忽略。
+
+    `limits` 显式传给两个子 transport：httpx 的 `AsyncHTTPTransport` 默认池是
+    `Limits(max_keepalive_connections=20, keepalive_expiry=5s)`，慢 SOCKS5 上
+    连接刚建好就可能过期，导致后续请求重新握手（TTFT 变长）。
     """
     import httpx
 
     class _DirectForInternalTransport(httpx.AsyncBaseTransport):
         def __init__(self) -> None:
-            self._proxied = httpx.AsyncHTTPTransport(proxy=proxy)
-            self._direct = httpx.AsyncHTTPTransport()
+            transport_kwargs = {'limits': limits} if limits is not None else {}
+            self._proxied = httpx.AsyncHTTPTransport(proxy=proxy, **transport_kwargs)
+            self._direct = httpx.AsyncHTTPTransport(**transport_kwargs)
 
         async def handle_async_request(self, request):  # noqa: ANN001, ANN201
             transport = (self._direct if _is_internal_host(request.url.host)
@@ -725,12 +937,35 @@ def _proxy_transport(proxy: str):  # noqa: ANN202
     return _DirectForInternalTransport()
 
 
+def _transport_limits():
+    """连接池上限 / keepalive（SOCKS5 延迟优化）。
+
+    默认沿用 httpx 默认值（100/20/5s），但通过环境变量可调大 —— 慢速 SOCKS5
+    代理上每次新建连接都要多花代理握手 RTT；把空闲连接保留更久能显著降低
+    连续请求的 TTFT。显式传参而不是动态改 httpx 默认，避免影响其它库。
+    非法/越界环境变量会被钳制，不会因空连接池或 0 超时导致请求卡死/静默失败。
+    """
+    try:
+        import httpx
+        max_conn = max(1, min(10_000, _env_int('WB_HTTP_MAX_CONNECTIONS', 100)))
+        max_idle = max(0, min(max_conn, _env_int('WB_HTTP_MAX_KEEPALIVE', 20)))
+        expiry = max(1.0, min(86_400.0, float(_env_int('WB_HTTP_KEEPALIVE_SECONDS', 5))))
+        return httpx.Limits(max_connections=max_conn,
+                            max_keepalive_connections=max_idle,
+                            keepalive_expiry=expiry)
+    except Exception:            # noqa: BLE001 —— 构造失败回落 httpx 默认
+        return None
+
+
 def _build_client(tmo, proxy: str | None):  # noqa: ANN001, ANN202
     import httpx
 
     kwargs: dict = {'timeout': tmo, 'trust_env': False}
+    limits = _transport_limits()
+    if limits is not None:
+        kwargs['limits'] = limits
     if proxy:
-        kwargs['transport'] = _proxy_transport(proxy)
+        kwargs['transport'] = _proxy_transport(proxy, limits=limits)
     return httpx.AsyncClient(**kwargs)
 
 
@@ -738,6 +973,7 @@ async def close_clients() -> None:
     """关掉池里所有客户端（应用退出时调用；幂等）。"""
     clients = [entry[1] for entry in _CLIENTS.values()]
     _CLIENTS.clear()
+    _CLIENT_ACTIVE.clear()
     for client in clients:
         try:
             await client.aclose()
@@ -746,16 +982,47 @@ async def close_clients() -> None:
 
 
 def _evict(loop) -> None:  # noqa: ANN001
-    """池满了淘汰最早的一个（按插入顺序）。"""
-    while len(_CLIENTS) > _CLIENTS_MAX:
-        key = next(iter(_CLIENTS))
-        entry = _CLIENTS.pop(key, None)
-        if not entry or entry[1].is_closed:
+    """池满了淘汰一个**空闲**客户端（优先最早插入的）。
+
+    只淘汰当前没有借出引用的条目：活跃条目可能正被流式请求读取，提前
+    aclose 会让并发用户看到断流。若全部条目都活跃，则暂不淘汰（临时超出
+    上限，等借用归还后再回收）。已关闭或属于其他事件循环的条目直接丢弃。
+    """
+    if len(_CLIENTS) <= _CLIENTS_MAX:
+        return
+    for key in list(_CLIENTS):
+        if len(_CLIENTS) <= _CLIENTS_MAX:
+            return
+        entry = _CLIENTS.get(key)
+        if not entry:
             continue
         old_loop, client = entry
+        if client.is_closed:
+            _CLIENTS.pop(key, None)
+            _CLIENT_ACTIVE.pop(key, None)
+            continue
+        if old_loop is not loop:
+            # 旧循环仍在运行且客户端还有活跃借用时不能关（可能正被流式读取）；
+            # 旧循环已停止/关闭则借用计数已无意义，可安全移除交由 GC。
+            if old_loop.is_running() and _CLIENT_ACTIVE.get(key, 0) > 0:
+                continue
+            _CLIENTS.pop(key, None)
+            _CLIENT_ACTIVE.pop(key, None)
+            try:
+                # 跨循环不能直接当前循环 create_task（连接池绑在旧循环上）；
+                # 旧循环仍在运行时委托给它关闭；旧循环已停止/关闭时无法安全
+                # aclose，交给进程退出/GC 即可（不把任务排进不会再跑的循环）。
+                if old_loop.is_running():
+                    old_loop.call_soon_threadsafe(old_loop.create_task, client.aclose())
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        if _CLIENT_ACTIVE.get(key, 0) > 0:
+            continue
+        _CLIENTS.pop(key, None)
+        _CLIENT_ACTIVE.pop(key, None)
         try:
-            if old_loop is loop:
-                loop.create_task(client.aclose())      # 同一循环才能安全关闭
+            loop.create_task(client.aclose())          # 同一循环才能安全关闭
         except Exception:  # noqa: BLE001
             continue
 
@@ -816,11 +1083,15 @@ def http_client(timeout, *, connect: float | None = None, proxy: str | None = No
         # 免得把一个绑在未知循环上的客户端留在池里。
         return _build_client(tmo, selected_proxy)
 
-    key = (*_timeout_key(tmo), selected_proxy or '', lane)
+    # 键里带上事件循环身份：同配置在不同循环各自一个客户端，旧循环的借用
+    # 归还不影响新循环的活跃计数（否则 _evict 可能误关在途客户端）。
+    key = (*_timeout_key(tmo), selected_proxy or '', lane, id(loop))
     entry = _CLIENTS.get(key)
     if entry is not None and entry[0] is loop and not entry[1].is_closed:
-        return _BorrowedClient(entry[1])
+        _CLIENT_ACTIVE[key] = _CLIENT_ACTIVE.get(key, 0) + 1
+        return _BorrowedClient(entry[1], key)
     client = _build_client(tmo, selected_proxy)
     _CLIENTS[key] = (loop, client)
+    _CLIENT_ACTIVE[key] = 1
     _evict(loop)
-    return _BorrowedClient(client)
+    return _BorrowedClient(client, key)

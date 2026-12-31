@@ -189,6 +189,12 @@ CREATE TABLE IF NOT EXISTS request_logs (
   -- 这一列。NULL = 未采集（非流式、只有保活与 [DONE] 的空流，或本列上线前的
   -- 历史记录）。
   first_frame_ms    INTEGER,
+  -- 首字节到达时刻（ms）：流式=首个原始响应块，非流式=响应头（含建连/SOCKS5 握手）。
+  -- 与 first_frame_ms 对比可区分「建连/TTFB」与「上游开始出帧」。
+  first_byte_ms     INTEGER,
+  -- 本次请求的出口标签（线路名 / direct / global / internal）；NULL=未采集或旧记录，
+  -- 存量与远端上游无法感知的调用保持为空，绝不写代理地址与凭据。
+  egress_route      TEXT,
   ua                TEXT,
   error             TEXT,
   stream            INTEGER DEFAULT 0,
@@ -924,6 +930,9 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('request_logs', 'first_token_ms', 'INTEGER'),
     # 首帧延迟：可空（同上）。与 first_token_ms 分开存，见建表注释。
     ('request_logs', 'first_frame_ms', 'INTEGER'),
+    # 首字节（建连/TTFB）与出口标签：可空，旧库自动补列。
+    ('request_logs', 'first_byte_ms', 'INTEGER'),
+    ('request_logs', 'egress_route', 'TEXT'),
     # 版本（cn / global）：界面按版本切换时日志与统计要跟着切。
     # 历史记录为 NULL —— 读的时候按 cn 归类（见 realm_of_model 的注释）。
     ('request_logs', 'realm', 'TEXT'),
@@ -1874,16 +1883,18 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
         settled = 0 if protocol == 'video' and fields.get('task_id') else 1
     conn.execute(
         'INSERT INTO request_logs(ts, key_id, ip, model, mapped_model, status, '
-        'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, ua, error, '
+        'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, '
+        'first_byte_ms, egress_route, ua, error, '
         'stream, credit, realm, account, cache_hit_tokens, cache_miss_tokens, '
         'cache_write_tokens, effort, channel, cost, account_expected, protocol, task_id, '
         'task_status, settled, reservation_id, video_upstream_id, account_upstream_id) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (fields.get('ts'), fields.get('key_id'), fields.get('ip'),
          fields.get('model'), fields.get('mapped_model'), fields.get('status'),
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
          fields.get('latency_ms'), fields.get('first_token_ms'),
-         fields.get('first_frame_ms'), fields.get('ua'),
+         fields.get('first_frame_ms'), fields.get('first_byte_ms'),
+         _clean(fields.get('egress_route'), 64) or None, fields.get('ua'),
          redact_log_error(fields.get('error')), fields.get('stream'), fields.get('credit'),
          fields.get('realm'), clean_account_label(account) if account is not None else None,
          fields.get('cache_hit_tokens'),

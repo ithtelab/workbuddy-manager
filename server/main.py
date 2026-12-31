@@ -125,6 +125,19 @@ def _start_services() -> None:
     # 自动更新：按「设置 → 更新」里的开关与时间窗定时检测并执行一键更新。
     # 默认关闭；真正的更新仍走 updater.start_update（与按钮同一条路）。
     autoupdate.start_scheduler()
+    _warn_egress_capacity()
+
+
+def _warn_egress_capacity() -> None:
+    """启动时检查账号数/出口数并打单出口风险告警（不阻断启动）。"""
+    try:
+        from .services import egress, proxyroutes
+        accounts = len(proxyroutes.account_rows())
+        enabled = sum(1 for on in config.proxy_route_enabled().values() if on)
+        report = egress.capacity_report(accounts, enabled)
+        egress.warn_capacity(report)
+    except Exception:  # noqa: BLE001 —— 启动告警旁路，失败不影响服务
+        pass
 
 
 async def _stop_services() -> None:
