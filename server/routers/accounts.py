@@ -148,6 +148,10 @@ def _uploaded_account(raw: object, filename: str) -> dict:
     # **不写**，由 write_auth_file 沿用旧文件的值（覆盖导入不该静默清掉它）。
     if 'skip_tasks' in raw:
         result['skip_tasks'] = raw.get('skip_tasks') is True
+    if 'priority' in raw:
+        result['priority'] = wb2api._validate_priority(raw['priority'])
+    if isinstance(raw.get('weight'), (int, float)) and not isinstance(raw.get('weight'), bool):
+        result['weight'] = raw.get('weight')
     if 'credit_reserve' in raw:
         result['credit_reserve'] = validate_credit_reserve(raw['credit_reserve'])
     return result
@@ -888,6 +892,81 @@ async def account_set_weight(
     _invalidate_account_cache(group)
     scheduled = reload.request_restart(_reload_target(group))
     return {'ok': True, **result, 'reload_triggered': scheduled}
+
+
+@router.put('/accounts/{filename}/priority')
+async def account_set_priority(
+    filename: str, body: dict = Body(...),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """设置 / 清除账号路由优先级（默认 0，范围 -1000..1000；0 = 清除）。
+
+    上游选号先只在最高可用 priority 层内进行；需要新 Go 补丁 0121 才生效。
+    """
+    group = _group(upstream_id)
+    base_dir = _require_dir(group)
+    with _account_file_operation():
+        result = wb2api.set_account_priority(filename, body.get('priority', 0), base_dir)
+    security.audit(user, 'update_account_priority', filename,
+                   f"priority={result['priority']}")
+    _invalidate_account_cache(group)
+    scheduled = reload.request_restart(_reload_target(group)) if result.get('changed', True) else False
+    return {'ok': True, **result, 'reload_triggered': scheduled}
+
+
+@router.put('/accounts/priorities')
+async def accounts_save_priorities(
+    body: dict = Body(...),
+    user: dict = Depends(security.require_admin),
+) -> dict:
+    """批量保存账号路由编排结果（priority 列表；单条失败逐条回报，不中断）。"""
+    items = (body or {}).get('items')
+    if not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail='items 必须是非空数组')
+    raw_upstream = (body or {}).get('upstream_id')
+    upstream_id: int | None = None
+    if raw_upstream not in (None, '', 0, '0'):
+        try:
+            upstream_id = int(raw_upstream)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail='upstream_id 不合法') from None
+    group = _group(upstream_id)
+    auth_dir = _require_dir(group)
+    try:
+        results = await asyncio.to_thread(wb2api.save_account_priorities, items, auth_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    changed = [r for r in results if r.get('ok')]
+    if changed:
+        _invalidate_account_cache(group)
+        security.audit(user, 'save_account_priorities', '',
+                       f"{len(changed)}/{len(results)} 个账号")
+        scheduled = reload.request_restart(_reload_target(group))
+    else:
+        scheduled = False
+    return {'ok': all(r.get('ok') for r in results), 'results': results,
+            'saved': len(changed), 'reload_triggered': scheduled}
+
+
+@router.get('/accounts/routing')
+def get_account_routing(user: dict = Depends(security.current_user)) -> dict:
+    """读取账号路由编排网关策略（只读对所有登录用户开放）。"""
+    return config.account_routing_config()
+
+
+@router.put('/accounts/routing')
+async def save_account_routing(body: dict = Body(...),
+                               user: dict = Depends(security.require_session_admin)) -> dict:
+    """保存账号路由编排网关策略（仅管理员）。"""
+    try:
+        saved = await asyncio.to_thread(config.save_account_routing_config, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    security.audit(user, 'update_account_routing', '', json.dumps(saved, ensure_ascii=False))
+    # config.json 为单文件挂载时原子替换后容器内看不到新文件，沿用线路表同款重载探测。
+    await reload.proxy_routes_changed()
+    return saved
 
 
 @router.put('/accounts/{filename}/credit-reserve')

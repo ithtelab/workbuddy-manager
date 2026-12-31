@@ -941,6 +941,14 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         if skip_tasks is True:
             payload['skip_tasks'] = True
 
+        # 账号路由优先级：文件没提就沿用旧值，显式 0 → 不写该键（清除，默认层）。
+        if 'priority' in account:
+            priority = wb2api._validate_priority(account['priority'])
+            if priority:
+                payload['priority'] = priority
+        elif (existing_priority := wb2api._priority_of(old)):
+            payload['priority'] = existing_priority
+
         # 重登或覆盖导入省略该键时沿用旧值。仅显式整数 0 可以清除。
         reserve = validate_credit_reserve(account.get('credit_reserve', old.get('credit_reserve', 0)))
         if reserve:

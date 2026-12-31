@@ -197,6 +197,110 @@ def set_account_weight(filename: str, weight: float,
     return {'file': filename, 'weight': value}
 
 
+PRIORITY_MIN = -1000
+PRIORITY_MAX = 1000
+
+
+def _priority_of(raw: dict) -> int:
+    """读 auth 文件顶层 priority：非法值按 0（默认层）处理，与上游 Parse 同口径。"""
+    value = raw.get('priority')
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            value = int(text)
+        except ValueError:
+            return 0
+    if not isinstance(value, int):
+        return 0
+    return max(PRIORITY_MIN, min(PRIORITY_MAX, value))
+
+
+def _validate_priority(value: object) -> int:
+    if isinstance(value, bool):
+        raise ValueError('优先级必须是整数')
+    if isinstance(value, float):
+        # JSON 1.0 is still a floating-point input. Keep the API contract
+        # strict and require callers to send an integer JSON number/string.
+        raise ValueError('优先级必须是整数')
+    elif isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r'[+-]?\d+', text):
+            raise ValueError('优先级必须是整数')
+        value = int(text)
+    elif not isinstance(value, int):
+        raise ValueError('优先级必须是整数')
+    if value < PRIORITY_MIN or value > PRIORITY_MAX:
+        raise ValueError(f'优先级需在 {PRIORITY_MIN} 到 {PRIORITY_MAX} 之间')
+    return value
+
+
+def set_account_priority(filename: str, priority: object,
+                         auth_dir: Path | None = None) -> dict:
+    """只更新账号优先级（顶层 priority），保留凭据与其他字段；0 表示清除键。
+
+    写入沿用账号文件的原子替换与共享锁：加锁后重读，替换前核对文件快照，
+    避免覆盖并发续期或其它设置写入。范围校验只在这里做（服务层唯一口径）。
+    """
+    from .tencent import AuthFileChangedError, _atomic_write_json, _check_auth_snapshot
+
+    value = _validate_priority(priority)
+    path = _safe_file(filename, auth_dir)
+    original_identity = None
+    with _account_edit_lock(path):
+        for _ in range(3):
+            before = path.lstat()
+            if not S_ISREG(before.st_mode):
+                raise ValueError('账号必须是普通文件，不能是符号链接')
+            try:
+                raw = _read_account_json(path)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError('账号文件格式异常') from exc
+            identity = _account_edit_identity(raw)
+            if original_identity is not None and identity != original_identity:
+                raise AuthFileChangedError('账号文件已更换，请刷新列表后重试')
+            original_identity = identity
+            if value == 0:
+                changed = 'priority' in raw
+                raw.pop('priority', None)
+            else:
+                changed = type(raw.get('priority')) is not int or raw.get('priority') != value
+                raw['priority'] = value
+            try:
+                if changed:
+                    _atomic_write_json(path, raw, expected=before)
+                else:
+                    _check_auth_snapshot(path, before)
+            except AuthFileChangedError:
+                continue
+            return {'file': path.name, 'uid': identity[0], 'priority': value,
+                    'changed': changed}
+    raise AuthFileChangedError('账号文件正在被频繁更新，请稍后重试')
+
+
+def save_account_priorities(entries: list[dict], auth_dir: Path | None = None) -> list[dict]:
+    """批量保存账号路由编排结果。逐账号原子写，单条失败不中断整批，返回每条回执。"""
+    if not isinstance(entries, list) or not entries:
+        raise ValueError('items 必须是非空数组')
+    base = auth_dir or config.AUTH_DIR
+    results: list[dict] = []
+    for entry in entries:
+        filename = str((entry or {}).get('file') or '').strip() if isinstance(entry, dict) else ''
+        try:
+            if not filename:
+                raise ValueError('缺少账号文件名')
+            if not isinstance(entry, dict):
+                raise ValueError('items 条目必须是对象')
+            value = _validate_priority(entry.get('priority'))
+            written = set_account_priority(filename, value, base)
+            results.append({'ok': True, 'file': written['file'], 'uid': written['uid'],
+                            'priority': value})
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            results.append({'ok': False, 'file': filename, 'error': err_text(exc)})
+    return results
+
+
 def _check_duplicate_uid(path: Path, uid: str) -> None:
     """同一分组不能给有活动副本的 UID 启用保护，否则另一份文件可能绕过限制。"""
     for other in path.parent.glob('workbuddy*.json'):
@@ -532,6 +636,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 原样给出，不做钳制——界面要按文件里的真实值回显，
                 # 钳制与默认值只在选号时生效（上游 auth.PickWeight）。
                 'weight': _weight_of(raw),
+                'priority': _priority_of(raw),
                 'credit_reserve': credit_reserve,
                 # 账号级 skip_tasks（#437）只跳过自动签到和成长活动，
                 # 不改变账号是否参与转发，也不会关闭令牌续期。
