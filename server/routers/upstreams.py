@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from .. import security, upstreamsvc
 from ..iputil import client_ip
-from ..services import accountcache, wb2api
+from ..services import accountcache, grouppool, wb2api
 
 router = APIRouter(prefix='/api/upstreams', tags=['upstreams'])
 
@@ -119,12 +119,19 @@ def create_upstream(body: UpstreamIn, request: Request,
 def update_upstream(upstream_id: int, body: UpstreamPatch, request: Request,
                     user: dict = Depends(security.require_session_admin)) -> dict:
     patch = body.model_dump(exclude_unset=True)
+    current = upstreamsvc.get_upstream(upstream_id)
+    if current is None:
+        raise HTTPException(status_code=404, detail='上游不存在')
     try:
         updated = upstreamsvc.update_upstream(upstream_id, patch)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail='上游不存在')
+    old_auth_dir = str(current.get('auth_dir') or '').strip()
+    new_auth_dir = str(updated.get('auth_dir') or '').strip()
+    if old_auth_dir != new_auth_dir and old_auth_dir:
+        grouppool.forget_group({**current, 'auth_dir': old_auth_dir})
     # 审计里不写 api_key（可能只是改了个名字），只记改了哪些字段
     security.audit(user, 'update_upstream', updated['name'],
                    f"id={updated['id']}；字段={','.join(sorted(patch)) or '无'}；"
@@ -164,6 +171,8 @@ def delete_upstream(upstream_id: int, request: Request,
                         '（直接删会让那些密钥的请求全部报「上游不存在」）'),
             )
         raise HTTPException(status_code=404, detail='上游不存在')
+    if str(upstream.get('auth_dir') or '').strip():
+        grouppool.forget_group(upstream)
     security.audit(user, 'delete_upstream', str(upstream_id), f'来源 {client_ip(request)}')
     accountcache.clear()
     return {'ok': True}

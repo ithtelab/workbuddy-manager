@@ -1360,6 +1360,44 @@ def set_setting(key: str, value: Any) -> None:
     )
 
 
+def delete_setting(key: str) -> None:
+    """Delete one JSON setting under the database lock."""
+    execute('DELETE FROM settings WHERE key = ?', (key,))
+
+
+def update_setting(key: str, updater: Any, default: Any = None) -> Any:
+    """Atomic read-modify-write of a JSON setting (BEGIN IMMEDIATE).
+
+    Used by cross-process merge-safe persistence: multiple managers/workers may
+    update the same key concurrently without losing each other's entries.
+    """
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT value FROM settings WHERE key = ?', (key,)).fetchone()
+            current = default
+            if row is not None:
+                try:
+                    current = json.loads(row['value'])
+                except Exception:
+                    current = default
+            updated = updater(current)
+            conn.execute(
+                'INSERT INTO settings(key, value) VALUES(?, ?) '
+                'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+                (key, json.dumps(updated, ensure_ascii=False)),
+            )
+            conn.commit()
+            return updated
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+
+
 # ── 用量累计 ─────────────────────────────────────────────
 @contextmanager
 def recording_usage():
