@@ -29,7 +29,7 @@ from .routers import (
 )
 from .services import (
     accountlog, accountrisk, autoupdate, cooling, creditqueue, dailyplan, dbmaintenance, gatewaycors,
-    globalinit, modelrecovery, pgsync, proxyrefresh, renew, speedhealth, tasklog, taskrun, watchdog, wecom,
+    globalinit, grouppool, modelrecovery, pgsync, proxyrefresh, renew, speedhealth, tasklog, taskrun, watchdog, wecom,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -70,6 +70,12 @@ async def lifespan(app: FastAPI):
 def _start_services() -> None:
     config.ensure_dirs()
     db.connect()
+    # 本地分组池的冷却/模型台账/限流退避计数跨重启持久化：启动加载、后台批量落盘。
+    # 内部全程 best-effort，DB 故障只降级为内存态，不阻断启动。
+    try:
+        grouppool.start_persistence()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('本地分组池冷却持久化启动失败（将仅使用内存态）: %s', exc)
     security.load_users()  # 首次启动会自动生成管理员并打印一次密码
     weak_admins = security.weak_admin_passwords()
     if weak_admins:
@@ -128,6 +134,10 @@ def _start_services() -> None:
 
 
 async def _stop_services() -> None:
+    try:
+        grouppool.stop_persistence()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('本地分组池冷却持久化落盘失败: %s', exc)
     dbmaintenance.stop_scheduler()
     tasklog.stop_collector()
     accountrisk.stop()
