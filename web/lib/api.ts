@@ -28,6 +28,7 @@ import type {
   ProxyRouteReload,
   ProxyRouteList,
   ProxySettings,
+  ChatProxyState,
   CreatedApiToken,
   CreatedRedPacket,
   CreditExpiry,
@@ -1156,6 +1157,10 @@ export const proxyApi = {
                            global_proxy_enabled?: boolean}) =>
     put<ProxySettings>('/api/settings/proxy', body),
   probeGlobal: () => post<ProxyProbe>('/api/settings/proxy/probe', {}),
+  /** 聊天（生成）请求是否走账号绑定 SOCKS5（全局 upstream.inference_direct）。 */
+  chatProxy: () => get<ChatProxyState>('/api/settings/chat-proxy'),
+  saveChatProxy: (chatUsesSocks: boolean) =>
+    put<ChatProxyState>('/api/settings/chat-proxy', {chat_uses_socks: chatUsesSocks}),
 };
 
 export const settingsApi = {

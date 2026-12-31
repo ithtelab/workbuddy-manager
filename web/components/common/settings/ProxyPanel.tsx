@@ -27,6 +27,7 @@ import type {ProxyRoute, ProxyRouteReload, ProxySettings, ProxyPool, RouteAccoun
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ProxyRouteDialog, type RouteDraft} from './ProxyRouteDialog';
+import {ChatProxySwitch} from './ChatProxySwitch';
 import {Badge} from '@/components/ui/badge';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
@@ -735,6 +736,9 @@ export function ProxyPanel() {
           </div>
         )}
       </div>
+
+      {/* ── 聊天（生成）请求是否走账号绑定 SOCKS5 ── */}
+      <ChatProxySwitch />
 
       {/* ── 全局上游代理（池不可用时的兜底）── */}
       <div className="rounded-[20px] bg-muted p-4">

@@ -410,6 +410,22 @@ export interface ProxyProbe {
   hint?: string;
 }
 
+export interface ChatProxyState {
+  available?: boolean;
+  error?: string;
+  /** 运行期生效值：true = 生成请求直连（已含上游环境覆盖） */
+  inference_direct: boolean | null;
+  /** 面板开关语义：true = 生成请求走账号绑定 SOCKS5（inference_direct=false） */
+  chat_uses_socks: boolean | null;
+  /** 生效值来源：upstream = /status 运行期值；config = 仅配置文件值 */
+  effective_source?: 'upstream' | 'config' | null;
+  /** config.json 中写入的值（与 inference_direct 不一致时说明被环境变量覆盖） */
+  config_inference_direct?: boolean | null;
+  reload_scheduled?: boolean;
+  reload_hint?: 'manual' | 'unknown';
+  pending_reload?: boolean;
+}
+
 export interface ProxySettings {
   http_proxy: string;
   update_proxy: string;

@@ -1099,6 +1099,12 @@ async def get_status(*, base_url: str | None = None, api_key: str | None = None)
             del data['active_accounts']
         else:
             data['active_accounts'] = active
+    # 只缓存默认上游（base_url 未指定）的运行期值；指定分组/异址实例的
+    # inference_direct 不能污染本地分组池的全局开关缓存。
+    if base_url is None and isinstance(data.get('inference_direct'), bool):
+        setter = getattr(config, 'set_runtime_inference_direct', None)
+        if callable(setter):
+            setter(data['inference_direct'])
     return _status_accounts(data)
 
 
@@ -2591,6 +2597,8 @@ def load_upstream_config(*, include_model_prompts: bool = False) -> dict:
         view['upstream'].pop('device_token', None)
     view['upstream'] = {
         **(view.get('upstream') if isinstance(view.get('upstream'), dict) else {}),
+        # 聊天链路开关：上游缺省 false（生成走账号绑定 SOCKS5），界面必须显示实际生效值。
+        'inference_direct': upst.get('inference_direct') is True,
         'has_device_token': bool(dev),
         'device_token_masked': _mask(dev) if dev else '',
     }
@@ -2896,7 +2904,7 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if len(val) > _UPSTREAM_TEXT_MAX:
                 raise ValueError(f'upstream.{key} 过长（上限 {_UPSTREAM_TEXT_MAX} 字符）')
             out[key] = val
-        elif section == 'upstream' and key in ('passthrough_ip', 'gzip_body'):
+        elif section == 'upstream' and key in ('passthrough_ip', 'gzip_body', 'inference_direct'):
             # 布尔开关先登记：未登记的键会被当成「未知键」静默忽略，用户在界面上
             # 关掉 gzip 却没生效（issue #297 的排障路径依赖这个开关）。
             if not isinstance(raw, bool):

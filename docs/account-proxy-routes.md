@@ -166,3 +166,24 @@ v2.13.2 配套上游。聊天服务和独立命令都读取 `url` 并跳过 `ena
 | 基线源码包 | `8c2d89b7cf939752573a09549b3427e024b16c2ec66939174e25cc500711273a` |
 | 本次源码包 | `bb22ba73645da4ce8fdd0cf757c9dac05de46e267e7911d26538a0ff55b426af` |
 | 包内 `.upstream-id` | `80170c97785fd336093ce7224fc686a1670dc5d4d78788ceece04adbc4604e98` |
+
+## 聊天（生成）请求是否也走账号绑定 SOCKS5
+
+「设置 → 代理」的「聊天请求也走 SOCKS5」开关控制上游 `config.json` 的
+`upstream.inference_direct`：
+
+- **开**（`inference_direct=false`，缺省）：聊天 / 生图 / 视频生成请求与账号任务一样，
+  使用该账号绑定（或池策略挑出）的 SOCKS5 线路。
+- **关**（`inference_direct=true`）：生成请求直连（降低首字延迟）；账号任务
+  （登录、刷新、签到、积分、任务脚本等）始终走绑定 SOCKS5。
+
+面板接口：`GET/PUT /api/settings/chat-proxy`（`PUT` body `{chat_uses_socks: bool}`，
+仅会话管理员）。读取时优先使用上游 `/status` 返回的运行期值（已合并上游容器内
+`WB2A_INFERENCE_DIRECT` 环境覆盖），上游不可达时回落到 `config.json` 并标明来源；
+保存后沿用代理线路的挂载检测与热重载/重启调度。保存后等待热重载窗口内（约 20 秒）
+若运行期仍是旧值，接口继续返回 `pending_reload=true` 与 `config_inference_direct`
+目标值，前端据此保持已保存的目标显示并轮询；运行期追上或窗口结束后才可能提示
+环境变量覆盖。`WB2A_INFERENCE_DIRECT` 的优先级高于 `config.json`。
+
+上游说明：`inference_direct` 与流量分类由上游补丁 0122 提供；未打补丁的上游忽略该键，
+开关在管理端可保存，但实际生效仍取决于配套上游。
