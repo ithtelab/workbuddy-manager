@@ -46,7 +46,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
-from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
+from ..services import egress, grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
 from . import gateway
 
 logger = logging.getLogger('workbuddy.responses')
@@ -1869,12 +1869,16 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         up_headers['X-Trace-ID'] = trace_id
     started = time.time()
     await imagebudget.apply(payload)
+    egress.set_current_route(egress.hop_route_label(upstream))
 
     if not stream:
         try:
             async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
+                if egress.route_of(client):
+                    egress.set_current_route(egress.route_of(client))
                 resp = await client.post(url, json=payload,
                                          headers=up_headers)
+            first_byte_ms = int((time.time() - started) * 1000)
             latency = int((time.time() - started) * 1000)
             usage: dict = {}
             try:
@@ -1889,12 +1893,14 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             error = failure.text[:500] if failure else None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
+            af = gateway._account_fields(resp, failure, backfill=backfill)
+            af.setdefault('egress_route', egress.route_of(client) or egress.hop_route_label(upstream))
             gateway._record(
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error, False,
                 usage=usage, effort=effort, protocol='responses',
-                **gateway._account_fields(resp, failure, backfill=backfill),
+                first_byte=first_byte_ms, **af,
             )
             # 客户端视角：Responses 客户端实际收到的报文（翻译后的形态）。
             client_doc = None
@@ -1954,11 +1960,21 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
     # ── 流式 ──
-    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
+    try:
+        client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
+        if egress.route_of(client):
+            egress.set_current_route(egress.route_of(client))
+    except Exception as exc:  # noqa: BLE001 —— 出口策略错误回标准 502
+        diagnostic = gateway._upstream_diagnostic(exc, upstream)
+        gateway._record(key, ip, model, mapped or '', 502, 0, 0,
+                        int((time.time() - started) * 1000), ua, diagnostic, True,
+                        account_expected=False, protocol='responses')
+        return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
     try:
         req = client.build_request('POST', url, json=payload,
                                    headers=up_headers)
         resp = await client.send(req, stream=True)
+        first_byte_ms = int((time.time() - started) * 1000)
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
         await client.aclose()
@@ -1974,12 +1990,16 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     failure, chunks = await gateway._stream_handshake(resp, client, limit=MAX_SSE_BUFFER)
     if failure:
         latency = int((time.time() - started) * 1000)
+        af = gateway._account_fields(resp, failure, backfill=backfill)
+        af.setdefault('egress_route', egress.route_of(client) or egress.hop_route_label(upstream))
         gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency, ua,
                         failure.text[:500], True, effort=effort, protocol='responses',
-                        **gateway._account_fields(resp, failure, backfill=backfill))
+                        first_byte=first_byte_ms, **af)
         return _http_error_response(failure)
 
     account_fields = gateway._account_fields(resp, backfill=backfill)
+    account_fields.setdefault('egress_route',
+                              egress.route_of(client) or egress.hop_route_label(upstream))
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，拼不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
     # 回给客户端的那条流（Responses 事件）。`raw_stream` 是上游 OpenAI 形态，
@@ -1987,6 +2007,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     client_stream = tap_svc.RawStream()
 
     async def gen():
+        nonlocal first_byte_ms
         pending = ''
         events = streamdecode.SSEEvents(MAX_SSE_BUFFER)
         translator = _StreamTranslator(
@@ -1998,6 +2019,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
         # 与首字分开记，口径见 `gateway._has_data_frame` / `gateway._record`。
         first_frame_ms: int | None = None
+        first_body_seen = False
         # chunk 边界可能把 `data:` 行切开，留一段残片跨块判定（见 gateway 同名注释）。
         first_frame_buf = ''
         # 内容空闲看门狗（issue #485）：按「距上一个数据帧」计时，保活帧
@@ -2012,6 +2034,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 if await request.is_disconnected():
                     error_text = gateway.CLIENT_DISCONNECTED
                     break
+                if not first_body_seen:
+                    first_body_seen = True
+                    first_byte_ms = int((time.time() - started) * 1000)
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 不存在互相覆盖（一个记首次到达，一个记最近活跃）。
@@ -2124,7 +2149,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                    effort=effort, protocol='responses', **account_fields,
+                    first_byte=first_byte_ms, effort=effort, protocol='responses',
+                    **account_fields,
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,

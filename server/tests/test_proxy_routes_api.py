@@ -455,6 +455,21 @@ class ProxyReloadTest(_Base):
             self.assertNotIn('reload_hint', response.json())
         self.assertEqual(self.schedule.call_count, 4)
 
+    def test_priority_survives_create_list_edit_and_rename(self) -> None:
+        created = self.client.post('/api/proxy-routes', json={
+            'name': 'px-priority', 'url': 'http://priority.invalid:8080', 'priority': 42})
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(created.json()['priority'], 42)
+        self.assertEqual(self._routes()['px-priority']['priority'], 42)
+        listed = self.client.get('/api/proxy-routes')
+        self.assertEqual(listed.status_code, 200, listed.text)
+        row = next(item for item in listed.json()['routes'] if item['name'] == 'px-priority')
+        self.assertEqual(row['priority'], 42)
+        renamed = self.client.put('/api/proxy-routes/px-priority', json={'new_name': 'px-priority-2'})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()['priority'], 42)
+        self.assertEqual(self._routes()['px-priority-2']['priority'], 42)
+
     def test_binding_failure_is_reported_after_config_was_saved(self) -> None:
         for rename in (False, True):
             with self.subTest(rename=rename):

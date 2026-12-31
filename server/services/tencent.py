@@ -52,6 +52,11 @@ from .creditreserve import load_account_json, sync_credential_aliases, validate_
 from .errtext import err_text
 from .filelock import account_mutation_lock, file_lock
 
+# 出口路由（流量分类）：True = 所有账号类流量经 services.egress 选路。保留开关图便于
+# 紧急回退或只测旧调用形状（见 _account_http_client）。
+_EGRESS_ACCOUNT_CLIENT = True
+
+
 class AccountExistsError(ValueError):
     """Raised when an import attempts to replace an existing account without consent."""
 
@@ -217,34 +222,58 @@ async def _risk_checked_client(client, auth: dict):
     directory = auth['_risk_auth_dir']
     # 分组账号池的账号不在上游实例里，查 /status 会把默认池数据带进来；
     # 这类调用方标记 _risk_cached，只读本端风险表。
-    paused = (accountrisk.paused_cached(uid, directory)
-              if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+    try:
+        paused = (accountrisk.paused_cached(uid, directory)
+                  if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+    except BaseException:
+        close = getattr(client, 'aclose', None)
+        if callable(close):
+            await close()
+        raise
     if paused:
+        # 尚未进入 `async with client`：主动关闭已借用的客户端，归还连接池
+        # 活跃计数与限流名额（长期暂停号反复探测不应让客户端池永远无法淘汰）。
+        close = getattr(client, 'aclose', None)
+        if callable(close):
+            await close()
         raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
     if routable_realm(auth) is None:
+        close = getattr(client, 'aclose', None)
+        if callable(close):
+            await close()
         raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
     async with client as active:
         yield active
 
 
 def _account_http_client(auth: dict, *, lane: str = ''):
-    """账号出站客户端（按账号线路选代理）。
+    """账号出站客户端（登录 / 刷新令牌 / 签到 / 积分 / 任务等账号类流量）。
 
     `lane` 透传给 `config.http_client`，把客户端**按用途分池**（issue #161）：
     批量任务（刷积分/签到/刷新令牌）与交互操作（单号测活）各有各的连接预算，
     否则批量把池占满时，用户手点的那次测活会一直排队到 PoolTimeout。
+
+    账号类流量的出口由 `services.egress` 决定：默认（inherit）与历史完全一致
+    （绑定线路→代理池→全局→直连）；`WB_ROUTING_ACCOUNT_MODE=direct` 可让账号
+    流量独立直连，`=proxy` 则强制走代理。代理失败时默认 fail-closed，不静默
+    直连泄漏真实出口；显式配置 `account_failover=pool|direct` 才自动切换。
     """
     if routable_realm(auth) is None:
         raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
-    proxy = config.account_proxy(auth)
-    # lane 只在**非空**时才传：既有调用点（签到/积分/刷新…）的调用形态保持
-    # `http_client(15, connect=5)` 一字不差 —— 那些路径的 mock 断言就是这么写的，
-    # 多传一个空 lane 会把它们全打红，而语义上「默认车道」本来就不该有痕迹。
-    extra = {'lane': lane} if lane else {}
-    if proxy is None:
-        client = config.http_client(config.TENCENT_TIMEOUT, connect=5, **extra)
+    from . import egress
+    # 兼容既有测试：直接用 `account_proxy` 的桩（部分测试只 patch 这一个函数）。
+    use_egress = _EGRESS_ACCOUNT_CLIENT is True
+    if not use_egress:
+        proxy = config.account_proxy(auth)
+        extra = {'lane': lane} if lane else {}
+        if proxy is None:
+            client = config.http_client(config.TENCENT_TIMEOUT, connect=5, **extra)
+        else:
+            client = config.http_client(config.TENCENT_TIMEOUT, connect=5, proxy=proxy, **extra)
     else:
-        client = config.http_client(config.TENCENT_TIMEOUT, connect=5, proxy=proxy, **extra)
+        client = egress.open_client(
+            auth if isinstance(auth, dict) else {}, 'account',
+            timeout=config.TENCENT_TIMEOUT, connect=5, lane=lane)
     return _risk_checked_client(client, auth) if '_risk_auth_dir' in auth else client
 
 
