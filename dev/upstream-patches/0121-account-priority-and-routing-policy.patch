@@ -1,0 +1,1564 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index f650f36..42c9d9f 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -210,6 +210,15 @@ type Config struct {
+ 		GCInterval string `json:"gc_interval"` // 会话 GC 周期，默认 "5m"
+ 	} `json:"session_sticky"`
+ 
++	// AccountRouting 账号路由编排网关策略（面板 settings.account_routing 镜像；
++	// 旧 config 缺省段时按 tier_fallback + 加权轮询 + 30m 亲和，与升级前一致）。
++	AccountRouting struct {
++		Strategy           string `json:"strategy"`             // round_robin / weighted_round_robin / priority_fill
++		Affinity           *bool  `json:"affinity"`             // 缺省 true
++		AffinityTTLSeconds int    `json:"affinity_ttl_seconds"` // 0..86400，缺省 1800
++		Failover           string `json:"failover"`             // tier_fallback / fail_closed
++	} `json:"account_routing"`
++
+ 	// 解析后
+ 	SoftRateDur                 time.Duration `json:"-"`
+ 	SoftRateMaxDur              time.Duration `json:"-"`
+@@ -219,6 +228,10 @@ type Config struct {
+ 	DegradeCooldownDur          time.Duration `json:"-"`
+ 	DegradeCooldownMaxD         time.Duration `json:"-"`
+ 	SessionTTL                  time.Duration `json:"-"`
++	AccountRoutingStrategy      string        `json:"-"`
++	AccountRoutingAffinity      bool          `json:"-"`
++	AccountRoutingTTL           time.Duration `json:"-"`
++	AccountRoutingFailover      string        `json:"-"`
+ 	LargeRequestCooldownDur     time.Duration `json:"-"`
+ 	LargeRequestBudgetWindowDur time.Duration `json:"-"`
+ 	SessionGCInterval           time.Duration `json:"-"`
+@@ -280,6 +293,10 @@ func Default() *Config {
+ 	c.SessionSticky.Enabled = true
+ 	c.SessionSticky.TTL = "30m"
+ 	c.SessionSticky.GCInterval = "5m"
++	c.AccountRouting.Strategy = "weighted_round_robin"
++	c.AccountRouting.Affinity = nil
++	c.AccountRouting.AffinityTTLSeconds = 1800
++	c.AccountRouting.Failover = "tier_fallback"
+ 	return c
+ }
+ 
+@@ -534,6 +551,27 @@ func (c *Config) normalize() error {
+ 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
+ 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
+ 	}
++	switch strings.ToLower(strings.TrimSpace(c.AccountRouting.Strategy)) {
++	case "", "weighted_round_robin":
++		c.AccountRoutingStrategy = "weighted_round_robin"
++	case "round_robin", "priority_fill":
++		c.AccountRoutingStrategy = strings.ToLower(strings.TrimSpace(c.AccountRouting.Strategy))
++	default:
++		return fmt.Errorf("account_routing.strategy: 不支持的值 %q（只能是 round_robin/weighted_round_robin/priority_fill）", c.AccountRouting.Strategy)
++	}
++	c.AccountRoutingAffinity = c.AccountRouting.Affinity == nil || *c.AccountRouting.Affinity
++	if c.AccountRouting.AffinityTTLSeconds < 0 || c.AccountRouting.AffinityTTLSeconds > 86400 {
++		return fmt.Errorf("account_routing.affinity_ttl_seconds: 需在 0~86400 之间")
++	}
++	c.AccountRoutingTTL = time.Duration(c.AccountRouting.AffinityTTLSeconds) * time.Second
++	switch strings.ToLower(strings.TrimSpace(c.AccountRouting.Failover)) {
++	case "", "tier_fallback":
++		c.AccountRoutingFailover = "tier_fallback"
++	case "fail_closed":
++		c.AccountRoutingFailover = "fail_closed"
++	default:
++		return fmt.Errorf("account_routing.failover: 不支持的值 %q（只能是 tier_fallback/fail_closed）", c.AccountRouting.Failover)
++	}
+ 	if c.Pool.BreakerThreshold <= 0 {
+ 		c.Pool.BreakerThreshold = 3
+ 	}
+diff --git a/cmd/server/config_test.go b/cmd/server/config_test.go
+index 1b82387..80824b1 100644
+--- a/cmd/server/config_test.go
++++ b/cmd/server/config_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	"workbuddy2api/internal/prompt"
+ )
+@@ -848,3 +849,30 @@ func TestReasoningAsContentDefaultAndOverride(t *testing.T) {
+ 		t.Fatalf("环境变量 0 应关闭，实际 %v", c.ReasoningAsContent)
+ 	}
+ }
++
++func TestAccountRoutingConfigParseAndHotReload(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "config.json")
++	write := func(body string) {
++		t.Helper()
++		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write(`{"account_routing":{"strategy":"round_robin","affinity":false,"affinity_ttl_seconds":120,"failover":"fail_closed"}}`)
++	cfg, err := Load(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfg.AccountRoutingStrategy != "round_robin" || cfg.AccountRoutingAffinity || cfg.AccountRoutingTTL != 120*time.Second || cfg.AccountRoutingFailover != "fail_closed" {
++		t.Fatalf("unexpected routing config: %+v", cfg.AccountRouting)
++	}
++	write(`{"account_routing":{"strategy":"bogus"}}`)
++	if _, err := Load(path); err == nil {
++		t.Fatal("invalid strategy must fail validation")
++	}
++	write(`{"account_routing":{"failover":"nope"}}`)
++	if _, err := Load(path); err == nil {
++		t.Fatal("invalid failover must fail validation")
++	}
++}
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 702e9a6..8a30ed0 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -103,6 +103,7 @@ func main() {
+ 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
+ 	stopSingleWatch := startSingleAccountConfig(*cfgPath, cfg, p, 2*time.Second)
+ 	defer stopSingleWatch()
++	p.SetAccountRouting(cfg.AccountRoutingStrategy, cfg.AccountRoutingFailover)
+ 
+ 	// 会话粘性路由（可配关闭）。
+ 	var sessRouter *session.Router
+@@ -130,8 +131,28 @@ func main() {
+ 				}
+ 				return realmAwareAvailableForModel(p)(model)
+ 			},
+-			PickForModel: realmAwareWeightedPick(p),
++			PickForModel: func(model string, candidates []string) string {
++				// 与 AvailableForModel 同一生效 realm 口径：cn_first 溢出 global 时按
++				// global 计算 fail_closed 最高层，merge 时 realm==""（跨域比较）。
++				realm := ""
++				bare := model
++				if cur := handlerPtr.Load(); cur != nil {
++					effectiveRealm, bareModel, crossMode := cur.ResolveEffectiveModel(model)
++					realm, bare = effectiveRealm, bareModel
++					if crossMode == "cn_first" {
++						if len(p.AvailableUIDsForModelRealm(bare, "cn")) > 0 {
++							realm = "cn"
++						} else {
++							realm = "global"
++						}
++					}
++				} else {
++					realm, bare = server.ResolveModel(model)
++				}
++				return p.WeightedPickAmongRealm(candidates, bare, realm)
++			},
+ 		})
++		sessRouter.SetPolicy(cfg.AccountRoutingAffinity, cfg.AccountRoutingTTL)
+ 		sessRouter.LoadFromStore() // 启动时从 Redis 恢复粘性（读操作仅此处）
+ 		sessRouter.StartGC()
+ 		defer sessRouter.StopGC()
+@@ -142,6 +163,12 @@ func main() {
+ 		}
+ 		return 0
+ 	}
++	if *cfgPath != "" {
++		// 出口线路表与账号路由网关策略随 config.json 热重载（面板保存后约 5 秒生效）。
++		stopProxyWatch := make(chan struct{})
++		defer close(stopProxyWatch)
++		go watchProxyConfig(*cfgPath, stopProxyWatch, p, sessRouter, nil)
++	}
+ 
+ 	up := upstream.New()
+ 	up.RefreshPaused = p.RiskPaused
+@@ -171,11 +198,6 @@ func main() {
+ 		stopSanitizeWatch := make(chan struct{})
+ 		defer close(stopSanitizeWatch)
+ 		go watchSanitizeConfig(*cfgPath, stopSanitizeWatch)
+-		// 出口线路表同样随 config.json 热重载（issue #379）：面板加/改线路后
+-		// 不必重启上游，聊天请求立刻按新线路出站。
+-		stopProxyWatch := make(chan struct{})
+-		defer close(stopProxyWatch)
+-		go watchProxyConfig(*cfgPath, stopProxyWatch)
+ 	}
+ 	if n := len(cfg.Features.SanitizeExtraFeatures); n > 0 {
+ 		log.Printf("净化额外特征词表已加载：%d 条（config.json features.sanitize_extra_features）", n)
+diff --git a/cmd/server/proxy_reload.go b/cmd/server/proxy_reload.go
+index 70612c4..5b66bf5 100644
+--- a/cmd/server/proxy_reload.go
++++ b/cmd/server/proxy_reload.go
+@@ -18,6 +18,8 @@ import (
+ 	"os"
+ 	"time"
+ 
++	"workbuddy2api/internal/pool"
++	"workbuddy2api/internal/session"
+ 	"workbuddy2api/internal/upstream"
+ )
+ 
+@@ -43,7 +45,7 @@ func reloadProxyConfig(path string) bool {
+ }
+ 
+ // watchProxyConfig 后台轮询配置文件；stop 关闭时退出。
+-func watchProxyConfig(path string, stop <-chan struct{}) {
++func watchProxyConfig(path string, stop <-chan struct{}, p *pool.Pool, sess *session.Router, _ *upstream.Client) {
+ 	if path == "" {
+ 		return
+ 	}
+@@ -69,8 +71,25 @@ func watchProxyConfig(path string, stop <-chan struct{}) {
+ 			if mod == lastMod && size == lastSize {
+ 				continue
+ 			}
+-			lastMod, lastSize = mod, size
+-			reloadProxyConfig(path)
++			if reloadProxyConfig(path) {
++				if cfg, err := Load(path); err == nil {
++					applyAccountRouting(cfg, p, sess)
++				}
++				lastMod, lastSize = mod, size
++			}
+ 		}
+ 	}
+ }
++
++// applyAccountRouting injects the account routing strategy/affinity policy from
++// config.json into the pool and session router (hot reloaded with the file).
++func applyAccountRouting(cfg *Config, p *pool.Pool, sess *session.Router) {
++	if p != nil {
++		p.SetAccountRouting(cfg.AccountRoutingStrategy, cfg.AccountRoutingFailover)
++	}
++	if sess != nil {
++		sess.SetPolicy(cfg.AccountRoutingAffinity, cfg.AccountRoutingTTL)
++	}
++	log.Printf("[account_routing] strategy=%s affinity=%t ttl=%s failover=%s",
++		cfg.AccountRoutingStrategy, cfg.AccountRoutingAffinity, cfg.AccountRoutingTTL, cfg.AccountRoutingFailover)
++}
+diff --git a/cmd/server/proxy_reload_test.go b/cmd/server/proxy_reload_test.go
+index 211923f..7942d0d 100644
+--- a/cmd/server/proxy_reload_test.go
++++ b/cmd/server/proxy_reload_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"workbuddy2api/internal/pool"
+ 	"workbuddy2api/internal/upstream"
+ )
+ 
+@@ -168,3 +169,25 @@ func TestPanelProxyTemplatesDoNotPreventStartup(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestProxyReloadAlsoAppliesAccountRouting(t *testing.T) {
++	t.Setenv("WB2A_PROXIES", "")
++	path := filepath.Join(t.TempDir(), "config.json")
++	if err := os.WriteFile(path, []byte(`{"account_routing":{"strategy":"priority_fill","affinity":false,"affinity_ttl_seconds":60,"failover":"fail_closed"}}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if !reloadProxyConfig(path) {
++		t.Fatal("reload failed")
++	}
++	cfg, err := Load(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := pool.New("")
++	defer p.Close()
++	applyAccountRouting(cfg, p, nil)
++	strategy, failover := p.AccountRouting()
++	if strategy != "priority_fill" || failover != "fail_closed" {
++		t.Fatalf("policy not applied: %s/%s", strategy, failover)
++	}
++}
+diff --git a/cmd/server/wiring.go b/cmd/server/wiring.go
+index 51f762d..b5674ba 100644
+--- a/cmd/server/wiring.go
++++ b/cmd/server/wiring.go
+@@ -31,7 +31,7 @@ func realmAwareAvailableForModel(p *pool.Pool) func(model string) []string {
+ // realm 前缀拿裸模型名：成本台账与 6004 模型级冷却都以裸名记账。
+ func realmAwareWeightedPick(p *pool.Pool) func(model string, candidates []string) string {
+ 	return func(model string, candidates []string) string {
+-		_, bare := server.ResolveModel(model)
+-		return p.WeightedPickAmong(candidates, bare)
++		realm, bare := server.ResolveModel(model)
++		return p.WeightedPickAmongRealm(candidates, bare, realm)
+ 	}
+ }
+diff --git a/internal/auth/auth.go b/internal/auth/auth.go
+index 175a6c5..9843981 100644
+--- a/internal/auth/auth.go
++++ b/internal/auth/auth.go
+@@ -64,6 +64,12 @@ type Auth struct {
+ 	// 硬门槛（冷却 / 熔断 / 禁用 / 在途占满）与成本分层不受本字段影响。
+ 	Weight float64
+ 
++	// Priority 账号路由优先级（账号路由编排写入，顶层 `priority` 整数，默认 0，
++	// 范围 -1000..1000）。选号只在**当前最高可用 priority 层**内按既有加权逻辑
++	// 挑选；该层不可用（冷却/禁用/在途/成本层排除）时才降级下一层。权重仍是
++	// 层内乘数。
++	Priority int
++
+ 	// SkipTasks 账号级「只转发、不跑定时任务」开关（issue #437），来源 auth 文件
+ 	// 顶层 `skip_tasks`。true 时账号仍在池里、照常参与选号转发，但 scheduler 的
+ 	// 签到 / 保活 / 旅行 / 活跃 / 开学季 / 夜猫子等任务逐号跳过它。
+@@ -108,6 +114,72 @@ func (a *Auth) PickWeight() float64 {
+ 	return w
+ }
+ 
++// 账号路由优先级区间（与面板及账号路由编排 API 同口径）。
++const (
++	MinPriority = -1000
++	MaxPriority = 1000
++)
++
++// PickPriority 返回用于选号分层的优先级：缺省 0，越界钳制在 [-1000, 1000]。
++func (a *Auth) PickPriority() int {
++	if a == nil {
++		return 0
++	}
++	p := a.Priority
++	if p < MinPriority {
++		return MinPriority
++	}
++	if p > MaxPriority {
++		return MaxPriority
++	}
++	return p
++}
++
++// authPriority 容错解析顶层 priority：合法整数保留，非法类型/值按 0（默认）处理，
++// 不因手工/旧工具写入的脏字段导致整份账号文件被跳过。
++type authPriority int
++
++func (p *authPriority) UnmarshalJSON(raw []byte) error {
++	var n int
++	if err := json.Unmarshal(raw, &n); err == nil {
++		*p = authPriority(n)
++		return nil
++	}
++	// Management/API writers may encode an integer as a JSON string. Accept
++	// only a signed decimal integer, keeping floats, booleans and junk at 0.
++	var text string
++	if err := json.Unmarshal(raw, &text); err != nil {
++		*p = 0
++		return nil
++	}
++	text = strings.TrimSpace(text)
++	if text == "" {
++		*p = 0
++		return nil
++	}
++	sign := 1
++	if text[0] == '+' || text[0] == '-' {
++		if text[0] == '-' {
++			sign = -1
++		}
++		text = text[1:]
++	}
++	if text == "" {
++		*p = 0
++		return nil
++	}
++	n = 0
++	for _, ch := range text {
++		if ch < '0' || ch > '9' {
++			*p = 0
++			return nil
++		}
++		n = n*10 + int(ch-'0')
++	}
++	*p = authPriority(sign * n)
++	return nil
++}
++
+ // sanitizeWeight 解析期清洗：非有限值与负数一律当「未设置」（0）。合法但越界的
+ // 值**保留原样**，由 PickWeight 在选号时钳制 —— 面板靠原值回显「用户填了什么」，
+ // 这里改写会让界面显示与文件内容不一致。手改坏的值打一行 WARN，否则「权重没生效」
+@@ -359,6 +400,8 @@ func Parse(raw []byte) (*Auth, error) {
+ 			Proxy string `json:"proxy"`
+ 			// Weight 顶层 weight（手写权重，面板写入；见 Auth.Weight）。
+ 			Weight float64 `json:"weight"`
++			// Priority 顶层 priority（账号路由优先级，面板写入；见 Auth.Priority）。
++			Priority authPriority `json:"priority"`
+ 			// SkipTasks 顶层 skip_tasks（不参与定时任务，面板写入；见 Auth.SkipTasks）。
+ 			SkipTasks bool `json:"skip_tasks"`
+ 
+@@ -393,6 +436,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 			DeviceToken:  n.DeviceToken,
+ 			ProxyName:    strings.TrimSpace(n.Proxy),
+ 			Weight:       sanitizeWeight(n.Weight),
++			Priority:     int(n.Priority),
+ 			SkipTasks:    n.SkipTasks,
+ 
+ 			CreditReserve: n.Reserve.value,
+@@ -414,6 +458,8 @@ func Parse(raw []byte) (*Auth, error) {
+ 			// 单独成组（上方空行）是为了不改动既有字段的对齐 —— 补丁切片只描述
+ 			// 自己的增量，gofmt 顺手重排别人的行会让前一个补丁的「已应用」判定失效。
+ 			Weight float64 `json:"weight"`
++			// Priority 顶层 priority（账号路由优先级）。
++			Priority authPriority `json:"priority"`
+ 			// SkipTasks 顶层 skip_tasks（不参与定时任务，面板写入；见 Auth.SkipTasks）。
+ 			SkipTasks bool `json:"skip_tasks"`
+ 
+@@ -434,6 +480,7 @@ func Parse(raw []byte) (*Auth, error) {
+ 			DeviceToken:  f.DeviceToken,
+ 			ProxyName:    strings.TrimSpace(f.Proxy),
+ 			Weight:       sanitizeWeight(f.Weight),
++			Priority:     int(f.Priority),
+ 			SkipTasks:    f.SkipTasks,
+ 
+ 			CreditReserve: f.Reserve.value,
+@@ -545,6 +592,9 @@ func (a *Auth) saveAtomicLocked(refreshed bool, before *Auth) error {
+ 	if a.Weight != 0 {
+ 		doc["weight"] = a.Weight
+ 	}
++	if a.Priority != 0 {
++		doc["priority"] = a.Priority
++	}
+ 	if a.SkipTasks {
+ 		doc["skip_tasks"] = true
+ 	}
+diff --git a/internal/auth/priority_test.go b/internal/auth/priority_test.go
+new file mode 100644
+index 0000000..cb2ce80
+--- /dev/null
++++ b/internal/auth/priority_test.go
+@@ -0,0 +1,97 @@
++package auth
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestParsePriorityNestedFlatAndDefault(t *testing.T) {
++	nested := []byte(`{"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":1,"domain":"d","realm":"cn"},"account":{"uid":"u1"},"priority":-20}`)
++	a, err := Parse(nested)
++	if err != nil || a.Priority != -20 || a.PickPriority() != -20 {
++		t.Fatalf("nested priority: %+v err=%v", a, err)
++	}
++	flat := []byte(`{"accessToken":"at","expiresAt":1,"uid":"u2","priority":10}`)
++	b, err := Parse(flat)
++	if err != nil || b.Priority != 10 {
++		t.Fatalf("flat priority: %+v err=%v", b, err)
++	}
++	none := []byte(`{"accessToken":"at","expiresAt":1,"uid":"u3"}`)
++	c, err := Parse(none)
++	if err != nil || c.Priority != 0 || c.PickPriority() != 0 {
++		t.Fatalf("default priority: %+v err=%v", c, err)
++	}
++}
++
++func TestPriorityInvalidFallsBackToZeroAndClamps(t *testing.T) {
++	bad := []byte(`{"accessToken":"at","expiresAt":1,"uid":"u","priority":"oops"}`)
++	a, err := Parse(bad)
++	if err != nil || a.Priority != 0 {
++		t.Fatalf("invalid priority should default 0: %+v err=%v", a, err)
++	}
++	for _, tc := range []struct{raw string; want int}{
++		{`{"accessToken":"at","expiresAt":1,"uid":"u","priority":" 10 "}`, 10},
++		{`{"accessToken":"at","expiresAt":1,"uid":"u","priority":"-20"}`, -20},
++	} {
++		got, parseErr := Parse([]byte(tc.raw))
++		if parseErr != nil || got.Priority != tc.want {
++			t.Fatalf("numeric string priority=%d err=%v want %d", got.Priority, parseErr, tc.want)
++		}
++	}
++	if (&Auth{Priority: 9999}).PickPriority() != MaxPriority ||
++		(&Auth{Priority: -9999}).PickPriority() != MinPriority {
++		t.Fatal("PickPriority must clamp")
++	}
++}
++
++func TestSaveAtomicPreservesPriorityAndWeight(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "workbuddy-u1.json")
++	raw := `{"accessToken":"old","expiresAt":1,"uid":"u1","weight":4,"priority":-30}`
++	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	a, err := Parse(mustRead(t, path))
++	if err != nil {
++		t.Fatal(err)
++	}
++	a.FilePath = path
++	a.AccessToken = "new"
++	if err := a.SaveAtomic(); err != nil {
++		t.Fatal(err)
++	}
++	var doc map[string]any
++	if err := json.Unmarshal(mustRead(t, path), &doc); err != nil {
++		t.Fatal(err)
++	}
++	if got, ok := doc["weight"].(float64); !ok || got != 4 {
++		t.Fatalf("weight lost: %v", doc["weight"])
++	}
++	if got, ok := doc["priority"].(float64); !ok || got != -30 {
++		t.Fatalf("priority lost: %v", doc["priority"])
++	}
++}
++
++func TestSaveAtomicOmitsDefaultPriority(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "workbuddy-u2.json")
++	if err := os.WriteFile(path, []byte(`{"accessToken":"old","expiresAt":1,"uid":"u2"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	a, err := Parse(mustRead(t, path))
++	if err != nil {
++		t.Fatal(err)
++	}
++	a.FilePath = path
++	if err := a.SaveAtomic(); err != nil {
++		t.Fatal(err)
++	}
++	var doc map[string]any
++	if err := json.Unmarshal(mustRead(t, path), &doc); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := doc["priority"]; ok {
++		t.Fatalf("default priority should not be written: %v", doc["priority"])
++	}
++}
+diff --git a/internal/auth/storage.go b/internal/auth/storage.go
+index 983ec9d..0c989f0 100644
+--- a/internal/auth/storage.go
++++ b/internal/auth/storage.go
+@@ -119,6 +119,7 @@ func (a *Auth) SameLoadedFile(other *Auth) bool {
+ 	if a == nil || other == nil || a.FilePath == "" || a.FilePath != other.FilePath ||
+ 		a.UID != other.UID || a.EnterpriseID != other.EnterpriseID || a.Nickname != other.Nickname ||
+ 		a.DeviceToken != other.DeviceToken || a.ProxyName != other.ProxyName || a.Weight != other.Weight ||
++		a.Priority != other.Priority ||
+ 		a.SkipTasks != other.SkipTasks || a.CreditReserve != other.CreditReserve {
+ 		return false
+ 	}
+diff --git a/internal/pool/account_priority_test.go b/internal/pool/account_priority_test.go
+new file mode 100644
+index 0000000..a8752a6
+--- /dev/null
++++ b/internal/pool/account_priority_test.go
+@@ -0,0 +1,255 @@
++package pool
++
++import (
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++func TestPickPrefersHighestPriorityTier(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "primary-a", Priority: 0})
++	p.Add(&auth.Auth{UID: "primary-b", Priority: 0})
++	p.Add(&auth.Auth{UID: "backup", Priority: -20})
++	p.SetCredits("primary-a", 500)
++	p.SetCredits("primary-b", 500)
++	p.SetCredits("backup", 5000) // 下层即使余额更高也不能越过首选层
++	for i := 0; i < 200; i++ {
++		got := p.Pick("")
++		if got == nil || got.Priority != 0 || got.UID == "backup" {
++			t.Fatalf("pick %d returned %+v, want primary tier only", i, got)
++		}
++	}
++}
++
++func TestPickFallsDownToLowerPriorityWhenTopUnavailable(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "primary", Priority: 10})
++	p.Add(&auth.Auth{UID: "backup1", Priority: -20})
++	p.Add(&auth.Auth{UID: "backup2", Priority: -30})
++	p.Cooldown("primary", CoolSoft, time.Hour, "test")
++	seen := map[string]bool{}
++	for i := 0; i < 100; i++ {
++		got := p.Pick("")
++		if got == nil || got.UID == "primary" {
++			t.Fatalf("primary must be skipped while cooling, got %+v", got)
++		}
++		if got.Priority != -20 {
++			t.Fatalf("expected -20 layer, got priority %d (%s)", got.Priority, got.UID)
++		}
++		seen[got.UID] = true
++	}
++	if !seen["backup1"] {
++		t.Fatal("backup1 never selected")
++	}
++}
++
++func TestPickPriorityAndWeightLayerSemantics(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "heavy", Priority: 0, Weight: 9})
++	p.Add(&auth.Auth{UID: "light", Priority: 0})
++	p.Add(&auth.Auth{UID: "low", Priority: -20, Weight: 100})
++	const rounds = 2000
++	counts := map[string]int{}
++	for i := 0; i < rounds; i++ {
++		got := p.Pick("")
++		if got == nil {
++			t.Fatal("nil pick")
++		}
++		counts[got.UID]++
++	}
++	if counts["low"] != 0 {
++		t.Fatalf("lower priority tier must not receive traffic while top available: %v", counts)
++	}
++	if share := float64(counts["heavy"]) / rounds; share < 0.8 {
++		t.Fatalf("weight multiplier in top layer not effective: %v", counts)
++	}
++}
++
++func TestPickByUIDForModelMovesStickyToHigherPriority(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "sticky", Priority: -20})
++	p.Add(&auth.Auth{UID: "top", Priority: 10})
++	if got := p.PickByUIDForModel("sticky", ""); got != nil {
++		t.Fatalf("sticky in lower priority layer must yield to available higher layer: %+v", got)
++	}
++	p.Cooldown("top", CoolSoft, time.Hour, "test")
++	if got := p.PickByUIDForModel("sticky", ""); got == nil || got.UID != "sticky" {
++		t.Fatalf("sticky should be available again when higher layer unavailable: %+v", got)
++	}
++}
++
++func TestWeightedPickAmongRespectsHighestPriorityLayer(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "primary", Priority: 10})
++	p.Add(&auth.Auth{UID: "backup", Priority: -30})
++	p.SetRandomSource(newDeterministicSource())
++	for i := 0; i < 50; i++ {
++		if got := p.WeightedPickAmong([]string{"primary", "backup"}, ""); got != "primary" {
++			t.Fatalf("WeightedPickAmong picked %q, want primary", got)
++		}
++	}
++	p.Cooldown("primary", CoolSoft, time.Hour, "test")
++	if got := p.WeightedPickAmong([]string{"primary", "backup"}, ""); got != "backup" {
++		t.Fatalf("WeightedPickAmong should fall back to backup, got %q", got)
++	}
++}
++
++func TestPickAllCoolingFallbackPrefersHigherPriorityTier(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "low", Priority: -30})
++	p.Add(&auth.Auth{UID: "high", Priority: 10})
++	p.Cooldown("low", CoolSoft, time.Minute, "test")
++	p.Cooldown("high", CoolSoft, 2*time.Minute, "test")
++	got := p.Pick("")
++	if got == nil || got.UID != "high" {
++		t.Fatalf("all-cooling fallback should prefer highest priority layer even if later expiry: %+v", got)
++	}
++}
++
++func TestFailClosedDoesNotFallDownPriority(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.SetAccountRouting("weighted_round_robin", "fail_closed")
++	p.Add(&auth.Auth{UID: "primary", Priority: 10})
++	p.Add(&auth.Auth{UID: "backup", Priority: -20})
++	p.Cooldown("primary", CoolSoft, time.Hour, "test")
++	if got := p.Pick(""); got != nil {
++		t.Fatalf("fail_closed must not fall back to lower tier, got %+v", got)
++	}
++	if got := p.PickByUIDForModel("backup", ""); got != nil {
++		t.Fatalf("fail_closed sticky must not bind lower tier while top unavailable, got %+v", got)
++	}
++	p.mu.Lock()
++	p.byUID["primary"].until = time.Time{}
++	p.byUID["primary"].breakerUntil = time.Time{}
++	p.mu.Unlock()
++	if got := p.Pick(""); got == nil || got.UID != "primary" {
++		t.Fatalf("expected primary after recovery, got %+v", got)
++	}
++}
++
++func TestRoundRobinAndPriorityFillStrategies(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "a", Priority: 0, Weight: 1})
++	p.Add(&auth.Auth{UID: "b", Priority: 0, Weight: 1})
++	p.Add(&auth.Auth{UID: "c", Priority: 0, Weight: 5})
++	p.SetAccountRouting("round_robin", "tier_fallback")
++	// exact sequence check (fresh pool avoids state leak from warm-up)
++	p2 := New("")
++	defer p2.Close()
++	p2.SetAccountRouting("round_robin", "tier_fallback")
++	p2.Add(&auth.Auth{UID: "a", Priority: 0, Weight: 1})
++	p2.Add(&auth.Auth{UID: "b", Priority: 0, Weight: 1})
++	p2.Add(&auth.Auth{UID: "c", Priority: 0, Weight: 5})
++	seen := []string{}
++	for i := 0; i < 6; i++ {
++		seen = append(seen, p2.Pick("").UID)
++	}
++	want := []string{"a", "b", "c", "a", "b", "c"}
++	for i := range want {
++		if seen[i] != want[i] {
++			t.Fatalf("round robin sequence=%v want %v", seen, want)
++		}
++	}
++	p2.SetAccountRouting("priority_fill", "tier_fallback")
++	for i := 0; i < 5; i++ {
++		got := p2.Pick("")
++		if got == nil || got.UID != "c" {
++			t.Fatalf("priority_fill should pick highest-weight account c, got %+v", got)
++		}
++	}
++}
++
++func TestPickByUIDForModelRealmScopesPriorityToRealm(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "cn-sticky", Domain: "www.codebuddy.cn", Priority: 0})
++	p.Add(&auth.Auth{UID: "global-top", Domain: "www.workbuddy.ai", Priority: 10})
++	if got := p.PickByUIDForModelRealm("cn-sticky", "", "cn"); got == nil {
++		t.Fatal("cn sticky must not be moved by higher-priority global account when realm=cn")
++	}
++	if got := p.PickByUIDForModelRealm("cn-sticky", "", "global"); got != nil {
++		t.Fatal("cn sticky must not be returned for global realm")
++	}
++	if got := p.PickByUIDForModelRealm("cn-sticky", "", ""); got != nil {
++		t.Fatal("merge realm (empty) should yield to higher-priority available account")
++	}
++}
++
++func TestWeightedPickAmongHonorsStrategyAndFailClosed(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "a", Priority: 0, Weight: 1})
++	p.Add(&auth.Auth{UID: "b", Priority: 0, Weight: 1})
++	p.Add(&auth.Auth{UID: "c", Priority: 0, Weight: 5})
++	p.SetAccountRouting("round_robin", "tier_fallback")
++	if got := p.WeightedPickAmong([]string{"a", "b", "c"}, ""); got == "" {
++		t.Fatal("empty pick")
++	}
++	seen := map[string]bool{}
++	for i := 0; i < 6; i++ {
++		seen[p.WeightedPickAmong([]string{"a", "b", "c"}, "")] = true
++	}
++	if len(seen) != 3 {
++		t.Fatalf("round_robin sticky bind should traverse all candidates, got %v", seen)
++	}
++	p.SetAccountRouting("priority_fill", "tier_fallback")
++	for i := 0; i < 5; i++ {
++		if got := p.WeightedPickAmong([]string{"a", "b", "c"}, ""); got != "c" {
++			t.Fatalf("priority_fill sticky should pick heaviest c, got %q", got)
++		}
++	}
++	p.SetAccountRouting("weighted_round_robin", "fail_closed")
++	p.Add(&auth.Auth{UID: "top", Priority: 10})
++	if got := p.WeightedPickAmong([]string{"a", "b", "c"}, ""); got != "" {
++		t.Fatalf("fail_closed sticky must not bind when top tier candidates absent, got %q", got)
++	}
++}
++
++// TestPickPriorityTierPrecedesCostTier 高优先级层内成本更高时，也不得被
++// 低优先级层的“免费/未知”账号越过；fail_closed 同样以配置最高层判定。
++func TestPickPriorityTierPrecedesCostTier(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.SetCostExploreInterval(0)
++	p.SetRandomSource(func(n int64) int64 { return 0 })
++	p.Add(&auth.Auth{UID: "top-paid", Priority: 10})
++	p.Add(&auth.Auth{UID: "low-free", Priority: 0})
++	p.SetCredits("top-paid", 1)
++	p.SetCredits("low-free", 1_000_000)
++	p.NoteModelCost("top-paid", "hy4-preview", 2.9, modelCostMinTokens)
++	noteFreeTier(p, "low-free", "hy4-preview")
++	for i := 0; i < 30; i++ {
++		got := p.PickExcludingForRealm(nil, "hy4-preview", "")
++		if got == nil || got.UID != "top-paid" {
++			t.Fatalf("round %d picked %+v, want top-paid (priority layer precedes cost tier)", i, got)
++		}
++	}
++
++	// fail_closed：最高配置层账号健康可用时不得因成本层过滤返回 nil。
++	p.SetAccountRouting("weighted_round_robin", "fail_closed")
++	if got := p.PickExcludingForRealm(nil, "hy4-preview", ""); got == nil || got.UID != "top-paid" {
++		t.Fatalf("fail_closed must use top-priority account, got %+v", got)
++	}
++	p.Cooldown("top-paid", CoolSoft, time.Hour, "test")
++	if got := p.PickExcludingForRealm(nil, "hy4-preview", ""); got != nil {
++		t.Fatalf("fail_closed must refuse lower tier while top unavailable, got %+v", got)
++	}
++}
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index 0512230..d87b332 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -39,6 +39,7 @@ type Status struct {
+ 	UID           string             `json:"uid"`
+ 	Realm         string             `json:"realm,omitempty"`
+ 	Nickname      string             `json:"nickname,omitempty"`
++	Priority      int                `json:"priority"`
+ 	Credits       int64              `json:"credits"`
+ 	CreditReserve int64              `json:"credit_reserve"`
+ 	Cooling       bool               `json:"cooling"`
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+index adb0e4f..6426c2d 100644
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -93,9 +93,26 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 		if p.fixedAccountsLocked() {
+ 			return nil
+ 		} // 固定模式不得在全冷却时提前重试
++		// fail_closed：最高配置层没有可用/可兜底账号时明确失败，不降级到低层。
++		if p.accountFailover == "fail_closed" {
++			top := p.configuredTopPriorityLocked(realm)
++			if !p.hasDispatchableAtPriorityLocked(tried, now, realm, reqModel, top) {
++				return nil
++			}
++		}
+ 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
+ 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
+-		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel)
++		best := p.pickEarliestExpiryLocked(tried, now, realm, reqModel)
++		if best == nil {
++			return nil
++		}
++		if p.accountFailover == "fail_closed" {
++			top := p.configuredTopPriorityLocked(realm)
++			if best.PickPriority() < top {
++				return nil
++			}
++		}
++		return best
+ 	}
+ 	// top5 短名单按三因子权重降序截断（而非 credits 单纯降序）：否则闲置补偿
+ 	// 根本进不了短名单决策，低 credits 但久置的账号会永远排不进 top5。
+@@ -107,10 +124,20 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	if grow {
+ 		roster = slices.Clone(cands)
+ 	}
+-	var maxCredits int64
++	// 账号路由分层先于成本分层：先在所有健康/在途/保底候选里选出当前最高可用
++	// priority 层，再只在该层内做成本分层与权重选号。否则高优先级账号一旦被实测
++	// 收费（tier 2），低优先级的免费号会越过它被选中（fail_closed 下甚至会因
++	// bestPriority 被算成低层而直接 503），违背运营者的显式层级意图。
++	bestPriority := cands[0].a.PickPriority()
++	for _, e := range cands[1:] {
++		if pr := e.a.PickPriority(); pr > bestPriority {
++			bestPriority = pr
++		}
++	}
++	layerCands := make([]*entry, 0, len(cands))
+ 	for _, e := range cands {
+-		if e.credits > maxCredits {
+-			maxCredits = e.credits
++		if e.a.PickPriority() == bestPriority {
++			layerCands = append(layerCands, e)
+ 		}
+ 	}
+ 	// 权重与成本分层**各算一次、全程复用**（weighted 结构体定义见包级注释）：
+@@ -133,7 +160,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	bestTier := 2
+ 	hasTier1 := false
+ 	explored := false // 本次 pick 是否切了探索层（事件日志在选中号确定后打）
+-	for _, e := range cands {
++	for _, e := range layerCands {
+ 		if ti, _ := costTier(e); ti < bestTier {
+ 			bestTier = ti
+ 		}
+@@ -150,7 +177,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	// key = realm + "\x1f" + reqModel：同模型名可跨域，探索节奏按 (域, 模型)
+ 	// 独立；realm==""（Pick 老语义）单独成键。
+ 	if p.costExploreInterval > 0 && bestTier == 0 && reqModel != "" {
+-		for _, e := range cands {
++		for _, e := range layerCands {
+ 			if ti, _ := costTier(e); ti == 1 {
+ 				hasTier1 = true
+ 				break
+@@ -164,13 +191,40 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 			explored = true
+ 		}
+ 	}
+-	ws := make([]weighted, 0, len(cands))
+-	for _, e := range cands {
++	// 权重口径用本生效层（priority + cost tier 过滤后）最大 credits：低优先级层
++	// 即使余额更高也不能把上一层账号的 credits 权重整体缩水。无 priority 旧账号
++	// 全部同层，口径与原先一致。
++	var layerMaxCredits int64
++	for _, e := range layerCands {
++		if ti, _ := costTier(e); ti == bestTier && e.credits > layerMaxCredits {
++			layerMaxCredits = e.credits
++		}
++	}
++	ws := make([]weighted, 0, len(layerCands))
++	for _, e := range layerCands {
+ 		ti, ci := costTier(e)
+ 		if ti == bestTier {
+-			ws = append(ws, weighted{e: e, w: p.weightOf(e, maxCredits, now), tier: ti, costReq: ci})
++			ws = append(ws, weighted{e: e, w: p.weightOf(e, layerMaxCredits, now), tier: ti, costReq: ci})
+ 		}
+ 	}
++	// fail_closed：仅最高配置层可接单；最高层当前无可用候选时明确失败，不降级。
++	if p.accountFailover == "fail_closed" {
++		top := p.configuredTopPriorityLocked(realm)
++		if bestPriority < top {
++			return nil
++		}
++	}
++	// 网关策略：轮询 / 优先填满。加权轮询（默认）继续走下方三因子加权随机。
++	if p.accountStrategy == "round_robin" && len(ws) > 0 {
++		e := p.pickRoundRobinLocked(ws, realm, reqModel, now)
++		p.logExploreLocked(explored, reqModel, realm, e)
++		return p.finishPickLocked(e, now)
++	}
++	if p.accountStrategy == "priority_fill" && len(ws) > 0 {
++		e := p.pickPriorityFillLocked(ws, now)
++		p.logExploreLocked(explored, reqModel, realm, e)
++		return p.finishPickLocked(e, now)
++	}
+ 	// 等权重洗牌：仅当存在权重并列（epsilon 比较，防浮点微差让洗牌静默失效）且
+ 	// 候选数超过 top5 时，才对 ws 做 Fisher-Yates 洗牌（且**不消耗 p.randInt64N
+ 	// 注入源**，避免改变 pickWeighted 的确定性语义，见 TestPickDeterministicViaSet
+@@ -244,16 +298,24 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	} else if e == nil {
+ 		e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集，权重直接用预计算值
+ 	}
+-	if explored {
+-		// 探索事件日志（§5 可观测性）：选中号此时才确定，故在选中点打出。
+-		// 毕业结果由相邻的既有日志闭环（免费号无日志、收费号走 NoteModelCost
+-		// 常规路径）。
+-		log.Printf("[pool] cost explore model=%s realm=%q acct=%s window=%s",
+-			reqModel, realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
+-	}
++	p.logExploreLocked(explored, reqModel, realm, e)
+ 	if grow {
+ 		p.growActiveLocked(e, roster)
+ 	}
++	return p.finishPickLocked(e, now)
++}
++
++// logExploreLocked 在探索改道选中号确定后打一条可观测事件（见 costExplore 注释）。
++func (p *Pool) logExploreLocked(explored bool, reqModel, realm string, e *entry) {
++	if !explored {
++		return
++	}
++	log.Printf("[pool] cost explore model=%s realm=%q acct=%s window=%s",
++		reqModel, realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
++}
++
++// finishPickLocked 记录本次选中的运行态并返回凭据；调用方必须已持 p.mu 写锁。
++func (p *Pool) finishPickLocked(e *entry, now time.Time) *auth.Auth {
+ 	p.pinLocked(e)
+ 	e.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
+ 	p.pickSeq++
+@@ -261,6 +323,75 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+ 	return e.a
+ }
+ 
++// pickRoundRobinLocked 在生效层内按 UID 稳定顺序轮询。跳过刚被选中（minPickGap）
++// 的候选，全部都在窗口内时回落窗口内最久未用者；游标按 realm+model 独立推进。
++func (p *Pool) pickRoundRobinLocked(ws []weighted, realm, model string, now time.Time) *entry {
++	ordered := make([]weighted, len(ws))
++	copy(ordered, ws)
++	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].e.a.UID < ordered[j].e.a.UID })
++	key := realm + "\x1f" + model
++	cursor := p.rrCursor[key] % len(ordered)
++	var chosen *entry
++	for i := 0; i < len(ordered); i++ {
++		c := ordered[(cursor+i)%len(ordered)]
++		if now.Sub(c.e.lastUsed) >= minPickGap {
++			chosen = c.e
++			cursor = (cursor + i + 1) % len(ordered)
++			break
++		}
++	}
++	if chosen == nil {
++		// 全部刚用过：取窗口内 lastUsed 最旧者，保持轮询顺序推进。
++		idx := cursor
++		for i := 1; i < len(ordered); i++ {
++			if ordered[(cursor+i)%len(ordered)].e.lastUsed.Before(ordered[idx].e.lastUsed) {
++				idx = (cursor + i) % len(ordered)
++			}
++		}
++		chosen = ordered[idx].e
++		cursor = (idx + 1) % len(ordered)
++	}
++	p.rrCursor[key] = cursor
++	return chosen
++}
++
++// pickPriorityFillLocked 同层优先填满：取手写权重最高者；同权重按 UID 稳定排序。
++// minPickGap 阻止同一瞬间并发撞同一号（在途上限由 pick 过滤的 inFlightFull 兜底）。
++func (p *Pool) pickPriorityFillLocked(ws []weighted, now time.Time) *entry {
++	ordered := make([]weighted, len(ws))
++	copy(ordered, ws)
++	sort.SliceStable(ordered, func(i, j int) bool {
++		wi, wj := ordered[i].e.a.PickWeight(), ordered[j].e.a.PickWeight()
++		if wi != wj {
++			return wi > wj
++		}
++		return ordered[i].e.a.UID < ordered[j].e.a.UID
++	})
++	for _, c := range ordered {
++		if now.Sub(c.e.lastUsed) >= minPickGap {
++			return c.e
++		}
++	}
++	return ordered[0].e
++}
++
++// hasDispatchableAtPriorityLocked 判断指定 priority 层是否存在可兜底分派的账号。
++func (p *Pool) hasDispatchableAtPriorityLocked(tried map[string]bool, now time.Time, realm, model string, priority int) bool {
++	for uid, e := range p.byUID {
++		if tried != nil && tried[uid] {
++			continue
++		}
++		if realm != "" && e.a.NativeRealm() != realm {
++			continue
++		}
++		if e.a.PickPriority() != priority || !e.dispatchAllowed(now, model) || p.inFlightFull(e) {
++			continue
++		}
++		return true
++	}
++	return false
++}
++
+ // pickEarliestExpiryLocked 全冷却兜底：在非禁用的软冷却/熔断账号中选截止最早的一个。
+ // 仅允许纯本地退避或熔断参与，短时余额冷却与硬余额冷却均排除。
+ // 被 tried 排除、在途占满的账号同样跳过（维持请求级轮换 + 租约语义）。无任何可用返回 nil。
+@@ -283,7 +414,13 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
+ 		if exp.IsZero() {
+ 			continue
+ 		}
+-		if best == nil || exp.Before(best.expiry(now)) {
++		if best == nil {
++			best = e
++			continue
++		}
++		// 全冷却兜底也只在当前最高可用 priority 层内选择，同层再接最早到期。
++		pr, bestPr := e.a.PickPriority(), best.a.PickPriority()
++		if pr > bestPr || (pr == bestPr && exp.Before(best.expiry(now))) {
+ 			best = e
+ 		}
+ 	}
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index ace6ca3..9c5b911 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -65,6 +65,13 @@ type Pool struct {
+ 	exploreLast map[string]time.Time
+ 	// costExploreEvents 累计探索事件数（/status 透出；pick 写锁内 ++，无需 atomic）。
+ 	costExploreEvents int64
++	// 账号路由编排网关策略（面板 settings.account_routing 镜像，main 注入，支持热重载）。
++	accountStrategy string
++	accountFailover string
++	// rrCursor 轮询策略按 realm+"\x1f"+model 记下一个起点；持 p.mu。
++	rrCursor map[string]int
++	// bindRRSeq 粘性首绑的轮询序号（WeightedPickAmong 只持读锁，用原子计数）。
++	bindRRSeq atomic.Uint64
+ 	// degradeThreshold / degradeCooldown / degradeCooldownMax 连败降权参数
+ 	// （SetDegrade 注入；默认值见 defaultDegrade*，issue #114）。
+ 	degradeThreshold   int
+@@ -119,6 +126,9 @@ func New(stateFp string) *Pool {
+ 		// config 显式 "0" 关停（SetCostExploreInterval(0)）。
+ 		costExploreInterval: defaultCostExploreInterval,
+ 		exploreLast:         map[string]time.Time{},
++		accountStrategy:     "weighted_round_robin",
++		accountFailover:     "tier_fallback",
++		rrCursor:            map[string]int{},
+ 	}
+ 	if stateFp != "" {
+ 		p.load()
+@@ -223,6 +233,52 @@ func (p *Pool) SetDegrade(threshold int, cooldown, cooldownMax time.Duration) {
+ 	}
+ }
+ 
++// SetAccountRouting 注入账号路由编排网关策略（策略 / 故障转移；亲和性由
++// session.Router 负责）。未知值回落默认，避免一次配置手误改变选号行为。
++func (p *Pool) SetAccountRouting(strategy, failover string) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	switch strategy {
++	case "round_robin", "weighted_round_robin", "priority_fill":
++		p.accountStrategy = strategy
++	default:
++		p.accountStrategy = "weighted_round_robin"
++	}
++	switch failover {
++	case "fail_closed", "tier_fallback":
++		p.accountFailover = failover
++	default:
++		p.accountFailover = "tier_fallback"
++	}
++}
++
++// AccountRouting returns the active strategy/failover (for tests and diagnostics).
++func (p *Pool) AccountRouting() (strategy, failover string) {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	return p.accountStrategy, p.accountFailover
++}
++
++// configuredTopPriorityLocked 返回当前 realm 下所有已配置账号（含冷却/停用，
++// 只要 realm 处于启用状态）中的最高 priority。调用方必须已持 p.mu。
++// fail_closed 用它与当前可用层比较：最高配置层无可用账号时不降级。
++func (p *Pool) configuredTopPriorityLocked(realm string) int {
++	top, seen := 0, false
++	for _, e := range p.byUID {
++		if realm != "" && e.a.NativeRealm() != realm {
++			continue
++		}
++		if !e.a.RealmAllowed() {
++			continue
++		}
++		pr := e.a.PickPriority()
++		if !seen || pr > top {
++			top, seen = pr, true
++		}
++	}
++	return top
++}
++
+ // SetWeights 注入三因子加权的闲置补偿参数。非正值保留原值（用默认）。
+ func (p *Pool) SetWeights(idlePerHour, idleMax float64) {
+ 	p.mu.Lock()
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index 32d0ef8..0956fbf 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -586,6 +586,22 @@ func (p *Pool) PickStickyForRealm(uid, model, realm string) *auth.Auth {
+ 	return p.pickByUIDForModel(uid, model, realm, true)
+ }
+ 
++// PickByUIDForModelRealm 同 PickByUIDForModel，但按请求生效 realm 比较优先级：
++// realm 非空只比较同 realm 可用账号；realm==""（跨域 merge 合池）比较所有可用账号。
++// 显式 cn:/global: 前缀或单域选号时用对应 realm，避免被另一域更高优先级误解绑。
++func (p *Pool) PickByUIDForModelRealm(uid, model, realm string) *auth.Auth {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	e, ok := p.byUID[uid]
++	if !ok {
++		return nil
++	}
++	if realm != "" && e.a.NativeRealm() != realm {
++		return nil
++	}
++	return p.pickByUIDForModelLocked(e, model, realm, true, time.Now())
++}
++
+ func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Auth {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+@@ -599,7 +615,16 @@ func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Au
+ 			return nil
+ 		}
+ 	}
+-	now := time.Now()
++	return p.pickByUIDForModelLocked(e, model, realm, sticky, time.Now())
++}
++
++func (p *Pool) pickByUIDForModelLocked(e *entry, model, realm string, sticky bool, now time.Time) *auth.Auth {
++	if sticky {
++		realm = p.singleRealmLocked(realm)
++		if realm != "" && e.a.NativeRealm() != realm {
++			return nil
++		}
++	}
+ 	if (p.fixedAccountsLocked() && !p.boundLocked(e)) || !e.healthyForModel(now, model) {
+ 		return nil
+ 	}
+@@ -611,6 +636,34 @@ func (p *Pool) pickByUIDForModel(uid, model, realm string, sticky bool) *auth.Au
+ 	if !p.singleAccount && !p.creditFloorOKLocked(e) {
+ 		return nil
+ 	}
++	// 账号路由分层：粘性账号若不在当前最高可用 priority 层（对当前请求模型和
++	// realm 可用的最高层），视为不可用并解绑，让会话转移到更高优先层的账号；
++	// 若粘性账号所在层是最高可用层之一则保留亲和性。单账号模式不分层（固定主号）。
++	if !p.singleAccount {
++		best := e.a.PickPriority()
++		for _, other := range p.byUID {
++			if other == e || (realm != "" && other.a.NativeRealm() != realm) {
++				continue
++			}
++			if !other.healthyForModel(now, model) || p.inFlightFull(other) ||
++				!p.creditFloorOKLocked(other) {
++				continue
++			}
++			if other.a.PickPriority() > best {
++				best = other.a.PickPriority()
++			}
++		}
++		if e.a.PickPriority() < best {
++			return nil
++		}
++		// fail_closed：粘性号必须仍在同 realm 的最高配置层，否则不降级到低层。
++		if p.accountFailover == "fail_closed" {
++			top := p.configuredTopPriorityLocked(realm)
++			if e.a.PickPriority() < top {
++				return nil
++			}
++		}
++	}
+ 	if sticky && p.canGrowLocked(e.a.NativeRealm(), now) {
+ 		// The bound account already passed the credit floor, so lower-balance
+ 		// candidates would also be excluded by the ordinary picker.
+@@ -809,6 +862,7 @@ func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
+ 		Realm:            e.a.NativeRealm(),
+ 		RealmUnavailable: !e.a.RealmAllowed(),
+ 		Nickname:         e.a.Nickname,
++		Priority:         e.a.PickPriority(),
+ 		Credits:          e.credits,
+ 		CreditReserve:    e.a.CreditReserve,
+ 		// Cooling 口径含连败降权（degradeUntil）：降权期账号不可选，运维在 /status
+diff --git a/internal/pool/weightedbind.go b/internal/pool/weightedbind.go
+index a5ac81c..fa9bb60 100644
+--- a/internal/pool/weightedbind.go
++++ b/internal/pool/weightedbind.go
+@@ -1,6 +1,7 @@
+ package pool
+ 
+ import (
++	"sort"
+ 	"time"
+ )
+ 
+@@ -28,6 +29,14 @@ import (
+ //
+ // 返回空串表示候选集里此刻没有可用账号，调用方自行兜底（粘性路由回落哈希分配）。
+ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
++	return p.WeightedPickAmongRealm(candidates, model, "")
++}
++
++// WeightedPickAmongRealm 同 WeightedPickAmong，但按请求生效 realm 计算 fail_closed
++// 的最高配置层。realm=="" 表示跨域合池（merge / cn_first 全量候选），
++// configuredTopPriorityLocked 会跨域比较；不能从过滤后的 live 候选反推 realm，
++// 否则顶层域全冷却时会误判为低优先级层并绑定低层账号（fail_closed 违背）。
++func (p *Pool) WeightedPickAmongRealm(candidates []string, model, realm string) string {
+ 	if len(candidates) == 0 {
+ 		return ""
+ 	}
+@@ -40,7 +49,6 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
+ 	// 「筛完到此刻之间刚进冷却 / 刚被手动停用」的时间窗 —— 否则会把一个已经不可用的号
+ 	// 绑给会话，下一跳又得解绑重来。
+ 	live := make([]*entry, 0, len(candidates))
+-	var maxCredits int64
+ 	for _, uid := range candidates {
+ 		e, found := p.byUID[uid]
+ 		if !found || !p.permitsLocked(e) || !e.healthyForModel(now, model) {
+@@ -50,13 +58,51 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
+ 			continue
+ 		}
+ 		live = append(live, e)
+-		if e.credits > maxCredits {
+-			maxCredits = e.credits
+-		}
+ 	}
+ 	if len(live) == 0 {
+ 		return ""
+ 	}
++	// 与会话/请求选号一致的账号路由分层：只在当前最高可用 priority 层内首绑；
++	// 该层全部不可用时才落到下一层（候选集已按健康/在途状态过滤）。
++	bestPriority := live[0].a.PickPriority()
++	for _, e := range live[1:] {
++		if pr := e.a.PickPriority(); pr > bestPriority {
++			bestPriority = pr
++		}
++	}
++	if p.accountFailover == "fail_closed" {
++		if bestPriority < p.configuredTopPriorityLocked(realm) {
++			return ""
++		}
++	}
++	topLive := make([]*entry, 0, len(live))
++	var maxCredits int64
++	for _, e := range live {
++		if e.a.PickPriority() == bestPriority {
++			topLive = append(topLive, e)
++			if e.credits > maxCredits {
++				maxCredits = e.credits
++			}
++		}
++	}
++	live = topLive
++	// 网关策略与请求选号一致：轮询 / 优先填满 / 加权轮询。粘性首绑不推进
++	// lastUsed / usedSeq（绑定不等于消耗，见上方契约），只用游标/权重分流。
++	switch p.accountStrategy {
++	case "round_robin":
++		sort.SliceStable(live, func(i, j int) bool { return live[i].a.UID < live[j].a.UID })
++		idx := int((p.bindRRSeq.Add(1) - 1) % uint64(len(live)))
++		return live[idx].a.UID
++	case "priority_fill":
++		sort.SliceStable(live, func(i, j int) bool {
++			wi, wj := live[i].a.PickWeight(), live[j].a.PickWeight()
++			if wi != wj {
++				return wi > wj
++			}
++			return live[i].a.UID < live[j].a.UID
++		})
++		return live[0].a.UID
++	}
+ 	// 权重口径用**本候选集**最大 credits（而非全池）：粘性首绑只在给定候选集内做选择，
+ 	// 用全池最大值会让本集合内的 credits 项整体缩水，快过期与闲置两项被动放大。
+ 	ws := make([]weighted, len(live))
+diff --git a/internal/server/cross_realm_test.go b/internal/server/cross_realm_test.go
+index ed91b11..eacbf06 100644
+--- a/internal/server/cross_realm_test.go
++++ b/internal/server/cross_realm_test.go
+@@ -219,3 +219,56 @@ func TestCrossRealmHotPathDoesNotBlockOnSlowCatalog(t *testing.T) {
+ 		t.Fatalf("hot path blocked for %v (>100ms)", elapsed)
+ 	}
+ }
++
++// TestCNFirstStickyKeepsGlobalOverflowBinding cn_first 溢出到 global 后，粘性会话
++// 必须稳定命中该 global 账号；下一请求在 Handler 路径上直接用 sticky 校验
++// 不再因静态 realm=cn 被误解绑。
++func TestCNFirstStickyKeepsGlobalOverflowBinding(t *testing.T) {
++	hFirst, pFirst := newCrossRealmTestHandler(t, "cn_first")
++	store := newBindStore()
++	sess := session.New(session.Config{
++		TTL:        time.Minute,
++		GCInterval: time.Minute,
++		Store:      store,
++		AvailableForModel: func(model string) []string {
++			realm, bare, crossMode := hFirst.ResolveEffectiveModel(model)
++			if crossMode == "cn_first" {
++				if cn := pFirst.AvailableUIDsForModelRealm(bare, "cn"); len(cn) > 0 {
++					return cn
++				}
++				return pFirst.AvailableUIDsForModelRealm(bare, "global")
++			}
++			return pFirst.AvailableUIDsForModelRealm(bare, realm)
++		},
++		PickForModel: func(model string, candidates []string) string {
++			_, bare := ResolveModel(model)
++			return pFirst.WeightedPickAmong(candidates, bare)
++		},
++	})
++	hFirst.cfg.Session = sess
++	// CN 冷却后，首绑应自动溢出到 global。
++	pFirst.CooldownSoftRate("u-cn", time.Minute, time.Time{}, "test")
++	uid, ok := sess.ResolveForModel("conv-global", "deepseek-v4.1-flash")
++	if !ok || uid != "u-gl" {
++		t.Fatalf("sticky overflow bind=%q ok=%v want u-gl", uid, ok)
++	}
++	// handler 的生效 realm 与粘性校验必须允许 global 账号命中而不解绑。
++	if got := hFirst.stickyEffectiveRealm(nil, "deepseek-v4.1-flash", "", "cn_first"); got != "global" {
++		t.Fatalf("stickyEffectiveRealm=%q want global when cn unavailable", got)
++	}
++	if acct := pFirst.PickByUIDForModelRealm("u-gl", "deepseek-v4.1-flash", "global"); acct == nil || acct.UID != "u-gl" {
++		t.Fatalf("global sticky lookup failed: %+v", acct)
++	}
++	// 请求日志/绑定路径：同一会话再解析仍固定 global，不来回跳号。
++	for i := 0; i < 3; i++ {
++		got, ok := sess.ResolveForModel("conv-global", "deepseek-v4.1-flash")
++		if !ok || got != "u-gl" {
++			t.Fatalf("round %d sticky=%q ok=%v want u-gl", i, got, ok)
++		}
++	}
++	// CN 恢复后，stickyEffectiveRealm 回到 cn（cn_first 优先）。
++	pFirst.Cooldown("u-cn", pool.CoolSoft, 0, "test")
++	if got := hFirst.stickyEffectiveRealm(nil, "deepseek-v4.1-flash", "", "cn_first"); got != "cn" {
++		t.Fatalf("stickyEffectiveRealm=%q want cn after recovery", got)
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index f6f4493..1215459 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -936,8 +936,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 			break
+ 		}
+ 		if !h.cfg.Pool.SingleAccountEnabled() && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+-			acct = h.cfg.Pool.PickStickyForRealm(stickyUID, bareModel, realm)
+-			if acct == nil || (realm != "" && acct.NativeRealm() != realm) {
++			// 粘性校验与普通选号使用同一生效 realm：cn_first 溢出到 global 时，
++			// 粘在 global 的会话不能因静态 realm=cn 被误解绑；cn 可用时 CN 粘性
++			// 也只在 cn 内比较优先级，不被另一域更高优先级账号抢走。
++			stickyRealm := h.stickyEffectiveRealm(tried, bareModel, realm, crossMode)
++			acct = h.cfg.Pool.PickByUIDForModelRealm(stickyUID, bareModel, stickyRealm)
++			if acct == nil || (stickyRealm != "" && acct.NativeRealm() != stickyRealm) {
+ 				acct = nil
+ 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
+ 				unbindSticky()
+@@ -1903,6 +1907,22 @@ func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm st
+ 	return false
+ }
+ 
++// stickyEffectiveRealm 返回粘性校验使用的生效 realm，与 pickForEffectiveRealm 的
++// 顺序一致：cn_first 时 cn 有未试可用账号就限定 cn，否则退到 global；其余模式
++// （含 merge 的 realm==""）原样返回，保持跨域合池比较语义。
++func (h *Handler) stickyEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) string {
++	if crossMode != "cn_first" {
++		return realm
++	}
++	if h.hasUntriedAvailable(tried, bareModel, "cn") {
++		return "cn"
++	}
++	if h.hasUntriedAvailable(tried, bareModel, "global") {
++		return "global"
++	}
++	return ""
++}
++
+ func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {
+ 	if h.cfg.Pool.FixedAccountsEnabled() {
+ 		return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
+diff --git a/internal/session/session.go b/internal/session/session.go
+index b92b54c..20bbee0 100644
+--- a/internal/session/session.go
++++ b/internal/session/session.go
+@@ -61,10 +61,12 @@ type Config struct {
+ 
+ // Router 会话粘性路由器。
+ type Router struct {
+-	mu      sync.RWMutex
+-	entries map[string]entry
+-	cfg     Config
+-	stop    chan struct{}
++	mu       sync.RWMutex
++	entries  map[string]entry
++	cfg      Config
++	stop     chan struct{}
++	affinity bool
++	ttl      time.Duration
+ }
+ 
+ // New 构建路由器。若 cfg.Store 为 nil 则用 Noop（纯内存）；cfg.Available 为 nil 视为空池。
+@@ -79,7 +81,23 @@ func New(cfg Config) *Router {
+ 	if cfg.GCInterval <= 0 {
+ 		cfg.GCInterval = 5 * time.Minute
+ 	}
+-	return &Router{entries: map[string]entry{}, cfg: cfg}
++	return &Router{entries: map[string]entry{}, cfg: cfg, affinity: true, ttl: cfg.TTL}
++}
++
++// SetPolicy 热更新会话亲和开关与 TTL（面板账号路由编排策略）。关闭亲和性时
++// 不再解析/写入绑定；重新开启后旧绑定若未过期仍可命中。TTL 为空时保留现值。
++func (r *Router) SetPolicy(affinity bool, ttl time.Duration) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.affinity = affinity
++	r.ttl = ttl
++}
++
++// Policy returns current affinity switch and TTL.
++func (r *Router) Policy() (bool, time.Duration) {
++	r.mu.RLock()
++	defer r.mu.RUnlock()
++	return r.affinity, r.ttl
+ }
+ 
+ // StartGC 启动后台 GC goroutine（幂等）。进程退出时调 StopGC。
+@@ -160,9 +178,14 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
+ 
+ 	// ── Fast path: RLock 快查 ──────────────────────────────
+ 	r.mu.RLock()
++	affinity := r.affinity
++	ttl := r.ttl
+ 	e, found := r.entries[key]
+ 	r.mu.RUnlock()
+-	if found && !expired(e, now, r.cfg.TTL) {
++	if !affinity || ttl <= 0 {
++		return "", false
++	}
++	if found && !expired(e, now, ttl) {
+ 		if available[e.uid] {
+ 			r.touch(key, e.uid, now)
+ 			return e.uid, true
+@@ -173,9 +196,13 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
+ 	// ── Slow path: 写锁 re-check 后分配 ────────────────────
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
++	if !r.affinity || r.ttl <= 0 {
++		return "", false
++	}
++	ttl = r.ttl
+ 
+ 	// re-check：并发同 key 可能已被其他 goroutine 分配好。
+-	if e2, found2 := r.entries[key]; found2 && !expired(e2, now, r.cfg.TTL) {
++	if e2, found2 := r.entries[key]; found2 && !expired(e2, now, ttl) {
+ 		if available[e2.uid] {
+ 			r.entries[key] = entry{uid: e2.uid, lastActive: now}
+ 			return e2.uid, true
+@@ -231,16 +258,22 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
+ 	if existed && prev.uid != uid {
+ 		r.cfg.Store.DelBind(key)
+ 	}
+-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
++	r.cfg.Store.SetBind(key, uid, ttl)
+ 	return uid, true
+ }
+ 
+ // touch 滚动 lastActive 并异步镜像（只在快路径命中时写最后一次）。
+ func (r *Router) touch(key, uid string, now time.Time) {
+ 	r.mu.Lock()
+-	r.entries[key] = entry{uid: uid, lastActive: now}
++	ttl := r.ttl
++	enabled := r.affinity && ttl > 0
++	if enabled {
++		r.entries[key] = entry{uid: uid, lastActive: now}
++	}
+ 	r.mu.Unlock()
+-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
++	if enabled {
++		r.cfg.Store.SetBind(key, uid, ttl)
++	}
+ }
+ 
+ // Bind 显式把会话 key 绑定到 uid（幂等覆盖旧值），并异步镜像到 redisstore。
+@@ -252,9 +282,14 @@ func (r *Router) Bind(key, uid string) {
+ 	}
+ 	now := time.Now()
+ 	r.mu.Lock()
++	if !r.affinity || r.ttl <= 0 {
++		r.mu.Unlock()
++		return
++	}
+ 	r.entries[key] = entry{uid: uid, lastActive: now}
++	ttl := r.ttl
+ 	r.mu.Unlock()
+-	r.cfg.Store.SetBind(key, uid, r.cfg.TTL)
++	r.cfg.Store.SetBind(key, uid, ttl)
+ }
+ 
+ // Unbind 解除会话绑定（请求失败时调用，让该会话下次重新分配）。返回是否存在。
+@@ -281,9 +316,10 @@ func (r *Router) Count() int {
+ // gcOnce 清理 TTL 过期的绑定，并镜像删除。
+ func (r *Router) gcOnce(now time.Time) int {
+ 	r.mu.Lock()
++	ttl := r.ttl
+ 	var expiredKeys []string
+ 	for key, e := range r.entries {
+-		if now.Sub(e.lastActive) > r.cfg.TTL {
++		if now.Sub(e.lastActive) > ttl {
+ 			expiredKeys = append(expiredKeys, key)
+ 		}
+ 	}
+diff --git a/internal/session/session_pick_test.go b/internal/session/session_pick_test.go
+index 6548ac4..6ff8d02 100644
+--- a/internal/session/session_pick_test.go
++++ b/internal/session/session_pick_test.go
+@@ -129,3 +129,21 @@ func TestResolveForModelPickForModelOnModelSwitch(t *testing.T) {
+ 		t.Errorf("换模型时回调收到的模型序列=%v，want 第二次为 limited-model", models)
+ 	}
+ }
++
++func TestRouterSetPolicyDisablesAffinityAndUpdatesTTL(t *testing.T) {
++	r := routerWith(newCountingStore(), []string{"a1", "a2"}, time.Minute)
++	r.Bind("c1", "a1")
++	before, _ := r.Resolve("c1")
++	r.SetPolicy(false, time.Minute)
++	if uid, ok := r.Resolve("c1"); ok || uid != "" {
++		t.Fatalf("affinity off must skip sticky, got %q/%v", uid, ok)
++	}
++	r.Bind("c2", "a1")
++	if uid, ok := r.Resolve("c2"); ok || uid != "" {
++		t.Fatalf("affinity off must not bind, got %q/%v", uid, ok)
++	}
++	r.SetPolicy(true, time.Minute)
++	if got, ok := r.Resolve("c1"); !ok || got != before {
++		t.Fatalf("affinity re-enable should resume existing binding %q, got %q/%v", before, got, ok)
++	}
++}
