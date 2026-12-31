@@ -152,7 +152,29 @@ function sourceLabel(source: string, fallback: string, t: (key: string) => strin
   return key ? t(key) : fallback;
 }
 
-/** 一张统计卡（统一的 StatCard）：模型页只关心数值与副文案。 */
+/** HTTP 200 也可能表示所有目录来源均不可用；保留诊断，但不把它当成空目录。 */
+class CatalogUnavailable extends Error {
+  constructor(readonly failures: string[]) {
+    super('Model catalog unavailable');
+  }
+}
+
+function CatalogFailures({failures}: {failures: string[]}) {
+  const t = useT();
+  if (!failures.length) return null;
+  return (
+    <details className="rounded-[16px] bg-muted/60 px-3.5 py-2.5 text-[11px] text-muted-foreground">
+      <summary className="cursor-pointer select-none">
+        {t('models.failureLog', {n: failures.length})}
+      </summary>
+      <ul className="mt-2 space-y-1 font-mono text-[10px] leading-4">
+        {failures.map((e, i) => (
+          <li key={i} className="break-all">· {e}</li>
+        ))}
+      </ul>
+    </details>
+  );
+}
 
 export default function ModelsPage() {
   const t = useT();
@@ -189,11 +211,18 @@ export default function ModelsPage() {
    * 失败时渲染的是 `EmptyState`（没有「重试」），加载中是一行纯文本——两者长得
    * 都很像空态，用户分不清「在取」「取不到」「确实没有」。
    */
-  const {values, isInitialLoading, isInitialFailed, isRefreshing, reload} = useAsyncAll({
-    catalog: () => modelApi.catalog(realm, forceNext.current),
+  const {values, errors, isInitialLoading, isInitialFailed, isRefreshing, reload} = useAsyncAll({
+    catalog: async () => {
+      const result = await modelApi.catalog(realm, forceNext.current);
+      if (result.source === 'none') throw new CatalogUnavailable(result.errors);
+      return result;
+    },
   }, [realm]);
 
   const data: ModelCatalog | null = values.catalog ?? null;
+  const catalogError = errors.catalog;
+  const unavailable = catalogError instanceof CatalogUnavailable;
+  const failures = unavailable ? catalogError.failures : (data?.errors ?? []);
 
   /**
    * 切版本时清掉筛选状态，避免「上一版的系列筛选把新版过滤成空」。
@@ -322,7 +351,12 @@ export default function ModelsPage() {
     return (
       <div className="flex flex-col gap-4 md:gap-6">
         {header}
-        {isInitialFailed ? <LoadError variant="page" onRetry={reload} /> : <ModelsSkeleton />}
+        {isInitialFailed ? (
+          <>
+            <LoadError variant="page" onRetry={reload} hint={unavailable ? t('models.emptyNote') : undefined} />
+            <CatalogFailures failures={failures} />
+          </>
+        ) : <ModelsSkeleton />}
       </div>
     );
   }
@@ -330,6 +364,8 @@ export default function ModelsPage() {
   return (
     <div className="flex flex-col gap-4 md:gap-6" aria-busy={isRefreshing}>
       {header}
+
+      {!!errors.catalog && <LoadError message={t('models.refetchFailedHint')} />}
 
       {/* 来源说明：如实标注，不把回退数据说成实时数据 */}
       {data && (
@@ -603,18 +639,7 @@ export default function ModelsPage() {
       </section>
 
       {/* 失败原因：默认收起，供排查（例如某个账号凭证过期） */}
-      {!!data?.errors?.length && (
-        <details className="rounded-[16px] bg-muted/60 px-3.5 py-2.5 text-[11px] text-muted-foreground">
-          <summary className="cursor-pointer select-none">
-            {t('models.failureLog', {n: data.errors.length})}
-          </summary>
-          <ul className="mt-2 space-y-1 font-mono text-[10px] leading-4">
-            {data.errors.map((e, i) => (
-              <li key={i} className="break-all">· {e}</li>
-            ))}
-          </ul>
-        </details>
-      )}
+      <CatalogFailures failures={failures} />
 
       <p className="text-[11px] leading-4 text-muted-foreground">
         {t('models.footnote')}
