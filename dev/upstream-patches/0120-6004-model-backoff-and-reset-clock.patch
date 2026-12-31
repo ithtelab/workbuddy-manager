@@ -1,0 +1,1440 @@
+diff --git a/internal/pool/availability.go b/internal/pool/availability.go
+index b04a211..59d12f9 100644
+--- a/internal/pool/availability.go
++++ b/internal/pool/availability.go
+@@ -107,19 +107,23 @@ func (p *Pool) entryWaitLocked(e *entry, model string, now time.Time) (string, t
+ 	if model != "" {
+ 		if mc, ok := e.modelCooldowns[model]; ok && mc.active(now) {
+ 			missing := mc.Reason == "11102" || strings.HasPrefix(mc.Reason, "11102 ")
++			rateWait := mc.RateUntil.After(now) || mc.ResetAt.After(now)
+ 			if reason == "" {
+ 				reason = "model_cooling"
+ 				// A negative model lookup is not a rate limit. A concurrent
+-				// 6004 reset still takes precedence over a cached 11102.
+-				if missing && !mc.ResetAt.After(now) {
++				// 6004 reset/backoff still takes precedence over a cached 11102.
++				if missing && !rateWait {
+ 					reason = "model_missing"
+ 				}
+ 			}
+ 			deadline := mc.deadline()
+ 			if !p.fixedAccountsLocked() && missing {
+ 				// The next request may clear a stale model lookup. The cache
+-				// TTL is not an upstream wait. Keep any independent 6004 reset.
++				// TTL is not an upstream wait. Keep any independent 6004 wait.
+ 				deadline = mc.ResetAt
++				if mc.RateUntil.After(deadline) {
++					deadline = mc.RateUntil
++				}
+ 			}
+ 			if deadline.After(until) {
+ 				until = deadline
+diff --git a/internal/pool/cooldown.go b/internal/pool/cooldown.go
+index 4936c70..62ca700 100644
+--- a/internal/pool/cooldown.go
++++ b/internal/pool/cooldown.go
+@@ -104,7 +104,8 @@ func (p *Pool) setCooldown(uid string, kind CoolKind, d time.Duration, reason st
+ // 死逻辑，纯属库房麻痹）；无重置时间时，「冷却中兜底探测再 429」不再 softStreak++
+ // 翻倍——这正是用户「全池被推到 2h 封顶」的元凶。
+ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time.Time, model, reason string, scope ...ReplyScope) {
+-	if model == "" || resetAt.IsZero() {
++	if model == "" {
++		// 没有模型维度时只能按账号级处理（兼容旧调用 / 搜索等无模型请求）。
+ 		p.CooldownSoftRate(uid, base, resetAt, reason, scope...)
+ 		return
+ 	}
+@@ -112,7 +113,17 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
+ 	defer p.mu.Unlock()
+ 	e := p.cooldownTargetLocked(uid, scope)
+ 	now := time.Now()
+-	if e == nil || !resetAt.After(now) {
++	if e == nil {
++		return
++	}
++	if resetAt.IsZero() {
++		// 无解析时间（6004 仅文案/字段缺失）：仍然只锁该模型，按模型级有界
++		// 退避（base 起按 RateStreak 翻倍、封顶 softRateMax）；绝不写账号级
++		// until，否则账号其它模型会被连带冷却，违背 6004 的模型豁免语义。
++		p.cooldownSoftModelBackoffLocked(e, base, model, reason, now)
++		return
++	}
++	if !resetAt.After(now) {
+ 		return
+ 	}
+ 	if e.modelCooldowns == nil {
+@@ -124,14 +135,76 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
+ 	if !resetAt.After(mc.ResetAt) {
+ 		return
+ 	}
+-	if !mc.blockActive(now) {
+-		mc = modelCooldown{Until: p.cappedSoftUntilLocked(now, resetAt), Reason: reason}
++	capped := p.cappedSoftUntilLocked(now, resetAt)
++	if mc.blockActive(now) {
++		// 活跃 11102/11158 负缓存叠加权威 resetAt：保留负缓存 Reason/Hits 与
++		// 可清除语义（BlockModelClear 必须能清掉 11102），把 6004 权威时刻记在
++		// ResetAt；Until 只做展示/共享截止提升，原无 reset 退避元数据被权威
++		// 时刻取代。否则 11102 恢复后会被误当成 6004 或产生虚假退避。
++		if mc.Until.Before(capped) {
++			mc.Until = capped
++		}
++		if mc.RateBackoff && mc.ResetAt.IsZero() && mc.Until.After(capped) {
++			mc.Until = capped
++		}
++		mc.ResetAt = resetAt
++		mc.RateBackoff = false
++		mc.RateStreak = 0
++		mc.RateUntil = time.Time{}
++	} else {
++		mc = modelCooldown{Until: capped, Reason: reason, ResetAt: resetAt, RateStreak: 0}
+ 	}
+-	mc.ResetAt = resetAt
+ 	e.modelCooldowns[model] = mc
+ 	p.dirty.Store(true)
+ }
+ 
++// cooldownSoftModelBackoffLocked 模型级无重置时间的有界指数退避（调用方持 p.mu）。
++// 规则与账号级 CooldownSoftRate 对齐：只在进入一次新的模型冷却时 streak+1，
++// 冷却中的再次 429 不推进、不延长；成功/显式重置时间会清零 RateStreak。
++func (p *Pool) cooldownSoftModelBackoffLocked(e *entry, base time.Duration, model, reason string, now time.Time) {
++	if e.modelCooldowns == nil {
++		e.modelCooldowns = map[string]modelCooldown{}
++	}
++	mc := e.modelCooldowns[model]
++	if mc.rateActive(now) {
++		return // 兜底探测/并发重试不得把模型冷却越堆越厚。
++	}
++	// 活跃的 11102/11158 负缓存不是 6004 冷却：不能把无 reset 的 6004 整条丢掉，
++	// 否则负缓存先到期时 6004 约束会消失。把 6004 期限单独记在 RateUntil/
++	// RateBackoff/RateStreak（保留负缓存的 Reason/Hits），并让 Until 覆盖两者。
++	if mc.active(now) {
++		streak := mc.RateStreak + 1
++		if streak < 1 {
++			streak = 1
++		}
++		until := now.Add(p.softDurationLocked(base, streak))
++		if mc.RateUntil.After(until) {
++			until = mc.RateUntil
++		}
++		mc.RateUntil = until
++		mc.RateBackoff = true
++		mc.RateStreak = streak
++		if mc.Until.Before(until) {
++			mc.Until = until
++		}
++		e.modelCooldowns[model] = mc
++		p.dirty.Store(true)
++		return
++	}
++	streak := mc.RateStreak + 1
++	if streak < 1 {
++		streak = 1
++	}
++	until := now.Add(p.softDurationLocked(base, streak))
++	e.modelCooldowns[model] = modelCooldown{
++		Until:       until,
++		Reason:      reason,
++		RateStreak:  streak,
++		RateBackoff: true,
++	}
++	p.dirty.Store(true)
++}
++
+ // BlockModelBackoff 11102「该后端无此模型」的 (账号, 模型) 负缓存入口（handler.applyErrorPolicy
+ // 调用）。复用 modelCooldowns 机制（不新建平行状态）：写 modelCooldowns[model]，Until 为指数退避
+ // TTL，选号侧 healthyForModel 自动对该账号避开该模型。
+@@ -172,17 +245,51 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string, scope ...ReplyScope)
+ 	}
+ 	mc := e.modelCooldowns[model]
+ 	until := now.Add(ttl)
+-	if mc.blockActive(now) {
+-		// A restored entry has no in-memory hit count. A subsequent
+-		// first hit must not shorten its stored block.
++	// Existing 11102/11158 negative-cache entries keep their block semantics.
++	// A 6004 rate-limit entry is a different constraint: 11102 must not shorten
++	// its deadline, and clearing 11102 later must not delete the 6004 cooldown.
++	// In that mixed case only lengthen the deadline and leave the 6004 reason/
++	// rate-backoff metadata untouched (Hits remains 0).
++	active := mc.active(now)
++	if active && strings.HasPrefix(mc.Reason, "6004") {
++		// Preserve the 6004 deadline separately so BlockModelClear(11102) restores it.
++		if mc.RateUntil.IsZero() {
++			mc.RateUntil = mc.deadline()
++		}
++		if mc.Until.After(until) {
++			until = mc.Until
++		}
++		mc.Until, mc.Reason, mc.Hits = until, reason, hits
++		e.modelCooldowns[model] = mc
++		p.dirty.Store(true)
++		return
++	}
++	// 仅无 reset 的 6004 退避才带入 RateBackoff/RateStreak；权威 ResetAt 条目
++	// 不携带旧退避元数据（RateUntil 只用于无 reset 混合场景的 6004 截止恢复）。
++	rateMixed := active && mc.ResetAt.IsZero() && (mc.RateUntil.After(now) ||
++		(mc.RateBackoff && mc.RateStreak > 0 && !mc.RateUntil.IsZero() && now.Sub(mc.RateUntil) <= time.Hour))
++	if active && mc.blockActive(now) {
+ 		if mc.Until.After(until) {
+ 			until = mc.Until
+ 		}
++		if mc.RateUntil.After(until) {
++			until = mc.RateUntil
++		}
+ 		if strings.HasPrefix(mc.Reason, "11158") {
+ 			reason = mc.Reason
+ 		}
+ 	}
+ 	mc.Until, mc.Reason, mc.Hits = until, reason, hits
++	if !rateMixed {
++		mc.RateBackoff = false
++		mc.RateStreak = 0
++		if mc.ResetAt.IsZero() {
++			mc.RateUntil = time.Time{}
++		}
++	}
++	if mc.ResetAt.IsZero() && !rateMixed {
++		mc.RateUntil = time.Time{}
++	}
+ 	e.modelCooldowns[model] = mc
+ 	p.dirty.Store(true)
+ }
+@@ -352,9 +459,24 @@ func (mc modelCooldown) blockActive(now time.Time) bool {
+ }
+ 
+ func clearModelBlock(e *entry, model string, mc modelCooldown, now time.Time) {
++	if mc.RateUntil.After(now) {
++		e.modelCooldowns[model] = modelCooldown{
++			Until: mc.RateUntil, ResetAt: mc.ResetAt, Reason: "6004 model rate limit",
++			RateStreak: mc.RateStreak, RateBackoff: mc.RateBackoff,
++		}
++		return
++	}
+ 	if mc.ResetAt.After(now) {
+ 		e.modelCooldowns[model] = modelCooldown{
+ 			Until: mc.ResetAt, ResetAt: mc.ResetAt, Reason: "6004 model rate limit",
++			RateStreak: mc.RateStreak,
++		}
++		return
++	}
++	// 无 reset 6004 的退避墓碑：保留 RateStreak 到距截止 1h，供下一次 6004 续指数。
++	if mc.RateBackoff && mc.RateStreak > 0 && !mc.RateUntil.IsZero() && now.Sub(mc.RateUntil) <= time.Hour {
++		e.modelCooldowns[model] = modelCooldown{
++			Until: mc.RateUntil, RateStreak: mc.RateStreak, RateBackoff: true,
+ 		}
+ 		return
+ 	}
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index ca2adc7..0512230 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -2,6 +2,7 @@
+ package pool
+ 
+ import (
++	"strings"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -257,7 +258,28 @@ func (e *entry) healthy(now time.Time) bool {
+ // 本地退避可以保留原有处理，但明确的服务端等待、余额锁和停用不可忽略。
+ func (e *entry) dispatchAllowed(now time.Time, model string) bool {
+ 	return e.a.RealmAllowed() && !e.disabled && !e.manualDisabled && !e.refreshRiskActive(now) &&
+-		!e.creditCooling(now) && e.rateLimit.active(now) == nil && !e.modelCooled(now, model)
++		!e.creditCooling(now) && e.rateLimit.active(now) == nil && !e.serviceRateLimited(now) &&
++		!e.modelCooled(now, model)
++}
++
++// serviceRateLimited 报告账号是否处于服务端限流导致的账号级软冷却（包含
++// 没有 resetAt、未单独写 rateLimit 的有界退避）。只用于全冷却兜底排除：
++// 429/6004 刚拒绝过的号不能靠兜底被反复选中，但本地退避/熔断仍按原语义可探测。
++func (e *entry) serviceRateLimited(now time.Time) bool {
++	if e.rateLimit.active(now) != nil {
++		return true
++	}
++	if e.creditCooling(now) || !now.Before(e.until) || e.coolKind != CoolSoft {
++		return false
++	}
++	// 只认 CooldownSoftRate 写入的限流 reason（"429 rate limit" / "429 rate limit
++	// (retry-after)" / "waf 403 block (retry-after)"）；普通 Cooldown(CoolSoft, "x")
++	// 和旧测试的 "429" 仍按本地退避允许兜底。
++	switch e.reason {
++	case "429 rate limit", "429 rate limit (retry-after)", "waf 403 block", "waf 403 block (retry-after)":
++		return true
++	}
++	return strings.HasPrefix(e.reason, "429 rate limit (")
+ }
+ 
+ // modelCooled 报告账号对指定 model 是否正处 6004 模型级冷却（该模型的独立冷却未过期）。
+@@ -330,9 +352,20 @@ func (e *entry) pruneExpiredModelCooldowns(now time.Time) {
+ 		return
+ 	}
+ 	for m, mc := range e.modelCooldowns {
+-		if !mc.active(now) {
+-			delete(e.modelCooldowns, m)
++		if mc.active(now) {
++			continue
+ 		}
++		// 无 reset 的 6004 指数退避：过期后保留最多 1 小时墓碑（RateStreak 不丢），
++		// 让下一次 6004 能续上指数；有权威 ResetAt 的条目或其它负缓存到期即删。
++		if mc.RateBackoff && mc.RateStreak > 0 && now.Sub(mc.deadline()) <= time.Hour {
++			// Keep the expired deadline so persistence/restore can enforce the
++			// same one-hour tombstone retention; only clear display fields.
++			mc.ResetAt = time.Time{}
++			mc.Reason = ""
++			e.modelCooldowns[m] = mc
++			continue
++		}
++		delete(e.modelCooldowns, m)
+ 	}
+ }
+ 
+@@ -446,9 +479,12 @@ type stateAccount struct {
+ // stateModelCooldown 单个 (账号, 模型) 的 6004 独立冷却持久化记录，与运行态
+ // modelCooldown 同构（Until/ResetAt/Reason 字段名与语义对齐），落盘/恢复往返无损。
+ type stateModelCooldown struct {
+-	Until   time.Time `json:"until,omitempty"`
+-	ResetAt time.Time `json:"reset_at,omitempty"`
+-	Reason  string    `json:"reason,omitempty"`
++	Until       time.Time `json:"until,omitempty"`
++	ResetAt     time.Time `json:"reset_at,omitempty"`
++	Reason      string    `json:"reason,omitempty"`
++	RateStreak  int       `json:"rate_streak,omitempty"`
++	RateBackoff bool      `json:"rate_backoff,omitempty"`
++	RateUntil   time.Time `json:"rate_until,omitempty"`
+ }
+ 
+ // stateModelCost 单个 (账号, 模型) 的成本观测持久化记录，与运行态 modelCostEntry
+@@ -565,6 +601,17 @@ type modelCooldown struct {
+ 	// Hits 11102 负缓存的累计命中次数（驱动指数退避）。运行态不落盘（同 modelCost 口径：
+ 	// 重启后从 6h 基数重新学习）；6004 条目 Hits 恒 0。持久化来回不会写入该字段。
+ 	Hits int
++	// RateStreak 无重置时间的 6004 模型级限流连续次数（驱动模型级有界退避）。
++	// 与账号级 softStreak 独立：模型级限流不得影响账号其它模型的退避节奏。
++	// 持久化（stateModelCooldown.RateStreak）：重启后模型级退避不回到基数。
++	RateStreak int
++	// RateBackoff 标记该条目的 6004 冷却来自无重置时间的有界退避（而非上游给出的
++	// 权威 ResetAt）。用于 prune 后保留一个短期的过期墓碑，让下一次 6004 能续上
++	// RateStreak 指数；有权威 ResetAt 的条目到期即清，不保留退避历史。
++	RateBackoff bool
++	// RateUntil 当同一 (账号,模型) 同时有 11102 负缓存与 6004 限流时，临时保存
++	// 6004 的截止时刻，供 BlockModelClear 清除 11102 后恢复 6004 冷却；无混合态时零值。
++	RateUntil time.Time
+ }
+ 
+ // active 报告该模型的独立冷却是否仍在生效（未到恢复时刻）。
+@@ -573,6 +620,16 @@ func (mc modelCooldown) active(now time.Time) bool {
+ 	return now.Before(mc.deadline())
+ }
+ 
++// rateActive reports an active 6004 rate-limit constraint. A mixed entry may
++// carry an active 11102/11158 block (Reason/Hits) while preserving the 6004
++// deadline in RateUntil; pure 6004 entries have Reason/RateBackoff and deadline.
++func (mc modelCooldown) rateActive(now time.Time) bool {
++	if mc.RateUntil.After(now) {
++		return true
++	}
++	return strings.HasPrefix(mc.Reason, "6004") && mc.active(now)
++}
++
+ // deadline is the actual end of the block. Until alone may be capped.
+ func (mc modelCooldown) deadline() time.Time {
+ 	if mc.ResetAt.After(mc.Until) {
+diff --git a/internal/pool/model_backoff_6004_test.go b/internal/pool/model_backoff_6004_test.go
+new file mode 100644
+index 0000000..09803a5
+--- /dev/null
++++ b/internal/pool/model_backoff_6004_test.go
+@@ -0,0 +1,286 @@
++package pool
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// TestCooldownSoftForModelWithoutResetStaysModelScoped 无重置时间的 6004 只锁模型：
++// 不写账号级 until，其它模型仍可选；模型级退避从基数起、冷却中不翻倍。
++func TestCooldownSoftForModelWithoutResetStaysModelScoped(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.SetSoftRateMax(time.Hour)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.SetCredits("u1", 1000)
++	p.CooldownSoftForModel("u1", 60*time.Second, time.Time{}, "glm-5.3", "6004 model rate limit")
++	st, _ := p.Status("u1")
++	if st.Cooling || !st.Until.IsZero() || st.CoolKind != "" || st.SoftStreak != 0 {
++		t.Fatalf("model-level no-reset 6004 must not cool account: %+v", st)
++	}
++	if len(st.RateLimitedModels) != 1 || st.RateLimitedModels[0].Model != "glm-5.3" {
++		t.Fatalf("model ledger missing: %+v", st.RateLimitedModels)
++	}
++	if d := st.RateLimitedModels[0].Until.Sub(time.Now()); d < 55*time.Second || d > 61*time.Second {
++		t.Fatalf("first model backoff=%v want ~60s", d)
++	}
++	if got := p.PickExcludingForRealm(nil, "other-model", ""); got == nil || got.UID != "u1" {
++		t.Fatalf("other model must stay available, got %+v", got)
++	}
++	if got := p.PickExcludingForRealm(nil, "glm-5.3", ""); got != nil {
++		t.Fatalf("limited model must be skipped, got %+v", got)
++	}
++	// 冷却中再次 6004：不推进、不延长。
++	before := st.RateLimitedModels[0].Until
++	p.CooldownSoftForModel("u1", 60*time.Second, time.Time{}, "glm-5.3", "6004 model rate limit")
++	p.mu.RLock()
++	mc := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if !mc.Until.Equal(before) || mc.RateStreak != 1 {
++		t.Fatalf("cooldown probe changed deadline/streak: %+v", mc)
++	}
++	// 到期后再命中：模型级退避翻倍到 120s。
++	p.mu.Lock()
++	mc.Until = time.Now().Add(-time.Second)
++	p.byUID["u1"].modelCooldowns["glm-5.3"] = mc
++	p.mu.Unlock()
++	p.CooldownSoftForModel("u1", 60*time.Second, time.Time{}, "glm-5.3", "6004 model rate limit")
++	p.mu.RLock()
++	mc = p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if d := time.Until(mc.Until); d < 110*time.Second || d > 121*time.Second || mc.RateStreak != 2 {
++		t.Fatalf("second model backoff=%v streak=%d want ~120s/2", d, mc.RateStreak)
++	}
++}
++
++// TestCooldownSoftForModelNoResetPersistStreak 模型级无 reset 退避计数持久化，重启不回退基数。
++func TestCooldownSoftForModelNoResetPersistStreak(t *testing.T) {
++	dir := t.TempDir()
++	fp := dir + "/state.json"
++	p := New(fp)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.SetSoftRateMax(time.Hour)
++	p.CooldownSoftForModel("u1", time.Minute, time.Time{}, "glm-5.3", "6004 model rate limit")
++	p.Flush()
++	p2 := New(fp)
++	p2.Add(&auth.Auth{UID: "u1"})
++	p2.mu.RLock()
++	mc := p2.byUID["u1"].modelCooldowns["glm-5.3"]
++	p2.mu.RUnlock()
++	if mc.RateStreak != 1 {
++		t.Fatalf("restored model rate_streak=%d want 1", mc.RateStreak)
++	}
++}
++
++// TestBlockModelBackoffPreserves6004Deadline 6004 与 11102 并发/先后到达：
++// 11102 不得缩短 6004 截止，清除 11102 后 6004 冷却仍生效。
++func TestBlockModelBackoffPreserves6004Deadline(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "u1"})
++	// 6004 无 reset：有界退避 60s。
++	p.CooldownSoftForModel("u1", time.Minute, time.Time{}, "glm-5.3", "6004 model rate limit")
++	p.mu.RLock()
++	rateUntil := p.byUID["u1"].modelCooldowns["glm-5.3"].Until
++	p.mu.RUnlock()
++	// 并发 11102 到达：不得缩短 6004 截止。
++	p.BlockModelBackoff("u1", "glm-5.3", "11102 model not available")
++	p.mu.RLock()
++	mc := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if mc.Until.Before(rateUntil) {
++		t.Fatalf("11102 shortened 6004 deadline: %v -> %v", rateUntil, mc.Until)
++	}
++	// 随后 11102 成功恢复清除：6004 冷却仍需保留到 rateUntil。
++	p.BlockModelClear("u1", "glm-5.3")
++	p.mu.RLock()
++	mc2, ok := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if !ok || mc2.Until.Before(rateUntil) || mc2.Reason != "6004 model rate limit" {
++		t.Fatalf("clear 11102 lost 6004 cooldown: ok=%v mc=%+v", ok, mc2)
++	}
++	p.mu.Lock()
++	p.byUID["u1"].modelCooldowns["glm-5.3"] = modelCooldown{}
++	p.mu.Unlock()
++}
++
++// TestModelBackoffStreakSurvivesPickPrune 无 reset 6004 退避过期后经 pick prune
++// 仍保留 RateStreak，下一次 6004 继续指数（而不是永远 60s）。
++func TestModelBackoffStreakSurvivesPickPrune(t *testing.T) {
++	withNoPickGap(t)
++	p := New("")
++	defer p.Close()
++	p.SetSoftRateMax(time.Hour)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.CooldownSoftForModel("u1", time.Minute, time.Time{}, "glm-5.3", "6004 model rate limit")
++	// 模拟冷却到期后正常请求触发 prune。
++	p.mu.Lock()
++	mc := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	mc.Until = time.Now().Add(-time.Second)
++	p.byUID["u1"].modelCooldowns["glm-5.3"] = mc
++	p.mu.Unlock()
++	_ = p.PickExcludingForRealm(nil, "other", "")
++	p.mu.RLock()
++	kept := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if kept.RateStreak != 1 {
++		t.Fatalf("prune lost rate streak: %+v", kept)
++	}
++	p.CooldownSoftForModel("u1", time.Minute, time.Time{}, "glm-5.3", "6004 model rate limit")
++	p.mu.RLock()
++	mc2 := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if d := time.Until(mc2.Until); d < 110*time.Second || d > 121*time.Second || mc2.RateStreak != 2 {
++		t.Fatalf("second episode backoff=%v streak=%d want ~120s/2", d, mc2.RateStreak)
++	}
++}
++
++// TestModelBackoffRecordedDuringActiveBlockAndRestoredByClear 无 reset 6004 在已有
++// 活跃 11102 负缓存时不得被丢弃：保留 11102 语义同时记录 RateUntil/RateBackoff/
++// RateStreak；清除负缓存后 6004 冷却仍按 RateUntil 生效，重复 11102 不抹掉退避信息。
++func TestModelBackoffRecordedDuringActiveBlockAndRestoredByClear(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.SetSoftRateMax(time.Hour)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.BlockModelBackoff("u1", "glm-5.3", "11102 model not available")
++	p.CooldownSoftForModel("u1", 60*time.Second, time.Time{}, "glm-5.3", "6004 model rate limit")
++	p.mu.RLock()
++	mc := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if mc.RateStreak != 1 || !mc.RateBackoff || mc.RateUntil.IsZero() {
++		t.Fatalf("no-reset 6004 was dropped during active 11102 block: %+v", mc)
++	}
++	if !mc.RateUntil.After(time.Now()) {
++		t.Fatalf("RateUntil not in future: %+v", mc)
++	}
++	// 再次 11102：必须保留 6004 退避元数据。
++	p.BlockModelBackoff("u1", "glm-5.3", "11102 model not available")
++	p.mu.RLock()
++	mc = p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if mc.RateStreak != 1 || !mc.RateBackoff || mc.RateUntil.IsZero() {
++		t.Fatalf("second 11102 cleared mixed 6004 metadata: %+v", mc)
++	}
++	rateUntil := mc.RateUntil
++	p.BlockModelClear("u1", "glm-5.3")
++	p.mu.RLock()
++	mc2, ok := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if !ok || mc2.Until.Before(rateUntil) || !strings.HasPrefix(mc2.Reason, "6004") || mc2.RateStreak != 1 {
++		t.Fatalf("clear 11102 lost mixed 6004 backoff: ok=%v mc=%+v", ok, mc2)
++	}
++	if got := p.PickExcludingForRealm(nil, "glm-5.3", ""); got != nil {
++		t.Fatalf("model must remain cooling after clearing 11102, got %+v", got)
++	}
++}
++
++// TestNoteModelCostShortChatResetsBackoffStreak 短聊天成功也必须清 RateStreak/过期墓碑。
++func TestNoteModelCostShortChatResetsBackoffStreak(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "u1"})
++	p.CooldownSoftForModel("u1", time.Minute, time.Time{}, "glm-5.3", "6004 model rate limit")
++	p.mu.Lock()
++	mc := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	mc.Until = time.Now().Add(-time.Second) // 过期墓碑
++	p.byUID["u1"].modelCooldowns["glm-5.3"] = mc
++	p.mu.Unlock()
++	p.NoteModelCost("u1", "glm-5.3", 1, 10) // tokens < modelCostMinTokens
++	p.mu.RLock()
++	_, exists := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if exists {
++		t.Fatal("short successful chat must clear expired model backoff tombstone")
++	}
++	// 活跃冷却中的短成功只清 streak，不抹掉剩余冷却。
++	p.CooldownSoftForModel("u1", time.Minute, time.Time{}, "glm-5.3", "6004 model rate limit")
++	p.NoteModelCost("u1", "glm-5.3", 1, 10)
++	p.mu.RLock()
++	active := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if active.RateStreak != 0 || !active.active(time.Now()) {
++		t.Fatalf("short success should reset streak but keep active deadline: %+v", active)
++	}
++}
++
++// TestResetAtDuringActiveBlockUpdatesDeadlineAndClearsBackoff 活跃 11102 负缓存
++// 叠加权威 resetAt 6004 时，6004 生效；清除 11102 后 6004 仍保留到 ResetAt。
++func TestResetAtDuringActiveBlockUpdatesDeadlineAndClearsBackoff(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.SetSoftRateMax(time.Hour)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.BlockModelBackoff("u1", "glm-5.3", "11102 model not available")
++	reset := time.Now().Add(3 * time.Hour)
++	p.CooldownSoftForModel("u1", time.Minute, reset, "glm-5.3", "6004 model rate limit")
++	p.mu.RLock()
++	mc := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if !mc.ResetAt.Equal(reset) || mc.RateBackoff || mc.RateStreak != 0 {
++		t.Fatalf("resetAt mixed entry not normalized: %+v", mc)
++	}
++	if mc.Until.Before(time.Now().Add(50 * time.Minute)) {
++		t.Fatalf("Until must be raised to capped reset deadline: %+v", mc)
++	}
++	p.BlockModelClear("u1", "glm-5.3")
++	p.mu.RLock()
++	mc2, ok := p.byUID["u1"].modelCooldowns["glm-5.3"]
++	p.mu.RUnlock()
++	if !ok || !mc2.ResetAt.Equal(reset) || mc2.Until.Before(time.Now().Add(50*time.Minute)) {
++		t.Fatalf("clearing 11102 lost 6004 resetAt deadline: ok=%v mc=%+v", ok, mc2)
++	}
++}
++
++func TestModelBackoffAuthoritativeResetAndAvailability(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.SetSoftRateMax(time.Hour)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.BlockModelBackoff("u1", "m", "11102 model not available")
++	p.CooldownSoftForModel("u1", 10*time.Minute, time.Time{}, "m", "6004 model rate limit")
++	p.CooldownSoftForModel("u1", 10*time.Minute, time.Now().Add(5*time.Minute), "m", "6004 model rate limit")
++	mc := p.byUID["u1"].modelCooldowns["m"]
++	if mc.ResetAt.IsZero() || time.Until(mc.ResetAt) > 6*time.Minute || time.Until(mc.ResetAt) < 4*time.Minute {
++		t.Fatalf("resetAt = %v, want ~5m", mc.ResetAt)
++	}
++	if time.Until(mc.Until) > 6*time.Minute {
++		t.Fatalf("Until = %v, stale backoff overrides authoritative ResetAt", mc.Until)
++	}
++	if deadline := mc.deadline(); time.Until(deadline) > 6*time.Minute {
++		t.Fatalf("deadline = %v, want resetAt ~5m", deadline)
++	}
++	// mixed 11102 + backoff reports model_cooling (not model_missing with 0 wait)
++	p2 := New("")
++	defer p2.Close()
++	p2.Add(&auth.Auth{UID: "u2"})
++	p2.BlockModelBackoff("u2", "m", "11102 model not available")
++	p2.CooldownSoftForModel("u2", 10*time.Minute, time.Time{}, "m", "6004 model rate limit")
++	reason, wait := p2.Unavailability("cn", "m")
++	if reason != "model_cooling" || wait <= 0 {
++		t.Fatalf("Unavailability = (%q, %v), want (model_cooling, >0)", reason, wait)
++	}
++}
++
++func TestModelBackoffSuccessWithoutUsageClearsStreak(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.SetSoftRateMax(time.Hour)
++	p.Add(&auth.Auth{UID: "u1"})
++	p.CooldownSoftForModel("u1", time.Minute, time.Time{}, "m", "6004 model rate limit")
++	// Force expired active backoff state to observe streak reset path.
++	mc := p.byUID["u1"].modelCooldowns["m"]
++	mc.Until = time.Now().Add(-time.Second)
++	p.byUID["u1"].modelCooldowns["m"] = mc
++	// success without usage/tokens must clear streak
++	p.NoteModelCost("u1", "m", 0, 0)
++	p.CooldownSoftForModel("u1", time.Minute, time.Time{}, "m", "6004 model rate limit")
++	mc = p.byUID["u1"].modelCooldowns["m"]
++	if time.Until(mc.Until) > 2*time.Minute {
++		t.Fatalf("streak not cleared: Until=%v, want ~1m", mc.Until)
++	}
++}
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index 3298e71..a429ff6 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -227,12 +227,20 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
+ 			e.modelCooldowns = make(map[string]modelCooldown, len(s.ModelCooldowns))
+ 			for m, smc := range s.ModelCooldowns {
+ 				mc := modelCooldown{
+-					Until:   smc.Until,
+-					ResetAt: smc.ResetAt,
+-					Reason:  smc.Reason,
++					Until:       smc.Until,
++					ResetAt:     smc.ResetAt,
++					Reason:      smc.Reason,
++					RateStreak:  smc.RateStreak,
++					RateBackoff: smc.RateBackoff,
++					RateUntil:   smc.RateUntil,
+ 				}
+ 				if !mc.active(now) {
+-					continue // 过期/零值丢弃
++					if mc.RateBackoff && mc.RateStreak > 0 && now.Sub(mc.deadline()) <= time.Hour {
++						mc.ResetAt = time.Time{}
++						mc.Reason = ""
++					} else {
++						continue // 过期/零值丢弃
++					}
+ 				}
+ 				e.modelCooldowns[m] = mc
+ 			}
+@@ -470,13 +478,16 @@ func (p *Pool) stateOverviewLocked() stateFile {
+ 		if len(e.modelCooldowns) > 0 {
+ 			mcs = make(map[string]stateModelCooldown, len(e.modelCooldowns))
+ 			for m, mc := range e.modelCooldowns {
+-				if !mc.active(now) {
+-					continue // 已过期：不落盘（惰性清理）
++				if !mc.active(now) && !(mc.RateBackoff && mc.RateStreak > 0 && now.Sub(mc.deadline()) <= time.Hour) {
++					continue // 已过期且非保留中的退避墓碑：不落盘（惰性清理）
+ 				}
+ 				mcs[m] = stateModelCooldown{
+-					Until:   mc.Until,
+-					ResetAt: mc.ResetAt,
+-					Reason:  mc.Reason,
++					Until:       mc.Until,
++					ResetAt:     mc.ResetAt,
++					Reason:      mc.Reason,
++					RateStreak:  mc.RateStreak,
++					RateBackoff: mc.RateBackoff,
++					RateUntil:   mc.RateUntil,
+ 				}
+ 			}
+ 			if len(mcs) == 0 {
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index 05065c0..5b8ca12 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -365,6 +365,39 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int, scop
+ 	p.noteModelCost(uid, model, credit, tokens, true, scope...)
+ }
+ 
++// resetModelRateStreak 清掉某模型无 reset 6004 退避计数（成功请求无成本样本时用）。
++func (p *Pool) resetModelRateStreak(uid, model string, scope ...ReplyScope) {
++	if uid == "" || model == "" {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	e, ok := p.byUID[uid]
++	if !ok || !scopeMatches(e, scope) || len(e.modelCooldowns) == 0 {
++		return
++	}
++	mc, exists := e.modelCooldowns[model]
++	if !exists {
++		return
++	}
++	now := time.Now()
++	if mc.active(now) {
++		if mc.RateBackoff && mc.RateStreak > 0 {
++			mc.RateStreak = 0
++			e.modelCooldowns[model] = mc
++			p.dirty.Store(true)
++		}
++		return
++	}
++	if mc.RateBackoff || mc.RateStreak > 0 {
++		delete(e.modelCooldowns, model)
++		if len(e.modelCooldowns) == 0 {
++			e.modelCooldowns = nil
++		}
++		p.dirty.Store(true)
++	}
++}
++
+ // NoteMediaCost 记录图片/视频的每次实扣。媒体可能没有文本 token（或只有少量
+ // output_image_tokens），不能套用聊天请求的 2000-token 观测门槛；credit 仍按
+ // 上游回执扣减账号余额，并写入同一份 ModelCosts 台账。
+@@ -373,7 +406,12 @@ func (p *Pool) NoteMediaCost(uid, model string, credit float64, tokens int, scop
+ }
+ 
+ func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chatSample bool, scope ...ReplyScope) {
+-	if uid == "" || model == "" || (chatSample && tokens <= 0) {
++	if uid == "" || model == "" {
++		return
++	}
++	if chatSample && tokens <= 0 {
++		// 无 token 的成功请求仍是真实成功：至少清掉该模型无 reset 6004 退避计数。
++		p.resetModelRateStreak(uid, model, scope...)
+ 		return
+ 	}
+ 	if tokens < 0 {
+@@ -415,6 +453,26 @@ func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chat
+ 			e.creditsExpiring -= d
+ 		}
+ 	}
++	// 该模型实测成功：无 reset 6004 的退避计数清零（下次限流从基数重新开始），
++	// 但保留活跃冷却的剩余截止（NoteSuccess 不清活跃 6004）；已过期的墓碑可删除。
++	// 这段清理针对冷却状态而非成本观测，必须先于下面的短聊天门槛执行：短请求
++	// 也是真实成功，不能因 tokens<2000 而让 RateStreak 跨过成功继续翻倍。
++	now := time.Now()
++	if len(e.modelCooldowns) > 0 {
++		if mc, ok := e.modelCooldowns[model]; ok {
++			if mc.active(now) {
++				if mc.RateBackoff && mc.RateStreak > 0 {
++					mc.RateStreak = 0
++					e.modelCooldowns[model] = mc
++				}
++			} else if mc.RateBackoff || mc.RateStreak > 0 {
++				delete(e.modelCooldowns, model)
++				if len(e.modelCooldowns) == 0 {
++					e.modelCooldowns = nil
++				}
++			}
++		}
++	}
+ 	if chatSample && tokens < modelCostMinTokens {
+ 		// 观测门槛（issue #491）：短聊天请求只扣余额，不更新成本账本（不创建条目、
+ 		// 不刷新 LastSeen），否则 max_tokens=5 探测会污染排序。
+@@ -427,7 +485,6 @@ func (p *Pool) noteModelCost(uid, model string, credit float64, tokens int, chat
+ 		e.modelCost = make(map[string]modelCostEntry)
+ 	}
+ 	prev, seen := e.modelCost[model]
+-	now := time.Now()
+ 	mc := modelCostEntry{
+ 		LastSeen:      now,
+ 		Samples:       prev.Samples + 1,
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index dd703cc..f6f4493 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -1567,11 +1567,15 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
+ 		//     豁免（既有 issue #31 语义）。
+ 		//   - 账号级（非 6004）→ CooldownSoftRate：写账号级 until，不产生模型豁免
+ 		//     （普通账号级限流不该因切模型绕过）。
+-		if resetAt := rateReset(body, uerr); !resetAt.IsZero() {
+-			if model != "" && (upstream.IsModelRateLimit(body) || (uerr != nil && uerr.Code == "6004")) {
+-				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, "6004 model rate limit", scope...)
+-				return
+-			}
++		// 6004 始终按模型级冷却（即使没有解析出重置时间也走模型级有界退避），
++		// 绝不回落账号级冷却而连带封掉其它模型；非 6004 才按账号级处理。
++		modelLimit := model != "" && (upstream.IsModelRateLimit(body) || (uerr != nil && uerr.Code == "6004"))
++		resetAt := rateReset(body, uerr)
++		if modelLimit {
++			h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, "6004 model rate limit", scope...)
++			return
++		}
++		if !resetAt.IsZero() {
+ 			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, resetAt, "429 rate limit", scope...)
+ 			return
+ 		}
+diff --git a/internal/server/handler_test.go b/internal/server/handler_test.go
+index 7d55cb5..415739e 100644
+--- a/internal/server/handler_test.go
++++ b/internal/server/handler_test.go
+@@ -1095,8 +1095,9 @@ func TestChat429ReportsOriginalReset(t *testing.T) {
+ 	}
+ }
+ 
+-// TestChat6004WithoutResetFallsBackToBackoff 6004 无时间文案 → 退回 600s 基数软冷却
+-// （现状不变）。
++// TestChat6004WithoutResetFallsBackToBackoff 6004 无时间文案 → 仍只锁该模型，
++// 按模型级有界退避（注入 soft 基数 60s 起），不得连带冷却账号其它模型。
++// 当前请求保持上游 0107 的 stop-replay 语义（不换号重发）。
+ func TestChat6004WithoutResetFallsBackToBackoff(t *testing.T) {
+ 	var calls int
+ 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+@@ -1120,12 +1121,21 @@ func TestChat6004WithoutResetFallsBackToBackoff(t *testing.T) {
+ 		t.Fatalf("rate limit must stop dispatch: status=%d calls=%d", rec.Code, calls)
+ 	}
+ 	st, _ := p.Status("bad")
+-	if !st.Cooling || st.CoolKind != "soft_rate" {
+-		t.Fatalf("bad should be soft cooling: %+v", st)
++	if st.Cooling || st.CoolKind != "" || !st.Until.IsZero() {
++		t.Fatalf("6004 without reset must not cool the whole account: %+v", st)
++	}
++	if len(st.RateLimitedModels) != 1 || st.RateLimitedModels[0].Model != "glm-5.3" {
++		t.Fatalf("bad should have a model-scoped 6004 ledger row: %+v", st.RateLimitedModels)
++	}
++	if d := st.RateLimitedModels[0].Until.Sub(time.Now()); d <= 30*time.Second || d > 75*time.Second {
++		t.Errorf("model cool deadline=%v want ~60s (soft base, not parsed)", st.RateLimitedModels[0].Until)
++	}
++	// 其它模型仍可选到 bad（模型级豁免）；同模型跳过 bad。
++	if got := p.PickExcludingForRealm(map[string]bool{"good": true}, "hy3-x", ""); got == nil || got.UID != "bad" {
++		t.Fatalf("other model should remain available on bad, got %+v", got)
+ 	}
+-	// 冷却时长 = 注入 soft 基数(60s)，非解析时间（无重置文案）。
+-	if st.CoolRemaining <= 0 || st.CoolRemaining > 60 {
+-		t.Errorf("cool_remaining_sec=%d want ~60 (soft base, not parsed)", st.CoolRemaining)
++	if got := p.PickExcludingForRealm(nil, "glm-5.3", ""); got == nil || got.UID != "good" {
++		t.Fatalf("same model must skip model-limited bad, got %+v", got)
+ 	}
+ }
+ 
+diff --git a/internal/server/images_test.go b/internal/server/images_test.go
+index ba0cd24..5ad5e60 100644
+--- a/internal/server/images_test.go
++++ b/internal/server/images_test.go
+@@ -248,8 +248,17 @@ func TestImagesRateLimitStopsDispatch(t *testing.T) {
+ 		t.Fatalf("图片限流后不得重发：code=%d calls=%d body=%s", rec.Code, calls, rec.Body.String())
+ 	}
+ 	bad, _ := p.Status("bad")
+-	if !bad.Cooling {
+-		t.Fatalf("429 应让失败号进入冷却，后续选号跳过：%+v", bad)
++	// 6004 是模型级限流：只锁 hunyuan-image-alpha，不能把整个账号（其它模型）
++	// 连带冷却；同模型请求/选号必须跳过 bad。
++	if bad.Cooling || !bad.Until.IsZero() || len(bad.RateLimitedModels) != 1 ||
++		bad.RateLimitedModels[0].Model != "hunyuan-image-alpha" {
++		t.Fatalf("6004 应只锁模型（不冷却整号）：%+v", bad)
++	}
++	if got := p.PickExcludingForRealm(nil, "hunyuan-image-alpha", ""); got == nil || got.UID != "good" {
++		t.Fatalf("模型限流后同模型应换到 good，got %+v", got)
++	}
++	if got := p.PickExcludingForRealm(map[string]bool{"good": true}, "other-model", ""); got == nil || got.UID != "bad" {
++		t.Fatalf("6004 模型级限流不得影响其它模型，got %+v", got)
+ 	}
+ }
+ 
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index e50fb26..45fdb93 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -14,6 +14,7 @@ import (
+ 	"log"
+ 	"net/http"
+ 	"regexp"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -204,7 +205,7 @@ func (e *Error) Error() string {
+ // codeRe 从上游响应体里抽业务码：数字（11140）与带横线的字符串（11-128）两种形态。
+ // 上游偶尔给出**非法 JSON**（`"code":11-128` 没加引号，见 issue #201 的原始响应），
+ // 所以这里用正则而不是 json.Unmarshal —— 解析失败的响应也要能报出码来。
+-var codeRe = regexp.MustCompile(`"code"\s*:\s*"?([0-9]{2,8}(?:-[0-9]{1,4})?)"?\s*(?:[,}]|$)`)
++var codeRe = regexp.MustCompile(`"(?:errorCode|errCode|error_code|code)"\s*:\s*"?([0-9]{2,8}(?:-[0-9]{1,4})?)"?\s*(?:[,}]|$)`)
+ 
+ // CodeOf 取上游响应体里的业务码字面值；取不到返回 ""。
+ //
+@@ -365,7 +366,11 @@ const modelRateLimitCode = "6004"
+ 
+ // softRateResetPattern 匹配「将在 … 重置」，捕获中间的时间串。
+ const softRateResetPatternCN = `将在 (.+?) 重置`
+-const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})`
++
++// 英文重置提示常带时区后缀（UTC / UTC+8 / UTC-5:00 / Z / +08:00），
++// 可选后缀必须一起捕获交给 parseResetClock，否则无后缀会按默认 UTC+8
++// 解释，UTC 文案会被多冷却 8 小时。
++const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:\s*\(?\s*(?:UTC|GMT)\s*[+-]?\s*\d{1,2}(?::?\d{2})?\s*\)?|\s*\(?\s*(?:UTC|GMT)\s*\)?|\s*Z|\s*[+-]\d{2}:?\d{2})?)`
+ 
+ // 上游中英文重置提示。
+ var (
+@@ -421,9 +426,16 @@ func IsModelBlocked(status int, body string) bool {
+ 	}
+ 	code, msg := "", ""
+ 	for _, node := range nodes {
+-		for _, key := range []string{"code", "errCode", "error_code"} {
+-			if v, ok := node[key]; ok && v != nil && code == "" {
+-				code = strings.TrimSpace(fmt.Sprint(v))
++		for _, key := range []string{"code", "errCode", "errorCode", "error_code"} {
++			if v, ok := node[key]; ok && v != nil {
++				candidate := strings.TrimSpace(fmt.Sprint(v))
++				switch strings.ToLower(candidate) {
++				case "", "null", "0", "200", "ok", "success":
++					continue
++				}
++				if code == "" || candidate == modelBlockCode {
++					code = candidate
++				}
+ 			}
+ 		}
+ 		for _, key := range []string{"msg", "message"} {
+@@ -450,8 +462,11 @@ func hasBusinessCode(body, want string) bool {
+ 	walk = func(value any) bool {
+ 		switch node := value.(type) {
+ 		case map[string]any:
+-			if code, ok := node["code"]; ok && strings.TrimSpace(fmt.Sprint(code)) == want {
+-				return true
++			// 与 responseSignals.readNode 同口径：业务码可能写在 code / errCode / error_code。
++			for _, key := range []string{"code", "errCode", "errorCode", "error_code"} {
++				if code, ok := node[key]; ok && strings.TrimSpace(fmt.Sprint(code)) == want {
++					return true
++				}
+ 			}
+ 			for _, child := range node {
+ 				if walk(child) {
+@@ -568,8 +583,9 @@ func parseRetryNumber(v, headerName string) (time.Duration, bool) {
+ 	}
+ }
+ 
+-// ParseRateReset 从任何限流响应 body 里统一解析「将在 … 重置」时间（上游 UTC+8 文案）。
+-// 成功返回解析出的**墙钟时刻**（按 UTC+8 解释），失败返回零值 + false。
++// ParseRateReset 从任何限流响应 body 里统一解析「将在 … 重置」时间（上游 UTC+8 文案），
++// 或结构化 `resetAt` 字段（epoch 秒 / 毫秒）。成功返回解析出的**墙钟时刻**，失败返回
++// 零值 + false。文本时间按 UTC+8 解释；epoch 字段本身与时区无关。
+ //
+ // 是否走模型级豁免、时日对齐到 until 还是 modelCooldowns，由冷却决策侧（pool）按
+ // IsModelRateLimit 判定，本函数只负责「把上游明说的恢复时刻抽出来」。没有时间文案
+@@ -577,18 +593,236 @@ func parseRetryNumber(v, headerName string) (time.Duration, bool) {
+ func ParseRateReset(body string) (time.Time, bool) {
+ 	m := reSoftRateResetCN.FindStringSubmatch(body)
+ 	if len(m) < 2 {
+-		m = reSoftRateResetEN.FindStringSubmatch(body)
++		if idx := reSoftRateResetEN.FindStringSubmatchIndex(body); len(idx) >= 4 {
++			m = []string{body[idx[0]:idx[1]], body[idx[2]:idx[3]]}
++			// 英文正则的可选时区后缀若被截断（如 UTC+8:-30 / UTC--8），
++			// 紧随时间后的残余字符必须是分隔符/结束，否则视为畸形后缀拒绝。
++			if end := idx[1]; end < len(body) {
++				next := body[end]
++				if next == ':' || next == '+' || next == '-' || next == '_' || (next >= '0' && next <= '9') ||
++					(next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') {
++					return time.Time{}, false
++				}
++			}
++		}
+ 	}
+-	if len(m) < 2 {
++	if len(m) >= 2 {
++		ts := strings.TrimSpace(m[1])
++		// 文本里的时区后缀可能是 UTC+8 / UTC-5 / UTC+08:00；统一按解析出的 offset 解释，
++		// 没有后缀时保持历史口径（固定 UTC+8）。
++		if t, ok := parseResetClock(ts); ok {
++			return t, true
++		}
++	}
++	// 结构化 resetAt：客户截图里与中文文案同时出现，但部分上游版本只给字段（尤其
++	// SSE 错误帧或本地化文案变化时）。只读信封的顶层 / error / data 节点，避免把
++	// 请求回显里的同名字段当结果。
++	if t, ok := parseJSONResetAt(body); ok {
++		return t, true
++	}
++	return time.Time{}, false
++}
++
++// parseResetClock 解析文本墙钟：支持 `YYYY-MM-DD HH:MM:SS`、`YYYY-MM-DDTHH:MM:SS`、
++// 以及带 `UTC+8` / `UTC-5` / `UTC+08:00` / `Z` 后缀的形态。无时区后缀沿用上游固定
++// UTC+8 的历史口径。
++func parseResetClock(raw string) (time.Time, bool) {
++	ts := strings.TrimSpace(raw)
++	loc := softRateResetLoc
++	upper := strings.ToUpper(ts)
++	zoneIdx := strings.Index(upper, "UTC")
++	if zoneIdx < 0 {
++		zoneIdx = strings.Index(upper, "GMT")
++	}
++	if zoneIdx >= 0 {
++		prefix := strings.TrimSpace(ts[:zoneIdx])
++		// CN 文案允许 `(UTC+8)` / `（UTC+8）` 这类括号包裹；括号属于时区写法，不属于时间。
++		prefix = strings.TrimRight(prefix, "([{ （【")
++		suffix := strings.TrimSpace(ts[zoneIdx:])
++		suffix = strings.TrimRight(suffix, ")]} ）】")
++		ts = strings.TrimSpace(prefix)
++		zone, ok := parseUTCOffset(suffix)
++		if !ok {
++			// 无法识别的 UTC/GMT 后缀不能静默回落到默认 UTC+8，否则会算错数小时。
++			return time.Time{}, false
++		}
++		loc = zone
++	} else if strings.HasSuffix(strings.ToUpper(strings.TrimSpace(ts)), "Z") {
++		ts = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(ts), "Z"), "z"))
++		loc = time.UTC
++	}
++	// 带数字偏移的形态（RFC3339 的 T 分隔，以及上游常用的空格分隔
++	// `YYYY-MM-DD HH:MM:SS+08:00` / `... +0800` / `... -07:00`）。
++	for _, layout := range []string{
++		time.RFC3339,
++		"2006-01-02 15:04:05Z07:00",
++		"2006-01-02 15:04:05 -07:00",
++		"2006-01-02 15:04:05 -0700",
++		"2006-01-02 15:04:05-0700",
++		"2006-01-02T15:04:05 -07:00",
++		"2006-01-02T15:04:05 -0700",
++		"2006-01-02T15:04:05-0700",
++	} {
++		if t, err := time.Parse(layout, ts); err == nil {
++			return t, true
++		}
++	}
++	for _, layout := range []string{softRateTimeLayout, "2006-01-02T15:04:05", "2006-01-02 15:04"} {
++		if t, err := time.ParseInLocation(layout, ts, loc); err == nil {
++			return t, true
++		}
++	}
++	return time.Time{}, false
++}
++
++// parseUTCOffset 解析 `UTC+8` / `UTC-5:00` / `UTC+05:30` / `UTC+0800` / `UTC`。
++func isDigits(s string) bool {
++	if s == "" {
++		return false
++	}
++	for _, r := range s {
++		if r < '0' || r > '9' {
++			return false
++		}
++	}
++	return true
++}
++
++func parseUTCOffset(s string) (*time.Location, bool) {
++	s = strings.ToUpper(strings.TrimSpace(s))
++	s = strings.Trim(s, "()[]{} （）【】")
++	if !strings.HasPrefix(s, "UTC") && !strings.HasPrefix(s, "GMT") {
++		return nil, false
++	}
++	rest := strings.TrimSpace(s[3:])
++	if rest == "" {
++		return time.UTC, true
++	}
++	if rest[0] != '+' && rest[0] != '-' {
++		return nil, false
++	}
++	sign := 1
++	if rest[0] == '-' {
++		sign = -1
++	}
++	rest = strings.TrimSpace(rest[1:])
++	var hours, mins int
++	if strings.Contains(rest, ":") {
++		parts := strings.SplitN(rest, ":", 2)
++		if len(parts) != 2 || !isDigits(parts[0]) || !isDigits(parts[1]) {
++			return nil, false
++		}
++		h, err1 := strconv.Atoi(parts[0])
++		m, err2 := strconv.Atoi(parts[1])
++		if err1 != nil || err2 != nil {
++			return nil, false
++		}
++		hours, mins = h, m
++	} else if len(rest) <= 2 && isDigits(rest) {
++		h, err := strconv.Atoi(rest)
++		if err != nil {
++			return nil, false
++		}
++		hours = h
++	} else if len(rest) == 3 && isDigits(rest) {
++		h, err1 := strconv.Atoi(rest[:1])
++		m, err2 := strconv.Atoi(rest[1:])
++		if err1 != nil || err2 != nil {
++			return nil, false
++		}
++		hours, mins = h, m
++	} else if len(rest) == 4 && isDigits(rest) {
++		h, err1 := strconv.Atoi(rest[:2])
++		m, err2 := strconv.Atoi(rest[2:])
++		if err1 != nil || err2 != nil {
++			return nil, false
++		}
++		hours, mins = h, m
++	} else {
++		return nil, false
++	}
++	if hours > 14 || mins > 59 || (hours == 14 && mins > 0) {
++		return nil, false
++	}
++	prefix := "UTC"
++	if strings.HasPrefix(s, "GMT") {
++		prefix = "GMT"
++	}
++	return time.FixedZone(fmt.Sprintf("%s%+03d:%02d", prefix, sign*hours, mins), sign*(hours*3600+mins*60)), true
++}
++
++// parseJSONResetAt 在 JSON 信封的根 / error / data 节点读取 resetAt（epoch 秒或毫秒）。
++func parseJSONResetAt(body string) (time.Time, bool) {
++	var root map[string]json.RawMessage
++	if json.Unmarshal([]byte(body), &root) != nil {
+ 		return time.Time{}, false
+ 	}
+-	ts := strings.TrimSpace(m[1])
+-	ts = strings.TrimSuffix(ts, " UTC+8") // 去掉后缀，固定按 softRateResetLoc 解释
+-	t, err := time.ParseInLocation(softRateTimeLayout, ts, softRateResetLoc)
+-	if err != nil {
++	nodes := []map[string]json.RawMessage{root}
++	addNode := func(raw json.RawMessage) map[string]json.RawMessage {
++		if len(raw) == 0 {
++			return nil
++		}
++		var node map[string]json.RawMessage
++		if json.Unmarshal(raw, &node) != nil {
++			return nil
++		}
++		nodes = append(nodes, node)
++		return node
++	}
++	errNode := addNode(root["error"])
++	rootData := addNode(root["data"])
++	if errNode != nil {
++		// error.data 常见于腾讯统一信封
++		addNode(errNode["data"])
++	}
++	if rootData != nil {
++		addNode(rootData["error"])
++	}
++	_ = errNode
++	for _, node := range nodes {
++		for _, key := range []string{"resetAt", "reset_at", "resetAtMs", "reset_at_ms"} {
++			raw := node[key]
++			if len(raw) == 0 {
++				continue
++			}
++			if t, ok := parseEpochJSON(raw, strings.HasSuffix(strings.ToLower(key), "ms")); ok {
++				return t, true
++			}
++		}
++	}
++	return time.Time{}, false
++}
++
++// parseEpochJSON 把 JSON 数字或字符串解析为 epoch 时刻。10 位按秒、13 位按毫秒；
++// 显式 ms 字段即使位数较少也按毫秒解释。负值 / 0 / 超范围（16 位以上）丢弃。
++func parseEpochJSON(raw json.RawMessage, forceMillis bool) (time.Time, bool) {
++	var s string
++	if json.Unmarshal(raw, &s) != nil {
++		s = string(raw)
++	}
++	s = strings.Trim(strings.TrimSpace(s), `"`)
++	if s == "" || !isAllDigits(s) || len(s) > 16 {
++		return time.Time{}, false
++	}
++	var n int64
++	for _, r := range s {
++		n = n*10 + int64(r-'0')
++	}
++	if n <= 0 {
++		return time.Time{}, false
++	}
++	ms := forceMillis || len(s) >= 12 || n >= 1_000_000_000_000
++	if ms {
++		// 13 位毫秒（或 12 位以上）转秒；极端未来/过去交给调用方按 MaxRetryAfter 拒绝。
++		if n > 9_999_999_999_999 {
++			return time.Time{}, false
++		}
++		return time.UnixMilli(n), true
++	}
++	if n < 1_000_000_000 {
+ 		return time.Time{}, false
+ 	}
+-	return t, true
++	return time.Unix(n, 0), true
+ }
+ 
+ // Classify 按 HTTP 状态码 + body 判定错误类别。
+diff --git a/internal/upstream/client_test.go b/internal/upstream/client_test.go
+index 35f686b..7a87fc1 100644
+--- a/internal/upstream/client_test.go
++++ b/internal/upstream/client_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+@@ -311,6 +312,7 @@ func TestIsModelRateLimit(t *testing.T) {
+ 		// 其他 code（非模型级限流）→ 不算。
+ 		{`{"code":11140,"msg":"The model provider is rate-limiting requests."}`, false},
+ 		{`{"code":1,"msg":"429 rate limit"}`, false},
++		{`{"error":{"errorCode":6004,"msg":"x"}}`, true},
+ 	}
+ 	for _, c := range cases {
+ 		if got := IsModelRateLimit(c.body); got != c.want {
+@@ -345,6 +347,10 @@ func TestIsModelBlocked(t *testing.T) {
+ 		{404, `{"code":11103,"msg":"x"}`, false},
+ 		// 空 body 不算。
+ 		{404, ``, false},
++		// errorCode 字段与 code 同口径。
++		{400, `{"error":{"errorCode":11102,"message":"model x"}}`, true},
++		// 根级良性 code=0 不得掩盖子对象里的 errorCode=11102。
++		{400, `{"code":0,"error":{"errorCode":11102,"msg":"model x"}}`, true},
+ 	}
+ 	for _, c := range cases {
+ 		if got := IsModelBlocked(c.status, c.body); got != c.want {
+@@ -1193,3 +1199,146 @@ func TestChannelRefusalDoesNotRedirectLaterChats(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// TestParseRateReset_ResetAtEpoch resetAt 字段（秒/毫秒）应被识别；与文案共存时
++// 文案墙钟优先，字段本身不依赖时区。
++func TestParseRateReset_ResetAtEpoch(t *testing.T) {
++	future := time.Now().Add(35 * time.Minute).Truncate(time.Second)
++	sec := future.Unix()
++	ms := sec * 1000
++	for _, tc := range []struct {
++		name string
++		body string
++	}{
++		{"秒字段", `{"code":6004,"msg":"频率限制","resetAt":` + strconv.FormatInt(sec, 10) + `}`},
++		{"毫秒字段", `{"code":6004,"msg":"频率限制","resetAt":` + strconv.FormatInt(ms, 10) + `}`},
++		{"字符串字段", `{"code":6004,"msg":"频率限制","resetAt":"` + strconv.FormatInt(ms, 10) + `"}`},
++		{"嵌套 error", `{"error":{"code":6004,"reset_at":` + strconv.FormatInt(sec, 10) + `}}`},
++		{"嵌套 error.data", `{"error":{"data":{"code":6004,"resetAt":` + strconv.FormatInt(sec, 10) + `}}}`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, ok := ParseRateReset(tc.body)
++			if !ok || got.Unix() != sec {
++				t.Fatalf("ParseRateReset(%s)=%v,%v want %v", tc.body, got, ok, future)
++			}
++		})
++	}
++	if _, ok := ParseRateReset(`{"code":6004,"resetAt":12345}`); ok {
++		t.Fatal("过短数字不得当 epoch")
++	}
++	if _, ok := ParseRateReset(`{"code":6004,"resetAt":0}`); ok {
++		t.Fatal("零值不得当 epoch")
++	}
++}
++
++// TestParseRateReset_EnglishTimezoneAndOffsets 英文文案的时区后缀、括号写法与
++// 空格分隔数字偏移都必须被 parseResetClock 正确解释（不能静默按 UTC+8）。
++func TestParseRateReset_EnglishTimezoneAndOffsets(t *testing.T) {
++	// 用同一墙钟「12:00:00」在不同时区构造，断言解析值等于该时区的真实时刻。
++	base := time.Now().Add(2 * time.Hour).Truncate(time.Hour)
++	cases := []struct {
++		name string
++		body string
++		want time.Time
++	}{
++		{
++			name: "EN UTC no offset means UTC",
++			body: `{"code":6004,"msg":"Rate limit reached, reset at ` +
++				base.UTC().Format("2006-01-02 15:04:05") + ` UTC"}`,
++			want: base.UTC(),
++		},
++		{
++			name: "EN UTC+8 suffix",
++			body: `{"code":6004,"msg":"Rate limit reached, reset at ` +
++				base.In(softRateResetLoc).Format("2006-01-02 15:04:05") + ` UTC+8"}`,
++			want: base.Truncate(time.Second),
++		},
++		{
++			name: "EN Z suffix",
++			body: `{"code":6004,"msg":"reset at ` +
++				base.UTC().Format("2006-01-02 15:04:05") + `Z"}`,
++			want: base.UTC(),
++		},
++		{
++			name: "EN numeric offset",
++			body: `{"code":6004,"msg":"reset at ` +
++				base.In(time.FixedZone("x", -5*3600)).Format("2006-01-02 15:04:05") + `-05:00"}`,
++			want: base.Truncate(time.Second),
++		},
++		{
++			name: "CN parenthesized UTC+8",
++			body: `{"code":6004,"msg":"将在 ` +
++				base.In(softRateResetLoc).Format("2006-01-02 15:04:05") + ` (UTC+8) 重置"}`,
++			want: base.Truncate(time.Second),
++		},
++		{
++			name: "CN space-separated offset",
++			body: `{"code":6004,"msg":"将在 ` +
++				base.In(softRateResetLoc).Format("2006-01-02 15:04:05") + `+08:00 重置"}`,
++			want: base.Truncate(time.Second),
++		},
++		{
++			name: "EN space before Z",
++			body: `{"code":6004,"msg":"reset at ` +
++				base.UTC().Format("2006-01-02 15:04:05") + ` Z"}`,
++			want: base.UTC(),
++		},
++		{
++			name: "EN UTC with spaces around sign",
++			body: `{"code":6004,"msg":"reset at ` +
++				base.In(time.FixedZone("x", 8*3600)).Format("2006-01-02 15:04:05") + ` UTC + 8"}`,
++			want: base.Truncate(time.Second),
++		},
++		{
++			name: "EN T separator with numeric offset",
++			body: `{"code":6004,"msg":"reset at ` +
++				base.In(softRateResetLoc).Format("2006-01-02T15:04:05") + `+0800"}`,
++			want: base.Truncate(time.Second),
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got, ok := ParseRateReset(tc.body)
++			if !ok {
++				t.Fatalf("ParseRateReset(%s) failed", tc.body)
++			}
++			if d := got.Sub(tc.want); d < -time.Second || d > time.Second {
++				t.Fatalf("parsed=%v want ~%v (diff %v)", got, tc.want, d)
++			}
++		})
++	}
++}
++
++func TestParseRateResetFractionalZoneAndStrictOffsets(t *testing.T) {
++	// fractional seconds + Z must parse as UTC, not default UTC+8
++	got, ok := ParseRateReset(`{"code":6004,"msg":"reset at 2026-12-31T12:00:00.000Z"}`)
++	if !ok || !got.Equal(time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)) {
++		t.Fatalf("fractional Z = %v, %v", got, ok)
++	}
++	// fractional seconds + explicit -05:00 offset
++	got, ok = ParseRateReset(`{"code":6004,"msg":"reset at 2026-12-31T07:00:00.500-05:00"}`)
++	if !ok || !got.Equal(time.Date(2026, 12, 31, 12, 0, 0, 500_000_000, time.UTC)) {
++		t.Fatalf("fractional -05:00 = %v, %v", got, ok)
++	}
++	// GMT suffix should be UTC
++	got, ok = ParseRateReset(`{"code":6004,"msg":"reset at 2026-12-31 12:00:00 GMT"}`)
++	if !ok || !got.Equal(time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)) {
++		t.Fatalf("GMT = %v, %v", got, ok)
++	}
++	// full-width Chinese parentheses around UTC+8
++	got, ok = ParseRateReset(`{"code":6004,"msg":"将在 2026-12-31 12:00:00（UTC+8） 重置"}`)
++	if !ok || !got.Equal(time.Date(2026, 12, 31, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))) {
++		t.Fatalf("fullwidth UTC+8 = %v, %v", got, ok)
++	}
++	// malformed signed offsets rejected
++	for _, body := range []string{
++		`{"code":6004,"msg":"reset at 2026-12-31 12:00:00 UTC+8:-30"}`,
++		`{"code":6004,"msg":"reset at 2026-12-31 12:00:00 UTC--8"}`,
++		`{"code":6004,"msg":"reset at 2026-12-31 12:00:00 UTC+-8"}`,
++		`{"code":6004,"msg":"reset at 2026-12-31 12:00:00 UTC+14:59"}`,
++	} {
++		if got, ok := ParseRateReset(body); ok {
++			t.Fatalf("%s accepted as %v", body, got)
++		}
++	}
++}
+diff --git a/internal/upstream/code_of_test.go b/internal/upstream/code_of_test.go
+index 8e5c43e..af327e6 100644
+--- a/internal/upstream/code_of_test.go
++++ b/internal/upstream/code_of_test.go
+@@ -26,6 +26,7 @@ func TestCodeOf(t *testing.T) {
+ 		{"HTML 拦截页", `<html><body>403</body></html>`, ""},
+ 		// requestId 里出现数字不该被当成业务码（只认 "code" 键）
+ 		{"只有 requestId", `{"requestId":"11140-abc","msg":"x"}`, ""},
++		{"errorCode 形态", `{"error":{"errorCode":6004,"msg":"rate limited"}}`, "6004"},
+ 	}
+ 	for _, tc := range cases {
+ 		t.Run(tc.name, func(t *testing.T) {
+diff --git a/internal/upstream/http_error.go b/internal/upstream/http_error.go
+index f620dfc..6fb8cab 100644
+--- a/internal/upstream/http_error.go
++++ b/internal/upstream/http_error.go
+@@ -187,7 +187,7 @@ func responseSignals(status int, body string) errorSignals {
+ 			s.failed = s.failed || len(node) > 0
+ 			// A transport status may wrap a more specific error. Do not
+ 			// discard conflicting business codes or alias fields.
+-			if (s.code == "400" || s.code == "429") && root["errCode"] == nil && root["error_code"] == nil {
++			if (s.code == "400" || s.code == "429") && root["errCode"] == nil && root["errorCode"] == nil && root["error_code"] == nil {
+ 				s.otherCode = false
+ 			}
+ 			s.readNode(node, true)
+@@ -267,7 +267,7 @@ func (s *errorSignals) readNode(node map[string]json.RawMessage, envelope bool)
+ 	s.revoked = s.revoked || string(node["externalRevocation"]) == "true"
+ 	var busyCode bool
+ 	var policyCode string
+-	for _, key := range []string{"code", "errCode", "error_code"} {
++	for _, key := range []string{"code", "errCode", "errorCode", "error_code"} {
+ 		if raw := node[key]; len(raw) != 0 {
+ 			code := s.readCode(raw)
+ 			if !envelope {
+diff --git a/internal/upstream/sse_error_test.go b/internal/upstream/sse_error_test.go
+index 818baa7..2d72c79 100644
+--- a/internal/upstream/sse_error_test.go
++++ b/internal/upstream/sse_error_test.go
+@@ -33,6 +33,7 @@ func TestSSESessionFailure(t *testing.T) {
+ 		"raw 2xx":       frame + "\n",
+ 		"typed error":   "data: {\"type\":\"error\",\"message\":\"offline user session not found private-value\"}\n\n",
+ 		"error code":    "data: {\"errCode\":\"12153\",\"msg\":\"private-value\",\"choices\":[]}\n\n",
++		"errorCode":     "data: {\"errorCode\":12153,\"msg\":\"private-value\",\"choices\":[]}\n\n",
+ 		"named event":   "event: error\ndata: {\"code\":12153,\"message\":\"private-value\"}\n\n",
+ 	} {
+ 		t.Run(name, func(t *testing.T) {
+@@ -101,6 +102,10 @@ func TestSSEExplicitErrorSignals(t *testing.T) {
+ 		{`{"error":{"code":"429","retry_after":301}}`, ErrSoftRate},
+ 		{`{"error":{"code":"6020"}}`, ErrUpstreamQueue},
+ 		{`{"error":{"code":14018}}`, ErrHardCredit},
++		{`{"error":{"errCode":14018,"msg":"Credits exhausted"}}`, ErrHardCredit},
++		{`{"errCode":6020,"msg":"queue.waiting.title"}`, ErrUpstreamQueue},
++		{`{"errorCode":14018,"msg":"Credits exhausted"}`, ErrHardCredit},
++		{`{"error":{"errorCode":6004,"message":"rate limited","retry_after":301}}`, ErrSoftRate},
+ 	} {
+ 		t.Run(tc.kind.String(), func(t *testing.T) {
+ 			// 无换行、无 DONE，错误本身就是终止信号。
+diff --git a/internal/upstream/sse_reader.go b/internal/upstream/sse_reader.go
+index bb6332c..17db845 100644
+--- a/internal/upstream/sse_reader.go
++++ b/internal/upstream/sse_reader.go
+@@ -143,7 +143,7 @@ func classifySSEFrame(data string, obj map[string]any, namedError bool) chatEven
+ 		}
+ 	}
+ 	hasError := obj["error"] != nil && obj["error"] != false && obj["error"] != ""
+-	if !namedError && !hasError && obj["code"] == nil && obj["errCode"] == nil && obj["error_code"] == nil {
++	if !namedError && !hasError && obj["code"] == nil && obj["errCode"] == nil && obj["errorCode"] == nil && obj["error_code"] == nil {
+ 		return clean
+ 	}
+ 	choices, _ := obj["choices"].([]any)

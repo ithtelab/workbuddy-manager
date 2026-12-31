@@ -145,6 +145,12 @@ v2.19.3 追加 0117。核对个人与企业账单，区分可用、专属和冻�
 `54610e449e0e4bb1bfc348eeb6e029de03135e0df152afd7905a79d84a200d15`，源码标识为
 `d839a67009fc31a312de15bdcef20d042bc297b32b26829883bad1cd6595599a`。
 
+0120 补丁（基于 v2.19.3 + 0119）修正 6004 模型级限流的边界：无重置时间时仍只锁模型并按模型级有界退避，
+不再回落账号级冷却或依赖 `softStreak`；带 `resetAt` 字段（秒/毫秒）的响应可直接解析恢复时刻，
+英文重置文案支持 UTC / UTC±N / 数字偏移，`errorCode` 别名与 `code` 同口径。重放验证产物 SHA-256 为
+`c2d1bc83fccb14ee816d49b4d7b5ec2ab21fc8df144430a35bc977aa33287b94`，源码标识为
+`9e47a3a6ab3e73d9f4f4a455d57c6291547328c7a8193f96548b959ae4e5510b`（待维护者上传附件后生效）。
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、
