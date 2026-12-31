@@ -327,6 +327,52 @@ DEFAULT_POOL = {
 }
 STRATEGIES = ('priority', 'round_robin', 'random', 'least_connections')
 
+
+def _parse_upstream_bool(value: str) -> bool | None:
+    """与上游 Go `strconv.ParseBool` 同口径解析布尔环境变量；非法值返回 None。"""
+    v = value.strip()
+    if v in ('1', 't', 'T', 'TRUE', 'true', 'True'):
+        return True
+    if v in ('0', 'f', 'F', 'FALSE', 'false', 'False'):
+        return False
+    return None
+
+
+# 最近一次从上游 /status 观测到的运行期 inference_direct（含上游容器环境的
+# WB2A_INFERENCE_DIRECT 覆盖）。None = 尚未观测；观测后优先于 config.json，
+# 使管理端本地分组池与上游实际开关保持一致。由 wb2api.get_status /
+# chatproxy._with_effective 更新，测试可用 set_runtime_inference_direct(None) 清除。
+_RUNTIME_INFERENCE_DIRECT: bool | None = None
+
+
+def set_runtime_inference_direct(value: bool | None) -> None:
+    global _RUNTIME_INFERENCE_DIRECT
+    _RUNTIME_INFERENCE_DIRECT = value if isinstance(value, bool) else None
+
+
+def upstream_inference_direct() -> bool:
+    """聊天（生成）请求运行期是否直连（True=直连；False=走账号绑定 SOCKS5）。
+
+    优先级与上游一致：管理端自身 `WB2A_INFERENCE_DIRECT` 环境变量 >
+    /status 观测到的运行期实际值 > config.json 的 `upstream.inference_direct`
+    （缺省 false）。供管理端本地同址分组池（直接发出聊天请求的路径）沿用全局
+    「聊天是否走绑定 SOCKS5」开关；读取失败按默认 false（沿用绑定线路，不静默
+    改变出口）。账号类流量不读取本开关。
+    """
+    env = os.environ.get('WB2A_INFERENCE_DIRECT', '').strip()
+    if env:
+        parsed = _parse_upstream_bool(env)
+        if parsed is not None:
+            return parsed
+    if _RUNTIME_INFERENCE_DIRECT is not None:
+        return _RUNTIME_INFERENCE_DIRECT
+    try:
+        cfg = json.loads(UPSTREAM_CONFIG.read_text(encoding='utf-8'))
+    except (OSError, ValueError, AttributeError):
+        return False
+    upstream = cfg.get('upstream') if isinstance(cfg, dict) else None
+    return isinstance(upstream, dict) and upstream.get('inference_direct') is True
+
 # least_connections 用「最近调用次数」近似连接数：面板发出的都是短请求（登录/签到/
 # 积分/模型），排队长度基本等于最近这段时间的调用量 —— 与其报一个假的并发数，
 # 不如用这个能自圆其说的近似，并在界面上写明口径。

@@ -313,6 +313,7 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'POST /api/proxy-routes/{name}/accounts',
         'POST /api/proxy-routes/{name}/auto-assign',
         'PUT /api/settings/proxy-pool',
+        'PUT /api/settings/chat-proxy',
         'PUT /api/settings/proxy-probe',
         'POST /api/proxy-routes/probe',
         # Upstash 连通性测试：会拿**已保存的 Token** 向外部发请求（审计 2026-10-18），

@@ -22,7 +22,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from .. import config, db, security
 from ..iputil import client_ip
-from ..services import proxyroutes as routesvc
+from ..services import chatproxy, proxyroutes as routesvc
 from ..services import proxyrefresh, reload
 from . import accounts as accounts_router
 
@@ -60,6 +60,11 @@ async def _write_route(action: Callable[..., dict], *args, **kwargs) -> dict:
     else:
         result['reload_scheduled'] = False
     return result
+
+
+async def _chat_proxy_reload() -> dict:
+    """与 _write_route 一致：重载调度在请求事件循环内执行（#419、#594）。"""
+    return await reload.proxy_routes_changed()
 
 
 @router.get('/proxy-routes')
@@ -250,6 +255,48 @@ def save_proxy_pool(request: Request, body: dict = Body(...),
 
 # ── 全局出口代理 ─────────────────────────────────────────────
 # 存面板设置（key: http_proxy / update_proxy），空串 = 清除（回落到环境变量）。
+@router.get('/settings/chat-proxy')
+async def get_chat_proxy(user: dict = Depends(security.require_session_admin)) -> dict:
+    """聊天（生成）请求是否走账号绑定 SOCKS5：优先读上游运行期实际值。"""
+    return await chatproxy.read_effective_state()
+
+
+@router.put('/settings/chat-proxy')
+async def save_chat_proxy(request: Request, body: dict = Body(...),
+                          user: dict = Depends(security.require_session_admin)) -> dict:
+    """保存聊天生成开关：写 upstream.inference_direct，并按挂载方式热重载/重启。
+
+    body: {chat_uses_socks: bool}。开启 = 聊天走账号绑定 SOCKS5（inference_direct=false），
+    关闭 = 聊天直连（inference_direct=true）。账号任务不受影响，始终走绑定 SOCKS5。
+    """
+    try:
+        state = await asyncio.to_thread(chatproxy.save_state, body.get('chat_uses_socks'))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        path = config.UPSTREAM_CONFIG
+        raise HTTPException(
+            status_code=409,
+            detail=(f'上游配置文件写不进去：{path}（{exc}）。请确认面板进程对该文件所在目录'
+                    '有写权限（容器部署注意不要以 :ro 挂载）。')) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    security.audit(user, 'update_chat_proxy', '',
+                   f"chat_uses_socks={state.get('chat_uses_socks')}；"
+                   f"inference_direct={state.get('inference_direct')}；来源 {client_ip(request)}")
+    result = await _chat_proxy_reload()
+    # 上游热重载前（单文件挂载/等待 5s/环境变量覆盖）运行期实际值可能与刚写入的
+    # config 不同；返回运行期生效状态与 config 值，避免前端把“写入成功”误报成
+    # “已生效”。
+    effective = await chatproxy.effective_state_after_save(state)
+    chatproxy.note_saved_state(effective)
+    # Include the newly opened grace window in the PUT response as well as
+    # subsequent GETs. Without this, a probe failure reports config state with
+    # no pending flag and the UI stops polling before the reload can converge.
+    effective = chatproxy._apply_pending(effective)
+    return {**effective, **result}
+
+
 @router.get('/settings/proxy')
 def get_proxy_settings(user: dict = Depends(security.require_session_admin)) -> dict:
     """当前出口代理配置（脱敏）+ 生效来源。"""
