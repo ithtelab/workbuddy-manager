@@ -376,6 +376,19 @@ export const accountApi = {
   setWeight: (filename: string, weight: number, upstreamId?: number | null) =>
     put<{ok: boolean; weight: number; reload_triggered: boolean}>(
       `/api/accounts/${encodeURIComponent(filename)}/weight` + groupQs(upstreamId), {weight}),
+  setPriority: (filename: string, priority: number, upstreamId?: number | null) =>
+    put<{ok: boolean; file: string; priority: number; reload_triggered: boolean}>(
+      `/api/accounts/${encodeURIComponent(filename)}/priority` + groupQs(upstreamId), {priority}),
+  savePriorities: (
+    items: {file: string; priority: number}[],
+    upstreamId?: number | null,
+  ) => put<{
+    ok: boolean; saved: number; reload_triggered: boolean;
+    results: {ok: boolean; file: string; uid?: string; priority?: number; error?: string}[];
+  }>('/api/accounts/priorities', {items, upstream_id: upstreamId ?? undefined}),
+  routingConfig: () => get<import('./types').AccountRoutingConfig>('/api/accounts/routing'),
+  saveRoutingConfig: (body: Partial<import('./types').AccountRoutingConfig>) =>
+    put<import('./types').AccountRoutingConfig>('/api/accounts/routing', body),
   setCreditReserve: (file: string, points: number, upstreamId?: number | null, expectedUid?: string) =>
     put<{ok: boolean; file: string; credit_reserve: number; changed?: boolean; reload_triggered?: boolean}>(
       `/api/accounts/${encodeURIComponent(file)}/credit-reserve` + groupQs(upstreamId),

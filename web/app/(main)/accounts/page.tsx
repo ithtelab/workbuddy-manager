@@ -101,6 +101,7 @@ import {PageHeader} from '@/components/common/layout/PageHeader';
 import {PageSectionTabs} from '@/components/common/layout/PageSectionTabs';
 import {EmptyState} from '@/components/common/layout/EmptyState';
 import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
+import {AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle} from '@/components/ui/alert-dialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {AddAccountDialog, type ReloginTarget} from '@/components/common/accounts/AddAccountDialog';
@@ -114,6 +115,8 @@ import {CheckinStatusButton} from '@/components/common/accounts/CheckinStatusBut
 import {OfficialUsageButton} from '@/components/common/accounts/OfficialUsageButton';
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
+import {AccountRoutingBoard} from '@/components/common/accounts/AccountRoutingBoard';
+import {readAccountRoutingMode, writeAccountRoutingMode, type AccountRoutingEditorMode} from '@/lib/account-routing';
 import {AccountCreditReserveDialog} from '@/components/common/accounts/AccountCreditReserveDialog';
 import {AccountCreditFlowDialog} from '@/components/common/accounts/AccountCreditFlowDialog';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
@@ -206,7 +209,7 @@ function moveWithin(
 }
 
 export default function AccountsPage() {
-  const {realm, label: realmName} = useRealm();
+  const {realm, label: realmName, setRealmGuard} = useRealm();
   const {t, tp} = useI18n();
   const {isAdmin} = useAuth();
   const [login, setLogin] = useState<{target?: ReloginTarget} | null>(null);
@@ -222,6 +225,14 @@ export default function AccountsPage() {
   // 权重弹窗的目标账号（issue #187）：与备注分开两个弹窗 —— 备注存本端库，
   // 权重写上游账号文件，混在一起容易让人以为「改了不用重启」。
   const [weightTarget, setWeightTarget] = useState<Account | null>(null);
+  const [routingMode, setRoutingMode] = useState<AccountRoutingEditorMode>('classic');
+  const [routingDirty, setRoutingDirty] = useState(false);
+  const [routingLoaded, setRoutingLoaded] = useState(false);
+  const [pendingRoutingMode, setPendingRoutingMode] = useState<AccountRoutingEditorMode | null>(null);
+  // 切分组/切版本前若有未保存的路由编排草稿，先弹确认，避免面板 key 变化
+  // 直接卸载丢稿；pendingContextChange 保存待确认的切换动作。
+  const [pendingContextChange, setPendingContextChange] = useState<(() => void) | null>(null);
+  const [pendingDeleteGroup, setPendingDeleteGroup] = useState(false);
   const [coolingTarget, setCoolingTarget] = useState<Account | null>(null);
   const [modelLimitTarget, setModelLimitTarget] = useState<Account | null>(null);
   // 活动任务（单账号执行成长任务）的目标账号；null = 对话框关闭
@@ -259,6 +270,10 @@ export default function AccountsPage() {
   useEffect(() => {
     setSort(getAccountsSort());
     setSortDirection(getAccountsSortDirection());
+  }, []);
+  useEffect(() => {
+    setRoutingMode(readAccountRoutingMode());
+    setRoutingLoaded(true);
   }, []);
   /**
    * 自定义顺序（拖拽排序）：uid 数组，存在**服务端**（server/services/accountorder.py）。
@@ -1131,20 +1146,91 @@ export default function AccountsPage() {
    *
    * 两道闸在后端：分组里还有账号、或有密钥绑着它 → 409 且说明数量，这里原样弹出。
    */
-  async function deleteGroup() {
-    if (groupId == null) return;
+  async function deleteGroup(): Promise<boolean> {
+    if (groupId == null) return false;
     try {
       await upstreamsApi.remove(groupId);
-      notify.ok(t('accounts.groupDeleted'));
-      // 切回默认分组：`groupId` 进的是主数据的 `deps`，这一改就会自动清空重取，
-      // 不需要再手工调一次（手工调反而会用**旧的** groupId 打一次废请求）。
-      setGroupId(null);
-      // 被删掉的那个分组得从切换条上消失——分组清单是另一个 hook，单独刷。
+    } catch (e) {
+      notify.err(errText(e));
+      return false;
+    }
+    notify.ok(t('accounts.groupDeleted'));
+    // 切回默认分组：`groupId` 进的是主数据的 `deps`，这一改就会自动清空重取，
+    // 不需要再手工调一次（手工调反而会用**旧的** groupId 打一次废请求）。
+    setGroupId(null);
+    // 被删掉的那个分组得从切换条上消失——分组清单是另一个 hook，单独刷。
+    try {
       await reloadGroups();
     } catch (e) {
       notify.err(errText(e));
     }
+    return true;
   }
+
+  function chooseRoutingMode(next: AccountRoutingEditorMode) {
+    if (next === routingMode) return;
+    if (routingMode === 'routing' && routingDirty) {
+      setPendingRoutingMode(next);
+      return;
+    }
+    setRoutingMode(next);
+    writeAccountRoutingMode(next);
+  }
+
+  function confirmRoutingModeSwitch() {
+    if (pendingRoutingMode) {
+      setRoutingMode(pendingRoutingMode);
+      writeAccountRoutingMode(pendingRoutingMode);
+      setRoutingDirty(false);
+      setPendingRoutingMode(null);
+    }
+  }
+
+  /** 路由新版有未保存草稿时保护上下文切换（分组/版本）；否则立即执行。
+   *  目标与当前上下文相同时不做任何切换/不弹确认（否则确认后 setRoutingDirty(false)
+   *  会让面板仍脏但父级误以为已清空，后续切换绕过守卫）。 */
+  function guardRoutingContextChange(
+    apply: () => void,
+    target?: {groupId?: number | null; realm?: 'cn' | 'global'},
+  ): boolean {
+    if (target && 'groupId' in target && target.groupId === groupId) return false;
+    if (target && 'realm' in target && target.realm === realm) return false;
+    if (isAdmin && routingMode === 'routing' && routingDirty) {
+      setPendingContextChange(() => apply);
+      return true;
+    }
+    return false;
+  }
+
+  function confirmContextChange() {
+    const apply = pendingContextChange;
+    setPendingContextChange(null);
+    setRoutingDirty(false);
+    apply?.();
+  }
+
+  async function confirmDeleteGroup() {
+    setPendingDeleteGroup(false);
+    // 删除失败（如分组非空/密钥绑定返回 409）时保留父级脏标记：路由编排面板仍挂载
+    // 且仍持有未保存草稿，后续上下文切换守卫必须继续拦截。
+    if (await deleteGroup()) setRoutingDirty(false);
+  }
+
+  // 顶层 CN/Global 切换在布局的 RealmToggle 中：编排脏稿时先拦截并确认。
+  useEffect(() => {
+    setRealmGuard((next, proceed) => {
+      if (next === realm) return false;
+      if (isAdmin && routingMode === 'routing' && routingDirty) {
+        setPendingContextChange(() => () => {
+          setRoutingDirty(false);
+          proceed();
+        });
+        return true;
+      }
+      return false;
+    });
+    return () => setRealmGuard(null);
+  }, [realm, isAdmin, routingMode, routingDirty, setRealmGuard]);
 
   /** 仅重启上游容器，不涉及单个账号，因此单独处理 */
   const [restarting, setRestarting] = useState(false);
@@ -2193,6 +2279,26 @@ export default function AccountsPage() {
           本页没有早返回的整页守卫（取不到账号时只在下面给错误态）。 */}
       <PageSectionTabs />
 
+      {isAdmin && <div className="flex flex-wrap items-center gap-2 rounded-[20px] bg-muted/70 px-3 py-2">
+        <span className="text-xs font-medium text-muted-foreground">{t('accountRouting.editorMode')}</span>
+        <div role="group" aria-label={t('accountRouting.editorMode')}
+             className="inline-flex rounded-full border border-border bg-background p-0.5">
+          {(['classic', 'routing'] as const).map((value) => (
+            <button key={value} type="button"
+                    aria-pressed={routingMode === value}
+                    onClick={() => chooseRoutingMode(value)}
+                    className={`rounded-full px-3 py-1 text-xs transition-colors ${
+                      routingMode === value
+                        ? 'bg-primary text-primary-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}>
+              {t(value === 'classic' ? 'accountRouting.editorClassic' : 'accountRouting.editorRouting')}
+            </button>
+          ))}
+        </div>
+        <span className="text-[11px] text-muted-foreground">{t('accountRouting.editorSwitchHint')}</span>
+      </div>}
+
       {desktop && !desktop.ready && (
         <div role="status" className="min-w-0 rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-900 dark:text-amber-200">
           <div className="font-medium">{t('accounts.desktopNotReadyTitle')}</div>
@@ -2207,7 +2313,7 @@ export default function AccountsPage() {
             variant={groupId == null ? 'default' : 'outline'}
             size="sm"
             className="rounded-full"
-            onClick={() => setGroupId(null)}
+            onClick={() => { if (!guardRoutingContextChange(() => setGroupId(null), {groupId: null})) setGroupId(null); }}
           >
             {t('accounts.groupDefault')}
           </Button>
@@ -2220,7 +2326,10 @@ export default function AccountsPage() {
                 size="sm"
                 className="max-w-full rounded-full"
                 title={g.name}
-                onClick={() => setGroupId(g.id as number)}
+                onClick={() => {
+                  const nextId = g.id as number;
+                  if (!guardRoutingContextChange(() => setGroupId(nextId), {groupId: nextId})) setGroupId(nextId);
+                }}
               >
                 <span className="truncate">{g.name}</span>
                 {!g.enabled ? t('accounts.groupDisabledSuffix') : ''}
@@ -2243,7 +2352,13 @@ export default function AccountsPage() {
               description={t('accounts.groupDeleteDesc')}
               confirmText={t('accounts.groupDelete')}
               destructive
-              onConfirm={() => deleteGroup()}
+              onConfirm={async () => {
+                if (isAdmin && routingMode === 'routing' && routingDirty) {
+                  setPendingDeleteGroup(true);
+                  return;
+                }
+                if (await deleteGroup()) setRoutingDirty(false);
+              }}
               trigger={
                 <Button variant="ghost" size="sm" className="rounded-full text-destructive">
                   <Trash2 className="h-3.5 w-3.5" />
@@ -2317,7 +2432,7 @@ export default function AccountsPage() {
           摆出来等于说「一个账号都没有」。
           这一排按钮是**状态信息不再依赖 hover** 的关键——移动端没有 hover，
           原先 9 档状态只能靠徽章的悬浮提示解释，等于状态信息不可见。 */}
-      {accounts && (
+      {accounts && (!isAdmin || routingMode === 'classic') && (
         <section className="rounded-[20px] bg-muted p-3.5">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
             <div className="relative flex-1">
@@ -2392,7 +2507,7 @@ export default function AccountsPage() {
 
       {/* 批量操作栏（issue #553）：管理员勾选账号后出现。放在筛选区与列表之间，
           位置固定，不随滚动跑掉；未选中时不占地方。 */}
-      {isAdmin && accounts && selectedAccounts.length > 0 && (
+      {isAdmin && accounts && routingMode === 'classic' && selectedAccounts.length > 0 && (
         <section className="flex flex-wrap items-center gap-2 rounded-[20px] bg-primary/5 px-3.5 py-2.5 ring-1 ring-primary/20">
           <span className="mr-auto text-xs font-medium">
             {t('accounts.batchSelected', {n: selectedAccounts.length})}
@@ -2463,7 +2578,16 @@ export default function AccountsPage() {
         </section>
       )}
 
-      {accounts && (
+      {isAdmin && routingLoaded && routingMode === 'routing' && (
+        <AccountRoutingBoard
+          key={`${groupId ?? 'default'}:${realm}`}
+          upstreamId={groupId}
+          realm={realm}
+          onDirtyChange={setRoutingDirty}
+          onSaved={() => void reloadAll()}
+        />
+      )}
+      {accounts && (!isAdmin || routingMode === 'classic') && (
       <section className="overflow-hidden rounded-[20px] bg-muted">
         {/* 手机端：卡片列表。表格 6 列在窄屏需要横向滚动，读一行要来回拖，
             改为纵向卡片后信息一眼可见 */}
@@ -2772,10 +2896,58 @@ export default function AccountsPage() {
         onSaved={(item) => {
           // 新分组建好就切过去看它（`groupId` 进主数据的 deps，一改自动重取）；
           // 分组清单要单独刷，否则新建的分组不会出现在切换条上。
-          if (item && item.id != null) setGroupId(item.id);
+          if (item && item.id != null) {
+            const nextId = item.id;
+            if (!guardRoutingContextChange(() => setGroupId(nextId), {groupId: nextId})) setGroupId(nextId);
+          }
           void reloadGroups();
         }}
       />
+      <AlertDialog open={pendingRoutingMode !== null} onOpenChange={(open) => { if (!open) setPendingRoutingMode(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('accountRouting.unsavedSwitchTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('accountRouting.unsavedSwitchDesc')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction className="bg-destructive text-white hover:bg-destructive/90"
+                               onClick={(event) => { event.preventDefault(); confirmRoutingModeSwitch(); }}>
+              {t('accountRouting.unsavedSwitchConfirm')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog open={pendingContextChange !== null} onOpenChange={(open) => { if (!open) setPendingContextChange(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('accountRouting.unsavedSwitchTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('accountRouting.unsavedSwitchDesc')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction className="bg-destructive text-white hover:bg-destructive/90"
+                               onClick={(event) => { event.preventDefault(); confirmContextChange(); }}>
+              {t('accountRouting.unsavedSwitchConfirm')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog open={pendingDeleteGroup} onOpenChange={setPendingDeleteGroup}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('accountRouting.unsavedSwitchTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('accountRouting.unsavedSwitchDesc')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction className="bg-destructive text-white hover:bg-destructive/90"
+                               onClick={(event) => { event.preventDefault(); void confirmDeleteGroup(); }}>
+              {t('accountRouting.unsavedSwitchConfirm')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <AccountNoteDialog
         account={noteTarget}
         open={noteTarget !== null}
