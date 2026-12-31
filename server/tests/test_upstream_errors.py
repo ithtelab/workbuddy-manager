@@ -43,6 +43,80 @@ class UpstreamErrorsTest(unittest.TestCase):
             encoded = json.dumps({'error': {'message': text}})
             self.assertEqual(upstreamerrors.retry_seconds({}, encoded, now=1798761600.5), 300)
 
+    def test_wait_from_reset_at_epoch_field(self):
+        now = 1_805_100_000.0
+        target = int(now) + 1800
+        for body in (
+            json.dumps({'code': 6004, 'msg': '频率限制', 'resetAt': target}),
+            json.dumps({'code': 6004, 'msg': '频率限制', 'resetAt': target * 1000}),
+            json.dumps({'code': 6004, 'reset_at': str(target)}),
+            json.dumps({'error': {'code': 6004, 'resetAt': target}}),
+            json.dumps({'error': {'data': {'code': 6004, 'resetAtMs': target * 1000}}}),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(upstreamerrors.retry_seconds({}, body, now=now), 1800)
+        nested = json.dumps({'error': {'code': 429, 'message': json.dumps({'code': 6004, 'resetAt': target})}})
+        self.assertEqual(upstreamerrors.retry_seconds({}, nested, now=now), 1800)
+        for invalid in (
+            json.dumps({'code': 6004, 'resetAt': 12345}),
+            json.dumps({'code': 6004, 'resetAt': 0}),
+            json.dumps({'code': 6004, 'resetAt': 'soon'}),
+            json.dumps({'code': 6004, 'resetAt': target - 3600}),
+            json.dumps({'code': 6004, 'resetAt': target + 2 * 86400}),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(upstreamerrors.retry_seconds({}, invalid, now=now))
+
+    def test_suffixless_clock_uses_utc8_and_accepts_offsets(self):
+        # 2027-01-01 08:05:00 无后缀按上游 UTC+8 墙钟 → 00:05:00Z
+        now = 1798761600.5
+        for text in (
+            '将在 2027-01-01 08:05:00 重置',
+            'reset at 2027-01-01 08:05:00',
+            '将在 2027-01-01 08:05:00 (UTC+8) 重置',
+            '将在 2027-01-01 08:05:00+08:00 重置',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(upstreamerrors.retry_seconds({}, text, now=now), 300)
+        # UTC-5 文案对应 13:05:00Z；GMT 与 (UTC+8) 也应正确识别。
+        self.assertEqual(
+            upstreamerrors.retry_seconds({}, 'reset at 2027-01-01 08:05:00 UTC-5', now=now),
+            300 + 13 * 3600)
+        self.assertEqual(
+            upstreamerrors.retry_seconds({}, 'reset at 2027-01-01 08:05:00 GMT', now=now),
+            300 + 8 * 3600)
+        self.assertEqual(
+            upstreamerrors.retry_seconds({}, 'reset at 2027-01-01 08:05:00 GMT-5', now=now),
+            300 + 13 * 3600)
+        self.assertEqual(
+            upstreamerrors.retry_seconds({}, 'reset at 2027-01-01 08:05:00 (GMT)', now=now),
+            300 + 8 * 3600)
+        self.assertEqual(
+            upstreamerrors.retry_seconds({}, 'reset at 2027-01-01 08:05:00 +5:00', now=now),
+            300 + 3 * 3600)
+        self.assertEqual(
+            upstreamerrors.retry_seconds({}, 'reset at 2027-01-01 08:05:00 -5:00', now=now),
+            300 + 13 * 3600)
+        # 超出 Go 解析范围（小时 >14 或分钟 >59）的偏移必须拒绝。
+        for bad in ('reset at 2027-01-01 08:05:00 UTC+23', 'reset at 2027-01-01 08:05:00 UTC+14:59',
+                    'reset at 2027-01-01 08:05:00 UTC+8:60'):
+            with self.subTest(bad=bad):
+                self.assertIsNone(upstreamerrors.retry_seconds({}, bad, now=now))
+
+    def test_reset_at_field_not_read_from_echoed_text(self):
+        now = 1_805_100_000.0
+        target = int(now) + 1800
+        echo_only = (
+            '<html>echo {"resetAt": %d}</html>' % target,
+            json.dumps({'code': 6004, 'msg': 'x', 'metadata': {'resetAt': target}}),
+            'GET /x?resetAt=%d' % target,
+        )
+        for text in echo_only:
+            with self.subTest(text=text[:60]):
+                self.assertIsNone(upstreamerrors.retry_seconds({}, text, now=now))
+        self.assertIsNone(upstreamerrors.retry_seconds(
+            {}, json.dumps({'code': 6004, 'metadata': {'resetAt': target}}), now=now))
+
     def test_bearer_challenge_only_uses_trusted_parts(self):
         for header, want in (
             ('Bearer error="invalid_token", error_description="Token has been revoked"', 'token_revoked'),
@@ -106,6 +180,71 @@ class PoolErrorTest(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn('retry-after', response.headers)
         self.assertNotIn('model_not_found', response.text)
+
+    def test_rate_limit_explicit_reset_and_backoff(self):
+        now = time.time()
+        target = int(now) + 1800
+        rt = grouppool._runtime_for('g', 'u')
+        grouppool._classify_failure(
+            'g', 'u', 'm', 429, 6004,
+            json.dumps({'code': 6004, 'msg': 'rate limited', 'resetAt': target}), attempt=None)
+        self.assertAlmostEqual(rt.model_blocks['m'][0], target, delta=2.0)
+        self.assertEqual(rt.rate_streak, 0, '显式 resetAt 不累计退避次数')
+        self.assertEqual(rt.cool_until, 0.0, '6004 只锁模型，不冷却整号')
+
+        rt2 = grouppool._runtime_for('g', 'v')
+        grouppool._classify_failure('g', 'v', 'm', 429, 429, 'rate limited')
+        first = rt2.cool_until
+        self.assertGreater(first, now + 50)
+        self.assertLess(first, now + 70)
+        self.assertEqual(rt2.rate_streak, 1)
+        grouppool._classify_failure('g', 'v', 'm', 429, 429, 'rate limited')
+        self.assertAlmostEqual(rt2.cool_until, first, delta=0.01)
+        rt2.cool_until = now - 1
+        grouppool._classify_failure('g', 'v', 'm', 429, 429, 'rate limited')
+        self.assertAlmostEqual(rt2.cool_until, now + 120, delta=3.0)
+        self.assertEqual(rt2.rate_streak, 2)
+        # A late duplicate receipt cannot shorten the second 120s cooldown.
+        grouppool._classify_failure('g', 'v', 'm', 429, 429, 'rate limited')
+        self.assertGreaterEqual(rt2.cool_until, now + 115)
+
+    def test_model_rate_streak_isolated_and_credit_reason_kept(self):
+        now = time.time()
+        rt = grouppool._runtime_for('g', 'u')
+        # 无等待 6004 仅影响对应模型的退避计数，不连带其他模型或账号 streak。
+        grouppool._classify_failure('g', 'u', 'm1', 429, 6004, 'rate limited')
+        first_m1 = rt.model_blocks['m1'][0]
+        self.assertAlmostEqual(first_m1, now + 60, delta=3.0)
+        grouppool._classify_failure('g', 'u', 'm2', 429, 6004, 'rate limited')
+        self.assertAlmostEqual(rt.model_blocks['m2'][0], now + 60, delta=3.0)
+        self.assertEqual(rt.rate_streak, 0, '模型限流不得污染账号级退避计数')
+        self.assertEqual(rt.model_rate_streaks, {'m1': 1, 'm2': 1})
+        # An account-level success without a model must not clear other models.
+        grouppool._note_success('g', 'u')
+        self.assertEqual(rt.model_rate_streaks, {'m1': 1, 'm2': 1})
+        # m1 退避到期后再次无等待限流才翻倍。
+        rt.model_blocks['m1'] = (now - 1, grouppool._MODEL_RATE_REASON)
+        grouppool._classify_failure('g', 'u', 'm1', 429, 6004, 'rate limited')
+        self.assertAlmostEqual(rt.model_blocks['m1'][0], now + 120, delta=3.0)
+        self.assertEqual(rt.model_rate_streaks['m1'], 2)
+        # 显式 resetAt 只清对应模型计数。
+        grouppool._classify_failure(
+            'g', 'u', 'm2', 429, 6004,
+            json.dumps({'code': 6004, 'msg': 'x', 'resetAt': int(now) + 900}))
+        self.assertNotIn('m2', rt.model_rate_streaks)
+        self.assertEqual(rt.model_rate_streaks.get('m1'), 2)
+        # 账号级 429 独立计数，不受模型状态影响。
+        grouppool._classify_failure('g', 'u', '', 429, 429, 'rate limited')
+        self.assertAlmostEqual(rt.cool_until, now + 60, delta=3.0)
+        self.assertEqual(rt.rate_streak, 1)
+        # 积分耗尽等更长冷却原因不被 429（无论更短或更长）改写。
+        credit_until = now + 3000
+        rt.cool_until = credit_until
+        rt.cool_reason = '14018 credit exhausted'
+        longer = json.dumps({'code': 6004, 'msg': 'x', 'resetAt': int(now) + 4000})
+        grouppool._classify_failure('g', 'u', '', 429, 429, longer)
+        self.assertAlmostEqual(rt.cool_until, credit_until, delta=1.0)
+        self.assertEqual(rt.cool_reason, '14018 credit exhausted')
 
     def test_late_failure_cannot_shorten_a_known_model_cooldown(self):
         rt = grouppool._runtime_for('g', 'u')

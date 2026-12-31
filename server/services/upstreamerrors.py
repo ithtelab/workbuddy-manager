@@ -495,6 +495,8 @@ def rate_error(status: int, data: dict, headers) -> dict | None:
             wait = direct
     if not wait:
         wait = _structured_wait(data, source, inner)
+        if not wait:
+            wait = _node_reset_wait((data, source, inner, data.get('data'), source.get('data')), time.time())
         if not wait and code == '6004':
             text = (inner or source).get('msg') or (inner or source).get('message')
             if isinstance(text, str) and not text.lstrip().startswith(('{', '[', '"')):
@@ -519,7 +521,11 @@ def rate_error(status: int, data: dict, headers) -> dict | None:
 
 _RESET_CLOCK = re.compile(
     r'(?:将在|reset(?:s)?\s+at)\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})'
-    r'(?:\s*(UTC|GMT|Z)(?:\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?)?', re.I)
+    r'(?:\s*\(\s*(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\s*\)'
+    r'|\s*(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?'
+    r'|\s*\(?\s*(?:UTC|GMT)\s*\)?'
+    r'|\s*Z'
+    r'|\s*([+-])(\d{1,2}):?(\d{2}))?', re.I)
 
 
 def _positive(value: object) -> int:
@@ -533,21 +539,130 @@ def _structured_wait(*nodes: object) -> int | None:
     return max((wait for wait in waits if 0 < wait <= _DAY), default=None)
 
 
-def clock_wait(text: str | None, now: float | None = None) -> int | None:
-    """6004 文案带 UTC±N 时按该时区换算，缺省按本地时钟。"""
-    match = _RESET_CLOCK.search(text or '')
-    if not match:
+_RESET_AT_KEYS = ('resetAt', 'reset_at', 'resetAtMs', 'reset_at_ms')
+
+
+def _node_reset_wait(nodes: tuple[object, ...], now: float) -> int | None:
+    """Only inspect known resetAt fields on trusted error envelope nodes."""
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        for key in _RESET_AT_KEYS:
+            raw = node.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            if isinstance(raw, str):
+                token = raw.strip()
+                if not re.fullmatch(r'[0-9]{1,16}', token):
+                    continue
+            elif isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                if raw != raw or raw in (float('inf'), float('-inf')):
+                    continue
+                try:
+                    token = str(int(raw)) if float(raw).is_integer() else ''
+                except (OverflowError, ValueError):
+                    token = ''
+                if not token:
+                    continue
+            else:
+                continue
+            if not token or len(token) > 16:
+                continue
+            value = int(token)
+            if value <= 0:
+                continue
+            force_ms = key.lower().endswith('ms')
+            millis = force_ms or len(token) >= 12 or value >= 1_000_000_000_000
+            if millis:
+                if value > 9_999_999_999_999:
+                    continue
+                seconds = value / 1000.0
+            else:
+                if value < 1_000_000_000:
+                    continue
+                seconds = float(value)
+            wait = math.ceil(seconds - now)
+            if 0 < wait <= _DAY:
+                return wait
+    return None
+
+
+def _json_envelope_nodes(data: object) -> tuple[object, ...]:
+    """Trusted envelope nodes for resetAt lookup (root, error, error.data, data, data.error)."""
+    if not isinstance(data, dict):
+        return ()
+    nodes: list[object] = [data]
+    error = data.get('error')
+    if isinstance(error, dict):
+        nodes.append(error)
+        if isinstance(error.get('data'), dict):
+            nodes.append(error['data'])
+        # Older gateways serialize the actual business envelope in error.message.
+        # It is a trusted error node, so decode one JSON layer for resetAt fields.
+        message = error.get('message')
+        if isinstance(message, str) and message.lstrip().startswith('{'):
+            try:
+                nested = json.loads(message)
+            except (ValueError, RecursionError):
+                nested = None
+            if isinstance(nested, dict) and not nested.get('choices') and nested.get('success') is not True:
+                nodes.append(nested)
+                nested_data = nested.get('data')
+                if isinstance(nested_data, dict):
+                    nodes.append(nested_data)
+    root_data = data.get('data')
+    if isinstance(root_data, dict):
+        nodes.append(root_data)
+        if isinstance(root_data.get('error'), dict):
+            nodes.append(root_data['error'])
+    return tuple(nodes)
+
+
+def _reset_at_epoch_wait(text: str | None, now: float) -> int | None:
+    """Structured resetAt/reset_at epoch seconds/millis from error envelopes.
+
+    Some upstream versions/localized responses omit the human clock sentence and
+    only carry the structured reset field (seconds or milliseconds, JSON string
+    or bare number). Only trusted JSON envelope nodes are inspected; arbitrary
+    echoed text/HTML/metadata is never scanned.
+    """
+    raw = text or ''
+    if '"' not in raw and 'reset' not in raw:
         return None
     try:
-        zone, sign, hours, minutes = match.groups()[6:]
-        tz = dt.timezone.utc if zone else None
-        if sign:
-            if int(minutes or 0) >= 60:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _node_reset_wait(_json_envelope_nodes(data), now)
+
+
+def clock_wait(text: str | None, now: float | None = None) -> int | None:
+    """6004 文案带 UTC±N 时按该时区换算；缺省按上游固定 UTC+8（文案为 UTC+8 墙钟）。"""
+    now = time.time() if now is None else now
+    match = _RESET_CLOCK.search(text or '')
+    if not match:
+        return _reset_at_epoch_wait(text, now)
+    try:
+        groups = match.groups()[6:]
+        sign = groups[0] or groups[3] or groups[6]
+        hours = groups[1] or groups[4] or groups[7]
+        minutes = groups[2] or groups[5] or groups[8]
+        tz = dt.timezone(dt.timedelta(hours=8))
+        if sign and hours is not None:
+            hour_n = int(hours)
+            if int(minutes or 0) >= 60 or hour_n > 14 or (hour_n == 14 and int(minutes or 0) > 0):
                 return None
-            offset = dt.timedelta(hours=int(hours), minutes=int(minutes or 0))
+            offset = dt.timedelta(hours=hour_n, minutes=int(minutes or 0))
             tz = dt.timezone(-offset if sign == '-' else offset)
+        else:
+            matched = match.group(0).rstrip().upper()
+            if (matched.endswith('Z') or matched.endswith('UTC') or matched.endswith('UTC)')
+                    or matched.endswith('GMT') or matched.endswith('GMT)')):
+                tz = dt.timezone.utc
         when = dt.datetime(*(int(v) for v in match.groups()[:6]), tzinfo=tz)
-        wait = math.ceil(when.timestamp() - (time.time() if now is None else now))
+        wait = math.ceil(when.timestamp() - now)
     except (TypeError, ValueError, OverflowError, OSError):
         return None
     return min(wait, _DAY) if wait > 0 else None
@@ -604,4 +719,7 @@ def retry_seconds(headers, text: str = '', *, now: float | None = None) -> int |
                     value = obj.get(name)
                     if isinstance(value, str) and (wait := clock_wait(value, now)):
                         return wait
-    return clock_wait(text, now)
+    wait = clock_wait(text, now)
+    if wait:
+        return wait
+    return _reset_at_epoch_wait(text, now)
