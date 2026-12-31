@@ -145,6 +145,20 @@ v2.19.3 追加 0117。核对个人与企业账单，区分可用、专属和冻�
 `54610e449e0e4bb1bfc348eeb6e029de03135e0df152afd7905a79d84a200d15`，源码标识为
 `d839a67009fc31a312de15bdcef20d042bc297b32b26829883bad1cd6595599a`。
 
+0120 补丁（基于 v2.19.3 + 0119）修正 6004 模型级限流的边界：无重置时间时仍只锁模型并按模型级有界退避，
+不再回落账号级冷却或依赖 `softStreak`；带 `resetAt` 字段（秒/毫秒）的响应可直接解析恢复时刻，
+英文重置文案支持 UTC / UTC±N / 数字偏移，`errorCode` 别名与 `code` 同口径。重放验证产物 SHA-256 为
+`c2d1bc83fccb14ee816d49b4d7b5ec2ab21fc8df144430a35bc977aa33287b94`，源码标识为
+`9e47a3a6ab3e73d9f4f4a455d57c6291547328c7a8193f96548b959ae4e5510b`（待维护者上传附件后生效）。
+
+0121 补丁（基于 0120）加入账号 priority 优先级分层选号与账号路由策略（加权轮询/轮询/优先填满、亲和性开关与 TTL、层级故障转移 fail_closed/tier_fallback），兼容单账号与固定名额模式。重放验证产物 SHA-256 为
+`c3eadcb579c2a455a5e4ff73ece9d5c7780baebaa70458ee5183f26a7e3a6e44`，源码标识为
+`273ba071ab9fe7d9ddc2db0b3543f5cbba8868a2daa716913a81ecb4f601c9f3`（待维护者上传附件后生效）。
+
+0122 补丁（基于 0121）加入流量分类与推理直连开关（`upstream.inference_direct` / `WB2A_INFERENCE_DIRECT`）：开启后聊天与图片/视频生成请求使用独立直连连接池且不回退账号代理，账号任务/视频任务查询仍走账号绑定线路；`/status` 暴露运行期实际值并支持配置热重载。重放验证产物 SHA-256 为
+`c4d44c9aae66b1978293c5a31224f1e1da7d995e43342c01bb2e0d5fdbaa36a3`，源码标识为
+`18f10f9a27a812defe47d4b4ae08d69151964182968e20bc922071ac902ffe9f`（待维护者上传附件后生效）。
+
 安装 `server/requirements.txt` 后，设置 `WB_TEST_REFRESH_INTEROP=1` 运行上述重放检查，
 或执行 `python -B dev/verify_refresh_interop.py <已校验的 workbuddy2api 源码目录>`。
 该检查用模拟请求分别从面板和网关发起续期，验证跨进程互斥、503 等待、12 小时限流、

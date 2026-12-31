@@ -1,0 +1,843 @@
+diff --git a/cmd/server/config.go b/cmd/server/config.go
+index 42c9d9f..443fa90 100644
+--- a/cmd/server/config.go
++++ b/cmd/server/config.go
+@@ -15,6 +15,7 @@ import (
+ 
+ 	"workbuddy2api/internal/config"
+ 	"workbuddy2api/internal/prompt"
++	"workbuddy2api/internal/upstream"
+ )
+ 
+ // Config 顶层配置。
+@@ -136,6 +137,10 @@ type Config struct {
+ 		// DeviceHeaders 账号级稳定设备头开关（issue #516）："hub"（默认）注入
+ 		// X-Machine-ID / X-Session-ID；"off" 完全不注入，用于 A/B 排查风控。
+ 		DeviceHeaders string `json:"device_headers"`
++		// InferenceDirect 推理流量直连开关（默认 false，旧行为：全部走账号绑定代理）。
++		// true 时模型生成请求（聊天/图片/视频）强制直连，忽略账号 proxy 绑定与进程级
++		// HTTP_PROXY/HTTPS_PROXY；账号任务/查询仍走账号线路且代理失败 fail-closed。
++		InferenceDirect bool `json:"inference_direct"`
+ 	} `json:"upstream"`
+ 
+ 	Features struct {
+@@ -419,6 +424,11 @@ func applyEnv(c *Config) {
+ 	if v := strings.TrimSpace(os.Getenv("WB2A_DEVICE_HEADERS")); v != "" {
+ 		c.Upstream.DeviceHeaders = v
+ 	}
++	if v := strings.TrimSpace(os.Getenv("WB2A_INFERENCE_DIRECT")); v != "" {
++		if b, err := strconv.ParseBool(v); err == nil {
++			c.Upstream.InferenceDirect = b
++		}
++	}
+ 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
+ 		if b, err := strconv.ParseBool(v); err == nil {
+ 			c.Features.SanitizeBlacklistFingerprints = b
+@@ -483,6 +493,12 @@ func (c *Config) normalize() error {
+ 			if u.Hostname() == "" {
+ 				return fmt.Errorf("proxies[%s]: 地址缺少主机名", n)
+ 			}
++			if u.Port() == "" {
++				return fmt.Errorf("proxies[%s]: 地址缺少端口", n)
++			}
++			if n == upstream.DirectRouteName {
++				return fmt.Errorf("proxies[%s]: 该名称保留给账号级直连，不能配置为代理线路", n)
++			}
+ 			clean[n] = v
+ 		}
+ 		c.Proxies = clean
+diff --git a/cmd/server/config_test.go b/cmd/server/config_test.go
+index 80824b1..cc6253f 100644
+--- a/cmd/server/config_test.go
++++ b/cmd/server/config_test.go
+@@ -876,3 +876,48 @@ func TestAccountRoutingConfigParseAndHotReload(t *testing.T) {
+ 		t.Fatal("invalid failover must fail validation")
+ 	}
+ }
++
++func TestInferenceDirectDefaultsOffAndReadsFileAndEnv(t *testing.T) {
++	c, err := Load("")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if c.Upstream.InferenceDirect {
++		t.Fatal("inference_direct must default to false (old behavior)")
++	}
++	dir := t.TempDir()
++	fp := filepath.Join(dir, "c.json")
++	if err := os.WriteFile(fp, []byte(`{"upstream":{"inference_direct":true}}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	c, err = Load(fp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !c.Upstream.InferenceDirect {
++		t.Fatal("inference_direct=true from config was not loaded")
++	}
++	t.Setenv("WB2A_INFERENCE_DIRECT", "false")
++	c, err = Load(fp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if c.Upstream.InferenceDirect {
++		t.Fatal("WB2A_INFERENCE_DIRECT=false must override config")
++	}
++}
++
++func TestProxyConfigRequiresPortAndRejectsReservedName(t *testing.T) {
++	for _, body := range []string{
++		`{"proxies":{"p":"http://host"}}`,
++		`{"proxies":{"p":"socks5://host:1080","__direct__":"http://host:80"}}`,
++	} {
++		fp := filepath.Join(t.TempDir(), "c.json")
++		if err := os.WriteFile(fp, []byte(body), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := Load(fp); err == nil {
++			t.Fatalf("expected invalid proxy config %s to fail", body)
++		}
++	}
++}
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 8a30ed0..44b5c52 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -80,6 +80,12 @@ func main() {
+ 	p.SetSoftRateMax(cfg.SoftRateMaxDur)               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+ 	// 账号级出口线路（issue #210）：面板绑在线路名上，这里把名字解析成地址。
+ 	upstream.ConfigureProxies(cfg.Proxies)
++	// 流量分类：推理直连开关（默认 false = 全部走账号绑定代理）。
++	upstream.ConfigureInferenceDirect(cfg.Upstream.InferenceDirect)
++	if cfg.Upstream.InferenceDirect {
++		log.Printf("推理直连已启用（upstream.inference_direct=true）：聊天/图片/视频忽略账号代理直连；" +
++			"账号任务继续走账号绑定线路（代理失败直接报错，不回退直连）")
++	}
+ 	// 出站 HTTP/2（issue #392）：默认关闭，开启后由标准库按 ALPN 协商。
+ 	upstream.ConfigureHTTP2(cfg.Upstream.HTTP2)
+ 	if cfg.Upstream.HTTP2 {
+diff --git a/cmd/server/proxy_reload.go b/cmd/server/proxy_reload.go
+index 5b66bf5..b59a8c0 100644
+--- a/cmd/server/proxy_reload.go
++++ b/cmd/server/proxy_reload.go
+@@ -35,6 +35,7 @@ func reloadProxyConfig(path string) bool {
+ 		return false
+ 	}
+ 	upstream.ConfigureProxies(cfg.Proxies)
++	upstream.ConfigureInferenceDirect(cfg.Upstream.InferenceDirect)
+ 	names := upstream.RouteNames()
+ 	if len(names) > 0 {
+ 		log.Printf("出口线路表已热重载：%d 条（%v）", len(names), names)
+diff --git a/cmd/server/proxy_reload_test.go b/cmd/server/proxy_reload_test.go
+index 7942d0d..45b8309 100644
+--- a/cmd/server/proxy_reload_test.go
++++ b/cmd/server/proxy_reload_test.go
+@@ -191,3 +191,42 @@ func TestProxyReloadAlsoAppliesAccountRouting(t *testing.T) {
+ 		t.Fatalf("policy not applied: %s/%s", strategy, failover)
+ 	}
+ }
++
++func TestReloadProxyConfigHotUpdatesInferenceDirect(t *testing.T) {
++	t.Setenv("WB2A_PROXIES", "")
++	t.Setenv("WB2A_INFERENCE_DIRECT", "")
++	upstream.ConfigureInferenceDirect(false)
++	t.Cleanup(func() {
++		upstream.ConfigureProxies(nil)
++		upstream.ConfigureInferenceDirect(false)
++	})
++	path := filepath.Join(t.TempDir(), "config.json")
++	write := func(body string) {
++		t.Helper()
++		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if !reloadProxyConfig(path) {
++			t.Fatalf("reload failed for %s", body)
++		}
++	}
++	write(`{"proxies":{"route-a":"http://a.example:80"},"upstream":{"inference_direct":true}}`)
++	if !upstream.InferenceDirectEnabled() {
++		t.Fatal("hot reload did not enable inference direct")
++	}
++	write(`{"proxies":{"route-a":"http://a.example:80"},"upstream":{"inference_direct":false}}`)
++	if upstream.InferenceDirectEnabled() {
++		t.Fatal("hot reload did not disable inference direct")
++	}
++	// Malformed reload must keep the previous switch and routes.
++	write(`{"proxies":{"route-a":"http://a.example:80"},"upstream":{"inference_direct":true}}`)
++	if err := os.WriteFile(path, []byte(`{"upstream":`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if reloadProxyConfig(path) {
++		t.Fatal("broken config must not reload")
++	}
++	if !upstream.InferenceDirectEnabled() {
++		t.Fatal("failed reload must keep old inference_direct state")
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 1215459..e3f1548 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -346,6 +346,8 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+ 		},
+ 		"sticky_sessions": sticky,
+ 		"redis_mode":      redisMode,
++		// 生成类请求是否直连（运行期实际生效值，已合并配置/环境覆盖）。
++		"inference_direct": upstream.InferenceDirectEnabled(),
+ 		// cost_explore 事件与 per-model 时间戳（时间值由 encoding/json 写 RFC3339）。
+ 		"cost_explore": map[string]any{
+ 			"events_total": exploreEvents,
+diff --git a/internal/server/handler_test.go b/internal/server/handler_test.go
+index 415739e..adeff13 100644
+--- a/internal/server/handler_test.go
++++ b/internal/server/handler_test.go
+@@ -2731,3 +2731,26 @@ func TestChatToolCallMismatchDoesNotRotateOrPenalize(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestStatusExposesInferenceDirectEffectiveValue(t *testing.T) {
++	prev := upstream.InferenceDirectEnabled()
++	t.Cleanup(func() { upstream.ConfigureInferenceDirect(prev) })
++	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
++	h := NewHandler(Config{Pool: p})
++	for _, want := range []bool{true, false} {
++		upstream.ConfigureInferenceDirect(want)
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest("GET", "/status", nil))
++		if rec.Code != http.StatusOK {
++			t.Fatalf("status=%d", rec.Code)
++		}
++		var body map[string]any
++		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
++			t.Fatal(err)
++		}
++		got, ok := body["inference_direct"].(bool)
++		if !ok || got != want {
++			t.Fatalf("inference_direct=%v want %v", body["inference_direct"], want)
++		}
++	}
++}
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index e9db498..7f780c6 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1029,6 +1029,13 @@ type Client struct {
+ 	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
+ 	ChatHTTP *http.Client
+ 
++	// 推理直连开启时使用的独立连接池（Lazy 初始化）。与 HTTP/ChatHTTP、
++	// 账号线路 Transport 全部分开，避免直连与代理连接互串。
++	directMu   sync.Mutex
++	directTr   *http.Transport
++	directHTTP *http.Client
++	directChat *http.Client
++
+ 	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
+ 	HeaderTimeout time.Duration
+ 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
+@@ -1189,11 +1196,27 @@ func (c *Client) checkAccountRealm(a *auth.Auth) error {
+ // 绑了线路 → 换成按线路缓存的 Transport（连接池分开，出口不串）。
+ // 线路名未知 → 返回 error，**不静默直连**：静默直连等于「以为隔离了其实没有」。
+ func (c *Client) clientFor(a *auth.Auth, chat bool) (*http.Client, error) {
+-	name := ""
++	return c.clientForClass(a, trafficAccount, chat)
++}
++
++// clientForClass 按流量类别选客户端。
++//
++//   - trafficInference 且开启 upstream.inference_direct：直接返回独立直连 client，
++//     不读取账号 ProxyName，也不读取 HTTP_PROXY/HTTPS_PROXY（Proxy=nil）；
++//     直连失败不自动回退账号代理。
++//   - 其余（默认开关关闭，或账号任务类）：沿用账号绑定线路 → 共享 client 的旧语义。
++//     线路未知/停用/地址非法时返回明确 error，调用方直接失败，不静默直连。
++func (c *Client) clientForClass(a *auth.Auth, class trafficClass, chat bool) (*http.Client, error) {
+ 	if a != nil {
+ 		if err := c.checkAccountRealm(a); err != nil {
+ 			return nil, err
+ 		}
++	}
++	if class == trafficInference && InferenceDirectEnabled() {
++		return c.directClient(chat), nil
++	}
++	name := ""
++	if a != nil {
+ 		name = strings.TrimSpace(a.ProxyName)
+ 	}
+ 	if name == "" {
+@@ -1213,16 +1236,21 @@ func (c *Client) clientFor(a *auth.Auth, chat bool) (*http.Client, error) {
+ 		}
+ 		return nil, fmt.Errorf("账号 %s出口线路不可用：%w", label, err)
+ 	}
++	tr = c.configuredTransport(tr)
+ 	if chat {
+ 		// 聊天无总时长（SSE 长流），首字节由 Transport 的 ResponseHeaderTimeout 管
+ 		return &http.Client{Timeout: 0, Transport: tr}, nil
+ 	}
+-	return &http.Client{Timeout: 120 * time.Second, Transport: tr}, nil
++	timeout := 120 * time.Second
++	if c.HTTP != nil && c.HTTP.Timeout > 0 {
++		timeout = c.HTTP.Timeout
++	}
++	return &http.Client{Timeout: timeout, Transport: tr}, nil
+ }
+ 
+-// chatHTTPFor 聊天用 client（按账号线路）。
++// chatHTTPFor 聊天用 client（推理类；开启推理直连时走独立直连连接池）。
+ func (c *Client) chatHTTPFor(a *auth.Auth) (*http.Client, error) {
+-	return c.clientFor(a, true)
++	return c.clientForClass(a, trafficInference, true)
+ }
+ 
+ // defaultGlobalBase 缺省 global base（D5：config 未覆盖时默认 workbuddy.ai）。
+@@ -1367,7 +1395,11 @@ func (c *Client) checkinActivityPath(a *auth.Auth) string {
+ // credentialResponse keeps redirects and the caller's cookie jar out of all
+ // authenticated JSON requests, including the dedicated refresh decoder.
+ func (c *Client) credentialResponse(a *auth.Auth, req *http.Request) (*http.Response, error) {
+-	client, err := c.clientFor(a, false)
++	return c.credentialResponseClass(a, trafficAccount, req)
++}
++
++func (c *Client) credentialResponseClass(a *auth.Auth, class trafficClass, req *http.Request) (*http.Response, error) {
++	client, err := c.clientForClass(a, class, false)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -1376,7 +1408,11 @@ func (c *Client) credentialResponse(a *auth.Auth, req *http.Request) (*http.Resp
+ 
+ // doJSON 发请求并解信封。半截正文不参与分类，保留明确的 HTTP 拒绝。
+ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error) {
+-	resp, err := c.credentialResponse(a, req)
++	return c.doJSONClass(a, trafficAccount, req)
++}
++
++func (c *Client) doJSONClass(a *auth.Auth, class trafficClass, req *http.Request) (json.RawMessage, error) {
++	resp, err := c.credentialResponseClass(a, class, req)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/upstream/images.go b/internal/upstream/images.go
+index 159e8f0..6490672 100644
+--- a/internal/upstream/images.go
++++ b/internal/upstream/images.go
+@@ -25,7 +25,7 @@ func (c *Client) ImageGenerations(a *auth.Auth, body any) (json.RawMessage, erro
+ }
+ 
+ func (c *Client) ImageGenerationsContext(ctx context.Context, a *auth.Auth, body any) (json.RawMessage, error) {
+-	return c.growthJSONContext(ctx, a, http.MethodPost, imagesPath, body)
++	return c.growthJSONContextClass(ctx, a, trafficInference, http.MethodPost, imagesPath, body)
+ }
+ 
+ // ImageEdits 图生图（image 为 data URL 数组），同样返回 OpenAI 形状的 data。
+@@ -34,7 +34,7 @@ func (c *Client) ImageEdits(a *auth.Auth, body any) (json.RawMessage, error) {
+ }
+ 
+ func (c *Client) ImageEditsContext(ctx context.Context, a *auth.Auth, body any) (json.RawMessage, error) {
+-	return c.growthJSONContext(ctx, a, http.MethodPost, editsPath, body)
++	return c.growthJSONContextClass(ctx, a, trafficInference, http.MethodPost, editsPath, body)
+ }
+ 
+ // ImageChargeAgg 出图实扣按「尺寸 × 画质」分档的聚合。
+diff --git a/internal/upstream/traffic.go b/internal/upstream/traffic.go
+new file mode 100644
+index 0000000..1518276
+--- /dev/null
++++ b/internal/upstream/traffic.go
+@@ -0,0 +1,101 @@
++package upstream
++
++import (
++	"net/http"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// trafficClass 区分上游出站的两类流量。
++//
++//   - trafficInference：模型生成（聊天 / 图片 / 视频生成）请求。开启
++//     upstream.inference_direct 后强制直连，忽略账号 proxy 绑定与进程级环境代理，
++//     避免 SOCKS5 握手拖慢 TTFT；直连失败不回退代理。
++//   - trafficAccount：账号任务/查询请求（签到、活跃上报、旅行、成长任务、token 刷新、
++//     积分/账号信息、模型目录探测、web search、视频任务查询等）。始终沿用账号 proxy 绑定；
++//     线路不可用或代理不可达时直接失败（fail-closed），不静默直连。
++//
++// 默认开关关闭时两类都走旧行为（全部使用账号绑定/环境代理），老部署升级零变化。
++type trafficClass uint8
++
++const (
++	trafficAccount trafficClass = iota
++	trafficInference
++)
++
++// inferenceDirect 是运行期开关（config: upstream.inference_direct /
++// env: WB2A_INFERENCE_DIRECT）。用原子变量便于配置热重载无需重建 Client。
++var inferenceDirect atomic.Bool
++
++// ConfigureInferenceDirect 设置「推理直连」开关（默认 false = 全部沿用账号代理）。
++func ConfigureInferenceDirect(on bool) {
++	inferenceDirect.Store(on)
++}
++
++// InferenceDirectEnabled 报告当前是否开启推理直连。
++func InferenceDirectEnabled() bool {
++	return inferenceDirect.Load()
++}
++
++// newDirectTransport 构造无代理 Transport：Proxy 显式为 nil，因此既不会读取
++// HTTP_PROXY/HTTPS_PROXY，也不会复用任何账号线路的连接池。
++// 除 Proxy 外与 newTransport 的参数保持一致（TLS 握手超时、h2 开关、keepalive）。
++func newDirectTransport() *http.Transport {
++	tr := newTransport()
++	tr.Proxy = nil
++	return tr
++}
++
++// configuredTransport 给 Transport 套上本 Client 的配置超时（首字节与短 RPC）。
++// 账号线路 TransportFor 缓存只按线路名/地址建立，因此这里在取到 Transport 后
++// 按当前 Client 配置覆盖：既保持旧有共享连接池语义，又让
++// upstream.header_timeout_seconds / timeout_seconds 对绑定线路真正生效。
++func (c *Client) configuredTransport(tr *http.Transport) *http.Transport {
++	if tr == nil {
++		return tr
++	}
++	var target time.Duration
++	if c.HeaderTimeout > 0 {
++		target = c.HeaderTimeout
++	} else if c.HTTP != nil && c.HTTP.Timeout > 0 {
++		target = c.HTTP.Timeout
++	}
++	if target <= 0 {
++		return tr
++	}
++	// TransportFor caches one transport per route and it is shared by all Client
++	// instances. Never mutate that shared object because a later client with a
++	// different header timeout would change an in-flight client's behavior.
++	clone := tr.Clone()
++	clone.ResponseHeaderTimeout = target
++	return clone
++}
++
++var transportTimeoutMu sync.Mutex
++
++// directClient 返回本 Client 复用的直连客户端（聊天无总时长上限；其余沿用
++// HTTP 超时）。每个 Client 独立持有一份直连 Transport，和账号线路缓存、
++// 默认共享 client 的连接池互不混用。首次请求时惰性创建，确保 main 已写入
++// HeaderTimeout / HTTP.Timeout 等配置。
++func (c *Client) directClient(chat bool) *http.Client {
++	c.directMu.Lock()
++	defer c.directMu.Unlock()
++	if c.directTr == nil {
++		c.directTr = c.configuredTransport(newDirectTransport())
++	}
++	if chat {
++		if c.directChat == nil {
++			c.directChat = &http.Client{Timeout: 0, Transport: c.directTr}
++		}
++		return c.directChat
++	}
++	if c.directHTTP == nil {
++		timeout := 120 * time.Second
++		if c.HTTP != nil && c.HTTP.Timeout > 0 {
++			timeout = c.HTTP.Timeout
++		}
++		c.directHTTP = &http.Client{Timeout: timeout, Transport: c.directTr}
++	}
++	return c.directHTTP
++}
+diff --git a/internal/upstream/traffic_route_test.go b/internal/upstream/traffic_route_test.go
+new file mode 100644
+index 0000000..be1cede
+--- /dev/null
++++ b/internal/upstream/traffic_route_test.go
+@@ -0,0 +1,337 @@
++package upstream
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"workbuddy2api/internal/auth"
++)
++
++// trafficTestProxy is a minimal HTTP proxy used to observe account-class traffic.
++// It responds to every request itself, so hostnames never need to resolve.
++func trafficTestProxy(t *testing.T, status int, body string) (*httptest.Server, *atomic.Int32) {
++	t.Helper()
++	var hits atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		hits.Add(1)
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(status)
++		_, _ = io.WriteString(w, body)
++	}))
++	t.Cleanup(srv.Close)
++	return srv, &hits
++}
++
++// trafficClosedProxy returns a valid proxy URL that is guaranteed unreachable.
++func trafficClosedProxy(t *testing.T) string {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := ln.Addr().String()
++	_ = ln.Close()
++	return "http://" + addr
++}
++
++func resetTrafficState(t *testing.T) {
++	t.Helper()
++	ConfigureInferenceDirect(false)
++	ConfigureProxies(nil)
++	t.Cleanup(func() {
++		ConfigureInferenceDirect(false)
++		ConfigureProxies(nil)
++	})
++}
++
++// Inference chat must ignore the account-bound proxy and process proxy environment
++// once inference direct is enabled, while staying on the old route when disabled.
++func TestInferenceDirectChatIgnoresAccountProxy(t *testing.T) {
++	resetTrafficState(t)
++	var targetHits atomic.Int32
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		targetHits.Add(1)
++		w.Header().Set("Content-Type", "text/event-stream")
++		w.WriteHeader(http.StatusOK)
++		_, _ = io.WriteString(w, "data: [DONE]\n\n")
++	}))
++	defer target.Close()
++
++	dead := trafficClosedProxy(t)
++	ConfigureProxies(map[string]string{"route-a": dead})
++	ConfigureInferenceDirect(true)
++
++	c := New()
++	c.ChatBaseCN = target.URL
++	acct := &auth.Auth{AccessToken: "at", UID: "u1", ProxyName: "route-a"}
++	rc, status, _, err := c.ChatStream(acct, []byte(`{"model":"glm-5.2","messages":[]}`), "", ChatMeta{})
++	if err != nil || status != http.StatusOK {
++		t.Fatalf("inference direct chat failed: status=%d err=%v", status, err)
++	}
++	_ = rc.Close()
++	if targetHits.Load() != 1 {
++		t.Fatalf("direct chat hits=%d want 1", targetHits.Load())
++	}
++
++	// The direct transport must explicitly disable all proxies and must not share
++	// with the shared chat/http transport or any account route transport.
++	dc, err := c.clientForClass(acct, trafficInference, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	dtr, ok := dc.Transport.(*http.Transport)
++	if !ok || dtr.Proxy != nil {
++		t.Fatalf("direct transport must have nil Proxy, got %#v", dc.Transport)
++	}
++	if dtr == c.ChatHTTP.Transport || dtr == c.HTTP.Transport {
++		t.Fatal("direct transport reuses shared HTTP/ChatHTTP connection pool")
++	}
++	routeTr, err := TransportFor("route-a")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if dtr == routeTr {
++		t.Fatal("direct transport reuses account proxy connection pool")
++	}
++
++	// With the switch off the old behavior is preserved: chat follows route-a.
++	ConfigureInferenceDirect(false)
++	_, _, _, err = c.ChatStream(acct, []byte(`{"model":"glm-5.2","messages":[]}`), "", ChatMeta{})
++	if err == nil {
++		t.Fatal("switch off should preserve account-proxy routing (dead route must fail)")
++	}
++}
++
++// Image and video generation are inference traffic too.
++func TestInferenceDirectImagesAndVideosUseDirectClient(t *testing.T) {
++	resetTrafficState(t)
++	var paths atomic.Int32
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		paths.Add(1)
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = io.WriteString(w, `{"code":0,"data":{"id":"task-1","status":"queued","url":"https://example.invalid/x"}}`)
++	}))
++	defer target.Close()
++
++	ConfigureProxies(map[string]string{"route-a": trafficClosedProxy(t)})
++	ConfigureInferenceDirect(true)
++	c := New()
++	c.ChatBaseCN = target.URL
++	c.BillingBaseCN = target.URL
++	acct := &auth.Auth{AccessToken: "at", UID: "u1", ProxyName: "route-a"}
++
++	if _, err := c.ImageGenerationsContext(context.Background(), acct, map[string]any{"model": "img"}); err != nil {
++		t.Fatalf("image generation should be direct: %v", err)
++	}
++	if _, err := c.VideoGenerationsContext(context.Background(), acct, map[string]any{"model": "vid"}); err != nil {
++		t.Fatalf("video generation should be direct: %v", err)
++	}
++	if paths.Load() != 2 {
++		t.Fatalf("inference media generation calls=%d want 2", paths.Load())
++	}
++	if _, err := c.VideoTaskContext(context.Background(), acct, "task-1"); err == nil {
++		t.Fatal("video task query must use account route (dead proxy should fail)")
++	}
++}
++
++// Account tasks must continue through the bound route even when inference direct is on.
++func TestAccountTaskUsesBoundProxyWhenInferenceDirectOn(t *testing.T) {
++	resetTrafficState(t)
++	proxy, hits := trafficTestProxy(t, http.StatusOK,
++		`{"code":0,"data":{"streak":{"days":4},"redemption_status":{}}}`)
++	ConfigureProxies(map[string]string{"route-a": proxy.URL})
++	ConfigureInferenceDirect(true)
++
++	c := New()
++	c.ChatBaseCN = "http://account-target.invalid"
++	c.BillingBaseCN = "http://account-target.invalid"
++	acct := &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.codebuddy.cn", ProxyName: "route-a"}
++	st, err := c.GrowthRewardState(acct)
++	if err != nil {
++		t.Fatalf("account growth request should use proxy: %v", err)
++	}
++	if st.Days() != 4 {
++		t.Fatalf("days=%d want 4", st.Days())
++	}
++	if hits.Load() != 1 {
++		t.Fatalf("proxy hits=%d want 1", hits.Load())
++	}
++}
++
++// If the account proxy is unreachable, an account request must fail closed and
++// must never silently connect to the origin directly.
++func TestAccountProxyFailureDoesNotFallBackToDirect(t *testing.T) {
++	resetTrafficState(t)
++	var directHits atomic.Int32
++	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		directHits.Add(1)
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
++	}))
++	defer origin.Close()
++
++	ConfigureProxies(map[string]string{"route-a": trafficClosedProxy(t)})
++	ConfigureInferenceDirect(true)
++	c := New()
++	c.ChatBaseCN = origin.URL
++	c.BillingBaseCN = origin.URL
++	acct := &auth.Auth{AccessToken: "at", UID: "u1", ProxyName: "route-a"}
++
++	if _, err := c.GrowthRewardState(acct); err == nil {
++		t.Fatal("account request with unreachable proxy must fail")
++	}
++	if directHits.Load() != 0 {
++		t.Fatalf("account request leaked to origin directly: hits=%d", directHits.Load())
++	}
++}
++
++// A direct inference failure must not fall back to the bound proxy.
++func TestInferenceDirectFailureDoesNotFallBackToProxy(t *testing.T) {
++	resetTrafficState(t)
++	proxy, proxyHits := trafficTestProxy(t, http.StatusOK, `{"code":0,"data":{}}`)
++	ConfigureProxies(map[string]string{"route-a": proxy.URL})
++	ConfigureInferenceDirect(true)
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	closedTarget := "http://" + ln.Addr().String()
++	_ = ln.Close()
++
++	c := New()
++	c.ChatBaseCN = closedTarget
++	acct := &auth.Auth{AccessToken: "at", UID: "u1", ProxyName: "route-a"}
++	if _, _, _, err := c.ChatStream(acct, []byte(`{"model":"glm-5.2","messages":[]}`), "", ChatMeta{}); err == nil {
++		t.Fatal("chat against unreachable direct target should fail")
++	}
++	if proxyHits.Load() != 0 {
++		t.Fatalf("direct failure fell back to account proxy: hits=%d", proxyHits.Load())
++	}
++}
++
++// Switch off preserves old behavior for inference requests: bound route is used.
++func TestInferenceSwitchOffUsesAccountProxy(t *testing.T) {
++	resetTrafficState(t)
++	proxy, hits := trafficTestProxy(t, http.StatusOK, "data: [DONE]\n\n")
++	ConfigureProxies(map[string]string{"route-a": proxy.URL})
++	ConfigureInferenceDirect(false)
++
++	c := New()
++	c.ChatBaseCN = "http://chat-target.invalid"
++	acct := &auth.Auth{AccessToken: "at", UID: "u1", ProxyName: "route-a"}
++	rc, status, _, err := c.ChatStream(acct, []byte(`{"model":"glm-5.2","messages":[]}`), "", ChatMeta{})
++	if err != nil || status != http.StatusOK {
++		t.Fatalf("switch off chat must use proxy: status=%d err=%v", status, err)
++	}
++	_ = rc.Close()
++	if hits.Load() != 1 {
++		t.Fatalf("proxy hits=%d want 1", hits.Load())
++	}
++}
++
++// A missing route name must produce a clear error for account traffic and never direct.
++func TestUnknownAccountRouteFailsClosed(t *testing.T) {
++	resetTrafficState(t)
++	ConfigureInferenceDirect(true)
++	c := New()
++	c.ChatBaseCN = "http://127.0.0.1:1"
++	acct := &auth.Auth{AccessToken: "at", UID: "u1", ProxyName: "missing-route"}
++	if _, err := c.GrowthRewardState(acct); err == nil {
++		t.Fatal("unknown route must fail")
++	}
++}
++
++// Direct clients are per-Client lazily initialized and reused; concurrent calls
++// must not race or create duplicate pools.
++func TestDirectClientLazyInitReuse(t *testing.T) {
++	resetTrafficState(t)
++	ConfigureInferenceDirect(true)
++	c := New()
++	acct := &auth.Auth{AccessToken: "at", UID: "u1"}
++	a, err := c.clientForClass(acct, trafficInference, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := c.clientForClass(acct, trafficInference, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if a != b {
++		t.Fatal("direct chat client must be reused")
++	}
++	other := New()
++	d, err := other.clientForClass(acct, trafficInference, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if d.Transport == a.Transport {
++		t.Fatal("different Client instances must not share direct transport")
++	}
++
++	// Exercise the non-chat direct path and verify its timeout follows HTTP.
++	c.HTTP.Timeout = 7 * time.Second
++	// directTr was already initialized, but directHTTP's timeout is read at creation.
++	nonChat, err := c.clientForClass(acct, trafficInference, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if nonChat.Timeout != 7*time.Second {
++		t.Fatalf("direct non-chat timeout=%v want 7s", nonChat.Timeout)
++	}
++	if got, _ := json.Marshal(map[string]any{}); string(got) != "{}" {
++		t.Fatal("unreachable")
++	}
++	// Ensure the transport URL parsing shape used by the proxy helper is valid.
++	if _, err := url.Parse("http://127.0.0.1:1"); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// Route-bound clients must honor configured per-client timers instead of
++// falling back to hard-coded defaults.
++func TestBoundRouteHonorsConfiguredTimeouts(t *testing.T) {
++	resetTrafficState(t)
++	ConfigureProxies(map[string]string{"route-a": "http://127.0.0.1:8080"})
++	c := New()
++	c.HeaderTimeout = 17 * time.Second
++	c.HTTP.Timeout = 43 * time.Second
++	a := &auth.Auth{AccessToken: "at", UID: "u1", ProxyName: "route-a"}
++	chat, err := c.clientForClass(a, trafficInference, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tr, ok := chat.Transport.(*http.Transport)
++	if !ok || tr.ResponseHeaderTimeout != 17*time.Second {
++		t.Fatalf("bound route chat header timeout=%v want 17s", tr.ResponseHeaderTimeout)
++	}
++	nonChat, err := c.clientForClass(a, trafficInference, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if nonChat.Timeout != 43*time.Second {
++		t.Fatalf("bound route non-chat timeout=%v want 43s", nonChat.Timeout)
++	}
++
++	// Per-client header timers must not bleed through the shared route transport.
++	c1, c2 := New(), New()
++	c1.HeaderTimeout = time.Second
++	c2.HeaderTimeout = 9 * time.Second
++	chat1, err := c1.clientForClass(a, trafficInference, true)
++	if err != nil { t.Fatal(err) }
++	chat2, err := c2.clientForClass(a, trafficInference, true)
++	if err != nil { t.Fatal(err) }
++	tr1, ok1 := chat1.Transport.(*http.Transport)
++	tr2, ok2 := chat2.Transport.(*http.Transport)
++	if !ok1 || !ok2 || tr1.ResponseHeaderTimeout != time.Second || tr2.ResponseHeaderTimeout != 9*time.Second {
++		t.Fatalf("route timeout bleed: first=%v second=%v", tr1.ResponseHeaderTimeout, tr2.ResponseHeaderTimeout)
++	}
++}
+diff --git a/internal/upstream/travel.go b/internal/upstream/travel.go
+index 6a76c40..1090df4 100644
+--- a/internal/upstream/travel.go
++++ b/internal/upstream/travel.go
+@@ -48,7 +48,14 @@ func (c *Client) growthJSON(a *auth.Auth, method, path string, body any) (json.R
+ }
+ 
+ // growthJSONContext 与 growthJSON 同协议，但请求生命周期跟随调用方 ctx。
++// 账号成长/活动类请求默认走账号类出口（账号绑定线路 → 进程级代理）。
+ func (c *Client) growthJSONContext(ctx context.Context, a *auth.Auth, method, path string, body any) (json.RawMessage, error) {
++	return c.growthJSONContextClass(ctx, a, trafficAccount, method, path, body)
++}
++
++// growthJSONContextClass 允许调用方显式指定流量类别：图片/视频生成方法虽然
++// 复用 growthJSON 的请求/信封形状，但属于推理生成流量，须按 inference 类选路。
++func (c *Client) growthJSONContextClass(ctx context.Context, a *auth.Auth, class trafficClass, method, path string, body any) (json.RawMessage, error) {
+ 	var rdr io.Reader
+ 	if body != nil {
+ 		raw, err := json.Marshal(body)
+@@ -62,7 +69,7 @@ func (c *Client) growthJSONContext(ctx context.Context, a *auth.Auth, method, pa
+ 		return nil, err
+ 	}
+ 	c.BillingHeaders(req, a)
+-	return c.doJSON(a, req)
++	return c.doJSONClass(a, class, req)
+ }
+ 
+ // TravelSession 将一次巡检绑定到同一登录、同一活动域。只请求国内个人账号。
+diff --git a/internal/upstream/videos.go b/internal/upstream/videos.go
+index 8812af6..8355155 100644
+--- a/internal/upstream/videos.go
++++ b/internal/upstream/videos.go
+@@ -23,7 +23,7 @@ func (c *Client) VideoGenerations(a *auth.Auth, body any) (json.RawMessage, erro
+ }
+ 
+ func (c *Client) VideoGenerationsContext(ctx context.Context, a *auth.Auth, body any) (json.RawMessage, error) {
+-	return c.growthJSONContext(ctx, a, http.MethodPost, videoGenerationsPath, body)
++	return c.growthJSONContextClass(ctx, a, trafficInference, http.MethodPost, videoGenerationsPath, body)
+ }
+ 
+ // VideoTask 查询视频任务。调用方必须传入提交该任务的账号。
+@@ -32,7 +32,9 @@ func (c *Client) VideoTask(a *auth.Auth, taskID string) (json.RawMessage, error)
+ }
+ 
+ func (c *Client) VideoTaskContext(ctx context.Context, a *auth.Auth, taskID string) (json.RawMessage, error) {
+-	return c.growthJSONContext(ctx, a, http.MethodPost, videoTasksPath, map[string]any{"task_id": taskID})
++	// 任务状态查询不是模型生成请求；按保守/拿不准的账号类处理，沿用账号线路，
++	// 避免推理直连开关打开后把带凭据的任务查询绕过账号代理。
++	return c.growthJSONContextClass(ctx, a, trafficAccount, http.MethodPost, videoTasksPath, map[string]any{"task_id": taskID})
+ }
+ 
+ // VideoTaskState 轮询回执的解析结果。上游缺字段时保留零值，不编造。
