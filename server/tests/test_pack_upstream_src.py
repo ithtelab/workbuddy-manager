@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -99,6 +101,24 @@ class UpstreamIdTest(unittest.TestCase):
 class PackRoundTripTest(unittest.TestCase):
     """真打一次包：脚本落地必须是 LF，二进制原样，可执行位保留。"""
 
+    def test_same_sources_and_stamp_produce_identical_bytes_across_build_times(self) -> None:
+        mod = _load_packer()
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / 'src', Path(tmp) / 'out'
+            src.mkdir()
+            (src / 'docker-compose.yml').write_bytes(b'services: {}\n')
+
+            def pack(now: int, stamp: str) -> bytes:
+                argv = ['pack_upstream_src.py', str(src), '-o', str(out), '--stamp', stamp]
+                with (mock.patch.object(sys, 'argv', argv), mock.patch('time.time', return_value=now),
+                      mock.patch('time.strftime', return_value=str(now))):
+                    self.assertEqual(mod.main(), 0)
+                return (out / 'workbuddy2api-src.tar.gz').read_bytes()
+
+            first = pack(1_700_000_000, 'example')
+            self.assertEqual(first, pack(1_700_000_002, 'example'))
+            self.assertNotEqual(first, pack(1_700_000_002, 'changed'))
+
     def test_packed_scripts_have_lf(self) -> None:
         mod = _load_packer()
         with tempfile.TemporaryDirectory() as tmp:
@@ -109,7 +129,6 @@ class PackRoundTripTest(unittest.TestCase):
             (src / 'logo.png').write_bytes(b'\x89PNG\r\n\x1a\n\x00\r\n')
             out = Path(tmp) / 'out'
             argv = ['pack_upstream_src.py', str(src), '-o', str(out)]
-            import sys
             old = sys.argv
             sys.argv = argv
             try:

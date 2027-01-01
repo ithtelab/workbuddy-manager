@@ -30,19 +30,20 @@
 
 1. **排除 `.git`**：源码目录若是 git 仓库（比如归档里那份），不要把版本库带进去
    ——用户不需要，而它会让包大一截、还会让人误以为能从它 `git pull` 更新。
-2. **归一化时间戳与顺序**：同名同内容的两次打包产出**逐字节相同**，便于比对
+2. **归一化时间戳与顺序**：在同一环境下，源码、文件权限和打包说明相同时，
+   两次打包产出**逐字节相同**，便于比对
    「这次到底换了什么」。
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import io
 import shutil
 import sys
 import tarfile
 import tempfile
-import time
 from pathlib import Path
 
 TOP = 'workbuddy2api'
@@ -165,7 +166,6 @@ def main() -> int:
 LICENSE 与版权声明。
 
 打包说明：{args.stamp or '（未填写）'}
-打包时间：{time.strftime('%Y-%m-%d %H:%M:%S')}
 """, encoding='utf-8')
 
         (work / '.upstream-id').write_text(tree_id(work) + '\n', encoding='utf-8')
@@ -173,8 +173,9 @@ LICENSE 与版权声明。
         files = _iter_files(work)
         out_path: Path = args.out / 'workbuddy2api-src.tar.gz'
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        # 归一化：固定 mtime / uid / gid / 排序 → 同内容两次打包逐字节相同
-        with tarfile.open(out_path, 'w:gz', format=tarfile.GNU_FORMAT) as tf:
+        # tar 成员和外层 gzip 头都要固定时间戳，说明文件也不能写入当前时间。
+        with (gzip.GzipFile(filename=out_path, mode='wb', mtime=0) as compressed,
+              tarfile.open(fileobj=compressed, mode='w', format=tarfile.GNU_FORMAT) as tf):
             for f in files:
                 rel = f.relative_to(work.parent)
                 info = tf.gettarinfo(str(f), arcname=str(rel))
