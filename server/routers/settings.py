@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .. import config, db, security
 from ..services import imagebudget, pricing
 from ..iputil import client_ip
-from ..services import autoupdate, gatewaycors, modelmap, reload, updater, wb2api
+from ..services import autoupdate, gatewaycors, modelmap, ratefallback, reload, updater, wb2api
 
 router = APIRouter(prefix='/api', tags=['settings'])
 
@@ -199,6 +199,23 @@ def save_model_map(body: dict[str, str], user: dict = Depends(security.require_a
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.set_setting('model_map', clean)
+    return clean
+
+
+# ── 限流自动回退（6004 / model_cooling）────────────────────
+@router.get('/settings/rate-fallback')
+def get_rate_fallback(user: dict = Depends(security.current_user)) -> dict:
+    return db.get_setting(ratefallback.SETTING_KEY, {}) or {}
+
+
+@router.post('/settings/rate-fallback')
+def save_rate_fallback(body: dict[str, str], user: dict = Depends(security.require_admin)) -> dict:
+    """保存限流回退规则（原模型 → 备用模型）。"""
+    try:
+        clean = ratefallback.validate(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.set_setting(ratefallback.SETTING_KEY, clean)
     return clean
 
 # ── 计费价目（issue #380）────────────────────────────────

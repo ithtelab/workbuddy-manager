@@ -46,7 +46,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
-from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
+from ..services import grouppool, imagebudget, ratefallback, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
 from . import gateway
 
 logger = logging.getLogger('workbuddy.responses')
@@ -1872,17 +1872,15 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
 
     if not stream:
         try:
-            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
-                resp = await client.post(url, json=payload,
-                                         headers=up_headers)
+            resp, data, failure, mapped = await ratefallback.post_with_fallback(
+                upstream, url, payload, up_headers,
+                key=key, mapped=mapped,
+                http_failure_fn=gateway._http_failure,
+                timeout_fn=upstreamtimeout.read_timeout_seconds,
+            )
             latency = int((time.time() - started) * 1000)
-            usage: dict = {}
-            try:
-                data = resp.json()
-                usage = data.get('usage') or {}
-            except Exception:  # noqa: BLE001
-                data = None
-            failure = gateway._http_failure(resp, data)
+            raw_usage = data.get('usage') if isinstance(data, dict) else None
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
             if failure and failure.body is not data:
                 data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
@@ -1954,24 +1952,23 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
     # ── 流式 ──
-    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
+    # 上游直接报错：**开流之前**用真实状态码回掉。
+    # 若开始流式（HTTP 200 已定），状态码就没法再改了——错误只能裹进事件里，
+    # 而客户端会把「流正常结束」当成成功，错误就显得像「空回答」。
     try:
-        req = client.build_request('POST', url, json=payload,
-                                   headers=up_headers)
-        resp = await client.send(req, stream=True)
+        client, resp, failure, chunks, mapped = await ratefallback.stream_with_fallback(
+            upstream, url, payload, up_headers,
+            key=key, mapped=mapped,
+            handshake_fn=gateway._stream_handshake,
+            timeout_fn=upstreamtimeout.read_timeout_seconds,
+            handshake_limit=MAX_SSE_BUFFER,
+        )
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
-        await client.aclose()
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=backfill and gateway._account_expected_after_error(exc), protocol='responses')
         return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
-
-
-    # 上游直接报错：**开流之前**用真实状态码回掉。
-    # 若开始流式（HTTP 200 已定），状态码就没法再改了——错误只能裹进事件里，
-    # 而客户端会把「流正常结束」当成成功，错误就显得像「空回答」。
-    failure, chunks = await gateway._stream_handshake(resp, client, limit=MAX_SSE_BUFFER)
     if failure:
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency, ua,

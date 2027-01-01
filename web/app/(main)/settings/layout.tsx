@@ -66,6 +66,7 @@ import {ChangelogPanel} from '@/components/common/settings/ChangelogPanel';
 import {WatchdogPanel} from '@/components/common/settings/WatchdogPanel';
 import {WeComPanel} from '@/components/common/settings/WeComPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
+import {RateFallbackPanel} from '@/components/common/settings/RateFallbackPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
 import {SingleAccountField, validAccountLimit} from '@/components/common/settings/SingleAccountField';
 import {RELOAD_SCHEDULED_EVENT} from '@/lib/reload-state';
@@ -2094,6 +2095,7 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
               </div>
             )}
           </div>
+          <RateFallbackPanel models={models} isAdmin={isAdmin} />
         </TabsContent>
 
         {/* ═══ 管理用户 ═══ */}
