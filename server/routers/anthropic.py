@@ -39,7 +39,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
-from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
+from ..services import grouppool, imagebudget, ratefallback, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
 from ..services.anthropic_search import (
     InvalidSearchResult,
     build_web_search_message as _build_web_search_message,
@@ -1197,17 +1197,15 @@ async def messages(request: Request):
 
     if not stream:
         try:
-            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
-                resp = await client.post(url, json=payload,
-                                         headers=up_headers)
+            resp, data, failure, mapped = await ratefallback.post_with_fallback(
+                upstream, url, payload, up_headers,
+                key=key, mapped=mapped,
+                http_failure_fn=gateway._http_failure,
+                timeout_fn=upstreamtimeout.read_timeout_seconds,
+            )
             latency = int((time.time() - started) * 1000)
-            usage: dict = {}
-            try:
-                data = resp.json()
-                usage = data.get('usage') or {}
-            except Exception:  # noqa: BLE001
-                data = None
-            failure = gateway._http_failure(resp, data)
+            raw_usage = data.get('usage') if isinstance(data, dict) else None
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
             if failure and failure.body is not data:
                 data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
@@ -1271,14 +1269,16 @@ async def messages(request: Request):
             return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
-    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
-        req = client.build_request('POST', url, json=payload,
-                                   headers=up_headers)
-        resp = await client.send(req, stream=True)
+        client, resp, failure, chunks, mapped = await ratefallback.stream_with_fallback(
+            upstream, url, payload, up_headers,
+            key=key, mapped=mapped,
+            handshake_fn=gateway._stream_handshake,
+            timeout_fn=upstreamtimeout.read_timeout_seconds,
+            handshake_limit=MAX_SSE_BUFFER,
+        )
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
-        await client.aclose()
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=backfill and gateway._account_expected_after_error(exc), protocol='anthropic')
@@ -1286,8 +1286,6 @@ async def messages(request: Request):
 
     status_code = resp.status_code
     account_fields = gateway._account_fields(resp, backfill=backfill)
-
-    failure, chunks = await gateway._stream_handshake(resp, client, limit=MAX_SSE_BUFFER)
     if failure:
         # 握手已失败。请求级拒绝在开流前按 HTTP 错误返回，旧错误仍保留客户端
         # 期待的 error → message_stop 事件顺序。
